@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 pub(crate) mod arguments;
 mod identity;
+pub(crate) use identity::directory;
 pub use identity::{Handler, ToolId, ToolMetadata};
 
 /// Whether the built-in AI panel may call a tool, and why not when it may not.
@@ -185,14 +186,31 @@ pub(crate) fn validate_args_detailed(
             message: "Expected a JSON object".into(),
         });
     }
-    validate_node(&def.schema, args, "")
+    validate_node(&def.schema, &def.schema, args, "")
 }
 
-fn validate_node(schema: &Value, value: &Value, path: &str) -> Result<(), ArgumentViolation> {
+fn validate_node(
+    root: &Value,
+    schema: &Value,
+    value: &Value,
+    path: &str,
+) -> Result<(), ArgumentViolation> {
     let violation = |reason, message| ArgumentViolation {
         field: (!path.is_empty()).then(|| path.to_owned()),
         reason,
         message,
+    };
+    // Schemars puts nested operation types in local definitions. Follow
+    // only our catalogue's own keys. No external resolution or ref chains.
+    let schema = if let Some(reference) = schema.get("$ref") {
+        reference
+            .as_str()
+            .and_then(|s| s.strip_prefix("#/definitions/"))
+            .and_then(|key| root.get("definitions")?.get(key))
+            .filter(|node| node.get("$ref").is_none())
+            .ok_or_else(|| violation("schema", "Unresolved tool argument definition".into()))?
+    } else {
+        schema
     };
     let child = |key: &str| {
         if path.is_empty() {
@@ -204,7 +222,7 @@ fn validate_node(schema: &Value, value: &Value, path: &str) -> Result<(), Argume
     if let Some(options) = schema.get("oneOf").and_then(Value::as_array)
         && options
             .iter()
-            .filter(|option| validate_node(option, value, path).is_ok())
+            .filter(|option| validate_node(root, option, value, path).is_ok())
             .count()
             != 1
     {
@@ -260,15 +278,30 @@ fn validate_node(schema: &Value, value: &Value, path: &str) -> Result<(), Argume
     if let Some(items) = schema.get("items")
         && let Some(values) = value.as_array()
     {
+        let count = values.len() as u64;
+        if schema
+            .get("minItems")
+            .and_then(Value::as_u64)
+            .is_some_and(|min| count < min)
+            || schema
+                .get("maxItems")
+                .and_then(Value::as_u64)
+                .is_some_and(|max| count > max)
+        {
+            return Err(violation(
+                "length",
+                "Array length is outside the tool schema limits".into(),
+            ));
+        }
         for (index, item) in values.iter().enumerate() {
-            validate_node(items, item, &format!("{path}[{index}]"))?;
+            validate_node(root, items, item, &format!("{path}[{index}]"))?;
         }
     }
     if let Some(object) = value.as_object() {
         if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
             for (key, property) in properties {
                 if let Some(inner) = object.get(key) {
-                    validate_node(property, inner, &child(key))?;
+                    validate_node(root, property, inner, &child(key))?;
                 }
             }
             if schema.get("additionalProperties") == Some(&Value::Bool(false))
@@ -342,6 +375,12 @@ pub fn catalog() -> Vec<ToolSpec> {
             "Report agent version, platform, plugin formats, and audio devices.",
         ),
         // project
+        arguments::tool::<crate::commands::clip_local::QueryArgs>(
+            "Read placement intervals or local event DSL by selector. Use the returned document_start, revision and content_epoch for edits and subsequent pages.",
+        ),
+        arguments::tool::<crate::commands::clip_local::EditArgs>(
+            "Transform notes or set, insert and delete automation points. For one Undo and final validation use op=batch, selector=project. Combine insert (top-level DSL), replace/remove (whole owner selector), move_effect/remove_effect (one-based slots, once per chain), comp_take (choose a recorded pass over a track range), and sample_settings/transform_notes/transform_points (selector and changes). Set make_unique only on transforms needing placement isolation. Use one consolidate or bounce change alone to print whole placements to project media. Preview with dry_run.",
+        ),
         arguments::tool::<crate::commands::clip_operation::ClipOperation>(
             "Edit one placement in a clip workspace. Use expected_revision and placement_id from project_get. Move takes track_id and start. Trim takes edge and position. Make_unique takes name. Mute and unmute take no other action fields. Refresh target IDs after editing.",
         ),
@@ -599,7 +638,7 @@ pub fn catalog() -> Vec<ToolSpec> {
             "Render the project to a WAV file (faster than realtime). The sample depth and dither default to the project's export setting.",
         ),
         arguments::tool::<crate::agent_tools::render::RenderRangeArgs>(
-            "Render a time window in seconds or bars as an exact slice of the full render, served by the render cache. Use tracks to select zero-based positions in project order. In a clip project each position selects a visible row, including all its placements and instruments. Other rows are isolated from the mix while detector feeds are retained. WAV stems combine each visible track's source taps. Ambiguous shared sample stems across rows are refused. Returns the master path and each stem path with frame count, sample rate and channels, at the app's current output sample rate (Preferences → Audio) and pre-normalisation (a project loudness target applies to render_offline, not here). The result includes pre_encode peak and clipping evidence for the mix and each stem. For a full clip project mix, use stems and float_wav with no selectors to capture the mix and visible-row taps on the project clock. The result also includes manifest_path and manifest_sha256. To hear the window, use `audition_range`.",
+            "Render a time window in seconds or bars as an exact slice of the full render, served by the render cache. Use tracks to select zero-based positions in project order. In a clip project each position selects a visible row, including all its placements and instruments. Other rows are isolated from the mix while detector feeds are retained. WAV stems combine each visible track's source taps. Reused sample placements contribute only to their own row. Returns the master path and each stem path with frame count, sample rate and channels, at the app's current output sample rate (synchronized float stems use the project export rate when set) and pre-normalisation (a project loudness target applies to render_offline, not here). The result includes pre_encode peak and clipping evidence for the mix and each stem. For a full clip project mix, use stems and float_wav with no selectors to capture the mix and visible-row taps on the project clock. The result also includes manifest_path and manifest_sha256. To hear the window, use `audition_range`.",
         ),
         arguments::tool::<crate::agent_tools::render::RenderCompatReportArgs>(
             "Report plugin/feature compatibility for the current project.",
@@ -608,7 +647,7 @@ pub fn catalog() -> Vec<ToolSpec> {
             "Export the whole mix, one file per track and bus, and stems.json into an existing directory, exactly like the toolbar's Export stems. Use it to hand stems to a mix engineer or to read every part's level at once; for one window of the song use render_range with stems instead. The directory must already exist. The set uses the project's export format at the app's current output sample rate (Preferences → Audio; this call cannot override either), and the mix is normalised to the project loudness target while the stems are not. Returns the manifest path, shared container, sample format, dither, sample rate and channels, and each file's absolute path, frames, peak, RMS and integrated LUFS; a render superseded by a newer one is refused.",
         ),
         arguments::tool::<crate::agent_tools::render::AuditionRangeArgs>(
-            "Listen to a project time window as an inline WAV. The clip is shaped for the model's audio input: mono at 16 kHz by default (the rate and channel count the provider keeps), and `channel` selects which side you hear — mono is the equal-weight downmix, left or right isolates one side, stereo keeps both when the model accepts two channels. `clip_sample_rate` overrides the inline rate (8000..48000). Use tracks to select zero-based positions in project order. In a clip project you hear all placements and instruments on each selected visible row, with other rows isolated from the mix while detector feeds are retained. The inline clip is capped at 30 s and 2 MiB of base64. If truncated=true, continue from next_start_s. A temporary full-mix preview may warm up effects from a later point than the project start. The optional audition_start_s reports that mixer start. Supply path or use render_range for an exact render. full_render_format, inline_audio_format and source_render_format report their respective sample rates, channels, frame counts and spans. The pre_encode measurements describe that full-rate window and its saved format, even when the inline clip is truncated. A saved panel session may keep an operator copy subject to its archive format and storage limits.",
+            "Listen to a project time window as an inline WAV. The model input profile sets the inline rate and channel count. Without a rate, the default is 48 kHz. Set `channel` to mono for an equal-weight downmix, left or right for one side, or stereo for both if supported. Request 8000..48000 Hz with `clip_sample_rate`, subject to the model limit. Use tracks to select zero-based positions in project order. In a clip project you hear all placements and instruments on each selected visible row, with other rows isolated from the mix while detector feeds are retained. The inline clip is capped at 30 s and 2 MiB of base64. If truncated=true, continue from next_start_s. A temporary full-mix preview may warm up effects from a later point than the project start. The optional audition_start_s reports that mixer start. Supply path or use render_range for an exact render. full_render_format, inline_audio_format and source_render_format report their respective sample rates, channels, frame counts and spans. The pre_encode measurements describe that full-rate window and its saved format, even when the inline clip is truncated. A saved panel session may keep an operator copy subject to its archive format and storage limits.",
         ),
         arguments::tool::<crate::agent_tools::render::AuditionClipSourceArgs>(
             "Hear a bounded window from an unprocessed clip source, an attached audio reference, or a saved arrangement render. Use exactly one of clip_index, clip_id (for clip-project sample clips), or an exact retained path from the current conversation. Times are relative to the source file. Returns inline WAV and the actual source range heard. Does not write the project.",
@@ -689,7 +728,7 @@ pub fn catalog() -> Vec<ToolSpec> {
             "Commit the active agent transaction and squash its edits into one undo entry.",
         ),
         arguments::tool::<crate::agent_tools::session::TransactionRollbackArgs>(
-            "Discard this turn's agent transaction, restoring the project and undo history to before the turn's first edit. The panel asks the user before it runs.",
+            "Discard only the open transaction. Earlier committed edits remain in the project. The panel asks the user before it runs.",
         ),
         // skills: reference text, read-only, no project state
         arguments::tool::<crate::agent_tools::reference::ListSkillsArgs>(
@@ -733,6 +772,27 @@ mod tests {
 
     fn panel_daw_names() -> Vec<&'static str> {
         panel_daw_tools().iter().map(|def| def.name).collect()
+    }
+
+    #[test]
+    fn batch_transforms_validate_nested_operations_before_dispatch() {
+        let def = panel_tool("edit").unwrap();
+        let check = |changes: Value| {
+            validate_args(
+                &def,
+                &json!({
+                    "op":"batch","selector":"project","document_start":1,
+                    "expected_revision":2,"expected_content_epoch":3,
+                    "changes":[{"op":"transform_notes","selector":"clip(line)","changes":changes}],
+                }),
+            )
+        };
+        let note = json!({"op":"scale_velocity","factor":0.7});
+        assert!(check(json!([note])).is_ok());
+        assert!(check(json!([{"op":"set_value","point_id":1,"value":"50%"}])).is_err());
+        assert!(check(json!([{"op":"scale_velocity","factor":"wrong"}])).is_err());
+        assert!(check(json!([])).is_err());
+        assert!(check(Value::Array(vec![note; 257])).is_err());
     }
 
     #[test]
@@ -827,7 +887,7 @@ mod tests {
     #[test]
     fn mcp_surface_is_pinned() {
         let tools = mcp_tools();
-        assert_eq!(tools.len(), 131);
+        assert_eq!(tools.len(), 133);
         assert_eq!(tools[0]["name"], "system_capabilities");
         for tool in &tools {
             let mut keys: Vec<_> = tool.as_object().unwrap().keys().cloned().collect();
@@ -1764,7 +1824,7 @@ mod tests {
         }
         assert_eq!(enabled, panel_daw_names().len());
         assert_eq!(enabled + excluded, catalog().len());
-        assert_eq!(enabled, 103);
+        assert_eq!(enabled, 105);
         assert_eq!(excluded, 28);
         let unique: std::collections::HashSet<_> = panel_daw_names().into_iter().collect();
         assert_eq!(unique.len(), enabled);

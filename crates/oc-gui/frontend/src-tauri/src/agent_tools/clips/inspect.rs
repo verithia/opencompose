@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet};
 
 // Leave room for the stamped envelope inside the panel's 8,000-character
 // inline reply. Count encoded bytes, including escapes, rather than glyphs.
+const IDENTITY_BYTES: usize = 1600;
 const ROW_BYTES: usize = MAX_SENT_CHARS - 1000;
 
 pub(super) fn label(name: &str) -> String {
@@ -95,6 +96,12 @@ pub(super) fn search<'a>(
     )
 }
 
+/// Use the same bounded explanation for inspection and terminal edit receipts.
+pub(crate) fn playback_gap(gap: &super::PlaybackGap) -> Value {
+    json!({"code": gap.code,"form":gap.form.as_deref().map(label),
+        "owner":gap.owner.as_deref().map(label),"message":label(&gap.message)})
+}
+
 fn summary(doc: &ClipDocument) -> Value {
     let p = &doc.project;
     let mut clips = 0;
@@ -121,9 +128,7 @@ fn summary(doc: &ClipDocument) -> Value {
             }
         }
     }
-    let gap = doc.playback_gap.as_ref().map(|g| json!({
-        "code":g.code, "form":g.form, "owner":g.owner.as_deref().map(label), "message":label(&g.message)
-    }));
+    let gap = doc.playback_gap.as_ref().map(playback_gap);
     json!({"name":p.name.as_deref().map(label), "tempo":p.clock.tempo,
         "time_signature":p.clock.time_signature, "playback_gap":gap,
         "clip_count":clips, "shared_clip_count":p.clips.len(),
@@ -132,6 +137,8 @@ fn summary(doc: &ClipDocument) -> Value {
         "instrument_count":instruments, "event_count":events, "sample_count":samples,
         "automation_count":lanes, "point_count":points})
 }
+
+pub(super) mod selection;
 
 struct Page {
     skip: usize,
@@ -178,7 +185,7 @@ impl Page {
 // exceed the entire page. Return their identity and an explicit omission so
 // the caller can still advance and extract the exact owner.
 fn detail(mut row: Value, field: &str, data: &impl serde::Serialize) -> Value {
-    let mut bytes = [0u8; ROW_BYTES - 1600];
+    let mut bytes = [0u8; ROW_BYTES - IDENTITY_BYTES];
     if serde_json::to_writer(&mut bytes[..], data).is_err() {
         row["oversized"] = json!(true);
         return row;

@@ -506,7 +506,7 @@ pub(crate) async fn apply_clip_operation(
     };
     let next = run_blocking(move || {
         let operation = request
-            .placement_operation(&project)
+            .placement_operation(&project, session.as_ref())
             .map_err(|error| error.message)?;
         operation
             .stage(project, session.as_ref(), &source)
@@ -1263,6 +1263,7 @@ pub fn save_file_inner(path: Option<String>, state: &AppState) -> Result<String,
 
 /// A save captured under the document lock, written without it.
 pub(crate) struct SaveRequest {
+    media: Option<crate::state::MediaHistory>,
     document: SaveDocument,
     source_change: Option<SavedSource>,
     pub(crate) dsl_source: oc_dsl::authored::Shared<String>,
@@ -1445,8 +1446,22 @@ fn capture_save(
         None
     };
     // A Save As copies the history from disk, so the disk must be current.
-    inner.sync_history();
+    let copy_media = inner.authored.is_some()
+        && inner
+            .file_path
+            .as_deref()
+            .is_some_and(|old| old.parent() != save_path.parent());
+    let media = if copy_media {
+        Some(inner.capture_save_media().map_err(ProjectError::other)?)
+    } else {
+        inner.sync_history();
+        inner
+            .authored
+            .as_ref()
+            .map(|_| crate::state::MediaHistory::default())
+    };
     Ok(SaveRequest {
+        media,
         document: match &inner.authored {
             Some(document) => SaveDocument::Clips(Box::new(document.project.clone())),
             None => SaveDocument::Score {
@@ -1521,7 +1536,13 @@ fn stage_save(
                 &request.save_path,
                 Some(library),
                 expected,
-                request.origin.as_ref(),
+                crate::project_resources::ClipSource {
+                    origin: request.origin.as_ref(),
+                    media: request
+                        .media
+                        .take()
+                        .ok_or("Capture a new save request before retrying.")?,
+                },
             )?;
             if let Some((next, text)) = prepared.rewritten {
                 let collection =
@@ -1965,9 +1986,15 @@ pub(crate) fn move_project_at(
             log::warn!("move: leaving the original at {}: {error}", path.display());
         }
     };
+    let new_backup = crate::project_persist::backup_path(&to);
+    let moving_backup = match &original_backup {
+        FileExpectation::Observed(saved) if crate::project_data::is_gone(&new_backup) => {
+            Some(saved)
+        }
+        _ => None,
+    };
     let move_backup = || {
-        if let FileExpectation::Observed(saved) = &original_backup {
-            let new_backup = crate::project_persist::backup_path(&to);
+        if let Some(saved) = moving_backup {
             if let Err(error) = crate::project_ownership::copy_backup(&backup, &new_backup, saved) {
                 log::warn!("move: keeping the original backup: {error}");
             } else {
@@ -2028,6 +2055,26 @@ pub(crate) fn move_project_at(
         request.move_base = Some(base);
         request
     };
+    // Save As leaves recovery copies with the original. Only a cross-folder
+    // move carries them and the previous version into a different media root.
+    if let Some(media) = &mut request.media {
+        crate::autosave::visit_move_copies(&crate::autosave::app_root(), &from, |bytes| {
+            media.include_recovery(bytes);
+        })
+        .map_err(ProjectError::other)?;
+        if let Some(saved) = moving_backup {
+            let (bytes, observed) =
+                crate::project_ownership::read_project_file(&backup).map_err(|_| {
+                    ProjectError::other(
+                        "Cannot verify the previous version before moving the project.",
+                    )
+                })?;
+            if observed.fingerprint != saved.fingerprint {
+                return Err(ProjectError::save_changed());
+            }
+            media.include_recovery(&bytes);
+        }
+    }
     request.relocation = crate::project_data::Relocation::Move;
     request.expected_target = Some(crate::project_ownership::FileExpectation::Absent);
     let saved = save_with_retirement(request, state, super::patch::preset_library().dir(), || {
@@ -2858,6 +2905,7 @@ pub struct UndoState {
 
 /// An agent can step back inside its own batch.
 pub(crate) fn step_agent_history(inner: &mut AppStateInner, undo: bool) -> Result<(), String> {
+    inner.check_tool_history(undo, &crate::edit_history::acting())?;
     if undo {
         let label = inner.undo_step()?;
         log::info!("Undo: {label}");
@@ -2942,6 +2990,17 @@ fn history_step(
     }
     if let StepKind::Jump { total, .. } = kind {
         check_history_page(&inner, total)?;
+    }
+    let level = match kind {
+        StepKind::Jump { level, .. } => level,
+        StepKind::Redo => inner.undo.applied_level() + 1,
+        StepKind::Undo => 0,
+    };
+    inner = state.verify_forward_history(inner, level)?;
+    if agent_editing(&inner, requests) {
+        return Ok(HistoryStep::Refused {
+            reason: HistoryRefusal::AgentEditing,
+        });
     }
     let base = DocumentBase::capture(&inner);
     let (previous, brief) = match kind {

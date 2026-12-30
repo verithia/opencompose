@@ -17,7 +17,7 @@ const SONG: &str = r#"@preset p | source: builtin, plugin: "builtin.open_synth"
 @bus back | routes: [clip(song).x.out(main).fx(receive).sidechain1]
 @clip song
   - x | preset: p
-    C4 q // retain the note
+    @0 C4 q // retain the note
 @track row
   clip: song [0 - 1]
   clip: song [1 - 2]
@@ -252,7 +252,7 @@ fn authored_detector_targets_the_selected_numbered_or_named_output() {
         ("\"Snare\"", "out2", "out2", true),
     ] {
         let source = format!(
-            "{SONG}@preset aux | source: clap, plugin: \"instrument\"\n  effects:\n    out({port}):\n      - duck | compression: ratio=4:1\n@clip returns\n  - aux | preset: aux\n    A4 q\n  - aux.{selection}\n@track return_row\n  clip: returns [0 - 1]\n"
+            "{SONG}@preset aux | source: clap, plugin: \"instrument\"\n  effects:\n    out({port}):\n      - duck | compression: ratio=4:1\n@clip returns\n  - aux | preset: aux\n    @0 A4 q\n  - aux.{selection}\n@track return_row\n  clip: returns [0 - 1]\n"
         );
         let (_dir, state) = opened(&source);
         let (clip, instrument, output, preset, effect, other_effect) = {
@@ -407,14 +407,16 @@ fn linked_instrument_mix_and_secondary_output_level_refresh_only_their_clip() {
 @bus room
 @clip song
   - x | preset: p, vol: -3dB, routes: [master] // main
-    C4 q // retain its spelling
+    @0 C4 q // retain its spelling
   - x.out2 | routes: [room: {level: 60%, pan: -0, tap: pre, name: dry}] // send
 @track row
   clip: song [0 - 1]
 "#;
     let unrelated = format!(
         "@clip unrelated\n  - untouched | preset: p\n{}",
-        "    A4 q // unrelated\n".repeat(256)
+        (0..256)
+            .map(|onset| format!("    @{onset} A4 q // unrelated\n"))
+            .collect::<String>()
     );
     let source = format!("{local}{unrelated}").replace('\n', "\r\n");
     let (_dir, state) = opened(&source);
@@ -489,16 +491,20 @@ fn linked_instrument_mix_and_secondary_output_level_refresh_only_their_clip() {
 }
 
 #[test]
-fn inline_instrument_gain_refreshes_only_its_placement() {
+fn single_use_instrument_gain_refreshes_only_its_placement() {
     let local = r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip song
+  - x | preset: p, vol: -3dB // keep the instrument
+    @0 C4 q // keep the note
+
 @track row
-  @clip song [0 - 1]
-    - x | preset: p, vol: -3dB // keep the instrument
-      C4 q // keep the note
+  clip: song [0 - 1]
 "#;
     let unrelated = format!(
         "@clip unrelated\n  - untouched | preset: p\n{}",
-        "    A4 q // unrelated\n".repeat(256)
+        (0..256)
+            .map(|onset| format!("    @{onset} A4 q // unrelated\n"))
+            .collect::<String>()
     );
     let source = format!("{local}{unrelated}").replace('\n', "\r\n");
     let (_dir, state) = opened(&source);
@@ -560,7 +566,7 @@ fn changes_only_the_selected_output_and_preserves_send_fields_and_comments() {
 @bus room
 @clip song
   - x | preset: p
-    C4 q // untouched
+    @0 C4 q // untouched
   - x.out2 | vol: -3dB
     routes: [room: {pan: 0.2, level: 60%, tap: pre, name: dry}] // send
   - x.out3 | routes: []
@@ -603,7 +609,7 @@ fn new_bus_and_parallel_send_publish_as_one_edit_from_no_buses() {
     let text = r#"@preset p | source: builtin, plugin: "builtin.open_synth"
 @clip song // definition
   - x | preset: p
-    C4 q // note
+    @0 C4 q // note
 @track row
   clip: song [0 - 1] // first
   clip: song [1 - 2] // second"#
@@ -655,7 +661,7 @@ fn new_bus_replaces_only_the_selected_occurrence_port_and_keeps_send_metadata() 
 @bus room // original bus
 @clip song
   - x | preset: p
-    C4 q // note
+    @0 C4 q // note
   - x.out2 | routes: [room: {pan: 0.2, level: 60%, tap: pre, name: dry}] // send
   - x.out3 | routes: []
 @track row
@@ -765,9 +771,9 @@ const SIBLING_KEY: &str = r#"@preset p | source: builtin, plugin: "builtin.open_
     - receive | compression: ratio=4:1
 @clip song
   - x | preset: p, routes: [clip(song).y.out(main).fx(receive).sidechain1] // key
-    C4 q
+    @0 C4 q
   - y | preset: p
-    E4 q
+    @0 E4 q
 @track row
   clip: song [0 - 1]
   clip: song [1 - 2]
@@ -943,7 +949,7 @@ fn verify_native_route_options(output: &str, unprepared_edit_error: &str) {
 @bus back | routes: [clip(song).x.out("Bus 2").fx(receive).sidechain1]
 @clip song
   - x | preset: p
-    C4 q
+    @0 C4 q
   - x.OUTPUT | routes: []
 @track row
   clip: song [0 - 1]
@@ -1057,7 +1063,7 @@ fn prepared_native_validation_covers_only_existing_mix_dependencies() {
 @bus room
 @clip song
   - x | preset: p, vol: -3dB
-    C4 q
+    @0 C4 q
   - x."Bus 2" | routes: [room]
 @track row
   clip: song [0 - 1]
@@ -1075,7 +1081,7 @@ fn prepared_native_validation_covers_only_existing_mix_dependencies() {
             // auxiliary output. Its main output is implicit and editable.
             source.replace(", vol: -3dB", "").replace(
                 r#"  - x."Bus 2""#,
-                "  - aux | preset: p\n    E4 q\n  - aux.\"Bus 2\"",
+                "  - aux | preset: p\n    @0 E4 q\n  - aux.\"Bus 2\"",
             )
         } else {
             source.into()
@@ -1147,10 +1153,10 @@ fn route_options_classify_control_feedback_and_agree_with_submitted_routes() {
     let source = SONG.replace(
         "clip(song).x.out(main).fx(receive)",
         "clip(relay).r.out(main).fx(receive)",
-    ) + "@clip relay
+    ) + r#"@clip relay
   - r | preset: p
-    C4 q
-" + "@control_source signal | from: clip(relay).r.out(main)
+    @0 C4 q
+"# + "@control_source signal | from: clip(relay).r.out(main)
 " + "@control_link drives | from: signal
   -> target: clip(song).x.mix.vol, formula: linear
 ";
@@ -1275,13 +1281,7 @@ fn output_gain_and_send_levels_follow_the_schema_ranges() {
 fn sample_clip_routes_retarget_add_new_bus_disconnect_and_preserve_metadata() {
     use oc_dsl::authored::validation::BusRouteTarget;
 
-    let source = concat!(
-        "@bus \"Master\"\n",
-        "@bus room\n",
-        "@track vox\n",
-        "  @clip take [0 - 1] | sample: \"vox.wav\", volume: -3dB, pan: 0.25 // keep comment\n",
-        "    gain: -6dB\n",
-    );
+    let source = "@bus \"Master\"\n@bus room\n@clip take | sample: \"vox.wav\", volume: -3dB, pan: 0.25\n  gain: -6dB\n\n@track vox\n  clip: take [0 - 1] // keep comment\n";
     let (_dir, state) = opened(source);
     let sample_edit = |state: &AppState, action: Value| -> OutputEdit {
         let inner = state.lock_inner();

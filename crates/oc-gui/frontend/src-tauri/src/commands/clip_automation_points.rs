@@ -7,12 +7,17 @@ use crate::state::{
 use oc_dsl::{
     ast::{AutomationBezier, Curve},
     authored::{
-        AutomationClip, AutomationPoint, Bezier, ClipContent, ClipId, PlacedContent, PlacementId,
-        PointId, Project, Value,
+        AutomationClip, AutomationPoint, Bezier, ClipContent, ClipDefinition, ClipId,
+        PlacedContent, Placement, PlacementId, PointId, Project, Value,
     },
     position::{Position, PositionContext, parse_position},
 };
 use serde::Deserialize;
+
+mod transform;
+
+pub(crate) use transform::{PointTransform, PointTransformStats};
+pub(super) use transform::{PreparedPointTransform, prepare_point_transform};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -106,6 +111,77 @@ fn pin_successor(lane: &mut AutomationClip, index: usize) -> Result<(), Issue> {
     Ok(())
 }
 
+fn insertion_index(
+    project: &Project,
+    lane: &AutomationClip,
+    placement: Option<&Placement>,
+    position: &Position,
+) -> Result<usize, Issue> {
+    match placement {
+        Some(placement) => lane.insertion_index(project, placement, position),
+        None => lane.source_insertion_index(project, position),
+    }
+    .map_err(|e| Issue::refusal("clip.position", e.to_string()))
+}
+
+fn insert_point(
+    lane: &mut AutomationClip,
+    at: usize,
+    ids: &mut Ids,
+    position: Position,
+    value: Value,
+    shape: Option<Shape>,
+) -> Result<(), Issue> {
+    pin_successor(lane, at)?;
+    let mut point = AutomationPoint {
+        id: PointId(ids.next()?),
+        position: Some(position),
+        value,
+        curve: None,
+        curvature: None,
+        tension: None,
+        bezier: None,
+    };
+    shape.unwrap_or_default().apply(&mut point);
+    lane.points.insert(at, point);
+    Ok(())
+}
+
+fn delete_point(lane: &mut AutomationClip, at: usize) -> Result<(), Issue> {
+    if at >= lane.points.len() {
+        return Err(target());
+    }
+    pin_successor(lane, at + 1)?;
+    lane.points.remove(at);
+    Ok(())
+}
+
+#[derive(Default)]
+struct PointUpdate {
+    position: Option<Position>,
+    value: Option<Value>,
+    shape: Option<Shape>,
+}
+
+impl PointUpdate {
+    fn apply(self, lane: &mut AutomationClip, at: usize) -> Result<(), Issue> {
+        if let Some(position) = self.position
+            && lane.points.get(at).ok_or_else(target)?.position.as_ref() != Some(&position)
+        {
+            pin_successor(lane, at + 1)?;
+            lane.points[at].position = Some(position);
+        }
+        let point = lane.points.get_mut(at).ok_or_else(target)?;
+        if let Some(value) = self.value {
+            point.value = value;
+        }
+        if let Some(shape) = self.shape {
+            shape.apply(point);
+        }
+        Ok(())
+    }
+}
+
 impl AutomationPointsRequest {
     fn apply(
         self,
@@ -145,11 +221,10 @@ impl AutomationPointsRequest {
                     {
                         return Err(target());
                     }
-                    lane.insertion_index(project, placement, &position)
+                    insertion_index(project, lane, Some(placement), &position)?
                 } else {
-                    lane.source_insertion_index(project, &position)
-                }
-                .map_err(|e| Issue::refusal("clip.position", e.to_string()))?;
+                    insertion_index(project, lane, None, &position)?
+                };
                 inserted = Some(position);
                 at
             }
@@ -170,18 +245,7 @@ impl AutomationPointsRequest {
         };
         match self.change {
             Change::Insert { value, shape, .. } => {
-                pin_successor(lane, at)?;
-                let mut point = AutomationPoint {
-                    id: PointId(ids.next()?),
-                    position: inserted,
-                    value,
-                    curve: None,
-                    curvature: None,
-                    tension: None,
-                    bezier: None,
-                };
-                shape.unwrap_or_default().apply(&mut point);
-                lane.points.insert(at, point);
+                insert_point(lane, at, ids, inserted.ok_or_else(target)?, value, shape)?;
             }
             Change::Update {
                 position: text,
@@ -189,25 +253,14 @@ impl AutomationPointsRequest {
                 shape,
                 ..
             } => {
-                if let Some(text) = text {
-                    let position = position(&text)?;
-                    if lane.points[at].position.as_ref() != Some(&position) {
-                        pin_successor(lane, at + 1)?;
-                        lane.points[at].position = Some(position);
-                    }
+                PointUpdate {
+                    position: text.as_deref().map(position).transpose()?,
+                    value,
+                    shape,
                 }
-                let point = &mut lane.points[at];
-                if let Some(value) = value {
-                    point.value = value;
-                }
-                if let Some(shape) = shape {
-                    shape.apply(point);
-                }
+                .apply(lane, at)?;
             }
-            Change::Delete { .. } => {
-                pin_successor(lane, at + 1)?;
-                lane.points.remove(at);
-            }
+            Change::Delete { .. } => delete_point(lane, at)?,
         }
         Ok(())
     }

@@ -10,6 +10,1298 @@
     "name": "system_capabilities"
   },
   {
+    "description": "Read placement intervals or local event DSL by selector. Use the returned document_start, revision and content_epoch for edits and subsequent pages.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "cursor": {
+          "description": "Echo next_cursor with next_offset and the same query and read guards.",
+          "type": "string"
+        },
+        "document_start": {
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "expected_content_epoch": {
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "expected_revision": {
+          "type": "integer"
+        },
+        "limit": {
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "offset": {
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "op": {
+          "enum": [
+            "overview",
+            "placements",
+            "events",
+            "unused_clips",
+            "form"
+          ],
+          "type": "string"
+        },
+        "resolved": {
+          "default": false,
+          "description": "Include exact source and project times in quarters for events.",
+          "type": "boolean"
+        },
+        "selector": {
+          "description": "For example track(Keys).range(5:1,7:1,overlap) or placement(first).pass(2).instrument(voice). Selection uses [start,end) and defaults to onset. Use project with unused_clips or form. For one form declaration use header, section(name) or marker(name).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "op",
+        "selector"
+      ],
+      "type": "object"
+    },
+    "name": "query"
+  },
+  {
+    "description": "Transform notes or set, insert and delete automation points. For one Undo and final validation use op=batch, selector=project. Combine insert (top-level DSL), replace/remove (whole owner selector), move_effect/remove_effect (one-based slots, once per chain), comp_take (choose a recorded pass over a track range), and sample_settings/transform_notes/transform_points (selector and changes). Set make_unique only on transforms needing placement isolation. Use one consolidate or bounce change alone to print whole placements to project media. Preview with dry_run.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "definitions": {
+        "EventTransform": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "Scale each matched note or hit event's base velocity, before articulation.",
+              "properties": {
+                "clamp": {
+                  "default": false,
+                  "description": "Clamp to 1–127. The default refuses out-of-range results.",
+                  "type": "boolean"
+                },
+                "factor": {
+                  "description": "A finite positive multiplier. Round to the nearest integer, with ties up.",
+                  "type": "number"
+                },
+                "op": {
+                  "enum": [
+                    "scale_velocity"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "factor",
+                "op"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Shift every written chord member by signed semitones. Skip drum hits.",
+              "properties": {
+                "clamp": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "op": {
+                  "enum": [
+                    "transpose"
+                  ],
+                  "type": "string"
+                },
+                "semitones": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "op",
+                "semitones"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Reflect written pitches about a MIDI key. Skip drum hits.",
+              "properties": {
+                "axis": {
+                  "maximum": 127.0,
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                "clamp": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "op": {
+                  "enum": [
+                    "invert_pitch"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "axis",
+                "op"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Absolute velocities at first and last note/hit onsets, linear in clip time. A single onset takes the first value. Both endpoints must be in 1–127.",
+              "properties": {
+                "from": {
+                  "maximum": 127.0,
+                  "minimum": 1.0,
+                  "type": "integer"
+                },
+                "op": {
+                  "enum": [
+                    "velocity_ramp"
+                  ],
+                  "type": "string"
+                },
+                "to": {
+                  "maximum": 127.0,
+                  "minimum": 1.0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "from",
+                "op",
+                "to"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Remove explicit velocity. Retain dynamics and articulations.",
+              "properties": {
+                "op": {
+                  "enum": [
+                    "reset_velocity"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "op"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Align attacks to a clip-time grid. At a tie choose the later grid line.",
+              "properties": {
+                "grid": {
+                  "type": "string"
+                },
+                "op": {
+                  "enum": [
+                    "quantize"
+                  ],
+                  "type": "string"
+                },
+                "strength_percent": {
+                  "maximum": 100.0,
+                  "minimum": 0.0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "grid",
+                "op",
+                "strength_percent"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "End each event at the next distinct selected onset minus this musical gap.",
+              "properties": {
+                "gap": {
+                  "type": "string"
+                },
+                "op": {
+                  "enum": [
+                    "legato"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "gap",
+                "op"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Add a signed musical offset to attacks, such as -1/16q.",
+              "properties": {
+                "amount": {
+                  "type": "string"
+                },
+                "op": {
+                  "enum": [
+                    "shift_time"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "amount",
+                "op"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Scale attacks about a clip-local anchor and scale gates by to/from.",
+              "properties": {
+                "anchor": {
+                  "type": "string"
+                },
+                "from": {
+                  "type": "string"
+                },
+                "op": {
+                  "enum": [
+                    "stretch_time"
+                  ],
+                  "type": "string"
+                },
+                "to": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "anchor",
+                "from",
+                "op",
+                "to"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Reflect each complete note interval inside the clip-local span.",
+              "properties": {
+                "end": {
+                  "type": "string"
+                },
+                "op": {
+                  "enum": [
+                    "reverse_time"
+                  ],
+                  "type": "string"
+                },
+                "start": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "end",
+                "op",
+                "start"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Seeded per-event variation. Timing is a musical distance. Velocity is a maximum deviation.",
+              "properties": {
+                "clamp": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "op": {
+                  "enum": [
+                    "humanize"
+                  ],
+                  "type": "string"
+                },
+                "seed": {
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                "timing": {
+                  "type": "string"
+                },
+                "velocity": {
+                  "maximum": 127.0,
+                  "minimum": 0.0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "op",
+                "seed",
+                "timing",
+                "velocity"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Change one written pitch in an already matched event.",
+              "properties": {
+                "event_id": {
+                  "description": "Event identity from the checked read of this sequence.",
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                "member": {
+                  "description": "Zero-based member slot within the written event.",
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                "op": {
+                  "enum": [
+                    "set_pitch"
+                  ],
+                  "type": "string"
+                },
+                "pitch": {
+                  "description": "Written pitch as a MIDI key, before transposition.",
+                  "maximum": 127.0,
+                  "minimum": 0.0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "event_id",
+                "member",
+                "op",
+                "pitch"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Replace a matched event at its existing explicit clip position.",
+              "properties": {
+                "dsl": {
+                  "description": "One local DSL event line without comments.",
+                  "type": "string"
+                },
+                "event_id": {
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                "op": {
+                  "enum": [
+                    "replace_event"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "dsl",
+                "event_id",
+                "op"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "PointTransform": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "op": {
+                  "enum": [
+                    "set_value"
+                  ],
+                  "type": "string"
+                },
+                "point_id": {
+                  "description": "Identity of an existing point in the checked selection.",
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                "value": {
+                  "description": "One authored value literal in the target's units, such as 0.35, -6dB, or 1.25s.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "op",
+                "point_id",
+                "value"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "op": {
+                  "enum": [
+                    "insert"
+                  ],
+                  "type": "string"
+                },
+                "position": {
+                  "description": "Explicit clip-local position without the @ prefix, such as 2q, 3/8q, or 500ms.",
+                  "type": "string"
+                },
+                "value": {
+                  "description": "One authored value literal in the target's units, such as 0.35, -6dB, or 1.25s.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "op",
+                "position",
+                "value"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "op": {
+                  "enum": [
+                    "delete"
+                  ],
+                  "type": "string"
+                },
+                "point_id": {
+                  "description": "Identity of an existing point in the checked selection.",
+                  "minimum": 0.0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "op",
+                "point_id"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "SamplePlaybackChanges": {
+          "additionalProperties": false,
+          "properties": {
+            "bypass_processing": {
+              "type": "boolean"
+            },
+            "formant": {
+              "type": "number"
+            },
+            "gain_db": {
+              "type": "number"
+            },
+            "invert": {
+              "type": "boolean"
+            },
+            "keep_pitch": {
+              "type": "boolean"
+            },
+            "pitch_st": {
+              "type": "number"
+            },
+            "preserve_formants": {
+              "type": "boolean"
+            },
+            "reverse": {
+              "type": "boolean"
+            },
+            "source_tempo": {
+              "default": null,
+              "description": "Absent keeps the authored tempo; `null` clears it back to unset.",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "speed": {
+              "type": "number"
+            },
+            "stretch": {
+              "type": "number"
+            },
+            "tempo_follow": {
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "properties": {
+        "changes": {
+          "description": "Transform all matched events or use op=batch with selector=project for up to 16 disjoint declaration and event operations. Put make_unique on individual transforms.",
+          "items": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "description": "Scale each matched note or hit event's base velocity, before articulation.",
+                "properties": {
+                  "clamp": {
+                    "default": false,
+                    "description": "Clamp to 1–127. The default refuses out-of-range results.",
+                    "type": "boolean"
+                  },
+                  "factor": {
+                    "description": "A finite positive multiplier. Round to the nearest integer, with ties up.",
+                    "type": "number"
+                  },
+                  "op": {
+                    "enum": [
+                      "scale_velocity"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "factor",
+                  "op"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Shift every written chord member by signed semitones. Skip drum hits.",
+                "properties": {
+                  "clamp": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "op": {
+                    "enum": [
+                      "transpose"
+                    ],
+                    "type": "string"
+                  },
+                  "semitones": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "op",
+                  "semitones"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Reflect written pitches about a MIDI key. Skip drum hits.",
+                "properties": {
+                  "axis": {
+                    "maximum": 127.0,
+                    "minimum": 0.0,
+                    "type": "integer"
+                  },
+                  "clamp": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "op": {
+                    "enum": [
+                      "invert_pitch"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "axis",
+                  "op"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Absolute velocities at first and last note/hit onsets, linear in clip time. A single onset takes the first value. Both endpoints must be in 1–127.",
+                "properties": {
+                  "from": {
+                    "maximum": 127.0,
+                    "minimum": 1.0,
+                    "type": "integer"
+                  },
+                  "op": {
+                    "enum": [
+                      "velocity_ramp"
+                    ],
+                    "type": "string"
+                  },
+                  "to": {
+                    "maximum": 127.0,
+                    "minimum": 1.0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "from",
+                  "op",
+                  "to"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Remove explicit velocity. Retain dynamics and articulations.",
+                "properties": {
+                  "op": {
+                    "enum": [
+                      "reset_velocity"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "op"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Align attacks to a clip-time grid. At a tie choose the later grid line.",
+                "properties": {
+                  "grid": {
+                    "type": "string"
+                  },
+                  "op": {
+                    "enum": [
+                      "quantize"
+                    ],
+                    "type": "string"
+                  },
+                  "strength_percent": {
+                    "maximum": 100.0,
+                    "minimum": 0.0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "grid",
+                  "op",
+                  "strength_percent"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "End each event at the next distinct selected onset minus this musical gap.",
+                "properties": {
+                  "gap": {
+                    "type": "string"
+                  },
+                  "op": {
+                    "enum": [
+                      "legato"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "gap",
+                  "op"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Add a signed musical offset to attacks, such as -1/16q.",
+                "properties": {
+                  "amount": {
+                    "type": "string"
+                  },
+                  "op": {
+                    "enum": [
+                      "shift_time"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "amount",
+                  "op"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Scale attacks about a clip-local anchor and scale gates by to/from.",
+                "properties": {
+                  "anchor": {
+                    "type": "string"
+                  },
+                  "from": {
+                    "type": "string"
+                  },
+                  "op": {
+                    "enum": [
+                      "stretch_time"
+                    ],
+                    "type": "string"
+                  },
+                  "to": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "anchor",
+                  "from",
+                  "op",
+                  "to"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Reflect each complete note interval inside the clip-local span.",
+                "properties": {
+                  "end": {
+                    "type": "string"
+                  },
+                  "op": {
+                    "enum": [
+                      "reverse_time"
+                    ],
+                    "type": "string"
+                  },
+                  "start": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "end",
+                  "op",
+                  "start"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Seeded per-event variation. Timing is a musical distance. Velocity is a maximum deviation.",
+                "properties": {
+                  "clamp": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "op": {
+                    "enum": [
+                      "humanize"
+                    ],
+                    "type": "string"
+                  },
+                  "seed": {
+                    "minimum": 0.0,
+                    "type": "integer"
+                  },
+                  "timing": {
+                    "type": "string"
+                  },
+                  "velocity": {
+                    "maximum": 127.0,
+                    "minimum": 0.0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "op",
+                  "seed",
+                  "timing",
+                  "velocity"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Change one written pitch in an already matched event.",
+                "properties": {
+                  "event_id": {
+                    "description": "Event identity from the checked read of this sequence.",
+                    "minimum": 0.0,
+                    "type": "integer"
+                  },
+                  "member": {
+                    "description": "Zero-based member slot within the written event.",
+                    "minimum": 0.0,
+                    "type": "integer"
+                  },
+                  "op": {
+                    "enum": [
+                      "set_pitch"
+                    ],
+                    "type": "string"
+                  },
+                  "pitch": {
+                    "description": "Written pitch as a MIDI key, before transposition.",
+                    "maximum": 127.0,
+                    "minimum": 0.0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "event_id",
+                  "member",
+                  "op",
+                  "pitch"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Replace a matched event at its existing explicit clip position.",
+                "properties": {
+                  "dsl": {
+                    "description": "One local DSL event line without comments.",
+                    "type": "string"
+                  },
+                  "event_id": {
+                    "minimum": 0.0,
+                    "type": "integer"
+                  },
+                  "op": {
+                    "enum": [
+                      "replace_event"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "dsl",
+                  "event_id",
+                  "op"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "op": {
+                    "enum": [
+                      "set_value"
+                    ],
+                    "type": "string"
+                  },
+                  "point_id": {
+                    "description": "Identity of an existing point in the checked selection.",
+                    "minimum": 0.0,
+                    "type": "integer"
+                  },
+                  "value": {
+                    "description": "One authored value literal in the target's units, such as 0.35, -6dB, or 1.25s.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "op",
+                  "point_id",
+                  "value"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "op": {
+                    "enum": [
+                      "insert"
+                    ],
+                    "type": "string"
+                  },
+                  "position": {
+                    "description": "Explicit clip-local position without the @ prefix, such as 2q, 3/8q, or 500ms.",
+                    "type": "string"
+                  },
+                  "value": {
+                    "description": "One authored value literal in the target's units, such as 0.35, -6dB, or 1.25s.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "op",
+                  "position",
+                  "value"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "op": {
+                    "enum": [
+                      "delete"
+                    ],
+                    "type": "string"
+                  },
+                  "point_id": {
+                    "description": "Identity of an existing point in the checked selection.",
+                    "minimum": 0.0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "op",
+                  "point_id"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Select a recorded sample pass inside track(name).range(a,b,overlap). Keep the originals. Optional trim_db replaces its placement trim. Optional crossfade_ms fades at both ends inside the range.",
+                "properties": {
+                  "crossfade_ms": {
+                    "default": 0,
+                    "minimum": 0.0,
+                    "type": "integer"
+                  },
+                  "op": {
+                    "enum": [
+                      "comp_take"
+                    ],
+                    "type": "string"
+                  },
+                  "selector": {
+                    "type": "string"
+                  },
+                  "take": {
+                    "minimum": 1.0,
+                    "type": "integer"
+                  },
+                  "take_group": {
+                    "type": "string"
+                  },
+                  "trim_db": {
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "op",
+                  "selector",
+                  "take",
+                  "take_group"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Use alone in a batch. Print compatible whole sample placements on track(name).range(a,b) to one project WAV. Keep gaps and the common output mix live.",
+                "properties": {
+                  "op": {
+                    "enum": [
+                      "consolidate"
+                    ],
+                    "type": "string"
+                  },
+                  "selector": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "op",
+                  "selector"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Print whole placements at their common pre-fader output onto a new track. Mute only the originals. Use alone. Include release unless cut_exactly is true.",
+                "properties": {
+                  "cut_exactly": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "op": {
+                    "enum": [
+                      "bounce"
+                    ],
+                    "type": "string"
+                  },
+                  "selector": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "op",
+                  "selector"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Move one insert within bus(name), master or preset(name). Slots and optional preset output are one-based.",
+                "properties": {
+                  "from": {
+                    "minimum": 1.0,
+                    "type": "integer"
+                  },
+                  "op": {
+                    "enum": [
+                      "move_effect"
+                    ],
+                    "type": "string"
+                  },
+                  "output": {
+                    "minimum": 1.0,
+                    "type": "integer"
+                  },
+                  "selector": {
+                    "type": "string"
+                  },
+                  "to": {
+                    "minimum": 1.0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "from",
+                  "op",
+                  "selector",
+                  "to"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Remove an insert after detaching its references in or before this batch. Slots and optional preset output are one-based.",
+                "properties": {
+                  "index": {
+                    "minimum": 1.0,
+                    "type": "integer"
+                  },
+                  "op": {
+                    "enum": [
+                      "remove_effect"
+                    ],
+                    "type": "string"
+                  },
+                  "output": {
+                    "minimum": 1.0,
+                    "type": "integer"
+                  },
+                  "selector": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "index",
+                  "op",
+                  "selector"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "dsl": {
+                    "type": "string"
+                  },
+                  "op": {
+                    "enum": [
+                      "replace"
+                    ],
+                    "type": "string"
+                  },
+                  "selector": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "dsl",
+                  "op",
+                  "selector"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "dsl": {
+                    "type": "string"
+                  },
+                  "op": {
+                    "enum": [
+                      "insert"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "dsl",
+                  "op"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "op": {
+                    "enum": [
+                      "remove"
+                    ],
+                    "type": "string"
+                  },
+                  "selector": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "op",
+                  "selector"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Edit playback on a whole sample clip or placement pass. Preserve placement duration unless fit_placement is true.",
+                "properties": {
+                  "changes": {
+                    "$ref": "#/definitions/SamplePlaybackChanges"
+                  },
+                  "fit_placement": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "make_unique": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "op": {
+                    "enum": [
+                      "sample_settings"
+                    ],
+                    "type": "string"
+                  },
+                  "selector": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "changes",
+                  "op",
+                  "selector"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "changes": {
+                    "items": {
+                      "$ref": "#/definitions/EventTransform"
+                    },
+                    "maxItems": 256,
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "make_unique": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "op": {
+                    "enum": [
+                      "transform_notes"
+                    ],
+                    "type": "string"
+                  },
+                  "selector": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "changes",
+                  "op",
+                  "selector"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "changes": {
+                    "items": {
+                      "$ref": "#/definitions/PointTransform"
+                    },
+                    "maxItems": 256,
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "make_unique": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "op": {
+                    "enum": [
+                      "transform_points"
+                    ],
+                    "type": "string"
+                  },
+                  "selector": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "changes",
+                  "op",
+                  "selector"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "maxItems": 256,
+          "minItems": 1,
+          "type": "array"
+        },
+        "document_start": {
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "dry_run": {
+          "default": false,
+          "description": "Validate without publishing or allocating persistent IDs.",
+          "type": "boolean"
+        },
+        "event_base": {
+          "description": "Echo event_base from query to preserve unrelated concurrent changes.",
+          "type": "string"
+        },
+        "expected_content_epoch": {
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "expected_revision": {
+          "description": "Project revision guard; the call fails if the project moved to another revision",
+          "type": "integer"
+        },
+        "make_unique": {
+          "default": false,
+          "description": "Permit splitting and copying a shared placement or pass.",
+          "type": "boolean"
+        },
+        "op": {
+          "enum": [
+            "transform_notes",
+            "transform_points",
+            "batch"
+          ],
+          "type": "string"
+        },
+        "selector": {
+          "description": "Use the selector from query. A clip selector changes its definition for every use.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "op",
+        "selector",
+        "changes",
+        "document_start",
+        "expected_revision",
+        "expected_content_epoch"
+      ],
+      "type": "object"
+    },
+    "name": "edit"
+  },
+  {
     "description": "Edit one placement in a clip workspace. Use expected_revision and placement_id from project_get. Move takes track_id and start. Trim takes edge and position. Make_unique takes name. Mute and unmute take no other action fields. Refresh target IDs after editing.",
     "inputSchema": {
       "additionalProperties": false,
@@ -84,13 +1376,29 @@
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
+        "end_bar": {
+          "description": "Optional 1-indexed exclusive end bar for active_range, coincident_triggers, or placements.",
+          "minimum": 2.0,
+          "type": "integer"
+        },
+        "expected_content_epoch": {
+          "description": "Content epoch returned by summary. Required on every page, including inside a batch.",
+          "minimum": 0.0,
+          "type": "integer"
+        },
         "expected_revision": {
           "description": "Revision returned by summary. Required on every page.",
           "minimum": 0.0,
           "type": "integer"
         },
-        "expected_content_epoch": {
-          "description": "Content epoch returned by summary. Required on every page, including inside a batch.",
+        "limit": {
+          "description": "Maximum rows on a page. Defaults to 20. The byte budget may return fewer.",
+          "maximum": 50.0,
+          "minimum": 1.0,
+          "type": "integer"
+        },
+        "offset": {
+          "description": "Zero-based offset in the filtered result. Continue with next_offset.",
           "minimum": 0.0,
           "type": "integer"
         },
@@ -103,22 +1411,6 @@
           "description": "Optional 1-indexed inclusive start bar for active_range, coincident_triggers, or placements.",
           "minimum": 1.0,
           "type": "integer"
-        },
-        "end_bar": {
-          "description": "Optional 1-indexed exclusive end bar for active_range, coincident_triggers, or placements.",
-          "minimum": 2.0,
-          "type": "integer"
-        },
-        "offset": {
-          "description": "Zero-based offset in the filtered result. Continue with next_offset.",
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "limit": {
-          "description": "Maximum rows on a page. Defaults to 20. The byte budget may return fewer.",
-          "minimum": 1.0,
-          "type": "integer",
-          "maximum": 50.0
         },
         "view": {
           "enum": [
@@ -1430,7 +2722,7 @@
       "properties": {
         "after": {
           "default": null,
-          "description": "Optional existing top-level target path (e.g. clip:12, track:3, preset:2) to insert immediately after. Omit to append at the end of the project.",
+          "description": "Insert after a top-level track, clip, preset or bus path. Omit both anchors to append.",
           "type": "string"
         },
         "base": {
@@ -1461,6 +2753,11 @@
             "source_sha256"
           ],
           "type": "object"
+        },
+        "before": {
+          "default": null,
+          "description": "Insert before a top-level track, clip, preset or bus path. Do not combine with after.",
+          "type": "string"
         },
         "dsl": {
           "description": "One or more top-level DSL declarations to insert.",
@@ -3031,14 +4328,32 @@
     "name": "render_offline"
   },
   {
-    "description": "Render a time window in seconds or bars as an exact slice of the full render, served by the render cache. Use tracks to select zero-based positions in project order. In a clip project each position selects a visible row, including all its placements and instruments. Other rows are isolated from the mix while detector feeds are retained. WAV stems combine each visible track's source taps. Ambiguous shared sample stems across rows are refused. Returns the master path and each stem path with frame count, sample rate and channels, at the app's current output sample rate (Preferences → Audio) and pre-normalisation (a project loudness target applies to render_offline, not here). The result includes pre_encode peak and clipping evidence for the mix and each stem. For a full clip project mix, use stems and float_wav with no selectors to capture the mix and visible-row taps on the project clock. The result also includes manifest_path and manifest_sha256. To hear the window, use `audition_range`.",
+    "description": "Render a time window in seconds or bars as an exact slice of the full render, served by the render cache. Use tracks to select zero-based positions in project order. In a clip project each position selects a visible row, including all its placements and instruments. Other rows are isolated from the mix while detector feeds are retained. WAV stems combine each visible track's source taps. Reused sample placements contribute only to their own row. Returns the master path and each stem path with frame count, sample rate and channels, at the app's current output sample rate (synchronized float stems use the project export rate when set) and pre-normalisation (a project loudness target applies to render_offline, not here). The result includes pre_encode peak and clipping evidence for the mix and each stem. For a full clip project mix, use stems and float_wav with no selectors to capture the mix and visible-row taps on the project clock. The result also includes manifest_path and manifest_sha256. To hear the window, use `audition_range`.",
     "inputSchema": {
       "additionalProperties": false,
-      "description": "Render a time window in seconds or bars as an exact slice of the full render, served by the render cache. Use tracks to select zero-based positions in project order. In a clip project each position selects a visible row, including all its placements and instruments. Other rows are isolated from the mix while detector feeds are retained. WAV stems combine each visible track's source taps. Ambiguous shared sample stems across rows are refused. Returns the master path and each stem path with frame count, sample rate and channels, at the app's current output sample rate (Preferences → Audio) and pre-normalisation (a project loudness target applies to render_offline, not here). The result includes pre_encode peak and clipping evidence for the mix and each stem. For a full clip project mix, use stems and float_wav with no selectors to capture the mix and visible-row taps on the project clock. The result also includes manifest_path and manifest_sha256. To hear the window, use `audition_range`.",
+      "description": "Render a time window in seconds or bars as an exact slice of the full render, served by the render cache. Use tracks to select zero-based positions in project order. In a clip project each position selects a visible row, including all its placements and instruments. Other rows are isolated from the mix while detector feeds are retained. WAV stems combine each visible track's source taps. Reused sample placements contribute only to their own row. Returns the master path and each stem path with frame count, sample rate and channels, at the app's current output sample rate (synchronized float stems use the project export rate when set) and pre-normalisation (a project loudness target applies to render_offline, not here). The result includes pre_encode peak and clipping evidence for the mix and each stem. For a full clip project mix, use stems and float_wav with no selectors to capture the mix and visible-row taps on the project clock. The result also includes manifest_path and manifest_sha256. To hear the window, use `audition_range`.",
       "properties": {
         "bus": {
           "description": "Render one bus's processed return instead of the master mix. The whole graph keeps running, so a track feeding a sidechain key still ducks the return. Do not combine with tracks",
           "type": "string"
+        },
+        "capture_buses": {
+          "description": "Capture up to 16 distinct named post-fader bus outputs in the same full graph as the mix and rows. Requires stems and float_wav. Omit isolation selectors and dry.",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 16,
+          "minItems": 1,
+          "type": "array"
+        },
+        "capture_detectors": {
+          "description": "Capture summed sidechain inputs by DSL destination, for example bus(room).fx1.sidechain1. Use full-mix stems and float_wav. Named bus and detector taps share 16 slots.",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 16,
+          "minItems": 1,
+          "type": "array"
         },
         "clip_id": {
           "description": "Optional authored clip ID to isolate across its placements in a clip project",
@@ -3097,6 +4412,10 @@
           "description": "Deprecated alias for preRoll",
           "type": "number"
         },
+        "selector": {
+          "description": "Project time scope such as project.range(5:1,7:1), track(Keys).section(verse), bus(room).range(8s,10s) or placement(a).pass(2). For one performance or bus add .tap(source), .tap(fx1) or .tap(post_fx) before the range. Example placement(a).instrument(keys).out(out2).tap(post_fx). A verified unique output name can replace out2. Replaces explicit time and target fields.",
+          "type": "string"
+        },
         "start": {
           "description": "Range start in seconds; use with end",
           "type": "number"
@@ -3107,7 +4426,7 @@
           "type": "integer"
         },
         "stems": {
-          "description": "Write one WAV per selected visible track, combining its source taps. Ambiguous shared sample stems across rows are refused. Default false",
+          "description": "Write one WAV per selected visible track, combining its source taps. Reused sample placements contribute only to their own row. Default false",
           "type": "boolean"
         },
         "tracks": {
@@ -3155,17 +4474,17 @@
     "name": "render_stems"
   },
   {
-    "description": "Listen to a project time window as an inline WAV. The clip is shaped for the model's audio input: mono at 16 kHz by default (the rate and channel count the provider keeps), and `channel` selects which side you hear — mono is the equal-weight downmix, left or right isolates one side, stereo keeps both when the model accepts two channels. `clip_sample_rate` overrides the inline rate (8000..48000). Use tracks to select zero-based positions in project order. In a clip project you hear all placements and instruments on each selected visible row, with other rows isolated from the mix while detector feeds are retained. The inline clip is capped at 30 s and 2 MiB of base64. If truncated=true, continue from next_start_s. A temporary full-mix preview may warm up effects from a later point than the project start. The optional audition_start_s reports that mixer start. Supply path or use render_range for an exact render. full_render_format, inline_audio_format and source_render_format report their respective sample rates, channels, frame counts and spans. The pre_encode measurements describe that full-rate window and its saved format, even when the inline clip is truncated. A saved panel session may keep an operator copy subject to its archive format and storage limits.",
+    "description": "Listen to a project time window as an inline WAV. The model input profile sets the inline rate and channel count. Without a rate, the default is 48 kHz. Set `channel` to mono for an equal-weight downmix, left or right for one side, or stereo for both if supported. Request 8000..48000 Hz with `clip_sample_rate`, subject to the model limit. Use tracks to select zero-based positions in project order. In a clip project you hear all placements and instruments on each selected visible row, with other rows isolated from the mix while detector feeds are retained. The inline clip is capped at 30 s and 2 MiB of base64. If truncated=true, continue from next_start_s. A temporary full-mix preview may warm up effects from a later point than the project start. The optional audition_start_s reports that mixer start. Supply path or use render_range for an exact render. full_render_format, inline_audio_format and source_render_format report their respective sample rates, channels, frame counts and spans. The pre_encode measurements describe that full-rate window and its saved format, even when the inline clip is truncated. A saved panel session may keep an operator copy subject to its archive format and storage limits.",
     "inputSchema": {
       "additionalProperties": false,
-      "description": "Listen to a project time window as an inline WAV. The clip is shaped for the model's audio input: mono at 16 kHz by default (the rate and channel count the provider keeps), and `channel` selects which side you hear — mono is the equal-weight downmix, left or right isolates one side, stereo keeps both when the model accepts two channels. `clip_sample_rate` overrides the inline rate (8000..48000). Use tracks to select zero-based positions in project order. In a clip project you hear all placements and instruments on each selected visible row, with other rows isolated from the mix while detector feeds are retained. The inline clip is capped at 30 s and 2 MiB of base64. If truncated=true, continue from next_start_s. A temporary full-mix preview may warm up effects from a later point than the project start. The optional audition_start_s reports that mixer start. Supply path or use render_range for an exact render. full_render_format, inline_audio_format and source_render_format report their respective sample rates, channels, frame counts and spans. The pre_encode measurements describe that full-rate window and its saved format, even when the inline clip is truncated. A saved panel session may keep an operator copy subject to its archive format and storage limits.",
+      "description": "Listen to a project time window as an inline WAV. The model input profile sets the inline rate and channel count. Without a rate, the default is 48 kHz. Set `channel` to mono for an equal-weight downmix, left or right for one side, or stereo for both if supported. Request 8000..48000 Hz with `clip_sample_rate`, subject to the model limit. Use tracks to select zero-based positions in project order. In a clip project you hear all placements and instruments on each selected visible row, with other rows isolated from the mix while detector feeds are retained. The inline clip is capped at 30 s and 2 MiB of base64. If truncated=true, continue from next_start_s. A temporary full-mix preview may warm up effects from a later point than the project start. The optional audition_start_s reports that mixer start. Supply path or use render_range for an exact render. full_render_format, inline_audio_format and source_render_format report their respective sample rates, channels, frame counts and spans. The pre_encode measurements describe that full-rate window and its saved format, even when the inline clip is truncated. A saved panel session may keep an operator copy subject to its archive format and storage limits.",
       "properties": {
         "bus": {
           "description": "Listen to one bus's processed return with the whole graph active. Do not combine with target or track selectors",
           "type": "string"
         },
         "channel": {
-          "description": "Which side to hear: mono (downmix, default), left, right or stereo",
+          "description": "Which side to hear: mono (downmix), left, right or stereo. Defaults to the model profile or mono without a profile.",
           "type": "string"
         },
         "clip_id": {
@@ -3174,7 +4493,7 @@
           "type": "integer"
         },
         "clip_sample_rate": {
-          "description": "Inline clip rate in Hz, 8000..48000; default 16000",
+          "description": "Inline clip rate in Hz, 8000..48000. Defaults to the model profile or 48000 without a profile.",
           "minimum": 0.0,
           "type": "integer"
         },
@@ -3225,6 +4544,10 @@
         "preRoll": {
           "description": "Wall-clock warm-up per plugin instance before rendering (0..600 s, default 0)",
           "type": "number"
+        },
+        "selector": {
+          "description": "Project time scope such as project.range(5:1,7:1), track(Keys).section(verse), bus(room).range(8s,10s) or placement(a).pass(2). For one performance or bus add .tap(source), .tap(fx1) or .tap(post_fx) before the range. Example placement(a).instrument(keys).out(out2).tap(post_fx). A verified unique output name can replace out2. Replaces explicit time and target fields.",
+          "type": "string"
         },
         "start": {
           "description": "Range start in seconds; use with end",
@@ -3287,7 +4610,7 @@
           "type": "integer"
         },
         "clip_sample_rate": {
-          "description": "Inline rate in Hz, 8000..48000; default 16000",
+          "description": "Inline rate in Hz, 8000..48000. Defaults to the model profile or 48000 without a profile.",
           "minimum": 0.0,
           "type": "integer"
         },
@@ -3563,7 +4886,7 @@
           "type": "string"
         },
         "clip_sample_rate": {
-          "description": "Listening copies only: delivery rate in Hz, 8000..48000; default 16000",
+          "description": "Listening copies only: delivery rate in Hz, 8000..48000. Defaults to the model profile or 48000 without a profile.",
           "type": "integer"
         },
         "duration": {
@@ -3585,6 +4908,15 @@
         "reference_start": {
           "description": "Reference passage start in source seconds, default 0. Requires duration.",
           "type": "number"
+        },
+        "revision_pair": {
+          "description": "For project_clock only. Compare two committed revisions of the same tap by naming the reference and candidate capture IDs in that order. Omit for strict same-version comparison.",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
         },
         "stems": {
           "description": "Use the narrower stem alignment window (default false)",
@@ -4108,10 +5440,10 @@
     "name": "transaction_commit"
   },
   {
-    "description": "Discard this turn's agent transaction, restoring the project and undo history to before the turn's first edit. The panel asks the user before it runs.",
+    "description": "Discard only the open transaction. Earlier committed edits remain in the project. The panel asks the user before it runs.",
     "inputSchema": {
       "additionalProperties": false,
-      "description": "Discard this turn's agent transaction, restoring the project and undo history to before the turn's first edit. The panel asks the user before it runs.",
+      "description": "Discard only the open transaction. Earlier committed edits remain in the project. The panel asks the user before it runs.",
       "properties": {},
       "required": [],
       "type": "object"

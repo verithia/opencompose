@@ -48,11 +48,12 @@ mod automation_history;
 pub(crate) use automation_history::ScoreAutomationEdit;
 pub(crate) mod clip_document;
 pub(crate) mod eager_audition;
+mod history_audio;
 mod history_journal;
 mod undo_gestures;
-pub(crate) use history_journal::HistoryPageRead;
 pub(crate) use history_journal::{HistoryCursor, JournalHome};
 pub use history_journal::{HistoryError, HistoryFailure, HistoryInfo, HistoryPage};
+pub(crate) use history_journal::{HistoryPageRead, MediaHistory};
 use undo_gestures::GestureOwnership;
 pub use undo_gestures::{
     ParameterTargetError, ParameterTargetStamp, UndoGestureError, UndoGestureToken,
@@ -303,6 +304,7 @@ pub struct UndoEdit {
     pub cause: crate::edit_history::EditCause,
     /// Who made it; `None` takes the thread's acting author.
     pub author: Option<Author>,
+    pub(crate) turn: crate::edit_history::TurnHistory,
     pub scopes: UndoScopes,
     /// Append to the previous entry when the scopes intersect. Gestures merge
     /// unconditionally; outside one this is the only merge request.
@@ -316,6 +318,7 @@ impl UndoEdit {
             tag: tag.into(),
             cause: crate::edit_history::EditCause::Edit,
             author: None,
+            turn: Default::default(),
             scopes: UndoScopes::one(scope),
             merge: false,
         }
@@ -351,9 +354,12 @@ impl UndoEdit {
 /// A single entry in the undo stack — stores a compressed forward patch and its inverse.
 #[derive(Clone)]
 pub struct UndoEntry {
+    pub(crate) prints: Vec<crate::edit_history::AudioPrint>,
+    pub(crate) samples: crate::edit_history::SampleRefs,
     /// Identity in the journal; a merge into the entry gives it a new one.
     pub id: u64,
     pub author: Author,
+    pub(crate) turn: crate::edit_history::TurnHistory,
     /// Why the entry exists when the patches cannot say it.
     pub cause: crate::edit_history::EditCause,
     /// Compressed forward patch (old → new). Stored for potential re-apply (redo).
@@ -993,6 +999,9 @@ impl UndoStack {
         Ok(Some(UndoEntry {
             id: fresh_entry_id(),
             author: owner.clone(),
+            turn: edit.turn.clone(),
+            prints: Vec::new(),
+            samples: Default::default(),
             cause: edit.cause,
             forward,
             inverse,
@@ -1222,10 +1231,21 @@ impl AppStateInner {
 /// The master and at most one row selection travel together across rollback.
 /// They share a revision and rate but have different source and bus graphs.
 pub struct RangeCacheEntry {
-    epoch: u64,
+    base: crate::commands::DocumentBase,
     sample_rate: u32,
     master: Option<Box<RenderCache>>,
     selection: Option<(Vec<usize>, Box<RenderCache>)>,
+}
+
+impl RangeCacheEntry {
+    fn same_source(&self, base: crate::commands::DocumentBase, sample_rate: u32) -> bool {
+        self.sample_rate == sample_rate && self.base.same_document(base)
+    }
+
+    // Rollback advances the revision but restores its original content epoch.
+    fn current(&self, base: crate::commands::DocumentBase, sample_rate: u32) -> bool {
+        self.same_source(base, sample_rate) && self.base.content_epoch == base.content_epoch
+    }
 }
 
 /// Facts captured under the same lock as the transaction transition.
@@ -1244,6 +1264,8 @@ pub(crate) struct TransactionPublication {
 }
 
 pub(crate) struct ClosedTransaction {
+    /// History identity captured before any other author can change the cursor.
+    pub(crate) journal_entry: Option<u64>,
     pub(crate) label: String,
     pub(crate) snapshot: TransactionSnapshot,
     pub(crate) publish: bool,
@@ -1389,7 +1411,7 @@ impl AppState {
     /// graph only after it publishes and fits the cache budget.
     pub fn take_range_cache(
         &self,
-        epoch: u64,
+        base: crate::commands::DocumentBase,
         sample_rate: u32,
         rows: Option<&[usize]>,
     ) -> RenderCache {
@@ -1397,9 +1419,17 @@ impl AppState {
         let Some(entry) = slot.as_mut() else {
             return RenderCache::new();
         };
-        if entry.epoch != epoch || entry.sample_rate != sample_rate {
-            *slot = None;
-            return RenderCache::new();
+        if !entry.current(base, sample_rate) {
+            let recheck = rows.is_none() && entry.same_source(base, sample_rate);
+            let previous = slot.take();
+            drop(slot);
+            // A changed document can only borrow a candidate. The engine
+            // must prove the requested master against the new score.
+            return previous
+                .filter(|_| recheck)
+                .and_then(|entry| entry.master)
+                .map(|cache| cache.into_recheckable_master())
+                .unwrap_or_default();
         }
         let cached = match rows {
             None => entry.master.take(),
@@ -1417,7 +1447,7 @@ impl AppState {
     /// Store under a publish decision the caller already made with `inner` held.
     pub fn store_range_cache_locked(
         &self,
-        epoch: u64,
+        base: crate::commands::DocumentBase,
         sample_rate: u32,
         rows: Option<Vec<usize>>,
         cache: RenderCache,
@@ -1428,12 +1458,12 @@ impl AppState {
         let mut slot = self.lock_range_cache();
         if slot
             .as_ref()
-            .is_some_and(|entry| entry.epoch != epoch || entry.sample_rate != sample_rate)
+            .is_some_and(|entry| !entry.current(base, sample_rate))
         {
             *slot = None;
         }
         let entry = slot.get_or_insert(RangeCacheEntry {
-            epoch,
+            base,
             sample_rate,
             master: None,
             selection: None,
@@ -1456,14 +1486,11 @@ impl AppState {
         label: String,
         owner: String,
     ) -> Result<TransactionSnapshot, String> {
-        let base = {
-            let mut inner = self.lock_inner();
-            inner.begin_transaction(label, owner)?;
-            inner.transaction_snapshot()
-        };
+        let mut inner = self.lock_inner();
+        inner.begin_transaction(label, owner)?;
         let current = self.lock_range_cache().take();
         *self.lock_range_cache_hold() = current;
-        Ok(base)
+        Ok(inner.transaction_snapshot())
     }
 
     /// The owner of the open batch, or `None` when no batch is open.
@@ -1498,7 +1525,7 @@ impl AppState {
         action: TransactionAction,
         mode: TransactionBaseMode,
     ) -> Result<ClosedTransaction, String> {
-        let closed = {
+        let (closed, provisional, discarded) = {
             let mut inner = self.lock_inner();
             let batch = inner.transaction.as_ref().ok_or("no active transaction")?;
             if let Some(caller) = owner
@@ -1508,6 +1535,8 @@ impl AppState {
             }
             let before = crate::commands::DocumentBase::capture(&inner);
             let batch_id = batch.id;
+            let prior_max = (matches!(action, TransactionAction::Commit) && batch.changed)
+                .then(|| inner.undo.mark().max_id);
             let (label, base, publish) = match action {
                 TransactionAction::Commit => {
                     let publish = inner.authored.is_none() || batch.changed;
@@ -1526,7 +1555,9 @@ impl AppState {
                     (label, base, false)
                 }
             };
-            ClosedTransaction {
+            let closed = ClosedTransaction {
+                journal_entry: prior_max
+                    .and_then(|max| inner.undo.mark().at.filter(|id| *id > max)),
                 label,
                 snapshot: inner.transaction_snapshot(),
                 publish,
@@ -1536,15 +1567,26 @@ impl AppState {
                     batch: batch_id,
                 },
                 base,
-            }
+            };
+            // Swap under the same lock as publication. A provisional render
+            // must never survive commit or rollback. Only the pre-batch
+            // master can become a candidate for a different content epoch.
+            let mut held = self.lock_range_cache_hold().take();
+            let restore = match action {
+                TransactionAction::Rollback => true,
+                TransactionAction::Commit => held.as_ref().is_some_and(|entry| {
+                    entry.base.same_document(closed.publication.after)
+                        && entry
+                            .master
+                            .as_ref()
+                            .is_some_and(|cache| cache.has_recheckable_master())
+                }),
+            };
+            let next = if restore { held.take() } else { None };
+            let provisional = std::mem::replace(&mut *self.lock_range_cache(), next);
+            (closed, provisional, held)
         };
-        match action {
-            TransactionAction::Commit => *self.lock_range_cache_hold() = None,
-            TransactionAction::Rollback => {
-                let held = self.lock_range_cache_hold().take();
-                *self.lock_range_cache() = held;
-            }
-        }
+        drop((provisional, discarded));
         Ok(closed)
     }
 
@@ -1841,6 +1883,7 @@ pub struct ProjectTransaction {
     /// The caller that opened the batch: `panel:<conversation>` or `http`. A
     /// caller that does not own the open batch may neither edit nor close it.
     pub owner: String,
+    pub(crate) turn: Option<String>,
     /// The publication at begin, including the workspace and save scope.
     base_stamp: crate::commands::DocumentBase,
     /// Set by the first mutation inside the batch; the commit owns the bump.
@@ -2058,6 +2101,15 @@ impl AppStateInner {
             self.eager.output_changed();
         }
         result
+    }
+
+    pub(crate) fn attach_clip_print(&mut self, print: crate::edit_history::AudioPrint) {
+        self.undo
+            .undo
+            .last_mut()
+            .expect("a published clip edit owns the print")
+            .prints
+            .push(print);
     }
 
     /// Bump the project revision after a mutation or a rollback. Inside an
@@ -2305,6 +2357,7 @@ impl AppStateInner {
             base_undos: Vec::new(),
             label,
             owner,
+            turn: None,
             base_stamp,
             changed: false,
         });
@@ -2344,6 +2397,7 @@ impl AppStateInner {
             mut handoff_media,
             label,
             owner,
+            turn,
             base_stamp,
             changed,
             ..
@@ -2353,7 +2407,16 @@ impl AppStateInner {
             .ok_or_else(|| "no active project transaction".to_string())?;
         let mut record_history = |base_score| {
             if self.authored.is_some() {
-                if let Some(entry) = clip_entry.take() {
+                if let Some(mut entry) = clip_entry.take() {
+                    if turn.is_some() {
+                        entry.turn.request.clone_from(&turn);
+                    }
+                    // A later child edit can replace the provisional patch. Attach
+                    // all staged files once, at the outer transaction boundary.
+                    entry.prints = handoff_media
+                        .iter_mut()
+                        .filter_map(|media| media.print_record.take())
+                        .collect();
                     self.undo.push_clip_entry(entry);
                 }
             } else if changed || self.mixer_touch.is_none() {

@@ -228,10 +228,7 @@ pub(super) fn planned_messages(plan: &CompactionPlan, summary: Option<&str>) -> 
 }
 
 pub(super) struct PlanInputs<'a> {
-    pub(super) overhead: u64,
-    pub(super) context_length: u64,
-    pub(super) max_output: u64,
-    pub(super) prompt_tokens: u64,
+    pub(super) budget: Option<TokenBudget>,
     pub(super) facts: &'a ProjectFacts,
     pub(super) id: &'a str,
 }
@@ -255,6 +252,9 @@ fn plan_with_parts(
 ) -> Result<(Compaction, SummaryParts), String> {
     if view.len() < 3 {
         return Err("This session has nothing older to compact.".into());
+    }
+    if !turns::open_calls(view).is_empty() {
+        return Err("Resolve the open tool round before compacting this conversation.".into());
     }
     let before = estimate_tokens(view);
     let blocks = tool_blocks(view);
@@ -564,6 +564,7 @@ pub(super) fn summary_metadata(
         discarded_auditions: Some(dropped_audition_count(view, retained)),
         ..SummaryMeta::default()
     };
+    (metadata.user_excerpts, metadata.evidence) = continuity::collect(old.iter());
     // The newest outcome wins: a host row itself, or one an earlier summary carried.
     let outcome = |message: &Value, meta: &MessageMeta, kind: MessageKind| {
         if meta.kind() == kind {
@@ -697,6 +698,7 @@ fn summary_intro(state: &SummaryMeta, facts: &ProjectFacts, at: &str) -> String 
     }
     let intent = state.standing_intent.as_deref().unwrap_or("not recorded");
     text.push_str(&format!("Standing intent: {intent}\n"));
+    continuity::append_context(&mut text, &state.user_excerpts, &state.evidence);
     for outcome in [&state.rollback_notice, &state.proposal_notice]
         .into_iter()
         .flatten()
@@ -960,22 +962,9 @@ fn summary_of_result(message: &Value) -> String {
     clip(&collapse(content), MAX_SUMMARY_RESULT_CHARS)
 }
 
-pub(super) fn should_compact(
-    view: &[Value],
-    overhead: u64,
-    context_length: u64,
-    max_output: u64,
-    prompt_tokens: u64,
-) -> bool {
-    if view.len() > MAX_AUTO_COMPACT_MESSAGES {
-        return true;
-    }
-    // A window of 0 or 1 is a placeholder for "unknown", not a size.
-    if context_length <= 1 {
-        return false;
-    }
-    let tokens = estimate_tokens(view) + media_tokens(view) + overhead;
-    tokens > compaction_threshold(context_length, max_output, prompt_tokens)
+pub(super) fn should_compact(view: &[Value], budget: Option<TokenBudget>) -> bool {
+    view.len() > MAX_AUTO_COMPACT_MESSAGES
+        || budget.is_some_and(|budget| budget.measure(view) > budget.limit())
 }
 
 fn tool_blocks(view: &[Value]) -> Vec<(usize, usize)> {

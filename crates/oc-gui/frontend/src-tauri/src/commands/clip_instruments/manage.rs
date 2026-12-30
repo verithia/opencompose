@@ -1,10 +1,9 @@
 //! Project preset management (rename, duplicate, delete) on authored documents.
 use super::*;
-use crate::state::clip_document::Candidate;
+use crate::state::clip_document::{Candidate, splice};
 use oc_dsl::authored::{
     EffectId,
     ops::{Definition, Edit, EditError, Editor, Target as OpTarget},
-    parse_document,
 };
 
 #[derive(Deserialize)]
@@ -174,7 +173,7 @@ pub(super) async fn apply(state: &AppState, request: ManageRequest) -> Result<Ed
                         .map_err(clip_scoped::operation)?;
                     let updated = editor.preview(&gesture).map_err(clip_scoped::operation)?;
                     Candidate::from_edit_reusing(updated, proof, |canonical| {
-                        Ok(canonical.source.text.to_owned())
+                        splice::labels(source, session.and_then(|s| s.readback(source)), canonical)
                     })
                     .map(Some)
                 }
@@ -220,9 +219,7 @@ pub(super) async fn apply(state: &AppState, request: ManageRequest) -> Result<Ed
                     .map(Some)
                 }
                 ManageAction::Delete { preset_id } => {
-                    if !project.presets.iter().any(|p| p.id == preset_id) {
-                        return Err(clip_scoped::target());
-                    }
+                    let index = project.presets.iter().position(|p| p.id == preset_id).ok_or_else(clip_scoped::target)?;
                     let editor = Editor::with_proof(project, 1, proof)
                         .map_err(clip_scoped::operation)?;
                     let mut gesture = editor.begin();
@@ -236,38 +233,8 @@ pub(super) async fn apply(state: &AppState, request: ManageRequest) -> Result<Ed
                         ),
                         other => clip_scoped::operation(other),
                     })?;
-                    Candidate::from_edit_reusing(updated, proof, |canonical| {
-                        // Preserve comments outside the deleted preset declaration.
-                        let old = parse_document(source)?;
-                        if let Some(index) = old.project.presets.iter().position(|p| p.id == preset_id)
-                            && let Some(line) = crate::state::clip_document::splice::document_line(
-                                &old,
-                                old.project.presets[index].id.0,
-                            )
-                        {
-                            let mut end = line.span.end();
-                            let mut tail = line;
-                            while let Some(child) = tail.children.last() {
-                                end = child.span.end();
-                                tail = child;
-                            }
-                            let rest = &source[end..];
-                            let trailing = if rest.starts_with("\r\n") {
-                                2
-                            } else if rest.starts_with('\n') {
-                                1
-                            } else {
-                                0
-                            };
-                            let start = source[..line.span.start()]
-                                .rfind('\n')
-                                .map_or(0, |pos| pos + 1);
-                            let mut out = String::with_capacity(source.len());
-                            out.push_str(&source[..start]);
-                            out.push_str(&source[end + trailing..]);
-                            return Ok(out);
-                        }
-                        Ok(canonical.source.text.to_owned())
+                    Candidate::from_edit_reusing(updated, proof, |_| {
+                        splice::remove_preset(source, session.and_then(|s| s.readback(source)), index)
                     })
                     .map(Some)
                 }

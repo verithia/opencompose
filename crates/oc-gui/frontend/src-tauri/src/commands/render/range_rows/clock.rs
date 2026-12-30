@@ -35,6 +35,8 @@ impl RowClock {
                     RenderValidity::Absent
                 },
                 track_index: Some(index),
+                bus: None,
+                detector: None,
                 owner_id: Some(row.id.0),
                 outputs: Vec::new(),
                 attribution_limits: Vec::new(),

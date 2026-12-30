@@ -111,6 +111,10 @@ impl Node {
 }
 
 impl Users {
+    pub(super) fn fits(&self, owners: usize) -> bool {
+        owners.checked_mul(self.row_width).is_some()
+    }
+
     pub(super) fn new(row_count: usize, clips: &[Vec<usize>]) -> Option<Self> {
         let row_width = row_count.checked_next_power_of_two()?;
         clips.len().checked_mul(row_width)?;

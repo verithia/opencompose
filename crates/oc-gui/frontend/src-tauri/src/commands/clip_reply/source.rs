@@ -205,15 +205,7 @@ mod tests {
         clip_document::{Candidate, SourcePatch},
     };
 
-    const SONG: &str = concat!(
-        "// Before 🎼\r\n",
-        "@preset keys | source: builtin, plugin: \"builtin.open_synth\"\r\n",
-        "@clip line\r\n  - voice | preset: keys\r\n    C4 q\r\n",
-        "@track row\r\n",
-        "  clip: line [0 - 1], name: first, mute // first 🎺\r\n",
-        "  clip: line [1 - 2], name: second // second 🎸\r\n",
-        "@marker Chorus @2:1 // After 🎹\r\n",
-    );
+    const SONG: &str = "// Before 🎼\r\n@preset keys | source: builtin, plugin: \"builtin.open_synth\"\r\n@clip line\r\n  - voice | preset: keys\r\n    @0 C4 q\r\n@track row\r\n  clip: line [0 - 1], name: first, mute // first 🎺\r\n  clip: line [1 - 2], name: second // second 🎸\r\n@marker Chorus @2:1 // After 🎹\r\n";
 
     fn apply(patch: &TextPatch, previous: &str, current: &str) -> String {
         let previous: Vec<_> = previous.encode_utf16().collect();

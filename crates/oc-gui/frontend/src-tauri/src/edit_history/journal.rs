@@ -320,6 +320,12 @@ pub struct StoredEntry<Bytes = Vec<u8>> {
     #[serde(default, skip_serializing_if = "EditCause::is_edit")]
     pub cause: EditCause,
     pub author: Author,
+    #[serde(default, skip_serializing_if = "super::TurnHistory::is_empty")]
+    pub(crate) turn: super::TurnHistory,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) prints: Vec<super::AudioPrint>,
+    #[serde(default, skip_serializing_if = "super::SampleRefs::is_empty")]
+    pub(crate) samples: super::SampleRefs,
     pub scopes: UndoScopes,
     #[serde(with = "b64")]
     pub forward: Bytes,
@@ -334,6 +340,9 @@ impl StoredEntry<&[u8]> {
             at_ms: self.at_ms,
             cause: self.cause,
             author: self.author,
+            turn: self.turn,
+            prints: self.prints,
+            samples: self.samples,
             scopes: self.scopes,
             forward: self.forward.to_vec(),
             inverse: self.inverse.to_vec(),
@@ -371,9 +380,11 @@ struct Row {
 }
 
 #[derive(Deserialize)]
-struct EntryAuthor {
-    id: u64,
-    author: Author,
+pub(crate) struct EntryAuthor {
+    pub(crate) id: u64,
+    pub(crate) author: Author,
+    #[serde(default)]
+    pub(crate) turn: super::TurnHistory,
 }
 
 /// Entries already indexed in an append-only file. Holding the open file
@@ -406,8 +417,34 @@ impl JournalRange {
     }
 
     pub(crate) fn authors(self) -> impl DoubleEndedIterator<Item = io::Result<Author>> {
-        self.read(|entry: &EntryAuthor| entry.id)
+        self.attributions()
             .map(|entry| entry.map(|entry| entry.author))
+    }
+
+    pub(crate) fn attributions(self) -> impl DoubleEndedIterator<Item = io::Result<EntryAuthor>> {
+        self.read(|entry: &EntryAuthor| entry.id)
+    }
+
+    /// Read only the reference column, without decoding patches or checkpoints.
+    pub(crate) fn media(
+        self,
+    ) -> impl Iterator<Item = io::Result<(Vec<super::AudioPrint>, super::SampleRefs)>> {
+        #[derive(serde::Deserialize)]
+        struct References {
+            id: u64,
+            #[serde(default)]
+            prints: Vec<super::AudioPrint>,
+            #[serde(default)]
+            samples: super::SampleRefs,
+        }
+        self.read(|row: &References| row.id)
+            .map(|row| row.map(|r| (r.prints, r.samples)))
+    }
+
+    pub(crate) fn byte_len(&self) -> u64 {
+        self.rows
+            .iter()
+            .fold(0, |total, row| total.saturating_add(row.len))
     }
 
     fn read<T: serde::de::DeserializeOwned>(
@@ -456,7 +493,82 @@ pub struct Journal {
     marker_len: u64,
 }
 
+/// Detached entries in the existing append-only log are the only evidence
+/// of abandoned prints. Never discover candidates by walking the media tree.
+pub(crate) struct DetachedRows {
+    file: File,
+    spans: Vec<std::ops::Range<u64>>,
+}
+
+impl DetachedRows {
+    pub(crate) fn prints(mut self) -> io::Result<Vec<super::AudioPrint>> {
+        #[derive(Deserialize)]
+        struct Receipts {
+            #[serde(default)]
+            prints: Vec<super::AudioPrint>,
+        }
+        let mut found = Vec::new();
+        for span in self.spans {
+            self.file.seek(SeekFrom::Start(span.start))?;
+            let input = BufReader::new((&mut self.file).take(span.end - span.start));
+            for row in serde_json::Deserializer::from_reader(input).into_iter::<Receipts>() {
+                let mut row = row.map_err(io::Error::other)?;
+                if found.len().saturating_add(row.prints.len())
+                    > crate::project_resources::MAX_FILES
+                {
+                    return Err(io::Error::other(
+                        "Too many print receipts to review safely.",
+                    ));
+                }
+                found.append(&mut row.prints);
+            }
+        }
+        Ok(found)
+    }
+}
+
 impl Journal {
+    /// Pin only gaps in the live index. A trimmed journal no longer proves
+    /// ownership of an old file and that file must remain untouched.
+    pub(crate) fn detached_rows(&self) -> io::Result<Option<DetachedRows>> {
+        let too_large = || io::Error::other("The journal exceeds the print review budget.");
+        if self.rows.len() > 1_000_000 {
+            return Err(too_large());
+        }
+        let mut spans = Vec::new();
+        let mut remaining = crate::project_resources::MAX_TOTAL_BYTES as u64;
+        let mut offset = 0;
+        for row in &self.rows {
+            if row.offset < offset {
+                return Err(io::Error::other("Invalid history offsets."));
+            }
+            if offset < row.offset {
+                remaining = remaining
+                    .checked_sub(row.offset - offset)
+                    .ok_or_else(too_large)?;
+                if spans.len() >= 4096 {
+                    return Err(too_large());
+                }
+                spans.push(offset..row.offset);
+            }
+            offset = row.offset.saturating_add(row.len).saturating_add(1);
+        }
+        if offset > self.entries_len || self.entries_len - offset > remaining {
+            return Err(too_large());
+        }
+        if offset < self.entries_len {
+            spans.push(offset..self.entries_len);
+        }
+        if spans.is_empty() {
+            return Ok(None);
+        }
+        let file = oc_audio::bounded_file::open_regular_no_follow(&self.dir.join(ENTRIES))?;
+        if file.metadata()?.len() != self.entries_len {
+            return Err(io::Error::other("History changed during print review."));
+        }
+        Ok(Some(DetachedRows { file, spans }))
+    }
+
     /// An empty journal rooted at `dir`, before its first write.
     fn empty(dir: PathBuf) -> Self {
         Self {

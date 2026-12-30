@@ -110,7 +110,14 @@ impl ClipOperation {
     pub(crate) fn placement_operation(
         &self,
         project: &authored::Project,
+        session: Option<&crate::state::clip_document::ClipSession>,
     ) -> Result<PlacementOperation, Issue> {
+        if self.delta_quarters.is_some() && !matches!(self.action, Action::Duplicate) {
+            return Err(Issue::refusal(
+                "clip.arguments",
+                "Only duplicate accepts delta_quarters.",
+            ));
+        }
         let at = |text| {
             parse_position(text, PositionContext::Project, Some(&project.properties()))
                 .map_err(|error| Issue::refusal("clip.position", error.to_string()))
@@ -156,38 +163,32 @@ impl ClipOperation {
                 right_name: name.clone(),
             },
             (Action::Duplicate, None, None, None, None, None) => {
-                let delta_q = match self.delta_quarters {
-                    Some(q) if q.is_finite() && q > 0.0 => q,
-                    Some(_) => {
-                        return Err(Issue::refusal(
-                            "clip.position",
-                            "delta_quarters must be a positive finite number.",
-                        ));
-                    }
+                use oc_dsl::units::{MAX_PARSE_DENOMINATOR, Rational};
+                let delta = match self.delta_quarters {
+                    Some(q) => Rational::from_f64_bounded(q, MAX_PARSE_DENOMINATOR)
+                        .filter(|value| value.is_positive())
+                        .ok_or_else(|| {
+                            Issue::refusal(
+                                "clip.position",
+                                "delta_quarters must be a representable positive number.",
+                            )
+                        })?,
                     None => {
-                        let placement = project
-                            .tracks
-                            .iter()
-                            .flat_map(|row| &row.placements)
-                            .find(|entry| entry.id == id)
+                        let (row, slot) = crate::state::clip_document::ClipSession::placement_slot(
+                            session, project, id,
+                        )
+                        .ok_or_else(|| {
+                            Issue::refusal("clip.target", "The placement no longer exists.")
+                        })?;
+                        let (start, end) = project
+                            .placement_window(&project.tracks[row].placements[slot])
                             .ok_or_else(|| {
-                                Issue::refusal("clip.target", "The placement no longer exists.")
+                                Issue::refusal("clip.position", "Invalid placement window.")
                             })?;
-                        let props = project.properties();
-                        let clock = oc_dsl::timing::ProjectClock::new(&props)
-                            .map_err(|e| Issue::refusal("clip.position", e))?;
-                        let start = clock
-                            .quarter_notes_at(&placement.pass.start)
-                            .map_err(|e| Issue::refusal("clip.position", e))?;
-                        let end = clock
-                            .quarter_notes_at(&placement.pass.end)
-                            .map_err(|e| Issue::refusal("clip.position", e))?;
-                        (end - start).max(0.25)
+                        end.checked_sub(start)
+                            .map_err(|e| Issue::refusal("clip.position", e.to_string()))?
                     }
                 };
-                let ticks = (delta_q * 480.0).round() as i128;
-                let delta = oc_dsl::units::Rational::new(ticks.max(1), 480)
-                    .map_err(|e| Issue::refusal("clip.position", e.to_string()))?;
                 Edit::Duplicate {
                     id,
                     delta,
@@ -221,7 +222,7 @@ impl ClipOperation {
         session: Option<&ClipSession>,
         source: &str,
     ) -> Result<PlacementEdit, Issue> {
-        self.placement_operation(&project)?
+        self.placement_operation(&project, session)?
             .stage(project, session, source)
     }
 }

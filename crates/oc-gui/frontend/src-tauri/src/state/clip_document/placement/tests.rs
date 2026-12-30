@@ -30,11 +30,15 @@ fn operation(doc: &Candidate, action: Action, row: usize) -> ClipOperation {
 #[test]
 fn trim_preserves_the_loop_window_until_a_partial_final_pass_is_all_that_remains() {
     let source = r#"@preset p | source: builtin
+@clip beat | length: 8q
+  - x | preset: p
+    @0 C4 q // note
+
+@clip tail | length: q
+
 @track row
-  @clip beat [4 - 8], x3, name: "tap, x2", offset: q | length: 8q // head
-    - x | preset: p
-      C4 q // note
-  @clip tail [20 - 24] | length: q // tail
+  clip: beat [4 - 8], x3, name: "tap, x2", offset: q // head
+  clip: tail [20 - 24] // tail
 "#
     .replace('\n', "\r\n");
     let doc = Candidate::parse(source.clone()).unwrap();
@@ -81,14 +85,15 @@ fn trim_preserves_the_loop_window_until_a_partial_final_pass_is_all_that_remains
     );
     assert!(
         next.source
-            .contains("name: \"tap, x2\", offset: 3/2q | length: 8q // head\r\n")
+            .contains("name: \"tap, x2\", offset: 3/2q // head\r\n")
     );
     assert!(next.source.contains("C4 q // note\r\n"));
 }
 
 #[test]
 fn trim_unlooped_placement_holds_the_opposite_boundary_and_offsets_the_start() {
-    let source = "@track row\n  @clip beat [4 - 8], name: pick | length: 8q // marker\n";
+    let source =
+        "@clip beat | length: 8q\n\n@track row\n  clip: beat [4 - 8], name: pick // marker\n";
     let doc = Candidate::parse(source.into()).unwrap();
     let mut request = operation(&doc, Action::Trim, 0);
     request.edge = Some(Edge::Start);
@@ -103,11 +108,8 @@ fn trim_unlooped_placement_holds_the_opposite_boundary_and_offsets_the_start() {
         Some(ClipOffset::Quarters(Rational::from_i128(1)))
     );
     assert!(
-        next.source
-            .contains("name: pick, offset: q | length: 8q // marker")
-            || next
-                .source
-                .contains("name: pick, offset: 1q | length: 8q // marker")
+        next.source.contains("name: pick, offset: q // marker")
+            || next.source.contains("name: pick, offset: 1q // marker")
     );
 
     request.edge = Some(Edge::End);
@@ -126,18 +128,22 @@ fn trim_unlooped_placement_holds_the_opposite_boundary_and_offsets_the_start() {
 }
 
 #[test]
-fn placement_comments_move_with_inline_notes_and_recovered_ordinals() {
+fn placement_comments_move_without_touching_definition_notes() {
     let source = r#"// top
 @preset p | source: builtin
+@clip "take [1]"
+    - hand | preset: p
+        // note
+        @0 C4 q  // after
+
+@clip tail | length: q
+
 @track A // row A
     // phrase
-    @clip "take [1]" [0 - 4], name: one // owned
-        - hand | preset: p
-            // note
-            C4 q  // after
+    clip: "take [1]" [0 - 4], name: one // owned
 // row B
 @track B
-  @clip tail [0 - 1], name: two | length: q
+  clip: tail [0 - 1], name: two
     // tail annotation
 "#
     .replace('\n', "\r\n");
@@ -146,8 +152,14 @@ fn placement_comments_move_with_inline_notes_and_recovered_ordinals() {
     let first = request.track_id;
     request.track_id = Some(doc.document.project.tracks[1].id.0);
     let moved = request.stage(doc.document.project, &source).unwrap();
-    assert!(moved.source.starts_with("// top\r\n@preset p | source: builtin\r\n@track A // row A\r\n// row B\r\n@track B\r\n  @clip tail [0 - 1], name: two | length: q\r\n    // tail annotation\r\n  // phrase\r\n  @clip \"take [1]\""));
-    assert!(moved.source.contains("name: one // owned\r\n      - hand | preset: p\r\n          // note\r\n          C4 q  // after\r\n"));
+    let (definitions, _) = source.split_once("@track A").unwrap();
+    assert!(moved.source.starts_with(definitions));
+    assert!(
+        moved
+            .source
+            .contains("  // phrase\r\n  clip: \"take [1]\" ")
+    );
+    assert!(moved.source.contains("name: one // owned\r\n"));
     let mut back = operation(&moved, Action::Move, 1);
     back.track_id = first;
     back.placement_id = request.placement_id;
@@ -206,13 +218,17 @@ fn placement_comments_survive_unique_sidechains_and_control_links() {
 }
 
 #[test]
-fn placement_mute_ignores_quoted_flags_and_preserves_an_inline_definition() {
+fn placement_mute_ignores_quoted_flags_and_preserves_the_definition() {
     let source = r#"@preset p | source: builtin
+@clip pad | length: q
+  - keys | preset: p
+    @0 C4 q // nested note
+
+@clip tail | length: q
+
 @track A
-  @clip pad [0 - 4], name: "mute, mute | test", mute, x2 | length: q // mute
-    - keys | preset: p
-      C4 q // nested note
-  @clip tail [8 - 9] | length: q"#
+  clip: pad [0 - 4], name: "mute, mute | test", mute, x2 // mute
+  clip: tail [8 - 9]"#
         .replace('\n', "\r\n");
     let doc = Candidate::parse(source.clone()).unwrap();
     let mut request = operation(&doc, Action::Unmute, 0);
@@ -244,10 +260,10 @@ fn placement_mute_ignores_quoted_flags_and_preserves_an_inline_definition() {
 }
 
 #[test]
-fn alias_headers_use_source_ordinals_and_keep_reassigned_session_ids() {
+fn placement_headers_use_source_ordinals_and_keep_reassigned_session_ids() {
     use oc_dsl::authored::PlacementId;
 
-    let source = "@track A\n  @pattern first [0 - 1] | length: q\n  @phrase second [1 - 3] | length: h // take\n@track B\n";
+    let source = "@clip first | length: q\n@clip second | length: h\n@track A\n  clip: first [0 - 1]\n  clip: second [1 - 3] // take\n@track B\n";
     let mut doc = Candidate::parse(source.to_owned()).unwrap();
     let id = PlacementId(doc.document.project.checked_last_id().unwrap() + 10);
     doc.document.project.tracks[0].make_mut().placements[1].id = id;
@@ -259,7 +275,7 @@ fn alias_headers_use_source_ordinals_and_keep_reassigned_session_ids() {
     assert!(
         moved
             .source
-            .contains("@pattern first [0 - 1] | length: q\n@track B\n  @phrase second")
+            .contains("clip: first [0 - 1]\n@track B\n  clip: second")
     );
     assert_eq!(moved.document.project.tracks[1].placements[0].id, id);
     let mut trim = operation(&moved, Action::Trim, 1);
@@ -272,20 +288,35 @@ fn alias_headers_use_source_ordinals_and_keep_reassigned_session_ids() {
         item.pass.end,
         Position::from_quarters(Rational::from_i128(5))
     );
-    assert!(next.source.ends_with("| length: h // take\n"));
+    assert!(next.source.ends_with(" // take\n"));
 }
 
 #[test]
 fn split_and_duplicate_placement_operations_stage_valid_authored_documents() {
-    let source = "@project \"Edit\"\n  tempo: 120\n@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@clip riff\n  - v | preset: p\n    C4 h\n    E4 h\n@track Lead\n  clip: riff [0 - 4]\n";
+    let source = "@project \"Edit\"\n  tempo: 120\n@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@clip riff\n  - v | preset: p\n    @0 C4 h\n    @2 E4 h\n@track Lead\n  clip: riff [0 - 4]\n";
     let doc = Candidate::parse(source.to_owned()).unwrap();
 
     // Split at 2q produces two contiguous placements [0 - 2] and [2 - 4].
     let mut split = operation(&doc, Action::Split, 0);
     split.position = Some("2q".into());
     let after_split = split
-        .stage(doc.document.project.clone(), &doc.source)
-        .expect("split placement");
+        .stage_in_session(
+            doc.document.project.clone(),
+            doc.document.session.as_ref(),
+            &doc.source,
+        )
+        .expect("split placement")
+        .into_candidate();
+    let (owner, ranges) = after_split
+        .document
+        .local_edit_from(&doc.document)
+        .expect("split must only refresh the track");
+    assert_eq!(owner, oc_dsl::authored::EditOwner::Track(0));
+    assert!(
+        ranges
+            .iter()
+            .all(|(range, _)| range.start >= source.find("  clip:").unwrap())
+    );
     assert_eq!(after_split.document.project.tracks[0].placements.len(), 2);
 
     // Duplicate the original placement (defaults to its 4q span -> places copy at [4 - 8]).
@@ -294,4 +325,63 @@ fn split_and_duplicate_placement_operations_stage_valid_authored_documents() {
         .stage(doc.document.project, &doc.source)
         .expect("duplicate placement");
     assert_eq!(after_dup.document.project.tracks[0].placements.len(), 2);
+}
+
+#[test]
+fn duplicate_advances_by_the_complete_exact_window_and_keeps_the_source() {
+    for (period, suffix, expected) in [
+        ("1/64q", "", Rational::new(1, 64).unwrap()),
+        ("1/7q", ", x3", Rational::new(3, 7).unwrap()),
+        ("2", ", loop: 5/2q", Rational::new(5, 2).unwrap()),
+        ("2", ", loop: 1.75s", Rational::new(7, 2).unwrap()),
+    ] {
+        let source = format!(
+            "// Keep Ω\r\n@project \"Song\"\r\n  tempo: 120\r\n@clip c | length: 2q\r\n@track t\r\n  clip: c [0 - {period}]{suffix} // anchor\r\n  clip: c [16 - 18] // tail"
+        );
+        let doc = Candidate::parse(source.clone()).unwrap();
+        let mut req = operation(&doc, Action::Duplicate, 0);
+        let run = |req: &ClipOperation| {
+            req.stage_in_session(
+                doc.document.project.clone(),
+                doc.document.session.as_ref(),
+                &source,
+            )
+            .map(|edit| edit.into_candidate())
+        };
+        let copy = run(&req).unwrap();
+        let (owner, ranges) = copy
+            .document
+            .local_edit_from(&doc.document)
+            .expect("copy must only refresh the track");
+        assert_eq!(owner, oc_dsl::authored::EditOwner::Track(0));
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0].0, source.len()..source.len());
+        assert!(copy.source.starts_with(&format!("{source}\r\n  clip: c [")));
+        assert!(!copy.source.ends_with('\n'));
+        let project = &copy.document.project;
+        let placements = &project.tracks[0].placements;
+        assert_eq!(placements.len(), 3);
+        assert_eq!(
+            project.placement_window(&placements[2]).unwrap().0,
+            expected
+        );
+        assert_eq!(
+            copy.source,
+            req.stage(doc.document.project.clone(), &source)
+                .unwrap()
+                .source
+        );
+        req.delta_quarters = Some(1.0 / 7.0);
+        let shifted = run(&req).unwrap();
+        let project = &shifted.document.project;
+        assert_eq!(
+            project
+                .placement_window(&project.tracks[0].placements[2])
+                .unwrap()
+                .0,
+            Rational::new(1, 7).unwrap()
+        );
+        req.action = Action::Mute;
+        assert_eq!(run(&req).unwrap_err().code, "clip.arguments");
+    }
 }

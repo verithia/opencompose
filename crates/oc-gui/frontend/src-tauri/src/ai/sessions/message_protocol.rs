@@ -1,6 +1,7 @@
 //! Versioned host message semantics, independent of translated display prose.
 //! English labels are read only by the migration of untagged saved messages.
 
+use super::continuity::{self, EvidenceReference, UserExcerpt};
 use crate::ai::host_notice::HostNotice;
 use crate::ai::session_state::SessionState;
 use serde::{Deserialize, Serialize};
@@ -42,6 +43,10 @@ struct WireMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     proposal_notice: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    user_excerpts: Option<Vec<UserExcerpt>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    evidence: Option<Vec<EvidenceReference>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     audio_range: Option<AudioRange>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     text_call: Option<TextCall>,
@@ -62,6 +67,8 @@ pub(crate) struct SummaryMeta {
     pub discarded_auditions: Option<usize>,
     pub rollback_notice: Option<String>,
     pub proposal_notice: Option<String>,
+    pub user_excerpts: Vec<UserExcerpt>,
+    pub evidence: Vec<EvidenceReference>,
 }
 
 /// What a saved message is, with the typed values only its kind may carry.
@@ -160,6 +167,7 @@ impl SummaryMeta {
                 .summary_text
                 .as_ref()
                 .is_none_or(|text| text.len() <= super::summary::MAX_SUMMARY_BYTES)
+            && continuity::valid(&self.user_excerpts, &self.evidence)
     }
 }
 
@@ -290,6 +298,8 @@ impl TryFrom<WireMeta> for MessageMeta {
             mut discarded_auditions,
             mut rollback_notice,
             mut proposal_notice,
+            mut user_excerpts,
+            mut evidence,
             mut audio_range,
             mut text_call,
             mut steer_id,
@@ -331,6 +341,8 @@ impl TryFrom<WireMeta> for MessageMeta {
                 discarded_auditions: discarded_auditions.take(),
                 rollback_notice: rollback_notice.take(),
                 proposal_notice: proposal_notice.take(),
+                user_excerpts: user_excerpts.take().unwrap_or_default(),
+                evidence: evidence.take().unwrap_or_default(),
             }),
             MessageKind::SessionState => Self::SessionState {
                 state: state.take(),
@@ -342,6 +354,8 @@ impl TryFrom<WireMeta> for MessageMeta {
             || discarded_auditions.is_some()
             || rollback_notice.is_some()
             || proposal_notice.is_some()
+            || user_excerpts.is_some()
+            || evidence.is_some()
             || audio_range.is_some()
             || text_call.is_some()
             || steer_id.is_some()
@@ -367,6 +381,8 @@ impl From<&MessageMeta> for WireMeta {
             discarded_auditions: None,
             rollback_notice: None,
             proposal_notice: None,
+            user_excerpts: None,
+            evidence: None,
             audio_range: None,
             text_call: None,
             steer_id: None,
@@ -390,6 +406,9 @@ impl From<&MessageMeta> for WireMeta {
                 wire.discarded_auditions = summary.discarded_auditions;
                 wire.rollback_notice = summary.rollback_notice;
                 wire.proposal_notice = summary.proposal_notice;
+                wire.user_excerpts =
+                    (!summary.user_excerpts.is_empty()).then_some(summary.user_excerpts);
+                wire.evidence = (!summary.evidence.is_empty()).then_some(summary.evidence);
             }
             MessageMeta::SessionState { state } => wire.state = state,
             MessageMeta::Tool | MessageMeta::TransactionRollback | MessageMeta::ProposalOutcome => {

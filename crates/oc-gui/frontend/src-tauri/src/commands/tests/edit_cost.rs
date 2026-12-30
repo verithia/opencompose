@@ -27,9 +27,14 @@ pub(super) fn fixture() -> String {
         writeln!(text, "    @{n}q E4 8th v=90").unwrap();
     }
     text.push_str(
-        "@clip hit | sample: \"media/hit.wav\", speed: 1.25\n\
-         @clip dormant\n  - lead | preset: p\n    C4 q\n\
-         @clip fade | automation: clip(dormant).lead.mix.vol\n  @0 50%\n  @2 25%\n",
+        r#"@clip hit | sample: "media/hit.wav", speed: 1.25
+@clip dormant
+  - lead | preset: p
+    @0 C4 q
+@clip fade | automation: clip(dormant).lead.mix.vol
+  @0 50%
+  @2 25%
+"#,
     );
     for i in 0..ROWS {
         writeln!(text, "@clip c{i}\n  - lead | preset: p, routes: [master]").unwrap();

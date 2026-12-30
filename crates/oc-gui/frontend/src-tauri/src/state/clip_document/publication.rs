@@ -194,7 +194,12 @@ impl AppStateInner {
             .document
             .local_edit_from(current)
             .map(|(owner, ranges)| (owner, ranges.to_vec()));
-        let unchanged_source = local.is_none() && self.dsl_source == next.source;
+        let isolated = next
+            .document
+            .isolation_edit_from(current)
+            .map(|(shape, ranges)| (shape, ranges.to_vec()));
+        let unchanged_source =
+            local.is_none() && isolated.is_none() && self.dsl_source == next.source;
         let restores_batch_base = !unchanged_source && self.restore_clip_batch_base(&mut next);
         let structured = same_gap.is_some();
         if let Some(same_gap) = same_gap
@@ -249,6 +254,7 @@ impl AppStateInner {
         let owner = local.as_ref().map(|(owner, _)| *owner);
         let ranges = local
             .map(|(_, ranges)| ranges)
+            .or_else(|| isolated.as_ref().map(|(_, ranges)| ranges.clone()))
             .unwrap_or_else(|| source_edits(&self.dsl_source, &next.source));
         // Only an unchanged epoch guarantees the batch base and immediate
         // predecessor also agree on typed history metadata such as the watermark.
@@ -300,6 +306,23 @@ impl AppStateInner {
                             owner,
                             (next.document.integrity()?, current.integrity()?),
                         )
+                    })
+                    .or_else(|| {
+                        let (shape, _) = isolated?;
+                        delta::isolation_pair(
+                            prior,
+                            tip,
+                            &ranges,
+                            shape,
+                            (current.integrity()?, next.document.integrity()?),
+                            delta::PairMode::WithProvisionalInverse,
+                        )
+                        .map(|result| {
+                            result.and_then(|pair| {
+                                pair.provisional
+                                    .ok_or_else(|| "Missing isolation inverse".into())
+                            })
+                        })
                     })
                     .unwrap_or_else(|| delta::inverse(tip, prior, &ranges))
                     .map_err(publication)?,
@@ -481,14 +504,19 @@ fn scoped_source_and_history_invalidate_only_the_edited_track_render() {
     use oc_engine::render_cache::RenderCache;
     use std::path::Path;
 
-    let song = concat!(
-        "@project Song\n",
-        "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
-        "@clip melody | length: w\n  - voice | preset: p\n    C4 w\n",
-        "@clip backing | length: w\n  - voice | preset: p\n    G4 w\n",
-        "@track lead\n  clip: melody [0 - 4]\n",
-        "@track bass\n  clip: backing [0 - 4]\n",
-    );
+    let song = r#"@project Song
+@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip melody | length: w
+  - voice | preset: p
+    @0 C4 w
+@clip backing | length: w
+  - voice | preset: p
+    @0 G4 w
+@track lead
+  clip: melody [0 - 4]
+@track bass
+  clip: backing [0 - 4]
+"#;
     let dir = tempfile::tempdir().unwrap();
     let state = AppState::new();
     let mut inner = state.lock_inner();
@@ -622,14 +650,19 @@ fn unplaced_note_edits_and_history_retain_the_installed_playback_score() {
     };
     use oc_dsl::{authored, probe};
 
-    let song = concat!(
-        "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
-        "  effects:\n    - compression: ratio=4:1\n",
-        "@clip spare\n  - voice | preset: p\n    C4 q\n",
-        "@clip playing\n  - voice | preset: p\n    G4 q\n",
-        "@bus key | routes: [clip(spare).voice.out(main).fx1.sidechain1]\n",
-        "@track lead\n  clip: playing [0 - 1]\n",
-    );
+    let song = r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+  effects:
+    - compression: ratio=4:1
+@clip spare
+  - voice | preset: p
+    @0 C4 q
+@clip playing
+  - voice | preset: p
+    @0 G4 q
+@bus key | routes: [clip(spare).voice.out(main).fx1.sidechain1]
+@track lead
+  clip: playing [0 - 1]
+"#;
     let dir = tempfile::tempdir().unwrap();
     let state = AppState::new();
     let mut inner = state.lock_inner();
@@ -651,8 +684,9 @@ fn unplaced_note_edits_and_history_retain_the_installed_playback_score() {
     };
     let path = target(&inner, 0);
     let input = ClipInput::capture(&inner).unwrap();
-    let edited_clip = "@clip spare\n  - voice | preset: p\n    D4 q";
-    let edited_source = song.replace("    C4 q", "    D4 q");
+    let edited_clip = "@clip spare\n  - voice | preset: p\n    @0 D4 q";
+    // The agent write expands the implicit first onset in the edited definition only.
+    let edited_source = song.replace("    @0 C4 q", "    @0 D4 q");
     let reference = Candidate::parse(edited_source.clone()).unwrap();
 
     let work = probe::scope();
@@ -712,15 +746,15 @@ fn unplaced_note_edits_and_history_retain_the_installed_playback_score() {
     for (path, replacement) in [
         (
             target(&inner, 1),
-            "@clip playing\n  - voice | preset: p\n    A4 q",
+            "@clip playing\n  - voice | preset: p\n    @0 A4 q",
         ),
         (
             target(&inner, 0),
-            "@clip spare\n  - voice | preset: p, vol: -6dB\n    D4 q",
+            "@clip spare\n  - voice | preset: p, vol: -6dB\n    @0 D4 q",
         ),
         (
             target(&inner, 0),
-            "@clip spare\n  - voice | preset: p\n    D4 q\n    @1 cc64 127",
+            "@clip spare\n  - voice | preset: p\n    @0 D4 q\n    @1 cc64 127",
         ),
     ] {
         let candidate = input.stage_replacement(&path, replacement).unwrap();
@@ -728,7 +762,7 @@ fn unplaced_note_edits_and_history_retain_the_installed_playback_score() {
     }
     assert!(
         input
-            .stage_replacement(&path, "@clip spare\n  - voice | preset: p\n    C999 q")
+            .stage_replacement(&path, "@clip spare\n  - voice | preset: p\n    @0 C999 q")
             .is_err()
     );
 }

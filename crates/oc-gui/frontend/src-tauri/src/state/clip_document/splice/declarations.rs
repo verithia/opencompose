@@ -11,6 +11,8 @@ use oc_dsl::authored::{
 };
 use std::ops::Range;
 
+mod partition;
+pub(crate) use partition::{header_updates, partition};
 mod labels;
 pub(crate) use labels::{labels, track_metadata};
 mod mixer;
@@ -67,7 +69,10 @@ fn end(line: &Line<'_>) -> usize {
     line.children.last().map_or_else(|| line.span.end(), end)
 }
 fn margin<'a>(source: &'a str, line: &Line<'_>) -> &'a str {
-    source[..line.span.start()]
+    margin_at(source, line.span.start())
+}
+fn margin_at(source: &str, offset: usize) -> &str {
+    source[..offset]
         .rsplit(['\n', '\r'])
         .next()
         .unwrap_or_default()
@@ -78,12 +83,9 @@ fn after_line(source: &str, offset: usize) -> usize {
         .map_or(source.len(), |n| offset + n + 1)
 }
 
-// Contiguous comments aligned to a placement introduce it. A comment at row
-// indentation belongs to the track. Deeper comments at the end of an inline
-// block travel with its notes. Blank lines stop either association.
-fn owned(source: &str, line: &Line<'_>) -> Range<usize> {
-    let prefix = margin(source, line);
-    let mut start = line.span.start() - prefix.len();
+// Preserve the same comment ownership for typed and DSL insertions.
+pub(crate) fn declaration_range(source: &str, bytes: Range<usize>, prefix: &str) -> Range<usize> {
+    let mut start = bytes.start - prefix.len();
     while start > 0 {
         let previous = source[..start].strip_suffix('\n').unwrap_or("");
         let text = previous.rsplit('\n').next().unwrap_or("");
@@ -95,7 +97,7 @@ fn owned(source: &str, line: &Line<'_>) -> Range<usize> {
         }
         start = previous.len() - text.len();
     }
-    let mut stop = after_line(source, end(line));
+    let mut stop = after_line(source, bytes.end);
     for row in source[stop..].split_inclusive('\n') {
         let trimmed = row.trim_start();
         if !trimmed.starts_with("//") || row.len() - trimmed.len() <= prefix.len() {
@@ -104,6 +106,76 @@ fn owned(source: &str, line: &Line<'_>) -> Range<usize> {
         stop += row.len();
     }
     start..stop
+}
+
+// Contiguous comments aligned to a placement introduce it. A comment at row
+// indentation belongs to the track. Deeper comments at the end of an inline
+// block travel with its notes. Blank lines stop either association.
+fn owned(source: &str, line: &Line<'_>) -> Range<usize> {
+    let prefix = margin(source, line);
+    declaration_range(source, line.span.start()..end(line), prefix)
+}
+
+fn with_bus<T>(
+    source: &str,
+    reader: Option<&OwnedEditSession>,
+    index: usize,
+    edit: impl FnOnce(&Line<'_>) -> Result<T, Issue>,
+) -> Result<T, Issue> {
+    if let Some(reader) = reader {
+        return edit(&reader.bus_block(index).ok_or_else(missing)?);
+    }
+    let parsed = parse_document(source)?;
+    let bus = parsed.project.buses.get(index).ok_or_else(missing)?;
+    edit(line(&parsed, bus.id.0)?)
+}
+
+pub(crate) fn remove_bus(
+    source: &str,
+    reader: Option<&OwnedEditSession>,
+    index: usize,
+) -> Result<String, Issue> {
+    with_bus(source, reader, index, |bus| {
+        remove_declaration(source, bus.span.start()..end(bus))
+    })
+}
+
+pub(crate) fn remove_preset(
+    source: &str,
+    reader: Option<&OwnedEditSession>,
+    index: usize,
+) -> Result<String, Issue> {
+    let bytes = if let Some(reader) = reader {
+        let id = reader.project().presets.get(index).ok_or_else(missing)?.id;
+        reader.subtree_range(id.0).ok_or_else(missing)?
+    } else {
+        let parsed = parse_document(source)?;
+        let id = parsed.project.presets.get(index).ok_or_else(missing)?.id;
+        let block = line(&parsed, id.0)?;
+        block.span.start()..end(block)
+    };
+    remove_declaration(source, bytes)
+}
+
+fn remove_declaration(source: &str, bytes: Range<usize>) -> Result<String, Issue> {
+    // Deleting a declaration removes its own rows and inline comments.
+    // A standalone comment above the declaration remains in place.
+    let prefix = margin_at(source, bytes.start);
+    let start = bytes.start - prefix.len();
+    let end = declaration_range(source, bytes, prefix).end;
+    render_splices(source, vec![(start..end, String::new())])
+}
+
+pub(crate) fn bus_mute_patch(
+    source: &str,
+    reader: Option<&OwnedEditSession>,
+    index: usize,
+    muted: bool,
+) -> Result<SourcePatch, Issue> {
+    with_bus(source, reader, index, |bus| {
+        let change = bus.flag_edit("mute", muted).ok_or_else(missing)?;
+        SourcePatch::new(source, vec![change]).ok_or_else(missing)
+    })
 }
 
 fn insert(source: &str, parent: &Line<'_>, block: &str, indent: usize) -> Result<Patch, Issue> {
@@ -324,6 +396,43 @@ fn append_within_owner(
         text.insert_str(0, ending);
     }
     Ok((at, text))
+}
+
+/// A split appends a sibling to the edited placement. A single duplicate
+/// appends one to the last placement, irrespective of the source slot.
+pub(in crate::state::clip_document) fn grow_placement(
+    source: &str,
+    reader: Option<&OwnedEditSession>,
+    previous: &Project,
+    project: &Project,
+    row: usize,
+    slot: usize,
+) -> Result<SourcePatch, Issue> {
+    let before = previous.tracks[row]
+        .placements
+        .get(slot)
+        .ok_or_else(missing)?;
+    let parts = project.tracks[row]
+        .placements
+        .get(slot..=slot + 1)
+        .ok_or_else(missing)?;
+    let edits = if let Some(reader) = reader {
+        let header = reader.placement_header(row, slot).ok_or_else(missing)?;
+        partition(source, reader.newline(), project, &header, before, parts)?
+    } else {
+        let old = scan_source(source)?;
+        let header = track_block(&old, row)
+            .and_then(|track| {
+                track
+                    .children
+                    .iter()
+                    .filter(|line| line.is_track_placement())
+                    .nth(slot)
+            })
+            .ok_or_else(missing)?;
+        partition(source, newline(source), project, header, before, parts)?
+    };
+    SourcePatch::new(source, edits).ok_or_else(missing)
 }
 
 pub(in crate::state::clip_document) fn trim_placement(

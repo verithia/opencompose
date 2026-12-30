@@ -57,10 +57,16 @@ pub(crate) struct ClipSession {
 struct ScopedEdit {
     // Never retain the previous project's syntax or a chain of undo snapshots.
     previous: Weak<Snapshot>,
-    owner: Owner,
+    scope: EditScope,
     ranges: Option<Arc<[SourceEdit]>>,
     unchanged: bool,
     retains_playback: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum EditScope {
+    Owner(Owner),
+    Isolation(authored::IsolationReadback),
 }
 
 #[derive(Debug)]
@@ -124,6 +130,20 @@ impl ClipSession {
         }
     }
 
+    /// A warmed document already indexes both shared and inline owners.
+    pub(crate) fn definition_slot(
+        session: Option<&Self>,
+        project: &authored::Project,
+        id: authored::ClipId,
+    ) -> Option<authored::DefinitionSlot> {
+        match session.and_then(Self::integrity) {
+            Some(index) => index.definition_by_id(project, id),
+            None => project
+                .definition_slots()
+                .find_map(|(slot, _)| (slot.id() == id).then_some(slot)),
+        }
+    }
+
     /// Distinct rows that reference a shared clip, including muted uses.
     pub(crate) fn clip_user_rows(&self, slot: usize) -> Option<usize> {
         self.integrity()?.clip_user_rows(slot)
@@ -175,7 +195,10 @@ impl ClipSession {
 
     pub(super) fn edit_from(&self, previous: &Self) -> Option<(Owner, &[SourceEdit])> {
         let edit = self.scoped_edit_from(previous)?;
-        Some((edit.owner, edit.ranges.as_deref()?))
+        let EditScope::Owner(owner) = edit.scope else {
+            return None;
+        };
+        Some((owner, edit.ranges.as_deref()?))
     }
 
     pub(super) fn integrity(&self) -> Option<&delta::Proof> {
@@ -240,6 +263,20 @@ impl super::ClipDocument {
 
     pub(crate) fn local_edit_from(&self, previous: &Self) -> Option<(Owner, &[SourceEdit])> {
         self.session.as_ref()?.edit_from(previous.session.as_ref()?)
+    }
+
+    pub(super) fn isolation_edit_from(
+        &self,
+        previous: &Self,
+    ) -> Option<(authored::IsolationReadback, &[SourceEdit])> {
+        let edit = self
+            .session
+            .as_ref()?
+            .scoped_edit_from(previous.session.as_ref()?)?;
+        let EditScope::Isolation(scope) = edit.scope else {
+            return None;
+        };
+        Some((scope, edit.ranges.as_deref()?))
     }
 
     pub(crate) fn local_changes_from(&self, previous: &Self) -> Option<oc_dsl::change::ChangeSet> {
@@ -323,6 +360,107 @@ pub(super) fn ranges_between(
 }
 
 impl Candidate {
+    /// Verify source for an admitted isolation edit. The DSL operation retains
+    /// the old declarations except one row and appends its new definitions.
+    pub(crate) fn from_isolated_splice(
+        project: authored::Project,
+        previous: &ClipSession,
+        text: String,
+        edit: authored::IsolationReadback,
+        isolated: &authored::ops::IsolatedPlacement,
+    ) -> Result<Self, Issue> {
+        let source_issue = || {
+            Issue::refusal(
+                "authored.roundtrip",
+                "Cannot verify the isolated placement against the changed source.",
+            )
+        };
+        let old = previous.snapshot.as_ref().ok_or_else(source_issue)?;
+        let reader = old
+            .reader
+            .refresh_isolation(text, edit)
+            .ok_or_else(source_issue)?;
+        let row_before = old
+            .reader
+            .owner_range(Owner::Track(edit.row))
+            .ok_or_else(source_issue)?;
+        let old_len = old.reader.text().len();
+        let tail_after = edit.append_at;
+        let row_after_end = tail_after
+            .checked_sub(old_len - row_before.end)
+            .ok_or_else(source_issue)?;
+        let ranges = [
+            (row_before.clone(), row_before.start..row_after_end),
+            (old_len..old_len, tail_after..reader.text().len()),
+        ];
+        let parsed = reader.project();
+        let first = old.reader.project().clips.len();
+        let end = first
+            .checked_add(edit.added_clips)
+            .ok_or_else(source_issue)?;
+        if project.clips.len() != end {
+            return Err(source_issue());
+        }
+        let row = authored::serialize_track(&project, edit.row)?;
+        if row != authored::serialize_track(parsed, edit.row)? {
+            return Err(source_issue());
+        }
+        let original = authored::serialize_track(old.reader.project(), edit.row)?.len();
+        let mut bytes = old
+            .canonical_bytes
+            .checked_sub(original)
+            .and_then(|len| len.checked_add(row.len()))
+            .ok_or_else(source_issue)?;
+        for index in first..end {
+            let clip = authored::serialize_clip(&project, index)?;
+            if clip != authored::serialize_clip(parsed, index)? {
+                return Err(source_issue());
+            }
+            bytes = bytes.checked_add(clip.len() + 1).ok_or_else(source_issue)?;
+        }
+        if bytes > SourceLimits::default().max_source_bytes() {
+            return Err(Issue::refusal("authored.limit", "Source limit exceeded."));
+        }
+        let validated = old.validation.as_ref().and_then(|proof| {
+            let (report, proof) = proof.after_isolation(&old.reader, &reader, edit, isolated)?;
+            Some((Self::report_warnings(report, reader.text()), proof))
+        });
+        let (reader, validation) = if let Some((warnings, proof)) = validated {
+            (reader, warnings.map(|warnings| (warnings, Some(proof))))
+        } else {
+            reader.with_document(Self::validated_reader)
+        };
+        let (warnings, validation) = validation?;
+        let checked = Checked::from_isolation(project, previous, isolated)
+            .or_else(|project| Checked::new(*project))
+            .map_err(|_| {
+                Issue::refusal(
+                    "authored.identity",
+                    "Cannot verify identities in the isolated placement.",
+                )
+            })?;
+        let mut next = Self::prepare_checked(
+            Ok(checked.validated().reusing(Some(previous))),
+            reader.shared_text(),
+            warnings,
+        );
+        let mut snapshot = Snapshot::new(reader, bytes, validation);
+        snapshot.integrity = old.integrity.as_ref().and_then(|proof| {
+            proof.revise_isolation(&next.document.project, &old.reader, &snapshot.reader, edit)
+        });
+        next.retain_snapshot(Some(snapshot));
+        if let Some(session) = &mut next.document.session {
+            session.edit = Some(ScopedEdit {
+                previous: Arc::downgrade(old),
+                scope: EditScope::Isolation(edit),
+                ranges: Some(Arc::from(ranges)),
+                unchanged: false,
+                retains_playback: false,
+            });
+        }
+        Ok(next)
+    }
+
     pub(crate) fn from_pair_deferred(
         staged: Deferred<'_>,
         previous: &ClipSession,
@@ -470,7 +608,9 @@ impl Candidate {
             session.snapshot = snapshot.map(|mut snapshot| {
                 debug_assert_eq!(self.source.as_str(), snapshot.reader.text());
                 self.source = snapshot.reader.shared_text();
-                snapshot.integrity = delta::Proof::new(&self.document.project, &snapshot.reader);
+                snapshot.integrity = snapshot
+                    .integrity
+                    .or_else(|| delta::Proof::new(&self.document.project, &snapshot.reader));
                 Arc::new(snapshot)
             });
         }
@@ -533,14 +673,14 @@ impl Candidate {
         previous: &ClipSession,
         patch: &SourcePatch,
         index: usize,
-        slot: usize,
+        slot: Option<usize>,
     ) -> Option<Result<Self, Issue>> {
         Self::from_patch(
             StagedEdit::Gesture(staged),
             previous,
             patch,
             Owner::Track(index),
-            Some(slot),
+            slot,
         )
     }
 
@@ -716,7 +856,7 @@ impl Candidate {
         }));
         session.edit = Some(ScopedEdit {
             previous: Arc::downgrade(old),
-            owner,
+            scope: EditScope::Owner(owner),
             ranges: ranges.map(Arc::from),
             unchanged: retained.is_some(),
             retains_playback: retained.is_some() || retains_playback,

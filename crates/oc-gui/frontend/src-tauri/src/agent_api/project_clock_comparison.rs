@@ -12,7 +12,8 @@ use serde_json::Value;
 
 use crate::agent_tools::audio_analysis::CompareArgs;
 use crate::render_clock::{
-    self, ArtifactClock, DependencyScope, FrameSpan, RenderClock, RenderSource, RenderValidity,
+    self, ArtifactClock, DependencyScope, FrameSpan, RenderClock, RenderSource, RenderTap,
+    RenderValidity,
 };
 
 use super::{ToolError, to_value};
@@ -21,6 +22,7 @@ use super::{ToolError, to_value};
 struct ClockEvidence<'a> {
     schema: &'static str,
     same_capture: bool,
+    across_edits: bool,
     overlap: FrameSpan,
     overlap_frames: usize,
     reference: SourceEvidence<'a>,
@@ -49,14 +51,65 @@ impl<'a> SourceEvidence<'a> {
     }
 }
 
-fn check_context(reference: &RenderClock, candidate: &RenderClock) -> Result<(), ToolError> {
+/// A revision pair admits only the declared change of document state.
+/// Sample support, clock, latency, dependencies and source still have to match.
+fn check_context(
+    before: &ArtifactClock,
+    after: &ArtifactClock,
+    pair: Option<&[String; 2]>,
+) -> Result<(), ToolError> {
+    let reference = &before.context;
+    let candidate = &after.context;
     if reference.project_id != candidate.project_id {
         return Err(ToolError::new(
             "project_clock_project_mismatch",
             "Project-clock inputs must belong to the same project",
         ));
     }
-    if reference.revision != candidate.revision
+    let mut expected_context = reference.clone();
+    if let Some([left, right]) = pair {
+        if left.is_empty()
+            || right.is_empty()
+            || left == right
+            || left != &reference.capture_id
+            || right != &candidate.capture_id
+            || reference.provisional
+            || candidate.provisional
+            || reference.revision == candidate.revision
+        {
+            return Err(ToolError::new(
+                "project_clock_pair_mismatch",
+                "Supply the ordered capture IDs of two distinct committed revisions.",
+            ));
+        }
+        if before.source.tap != after.source.tap
+            || before.source.owner_id != after.source.owner_id
+            || (before.source.tap == RenderTap::VisibleRowTrackOutputs
+                && before.source.owner_id.is_none())
+            || (before.source.tap == RenderTap::BusOutput
+                && (before.source.bus_identity().is_none()
+                    || before.source.bus_identity() != after.source.bus_identity()))
+            || (before.source.tap == RenderTap::DetectorInput
+                && (before.source.detector_identity().is_none()
+                    || before.source.detector_identity() != after.source.detector_identity()))
+        {
+            return Err(ToolError::new(
+                "project_clock_signal_mismatch",
+                "Choose the same master output, track, bus or detector input on both revisions.",
+            ));
+        }
+        if reference.musical_clock_sha256.is_none()
+            || reference.musical_clock_sha256 != candidate.musical_clock_sha256
+        {
+            return Err(ToolError::new(
+                "project_clock_grid_mismatch",
+                "The tempo or meter map changed or is unavailable. Compare the separate musical windows without assuming frame alignment.",
+            ));
+        }
+        expected_context.revision = candidate.revision;
+        expected_context.content_epoch = candidate.content_epoch;
+        expected_context.dsl_sha.clone_from(&candidate.dsl_sha);
+    } else if reference.revision != candidate.revision
         || reference.content_epoch != candidate.content_epoch
         || reference.dsl_sha != candidate.dsl_sha
         || reference.provisional != candidate.provisional
@@ -88,7 +141,6 @@ fn check_context(reference: &RenderClock, candidate: &RenderClock) -> Result<(),
         ));
     }
     // Capture IDs may differ when the document alone defines every dependency.
-    let mut expected_context = reference.clone();
     expected_context
         .capture_id
         .clone_from(&candidate.capture_id);
@@ -150,7 +202,7 @@ pub(super) fn compare(
     };
     let reference = read("reference", reference_path)?;
     let candidate = read("candidate", candidate_path)?;
-    check_context(&reference.context, &candidate.context)?;
+    check_context(&reference, &candidate, args.revision_pair.as_ref())?;
     let context = &reference.context;
     let span = context.realized;
     let frames = usize::try_from(span.end_frame_exclusive - span.start_frame).map_err(|_| {
@@ -219,6 +271,7 @@ pub(super) fn compare(
     let evidence = ClockEvidence {
         schema: "oc.project_clock_comparison.v1",
         same_capture: context.capture_id == candidate.context.capture_id,
+        across_edits: args.revision_pair.is_some(),
         overlap: span,
         overlap_frames: report.measurement_validity.aligned_pcm_frames,
         reference: SourceEvidence::new(&reference, frames),
@@ -234,7 +287,7 @@ pub(super) fn compare(
 mod tests {
     use super::*;
     use crate::agent_tools::audio_analysis::dispatch_cancellable;
-    use crate::render_clock::{ARTIFACT_SCHEMA, RenderTap};
+    use crate::render_clock::ARTIFACT_SCHEMA;
     use crate::tool_registry::ToolId;
     use serde_json::json;
 
@@ -245,7 +298,7 @@ mod tests {
         let candidate = temp.path().join("candidate.wav");
         let rate = 48_000;
         let frames = 24_000;
-        let delay = 480;
+        let delay = 240;
         let mut random = 123_u32;
         let samples: Vec<_> = (0..frames)
             .flat_map(|_| {
@@ -272,6 +325,7 @@ mod tests {
             revision: 3,
             content_epoch: 12,
             dsl_sha: "ab".repeat(32),
+            musical_clock_sha256: Some("cd".repeat(32)),
             provisional: false,
             dependency_scope: DependencyScope::Document,
             sample_rate: rate,
@@ -299,6 +353,8 @@ mod tests {
                     tap: RenderTap::VisibleRowTrackOutputs,
                     validity: RenderValidity::Present,
                     track_index: Some(track_index),
+                    bus: None,
+                    detector: None,
                     owner_id: Some(owner_id),
                     outputs: Vec::new(),
                     attribution_limits: Vec::new(),
@@ -330,8 +386,8 @@ mod tests {
         .unwrap_err();
         assert_eq!(unsupported.kind(), Some("project_clock_arguments"));
         for (left, right, owner, lag) in [
-            (&reference, &candidate, 11, 480),
-            (&candidate, &reference, 96, -480),
+            (&reference, &candidate, 11, 240),
+            (&candidate, &reference, 96, -240),
         ] {
             let report = call(left, right).unwrap();
             assert_eq!(report["alignment"]["measured_lag_samples"], lag);
@@ -355,6 +411,153 @@ mod tests {
         assert_eq!(
             call(&reference, &candidate).unwrap_err().kind(),
             Some("project_clock_revision_mismatch"),
+        );
+        // Real WAVs, same native support. No correction is applied even
+        // when the measured lag is nonzero.
+        let compare_versions = |left: &str, right: &str| {
+            dispatch_cancellable(
+                ToolId::AudioCompare,
+                &json!({"reference":reference, "candidate":candidate,"alignment":"project_clock",
+                "revision_pair":[left,right]}),
+                None,
+            )
+        };
+        let version_pair = || compare_versions("fixture-capture", "candidate-capture");
+        let mut version = candidate_clock.clone();
+        version.context.capture_id = "candidate-capture".into();
+        version.context.content_epoch += 1;
+        version.context.dsl_sha = "de".repeat(32);
+        write_sidecar(&candidate, &version);
+        assert_eq!(
+            version_pair().unwrap_err().kind(),
+            Some("project_clock_signal_mismatch")
+        );
+        version.source = reference_clock.source.clone();
+        write_sidecar(&candidate, &version);
+        let pair = version_pair().unwrap();
+        assert_eq!(pair["project_clock"]["across_edits"], true);
+        assert_eq!(pair["alignment"]["applied_shift_samples"], 0);
+        assert_eq!(pair["alignment"]["measured_lag_samples"], 240);
+        let (text, paged) = crate::ai::agent_loop::wire::bounded(&pair, false, "clock-proof");
+        assert!(paged);
+        let summary: Value = serde_json::from_str(&text).unwrap();
+        let summary = &summary["measurement_validity_preview"];
+        assert_eq!(summary["alignment"]["measured_lag_samples"], 240);
+        assert_eq!(summary["alignment"]["applied_shift_samples"], 0);
+        assert_eq!(
+            summary["project_clock"]["candidate"]["capture_id"],
+            "candidate-capture"
+        );
+        assert_eq!(
+            compare_versions("candidate-capture", "fixture-capture")
+                .unwrap_err()
+                .kind(),
+            Some("project_clock_pair_mismatch")
+        );
+        let bus = RenderSource {
+            tap: RenderTap::BusOutput,
+            track_index: None,
+            bus: Some("room".into()),
+            owner_id: Some(29),
+            ..reference_clock.source.clone()
+        };
+        let mut bus_reference = reference_clock.clone();
+        bus_reference.source = bus.clone();
+        write_sidecar(&reference, &bus_reference);
+        version.source = bus.clone();
+        write_sidecar(&candidate, &version);
+        let bus_pair = version_pair().unwrap();
+        assert_eq!(
+            bus_pair["project_clock"]["candidate"]["source"]["tap"],
+            "bus_output"
+        );
+        assert_eq!(
+            bus_pair["project_clock"]["candidate"]["source"]["bus"],
+            "room"
+        );
+        assert_eq!(
+            bus_pair["project_clock"]["candidate"]["source"]["owner_id"],
+            29
+        );
+        for changed in [
+            RenderSource {
+                bus: Some("other room".into()),
+                ..bus.clone()
+            },
+            RenderSource {
+                owner_id: Some(30),
+                ..bus.clone()
+            },
+        ] {
+            version.source = changed;
+            write_sidecar(&candidate, &version);
+            assert_eq!(
+                version_pair().unwrap_err().kind(),
+                Some("project_clock_signal_mismatch")
+            );
+        }
+        version.source = RenderSource {
+            owner_id: None,
+            ..bus
+        };
+        write_sidecar(&candidate, &version);
+        assert_eq!(
+            version_pair().unwrap_err().kind(),
+            Some("project_clock_metadata")
+        );
+        let detector = RenderSource {
+            tap: RenderTap::DetectorInput,
+            track_index: None,
+            bus: None,
+            detector: Some("master.fx1.sidechain1".into()),
+            owner_id: Some(29),
+            ..reference_clock.source.clone()
+        };
+        let mut detector_reference = reference_clock.clone();
+        detector_reference.source = detector.clone();
+        write_sidecar(&reference, &detector_reference);
+        version.source = detector.clone();
+        write_sidecar(&candidate, &version);
+        let detector_pair = version_pair().unwrap();
+        assert_eq!(
+            detector_pair["project_clock"]["candidate"]["source"]["tap"],
+            "detector_input"
+        );
+        assert_eq!(
+            detector_pair["project_clock"]["candidate"]["source"]["detector"],
+            "master.fx1.sidechain1"
+        );
+        for changed in [
+            RenderSource {
+                detector: Some("master.fx1.sidechain2".into()),
+                ..detector.clone()
+            },
+            RenderSource {
+                owner_id: Some(30),
+                ..detector.clone()
+            },
+        ] {
+            version.source = changed;
+            write_sidecar(&candidate, &version);
+            assert_eq!(
+                version_pair().unwrap_err().kind(),
+                Some("project_clock_signal_mismatch")
+            );
+        }
+        write_sidecar(&reference, &reference_clock);
+        version.source = reference_clock.source.clone();
+        version.context.musical_clock_sha256 = Some("ee".repeat(32));
+        write_sidecar(&candidate, &version);
+        assert_eq!(
+            version_pair().unwrap_err().kind(),
+            Some("project_clock_grid_mismatch")
+        );
+        version.context.musical_clock_sha256 = context.musical_clock_sha256.clone();
+        version.context.dependency_scope = DependencyScope::Capture;
+        write_sidecar(&candidate, &version);
+        assert_eq!(
+            version_pair().unwrap_err().kind(),
+            Some("project_clock_capture_mismatch")
         );
         candidate_clock.context = context.clone();
         candidate_clock.context.requested.start_frame += 1;

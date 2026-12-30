@@ -19,6 +19,7 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
+mod declarations;
 mod delta;
 mod history;
 pub(crate) use history::CollectedClip;
@@ -26,6 +27,7 @@ pub(crate) mod inspection;
 mod local;
 pub(crate) mod placement;
 mod publication;
+pub(crate) mod selector;
 pub(crate) mod splice;
 pub(crate) use delta::{MAX_TEXT_EDITS, same_clip, same_placement, same_position, source_edits};
 #[cfg(test)]
@@ -323,6 +325,11 @@ impl ClipDocument {
     // A mismatch rules out a formatting-only edit without writing both
     // documents under the workspace lock. A match never establishes equality.
     fn same_content(&self, other: &Self) -> bool {
+        if self.project.clips.len() != other.project.clips.len()
+            || self.project.tracks.len() != other.project.tracks.len()
+        {
+            return false;
+        }
         if let (Some(previous), Some(next)) = (&self.session, &other.session)
             && let Some(unchanged) = next.same_content_from(previous)
         {
@@ -374,7 +381,7 @@ pub(crate) struct Issue {
 }
 
 impl Issue {
-    fn located(mut self, source: &str) -> Self {
+    pub(crate) fn located(mut self, source: &str) -> Self {
         if let Some(prefix) = self.span.and_then(|span| source.get(..span.start())) {
             let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
             let column = prefix
@@ -589,7 +596,7 @@ impl Candidate {
     }
 
     pub(crate) fn parse_edit(source: String, previous: &authored::Project) -> Result<Self, Issue> {
-        Self::read_replacement(Self::open_snapshot(source)?, previous, |_| Ok(None))
+        Self::parse_batch(source, previous, |_| Ok(Vec::new()))
     }
 
     /// Reuse the installed reader only for the exact source and project it
@@ -637,13 +644,24 @@ impl Candidate {
             Some(snapshot) => snapshot,
             None => Self::open_snapshot(patch.render(original))?,
         };
-        Self::read_replacement(snapshot, &previous.project, locate)
+        Self::read_replacement(snapshot, &previous.project, |parsed| {
+            Ok(locate(parsed)?.into_iter().collect())
+        })
+    }
+
+    /// Bind the exact declaration starts recorded by the splice renderer.
+    pub(crate) fn parse_batch(
+        source: String,
+        previous: &authored::Project,
+        locate: impl FnOnce(&authored::Document<'_>) -> Result<Vec<authored::IdentityAnchor>, Issue>,
+    ) -> Result<Self, Issue> {
+        Self::read_replacement(Self::open_snapshot(source)?, previous, locate)
     }
 
     fn read_replacement(
         snapshot: authored::OwnedEditSession,
         previous: &authored::Project,
-        locate: impl FnOnce(&authored::Document<'_>) -> Result<Option<authored::IdentityAnchor>, Issue>,
+        locate: impl FnOnce(&authored::Document<'_>) -> Result<Vec<authored::IdentityAnchor>, Issue>,
     ) -> Result<Self, Issue> {
         let (snapshot, checked) = snapshot.with_document(|input| {
             oc_dsl::version::check_edit(
@@ -653,9 +671,9 @@ impl Candidate {
             .map_err(|error| Issue::refusal("project.version", error.to_string()))?;
             Ok::<_, Issue>((locate(input)?, Self::validated_reader(input)?))
         });
-        let (anchor, (warnings, validation)) = checked?;
+        let (anchors, (warnings, validation)) = checked?;
         let (checked, canonical) = snapshot
-            .reconcile_checked_with_anchor(previous, anchor)
+            .reconcile_checked_with_anchors(previous, &anchors)
             .map_err(|error| Issue::refusal("authored.identity", error.to_string()))?;
         let mut next =
             Self::prepare_checked(Ok(checked.validated()), snapshot.shared_text(), warnings);

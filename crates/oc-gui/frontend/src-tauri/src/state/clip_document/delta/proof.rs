@@ -1,16 +1,17 @@
 //! Persistent integrity stamps for exact source and authored identities.
-use super::{INVALID, Result, Stamp, subtrees::EditedDeclaration, users::Users};
+use super::super::declarations::Declarations;
+use super::{INVALID, IsolationProof, Result, Stamp, subtrees::EditedDeclaration, users::Users};
 use oc_dsl::{
     authored::{
-        Bus, ClipContent, ClipDefinition, EditOwner, Effect, OwnedEditSession, PlacedContent,
-        PlacementId, Project, TrackRow,
+        Bus, ClipContent, ClipDefinition, ClipId, DefinitionSlot, EditOwner, Effect,
+        IsolationReadback, OwnedEditSession, PlacedContent, PlacementId, Project, TrackRow,
     },
     change::{ChangeSet, describe_authored_edit},
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     io::{BufWriter, Write},
     ops::Range,
     sync::Arc,
@@ -81,6 +82,20 @@ impl Node {
         }
     }
 
+    fn leaves(node: &Arc<Self>) -> Vec<Arc<Self>> {
+        fn collect(node: &Arc<Node>, leaves: &mut Vec<Arc<Node>>) {
+            if let Some((left, right)) = &node.children {
+                collect(left, leaves);
+                collect(right, leaves);
+            } else {
+                leaves.push(Arc::clone(node));
+            }
+        }
+        let mut leaves = Vec::with_capacity(node.count);
+        collect(node, &mut leaves);
+        leaves
+    }
+
     fn replace(&self, index: usize, leaf: Arc<Self>) -> Arc<Self> {
         let Some((left, right)) = &self.children else {
             return leaf;
@@ -106,6 +121,17 @@ impl Node {
         }
         let (start, len) = start_and_len(self, index);
         start..start + len
+    }
+
+    fn leaf_at(&self, index: usize) -> Option<&Self> {
+        if index >= self.count {
+            return None;
+        }
+        match &self.children {
+            Some((left, _)) if index < left.count => left.leaf_at(index),
+            Some((left, right)) => right.leaf_at(index - left.count),
+            None => Some(self),
+        }
     }
 
     fn same_except(a: &Arc<Self>, b: &Arc<Self>, indices: &[usize], start: usize) -> bool {
@@ -279,21 +305,33 @@ fn identity_tree(project: &Project) -> Arc<Node> {
     Node::build(&leaves)
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct OriginalPlacement {
     ordinal: usize,
     row: usize,
     slot: usize,
 }
 
-#[derive(Debug)]
+/// A transfer moves an inline definition with its placement, so its row
+/// and slot must be resolved from the current transfer map at lookup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClipOwner {
+    Shared(usize),
+    Inline(PlacementId),
+}
+
+#[derive(Clone, Debug)]
 struct Layout {
+    definitions: HashMap<ClipId, ClipOwner>,
     placements: HashMap<PlacementId, OriginalPlacement>,
+    next_placement: usize,
+    placements_by_name: HashMap<String, PlacementId>,
     tracks: Vec<usize>,
     clips: Vec<usize>,
     buses: Vec<usize>,
     bus_start: usize,
     clip_by_name: HashMap<String, usize>,
+    inline_clips_by_name: HashMap<String, PlacementId>,
 }
 
 fn row_references(row: &TrackRow, clips: &HashMap<String, usize>) -> BTreeSet<usize> {
@@ -321,14 +359,22 @@ impl Layout {
         let clips = (0..project.clips.len())
             .map(|slot| find(EditOwner::Clip(slot)))
             .collect::<Option<_>>()?;
-        let clip_by_name = project
-            .clips
-            .iter()
-            .enumerate()
-            .map(|(slot, clip)| (clip.name.clone(), slot))
-            .collect();
+        let mut clip_by_name = HashMap::with_capacity(project.clips.len());
+        let mut definitions = HashMap::with_capacity(project.clips.len());
+        for (slot, clip) in project.clips.iter().enumerate() {
+            if clip_by_name.insert(clip.name.clone(), slot).is_some()
+                || definitions
+                    .insert(clip.id, ClipOwner::Shared(slot))
+                    .is_some()
+            {
+                return None;
+            }
+        }
         Some(Self {
+            definitions,
             placements: HashMap::new(),
+            next_placement: 0,
+            placements_by_name: HashMap::new(),
             tracks,
             clips,
             buses: (0..project.buses.len())
@@ -336,6 +382,7 @@ impl Layout {
                 .collect::<Option<_>>()?,
             bus_start: project.tracks.len() + project.clips.len() + project.presets.len(),
             clip_by_name,
+            inline_clips_by_name: HashMap::new(),
         })
     }
 
@@ -352,13 +399,17 @@ impl Layout {
         let mut users = vec![Vec::new(); project.clips.len()];
         for (row, track) in project.tracks.iter().enumerate() {
             for (slot, placement) in track.placements.iter().enumerate() {
-                let ordinal = self.placements.len();
-                if self
-                    .placements
-                    .insert(placement.id, OriginalPlacement { ordinal, row, slot })
-                    .is_some()
+                self.add_placement(placement.id, row, slot)?;
+                if let Some(name) = &placement.name
+                    && self
+                        .placements_by_name
+                        .insert(name.clone(), placement.id)
+                        .is_some()
                 {
                     return None;
+                }
+                if let PlacedContent::Inline(clip) = &placement.content {
+                    self.index_inline(clip, placement.id)?;
                 }
             }
             for clip in row_references(track, &self.clip_by_name) {
@@ -368,8 +419,53 @@ impl Layout {
         Users::new(project.tracks.len(), &users)
     }
 
+    fn index_inline(&mut self, clip: &ClipDefinition, placement: PlacementId) -> Option<()> {
+        if self.clip_by_name.contains_key(&clip.name)
+            || self
+                .inline_clips_by_name
+                .insert(clip.name.clone(), placement)
+                .is_some()
+            || self
+                .definitions
+                .insert(clip.id, ClipOwner::Inline(placement))
+                .is_some()
+        {
+            return None;
+        }
+        Some(())
+    }
+
+    fn unindex_inline(&mut self, clip: &ClipDefinition) -> Option<()> {
+        let placement = self.inline_clips_by_name.remove(&clip.name)?;
+        (self.definitions.remove(&clip.id)? == ClipOwner::Inline(placement)).then_some(())
+    }
+
+    fn index_shared(&mut self, clip: &ClipDefinition, index: usize) -> Option<()> {
+        if self.inline_clips_by_name.contains_key(&clip.name)
+            || self.clip_by_name.insert(clip.name.clone(), index).is_some()
+            || self
+                .definitions
+                .insert(clip.id, ClipOwner::Shared(index))
+                .is_some()
+        {
+            return None;
+        }
+        Some(())
+    }
+
     fn clip_leaf(&self, slot: usize, clip: &ClipDefinition) -> Option<Arc<Node>> {
-        (self.clip_by_name.get(&clip.name) == Some(&slot)).then(|| clip_leaf(clip))
+        (self.clip_by_name.get(&clip.name) == Some(&slot)
+            && self.definitions.get(&clip.id) == Some(&ClipOwner::Shared(slot)))
+        .then(|| clip_leaf(clip))
+    }
+
+    fn add_placement(&mut self, id: PlacementId, row: usize, slot: usize) -> Option<()> {
+        let ordinal = self.next_placement;
+        self.next_placement = ordinal.checked_add(1)?;
+        self.placements
+            .insert(id, OriginalPlacement { ordinal, row, slot })
+            .is_none()
+            .then_some(())
     }
 }
 
@@ -379,6 +475,7 @@ impl Layout {
 pub(in crate::state::clip_document) struct Proof {
     source: Arc<Node>,
     identities: Arc<Node>,
+    pub(in crate::state::clip_document) declarations: Arc<Declarations>,
     layout: Arc<Layout>,
     users: Users,
     transfers: Users,
@@ -419,6 +516,7 @@ impl Proof {
         Some(Self {
             source: Node::build(&leaves),
             identities: identity_tree(project),
+            declarations: Arc::new(Declarations::new(project)),
             layout,
             users,
             transfers,
@@ -435,7 +533,7 @@ impl Proof {
     ) -> Option<Self> {
         let parts = self.refreshed_parts(project, old_reader, new_reader, owner)?;
         let mut proof = self.clone();
-        proof.bind_refresh(project, new_reader, owner)?;
+        proof.bind_refresh(project, old_reader, new_reader, owner)?;
         for (part, new) in parts {
             let ids = match part {
                 EditOwner::Bus(i) => bus_leaf(project.buses.get(i)?),
@@ -450,6 +548,284 @@ impl Proof {
             proof.replace(part, new_reader.text().get(new)?, ids)?;
         }
         Some(proof)
+    }
+
+    /// Reuse the proof for the exact snapshot that refreshed the changed
+    /// row and appended clip declarations. The typed isolation operation
+    /// retains all other owners and allocates any extra placement identities.
+    pub(in crate::state::clip_document) fn revise_isolation(
+        &self,
+        project: &Project,
+        old_reader: &OwnedEditSession,
+        reader: &OwnedEditSession,
+        edit: IsolationReadback,
+    ) -> Option<Self> {
+        let old = old_reader.project();
+        let first_clip = self.layout.clips.len();
+        if !self.reader.as_ref()?.same_snapshot(old_reader)
+            || self.source_len() != old_reader.text().len()
+            || first_clip != old.clips.len()
+            || project.clips.len() != first_clip.checked_add(edit.added_clips)?
+            || project.tracks.len() != self.layout.tracks.len()
+        {
+            return None;
+        }
+        let row = edit.row;
+        let old_row = old.tracks.get(row)?;
+        let new_row = project.tracks.get(row)?;
+        let row_slot = *self.layout.tracks.get(row)?;
+        let mut sources = Node::leaves(&self.source);
+        let old_len = sources.len();
+        let ranges: Vec<_> = reader.declaration_ranges().collect();
+        if ranges.len() != old_len.checked_add(edit.added_clips)?
+            || ranges.get(row_slot)? != &reader.owner_range(EditOwner::Track(row))?
+        {
+            return None;
+        }
+        for (slot, range) in ranges.iter().take(old_len).enumerate() {
+            if slot == row_slot || (slot + 1 == old_len && range.len() != sources[slot].size.bytes)
+            {
+                // The appended declaration's line separator belongs to the
+                // previous final leaf in a cold proof, including on CRLF.
+                sources[slot] = source_leaf(reader.text().get(range.clone())?);
+            } else if range.len() != sources[slot].size.bytes {
+                return None;
+            }
+        }
+        let mut layout = self.layout.as_ref().clone();
+        let mut identities = Node::leaves(&self.identities);
+        identities[row] = track_leaf(new_row);
+        let first_identity = layout.tracks.len().checked_add(first_clip)?;
+        let mut appended = Vec::with_capacity(edit.added_clips);
+        // Hoisting transfers a previously inline name to the shared table.
+        for placement in &old_row.placements {
+            if let PlacedContent::Inline(clip) = &placement.content {
+                layout.unindex_inline(clip)?;
+            }
+        }
+        for (offset, clip) in project.clips[first_clip..].iter().enumerate() {
+            let index = first_clip + offset;
+            let slot = old_len + offset;
+            let range = ranges.get(slot)?;
+            if range != &reader.owner_range(EditOwner::Clip(index))? {
+                return None;
+            }
+            layout.index_shared(clip, index)?;
+            sources.push(source_leaf(reader.text().get(range.clone())?));
+            appended.push(clip_leaf(clip));
+            layout.clips.push(slot);
+        }
+        identities.splice(first_identity..first_identity, appended);
+        layout.bus_start = layout.bus_start.checked_add(edit.added_clips)?;
+        if new_row.placements.len()
+            != old_row
+                .placements
+                .len()
+                .checked_add(edit.added_placements)?
+        {
+            return None;
+        }
+        self.index_isolated_row(&mut layout, new_row, edit.row, edit.added_placements)?;
+        let mut users = self.users.clone();
+        users.update(
+            row,
+            &row_references(old_row, &self.layout.clip_by_name),
+            &row_references(new_row, &layout.clip_by_name),
+        );
+        Some(Self {
+            source: Node::build(&sources),
+            identities: Node::build(&identities),
+            declarations: self.declarations.clone(),
+            layout: Arc::new(layout),
+            users,
+            transfers: self.transfers.clone(),
+            reader: Some(reader.clone()),
+        })
+    }
+
+    pub(super) fn appended_clip_bytes(
+        &self,
+        first_clip: usize,
+        count: usize,
+    ) -> Option<[usize; 2]> {
+        let tail = self.layout.clips.get(first_clip..)?;
+        if tail.len() != count || !(1..=2).contains(&count) {
+            return None;
+        }
+        let first_leaf = self.source.count.checked_sub(count)?;
+        let mut bytes = [0; 2];
+        for (offset, &leaf) in tail.iter().enumerate() {
+            if leaf != first_leaf + offset {
+                return None;
+            }
+            bytes[offset] = self.source.leaf_at(leaf)?.size.bytes;
+        }
+        Some(bytes)
+    }
+
+    /// Rebuild only the changed source and identity leaves after an exact
+    /// isolation replay. A changed leaf count retains the canonical midpoint
+    /// topology, so the branch digests match a proof opened from disk.
+    pub(super) fn replay_isolation(
+        &self,
+        before: &Project,
+        after: &Project,
+        text: &str,
+        edit: IsolationProof,
+        row_ends: Range<usize>,
+    ) -> Option<Self> {
+        let (removed, appended, removed_placements, added_placements) = if edit.append {
+            (0, edit.added_clips, 0, edit.added_placements)
+        } else {
+            (edit.added_clips, 0, edit.added_placements, 0)
+        };
+        let old = before.tracks.get(edit.row)?;
+        let new = after.tracks.get(edit.row)?;
+        let (row_slot, row_identity) = self.layout.slots(EditOwner::Track(edit.row))?;
+        let body_count = self.source.count.checked_sub(removed)?;
+        let last = body_count.checked_sub(1)?;
+        if row_slot > last {
+            return None;
+        }
+        let body_end = edit.added_clip_bytes[..appended]
+            .iter()
+            .try_fold(text.len(), |end, &len| end.checked_sub(len))?;
+        let old_span = self.source.range(row_slot);
+        let end = if row_slot == last {
+            body_end
+        } else {
+            row_ends.end
+        };
+        let mut sources = Node::leaves(&self.source);
+        sources.truncate(body_count);
+        sources[row_slot] = source_leaf(text.get(old_span.start..end)?);
+        if row_slot != last {
+            let span = self.source.range(last);
+            let start = row_ends
+                .end
+                .checked_add(span.start.checked_sub(row_ends.start)?)?;
+            if body_end.checked_sub(start)? != span.len() {
+                sources[last] = source_leaf(text.get(start..body_end)?);
+            }
+        }
+        let mut layout = self.layout.as_ref().clone();
+        let mut identities = Node::leaves(&self.identities);
+        identities[row_identity] = track_leaf(new);
+        let first_identity = layout.tracks.len().checked_add(edit.first_clip)?;
+        let tail = before.clips.get(edit.first_clip..)?;
+        if tail.len() != removed || layout.clips.len() != before.clips.len() {
+            return None;
+        }
+        for clip in tail {
+            layout.clip_by_name.remove(&clip.name)?;
+            layout.definitions.remove(&clip.id)?;
+        }
+        layout.clips.truncate(edit.first_clip);
+        let remaining_ids: HashSet<_> = new
+            .placements
+            .iter()
+            .map(|placement| placement.id)
+            .collect();
+        let mut removed_ids = 0;
+        for placement in &old.placements {
+            if let Some(name) = &placement.name {
+                layout.placements_by_name.remove(name)?;
+            }
+            if let PlacedContent::Inline(clip) = &placement.content {
+                layout.unindex_inline(clip)?;
+            }
+            if !remaining_ids.contains(&placement.id) {
+                layout.placements.remove(&placement.id)?;
+                removed_ids += 1;
+            }
+        }
+        if removed_ids != removed_placements {
+            return None;
+        }
+        let tail = after.clips.get(edit.first_clip..)?;
+        if tail.len() != appended {
+            return None;
+        }
+        let mut cursor = body_end;
+        for (offset, clip) in tail.iter().enumerate() {
+            let index = edit.first_clip + offset;
+            layout.index_shared(clip, index)?;
+            layout.clips.push(body_count + offset);
+            let end = cursor.checked_add(edit.added_clip_bytes[offset])?;
+            sources.push(source_leaf(text.get(cursor..end)?));
+            cursor = end;
+        }
+        if cursor != text.len() {
+            return None;
+        }
+        identities.splice(
+            first_identity..first_identity.checked_add(removed)?,
+            tail.iter().map(|clip| clip_leaf(clip)),
+        );
+        layout.bus_start = layout
+            .bus_start
+            .checked_sub(removed)?
+            .checked_add(appended)?;
+        self.index_isolated_row(&mut layout, new, edit.row, added_placements)?;
+        let mut users = self.users.clone();
+        users.update(
+            edit.row,
+            &row_references(old, &self.layout.clip_by_name),
+            &row_references(new, &layout.clip_by_name),
+        );
+        let source = Node::build(&sources);
+        if source.size.bytes != text.len() {
+            return None;
+        }
+        Some(Self {
+            source,
+            identities: Node::build(&identities),
+            declarations: self.declarations.clone(),
+            layout: Arc::new(layout),
+            users,
+            transfers: self.transfers.clone(),
+            reader: None,
+        })
+    }
+
+    fn index_isolated_row(
+        &self,
+        layout: &mut Layout,
+        new: &TrackRow,
+        row: usize,
+        added_placements: usize,
+    ) -> Option<()> {
+        if !self
+            .transfers
+            .fits(layout.next_placement.checked_add(added_placements)?)
+            || !self.users.fits(layout.clips.len())
+        {
+            return None;
+        }
+        let mut added = 0;
+        for (slot, placement) in new.placements.iter().enumerate() {
+            let id = placement.id;
+            if let Some(origin) = layout.placements.get(&id) {
+                if self.transfers.row(origin.ordinal).unwrap_or(origin.row) != row {
+                    return None;
+                }
+            } else {
+                layout.add_placement(id, row, slot)?;
+                added += 1;
+            }
+            if let Some(name) = &placement.name
+                && layout
+                    .placements_by_name
+                    .insert(name.clone(), id)
+                    .is_some_and(|prior| prior != id)
+            {
+                return None;
+            }
+            if let PlacedContent::Inline(clip) = &placement.content {
+                layout.index_inline(clip, id)?;
+            }
+        }
+        (added == added_placements).then_some(())
     }
 
     pub(super) fn reader(&self) -> Option<&OwnedEditSession> {
@@ -480,7 +856,7 @@ impl Proof {
             return None;
         }
         let mut proof = replay.proof.clone();
-        proof.bind_refresh(project, new_reader, owner)?;
+        proof.bind_refresh(project, old_reader, new_reader, owner)?;
         Some(proof)
     }
 
@@ -525,6 +901,7 @@ impl Proof {
     fn bind_refresh(
         &mut self,
         project: &Project,
+        prior: &OwnedEditSession,
         reader: &OwnedEditSession,
         owner: EditOwner,
     ) -> Option<()> {
@@ -534,6 +911,7 @@ impl Proof {
             let key = self.layout.placements.get(&id)?;
             self.transfers.transfer(key.ordinal, key.row, row);
         }
+        self.declarations.refresh(prior.project(), project, owner);
         self.reader = Some(reader.clone());
         Some(())
     }
@@ -655,6 +1033,54 @@ impl Proof {
         }
     }
 
+    pub(super) fn isolation_stamp(
+        &self,
+        project: &Project,
+        row: usize,
+        first_clip: usize,
+    ) -> Result<Stamp> {
+        let mut digest = Sha256::new();
+        digest.update(b"oc-clip-isolation-v1");
+        digest.update(self.project_stamp(project, EditOwner::Track(row))?);
+        digest.update((first_clip as u64).to_le_bytes());
+        let mut writer = HashWriter(digest);
+        {
+            let mut buffer = BufWriter::new(&mut writer);
+            serde_json::to_writer(&mut buffer, project.clips.get(first_clip..).ok_or(INVALID)?)
+                .map_err(|error| error.to_string())?;
+            buffer.flush().map_err(|error| error.to_string())?;
+        }
+        Ok(writer.0.finalize().into())
+    }
+
+    /// Exact source and identity of the addressed owners, independent of
+    /// unrelated edits elsewhere in the document.
+    pub(super) fn scope_stamp(&self, project: &Project, owner: EditOwner) -> Option<Stamp> {
+        let mut digest = Sha256::new();
+        digest.update(b"oc-clip-scope-v1");
+        for part in Self::parts(owner)?.into_iter().flatten() {
+            let (source, identity) = self.layout.slots(part)?;
+            digest.update(self.source.leaf_at(source)?.digest);
+            digest.update(self.identities.leaf_at(identity)?.digest);
+        }
+        if let EditOwner::Clip(slot) = owner {
+            let clip = project.clips.get(slot)?.id;
+            // A later placement use depends on this definition even when
+            // its bytes are unchanged. Only inspect rows in the use index.
+            for row in self.referencing_rows(slot)? {
+                let row = project.tracks.get(row)?;
+                for placement in &row.placements {
+                    if matches!(&placement.content, PlacedContent::Shared(reference) if reference.id == Some(clip))
+                    {
+                        digest.update(row.id.0.to_le_bytes());
+                        digest.update(placement.id.0.to_le_bytes());
+                    }
+                }
+            }
+        }
+        Some(digest.finalize().into())
+    }
+
     pub(super) fn edited_stamp(&self, edited: &EditedDeclaration) -> Result<Stamp> {
         match edited {
             EditedDeclaration::Bus(index, bus) => self.owner_stamp(EditOwner::Bus(*index), bus),
@@ -745,6 +1171,55 @@ impl Proof {
             placements.iter().position(|p| p.id == id)?
         };
         Some((row, slot))
+    }
+
+    pub(in crate::state::clip_document) fn named_placement_slot(
+        &self,
+        project: &Project,
+        name: &str,
+    ) -> Option<(usize, usize)> {
+        // A source refresh admits name-preserving changes. A renamed
+        // symbol creates a new layout, while a transfer changes its row.
+        let id = *self.layout.placements_by_name.get(name)?;
+        let (row, slot) = self.placement_slot(project, id)?;
+        (project.tracks[row].placements[slot].name.as_deref() == Some(name)).then_some((row, slot))
+    }
+
+    pub(in crate::state::clip_document) fn definition_by_id(
+        &self,
+        project: &Project,
+        id: ClipId,
+    ) -> Option<DefinitionSlot> {
+        let slot = match *self.layout.definitions.get(&id)? {
+            ClipOwner::Shared(index) => DefinitionSlot::TopLevel { index, id },
+            ClipOwner::Inline(placement) => {
+                let (row, slot) = self.placement_slot(project, placement)?;
+                DefinitionSlot::Inline { row, slot, id }
+            }
+        };
+        slot.get(project)?;
+        Some(slot)
+    }
+
+    pub(in crate::state::clip_document) fn named_definition(
+        &self,
+        project: &Project,
+        name: &str,
+    ) -> Option<DefinitionSlot> {
+        if let Some(&index) = self.layout.clip_by_name.get(name) {
+            let clip = project.clips.get(index)?;
+            return (clip.name == name).then_some(DefinitionSlot::TopLevel { index, id: clip.id });
+        }
+        let id = *self.layout.inline_clips_by_name.get(name)?;
+        let (row, slot) = self.placement_slot(project, id)?;
+        let PlacedContent::Inline(clip) = &project.tracks[row].placements[slot].content else {
+            return None;
+        };
+        (clip.name == name).then_some(DefinitionSlot::Inline {
+            row,
+            slot,
+            id: clip.id,
+        })
     }
 
     pub(in crate::state::clip_document) fn clip_user_rows(&self, slot: usize) -> Option<usize> {

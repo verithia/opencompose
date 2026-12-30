@@ -3,17 +3,14 @@ use oc_dsl::probe;
 
 #[test]
 fn definition_slots_refuse_stale_ordinals_and_cold_mutation_resolves_the_id() {
-    let mut project = oc_dsl::authored::parse(concat!(
-        "@clip first | length: q\n@clip second | length: q\n",
-        "@track row\n  clip: first [0 - 1]\n  @clip inline [1 - 2] | length: q\n",
-    ))
+    let mut project = oc_dsl::authored::parse("@clip first | length: q\n@clip second | length: q\n@clip inline | length: q\n\n@track row\n  clip: first [0 - 1]\n  clip: inline [1 - 2]\n")
     .unwrap();
     let shared = project.placed_clip_slot(0, 0, None).unwrap();
     let inline = project.placed_clip_slot(0, 1, None).unwrap();
     assert_eq!(shared.get(&project).unwrap().name, "first");
     assert_eq!(inline.get(&project).unwrap().name, "inline");
 
-    project.clips.swap(0, 1);
+    project.clips.rotate_left(1);
     project.tracks[0].make_mut().placements.swap(0, 1);
     for (slot, name) in [(shared, "first"), (inline, "inline")] {
         assert!(slot.get(&project).is_none());
@@ -24,12 +21,7 @@ fn definition_slots_refuse_stale_ordinals_and_cold_mutation_resolves_the_id() {
 
 #[test]
 fn indexed_shared_placement_checks_live_name_and_id_at_the_retained_slot() {
-    let mut project = oc_dsl::authored::parse(concat!(
-        "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
-        "@clip first\n  - v | preset: p\n    C4 q\n",
-        "@clip second\n  - v | preset: p\n    E4 q\n",
-        "@track row\n  clip: second [0 - 1]\n",
-    ))
+    let mut project = oc_dsl::authored::parse("@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@clip first\n  - v | preset: p\n    @0 C4 q\n@clip second\n  - v | preset: p\n    @0 E4 q\n@track row\n  clip: second [0 - 1]\n")
     .unwrap();
     let id = ClipId(10_000);
     project.clips[1].make_mut().id = id;
@@ -66,11 +58,7 @@ fn indexed_shared_placement_checks_live_name_and_id_at_the_retained_slot() {
 
 #[test]
 fn occurrence_preparation_counts_muted_uses_within_and_across_rows() {
-    let source = concat!(
-        "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
-        "@clip c\n  - v | preset: p\n    C4 q\n",
-        "@track selected\n  clip: c [0 - 1], name: first\n",
-    );
+    let source = "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@clip c\n  - v | preset: p\n    @0 C4 q\n@track selected\n  clip: c [0 - 1], name: first\n";
     for (extra, users, shared) in [
         ("", 1, false),
         ("  clip: c [1 - 2], mute\n", 1, true),

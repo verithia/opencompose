@@ -134,6 +134,62 @@ pub struct HistoryPage {
     pub journaled: bool,
 }
 
+/// A cross-folder save pins only the cold row offsets and the live references.
+/// The save worker reads the projection off-lock, never replaying undo patches.
+#[derive(Default)]
+pub(crate) struct MediaHistory {
+    live: Vec<crate::edit_history::AudioPrint>,
+    samples: crate::edit_history::SamplePaths,
+    cold: [Option<JournalRange>; 2],
+}
+
+impl MediaHistory {
+    /// A retained recovery document can name takes no longer reachable
+    /// from either side of the undo cursor. Read one bounded document at a
+    /// time, without lowering or opening any of its devices.
+    pub(crate) fn include_recovery(&mut self, bytes: &[u8]) {
+        let Ok(document) = oc_dsl::authored::parse_bytes(bytes, Default::default()) else {
+            // Unreadable copies remain on disk but cannot authorize file reads.
+            return;
+        };
+        Self::visit_sources(&document.project, |path| self.samples.record(path));
+    }
+
+    pub(crate) fn visit_sources(project: &oc_dsl::authored::Project, mut visit: impl FnMut(&str)) {
+        for preset in &project.presets {
+            oc_dsl::media::visit_preset_samples(preset, &mut visit);
+        }
+        for clip in project.definitions() {
+            if let oc_dsl::authored::ClipContent::Sample(sample) = &clip.content {
+                visit(&sample.sample);
+            }
+        }
+    }
+
+    /// Verify generated prints first. A sample declaration can refer to the
+    /// same file and must never bypass the stronger print size/digest check.
+    pub(crate) fn visit(
+        self,
+        mut collect: impl FnMut(crate::edit_history::AudioPrint) -> Result<(), String>,
+    ) -> Result<Vec<String>, String> {
+        let mut samples = self.samples;
+        for print in self.live {
+            collect(print)?;
+        }
+        for range in self.cold.into_iter().flatten() {
+            for row in range.media() {
+                let (prints, refs) =
+                    row.map_err(|e| format!("Cannot read media references from history: {e}"))?;
+                samples.extend_refs(&refs)?;
+                for print in prints {
+                    collect(print)?;
+                }
+            }
+        }
+        samples.finish()
+    }
+}
+
 /// A bounded view of the live window and any older or newer journal rows it
 /// does not hold. Resolving it does not need the project lock.
 pub(crate) struct HistoryPageRead {
@@ -198,6 +254,9 @@ fn stored(entry: &UndoEntry, redo_side: bool) -> StoredEntry<&[u8]> {
         at_ms: millis(entry.timestamp),
         cause: entry.cause,
         author: entry.author.clone(),
+        turn: entry.turn.clone(),
+        prints: entry.prints.clone(),
+        samples: entry.samples.clone(),
         scopes: entry.scopes,
         forward,
         inverse,
@@ -214,6 +273,9 @@ fn from_stored(mut entry: StoredEntry, redo_side: bool) -> UndoEntry {
     UndoEntry {
         id: entry.id,
         author: entry.author,
+        turn: entry.turn,
+        prints: entry.prints,
+        samples: entry.samples,
         cause: entry.cause,
         forward,
         inverse,
@@ -243,6 +305,16 @@ fn live_clip_window_len(entries: &[UndoEntry], bytes: u64) -> usize {
                 entry.forward.capacity(),
                 entry.inverse.capacity(),
                 entry.tag.capacity(),
+                entry.samples.heap_bytes(),
+                entry.prints.capacity() * std::mem::size_of::<crate::edit_history::AudioPrint>(),
+                entry
+                    .prints
+                    .iter()
+                    .map(|print| {
+                        print.placements.capacity()
+                            * std::mem::size_of::<oc_dsl::authored::PlacementId>()
+                    })
+                    .sum(),
                 author_bytes,
             ] {
                 total = total.saturating_add(size as u64);
@@ -365,6 +437,96 @@ impl UndoStack {
             visit(&self.undo[position - self.below].author);
         }
         Ok(())
+    }
+
+    /// Select only applied entries from the saved turn, newest first. Read
+    /// attribution before allocating any inverse patch on the disk branch.
+    pub(super) fn turn_inverses(
+        &self,
+        after: u64,
+        session: &str,
+        request: &str,
+    ) -> Result<Vec<(u64, Vec<u8>)>, String> {
+        const MAX_SCAN: usize = 4096;
+        const MAX_ENTRIES: usize = 256;
+        const MAX_BYTES: usize = 32 * 1024 * 1024;
+        fn limit() -> String {
+            "The turn rewind exceeds the history work limit".into()
+        }
+
+        let applied = self.applied_level();
+        let mut start = applied;
+        while start > 0 && self.id_at_level(start - 1).is_some_and(|id| id > after) {
+            start -= 1;
+            if applied - start > MAX_SCAN {
+                return Err(limit());
+            }
+        }
+        let mut reversed = std::collections::HashSet::new();
+        let mut positions = Vec::new();
+        let mut consider =
+            |position, id, author: &Author, turn: &crate::edit_history::TurnHistory| {
+                reversed.extend(turn.reversed.iter().copied());
+                if !reversed.contains(&id)
+                    && turn.request.as_deref() == Some(request)
+                    && matches!(author, Author::Agent { session: Some(owner) } if owner == session)
+                {
+                    if positions.len() >= MAX_ENTRIES {
+                        return Err(limit());
+                    }
+                    positions.push((position, id));
+                }
+                Ok::<_, String>(())
+            };
+        for position in (start.max(self.below)..applied).rev() {
+            let entry = &self.undo[position - self.below];
+            consider(position, entry.id, &entry.author, &entry.turn)?;
+        }
+        let disk_end = applied.min(self.below);
+        if start < disk_end {
+            let journal = self
+                .journal
+                .as_ref()
+                .ok_or("The history journal is missing")?;
+            let range = journal
+                .capture_range(start..disk_end)
+                .map_err(|error| error.to_string())?;
+            if range.byte_len() > MAX_BYTES as u64 {
+                return Err(limit());
+            }
+            for (position, entry) in (start..disk_end).rev().zip(range.attributions().rev()) {
+                let entry = entry.map_err(|error| error.to_string())?;
+                consider(position, entry.id, &entry.author, &entry.turn)?;
+            }
+        }
+        let mut bytes = 0usize;
+        let mut inverse = Vec::with_capacity(positions.len());
+        for (position, id) in positions {
+            let patch = if position >= self.below {
+                let patch = &self.undo[position - self.below].inverse;
+                bytes = bytes
+                    .checked_add(patch.len())
+                    .filter(|&size| size <= MAX_BYTES)
+                    .ok_or_else(limit)?;
+                patch.clone()
+            } else {
+                let journal = self
+                    .journal
+                    .as_ref()
+                    .ok_or("The history journal is missing")?;
+                let mut entries = journal
+                    .read_range(position..position + 1)
+                    .map_err(|error| error.to_string())?;
+                let entry = entries.pop().ok_or("The history entry is missing")?;
+                bytes = bytes
+                    .checked_add(entry.inverse.len())
+                    .filter(|&size| size <= MAX_BYTES)
+                    .ok_or_else(limit)?;
+                entry.inverse
+            };
+            inverse.push((id, patch));
+        }
+        Ok(inverse)
     }
 
     /// Where a zero-based position in the whole history lives.
@@ -750,6 +912,9 @@ impl UndoStack {
                     at_ms: row.at_ms,
                     cause: row.cause,
                     author: row.author,
+                    turn: row.turn,
+                    prints: row.prints,
+                    samples: row.samples,
                     scopes: row.scopes,
                 })
             });
@@ -936,6 +1101,84 @@ impl UndoStack {
         Ok((self.capture_history_levels(kept..total, properties)?, kept))
     }
 
+    fn journal_range(&self, from: usize, to: usize) -> Result<Option<JournalRange>, HistoryError> {
+        (from < to)
+            .then(|| {
+                self.journal
+                    .as_ref()
+                    .ok_or(HistoryError::NotJournaled)?
+                    .capture_range(from..to)
+                    .map_err(io_text)
+            })
+            .transpose()
+    }
+
+    /// Forward replay needs only the print declarations it crosses. The
+    /// in-memory redo side is ordered newest first. Cold entries are read by
+    /// the worker from the pinned journal, never from the live document.
+    pub(super) fn forward_prints(
+        &self,
+        level: usize,
+    ) -> Result<(Vec<crate::edit_history::AudioPrint>, Option<JournalRange>), String> {
+        let applied = self.applied_level();
+        if level > self.total_levels() {
+            return Err("No such history step".into());
+        }
+        let count = level.saturating_sub(applied);
+        let start = applied + self.redo.len();
+        if level.saturating_sub(start) > 4096 {
+            return Err("Choose a shorter history jump to verify generated audio.".into());
+        }
+        let cold = self.journal_range(start, level)?;
+        let live = self
+            .redo
+            .iter()
+            .rev()
+            .take(count)
+            .flat_map(|entry| &entry.prints)
+            .take(crate::project_resources::MAX_FILES + 1)
+            .cloned()
+            .collect();
+        Ok((live, cold))
+    }
+
+    pub(crate) fn abandoned_print_rows(&self) -> Result<Option<journal::DetachedRows>, String> {
+        if self.is_dirty() {
+            return Err("Wait for history to finish saving.".into());
+        }
+        self.journal
+            .as_ref()
+            .ok_or("No saved history for this project.")?
+            .detached_rows()
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn capture_media_history(&self) -> Result<MediaHistory, String> {
+        // Bound the offset table. The worker streams one bounded row at a time,
+        // so unrelated large patches cannot block a cross-folder save by size.
+        if self.below.saturating_add(self.above) > 1_000_000 {
+            return Err("Too many journal entries to verify media for Save As.".into());
+        }
+        let total = self.total_levels();
+        let cold = [
+            self.journal_range(0, self.below)
+                .map_err(|e| e.to_string())?,
+            self.journal_range(total - self.above, total)
+                .map_err(|e| e.to_string())?,
+        ];
+        let mut samples = crate::edit_history::SamplePaths::default();
+        let mut live = Vec::new();
+        for entry in self.undo.iter().chain(&self.redo) {
+            samples.extend_refs(&entry.samples)?;
+            live.extend(entry.prints.iter().cloned());
+        }
+        Ok(MediaHistory {
+            live,
+            samples,
+            cold,
+        })
+    }
+
     /// Capture the zero-based positions `start..end`, newest first once read.
     fn capture_history_levels(
         &self,
@@ -944,17 +1187,6 @@ impl UndoStack {
     ) -> Result<HistoryPageRead, HistoryError> {
         let total = self.total_levels();
         let applied = self.applied_level();
-        let journal_range = |from, to| {
-            (from < to)
-                .then(|| {
-                    self.journal
-                        .as_ref()
-                        .ok_or(HistoryError::NotJournaled)?
-                        .capture_range(from..to)
-                        .map_err(io_text)
-                })
-                .transpose()
-        };
         let window_end = applied + self.redo.len();
         let window = (start.max(self.below)..end.min(window_end))
             .map(|position| {
@@ -967,9 +1199,9 @@ impl UndoStack {
             .collect();
         Ok(HistoryPageRead {
             start,
-            below: journal_range(start, end.min(self.below))?,
+            below: self.journal_range(start, end.min(self.below))?,
             window,
-            above: journal_range(start.max(window_end), end)?,
+            above: self.journal_range(start.max(window_end), end)?,
             properties: properties.clone(),
             page: HistoryPage {
                 entries: Vec::new(),
@@ -1045,7 +1277,7 @@ impl UndoStack {
 }
 
 /// Adjacent stable entry identities identify a committed history cursor.
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub(crate) struct HistoryCursor {
     applied: usize,
     total: usize,
@@ -1055,15 +1287,19 @@ pub(crate) struct HistoryCursor {
 
 impl HistoryCursor {
     pub(crate) fn captured(undo: &UndoStack) -> Option<Self> {
+        undo.journaled().then(|| Self::current(undo))
+    }
+
+    pub(super) fn current(undo: &UndoStack) -> Self {
         let applied = undo.applied_level();
-        undo.journaled().then(|| Self {
+        Self {
             applied,
             total: undo.total_levels(),
             before: applied
                 .checked_sub(1)
                 .and_then(|index| undo.id_at_level(index)),
             after: undo.id_at_level(applied),
-        })
+        }
     }
 
     pub(crate) fn entry_id(&self) -> Option<u64> {
@@ -1104,6 +1340,15 @@ fn attachment_sha256(
 }
 
 impl AppStateInner {
+    /// A terminal edit owns its commit marker and the subsequent journal sync.
+    pub(crate) fn capture_save_media(&mut self) -> Result<MediaHistory, String> {
+        if self.terminal_writer.is_some() {
+            return Err("Wait for the active edit to finish before copying the project.".into());
+        }
+        self.try_sync_history().map_err(|error| error.to_string())?;
+        self.undo.capture_media_history()
+    }
+
     /// Write the history's changes to disk. Skipped while a batch
     /// is open (its entries are provisional until it commits) and while a
     /// preview holds the document (neither side is at a history cursor).
@@ -1407,6 +1652,58 @@ mod tests {
     use crate::project_data::{content_sha256, content_sha256_bytes};
 
     #[test]
+    fn forward_prints_stop_at_the_requested_level_across_a_cold_boundary() {
+        let root = tempfile::tempdir().unwrap();
+        let _history = journal::test_root(root.path().join("history"));
+        let mut journal = Journal::open(&root.path().join("project.ocp")).unwrap();
+        let mut entries = (1..=5)
+            .map(|id| UndoEntry {
+                id,
+                author: Author::Person,
+                turn: Default::default(),
+                prints: vec![crate::edit_history::AudioPrint {
+                    original: None,
+                    writer: 1,
+                    serial: id,
+                    bytes: 52,
+                    sha256: [0; 32],
+                    sample_rate: 48000,
+                    frames: 1,
+                    bounce: true,
+                    placements: vec![],
+                }],
+                samples: Default::default(),
+                cause: EditCause::Edit,
+                forward: vec![1],
+                inverse: vec![2],
+                tag: String::new(),
+                scopes: Default::default(),
+                timestamp: UNIX_EPOCH,
+            })
+            .collect::<Vec<_>>();
+        let durable = entries
+            .iter()
+            .map(|entry| stored(entry, false).into_owned())
+            .collect::<Vec<_>>();
+        journal.append(&durable).unwrap();
+        let mut stack = UndoStack::new();
+        stack.journal = Some(journal);
+        stack.above = 2;
+        stack.redo = entries.drain(1..3).rev().collect();
+        stack.undo.push(entries.remove(0));
+        for level in 1..=5 {
+            let (live, cold) = stack.forward_prints(level).unwrap();
+            assert_eq!(cold.is_some(), level > 3);
+            let mut serials = live.iter().map(|p| p.serial).collect::<Vec<_>>();
+            for row in cold.into_iter().flat_map(JournalRange::media) {
+                serials.extend(row.unwrap().0.into_iter().map(|p| p.serial));
+            }
+            assert_eq!(serials, (2..=level as u64).collect::<Vec<_>>());
+        }
+        assert!(stack.forward_prints(6).is_err());
+    }
+
+    #[test]
     fn live_clip_window_does_not_charge_checkpoint_sidecars() {
         let root = tempfile::tempdir().unwrap();
         let _history = journal::test_root(root.path().join("history"));
@@ -1415,6 +1712,9 @@ mod tests {
             .map(|id| UndoEntry {
                 id,
                 author: Author::Person,
+                turn: Default::default(),
+                prints: Vec::new(),
+                samples: Default::default(),
                 cause: EditCause::Edit,
                 forward: vec![1; 64],
                 inverse: vec![2; 64],

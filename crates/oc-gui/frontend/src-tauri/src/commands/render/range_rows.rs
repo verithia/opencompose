@@ -1,15 +1,16 @@
 //! Range tools address rows in the document. Select before lowering so that
 //! shared samples, repeated placements and detector-only paths stay distinct.
 use super::{RangeFilter, RangeRequest};
+use crate::state::clip_document::ClipSession;
 use oc_dsl::{
     ast::Project as Score,
     authored::{
         ClipContent, InstrumentId, OutputConfigurationId, PlacedContent, PlacementId, Project,
         lowering::{
             ScorePurpose,
-            contributions::{ContributionMap, Performance},
+            contributions::{ContributionMap, TapNode},
         },
-        preview::RootTarget,
+        preview::{Plan, RootTarget},
         validation::Capabilities,
     },
 };
@@ -27,67 +28,100 @@ pub(super) struct RangeRows {
     owners: Vec<Option<usize>>,
     names: BTreeMap<usize, String>,
     clock: Option<RowClock>,
+    pub(super) signal_taps: Vec<SignalTap>,
+    pub(super) row_tap: Option<TapNode>,
 }
 
-/// Collect placements matching a targeted clip/placement/instrument/output
-/// selector within the allowed tracks, along with their owning track indices.
-fn matching_target_placements(
-    project: &Project,
-    allowed_tracks: &[usize],
-    clip_id: Option<u64>,
-    placement_id: Option<u64>,
-    instrument_id: Option<u64>,
-    output_id: Option<u64>,
-) -> Result<(Vec<PlacementId>, Vec<usize>), String> {
-    let mut placements = Vec::new();
-    let mut track_indices = Vec::new();
-    for &track_index in allowed_tracks {
-        let row = &project.tracks[track_index];
-        let mut row_matched = false;
-        for placement in &row.placements {
-            let p_clip_id = match &placement.content {
-                PlacedContent::Inline(c) => Some(c.id.0),
-                PlacedContent::Shared(r) => r.id.map(|id| id.0),
-            };
-            let clip_def = match &placement.content {
-                PlacedContent::Inline(c) => Some(c.as_ref()),
-                PlacedContent::Shared(r) => {
-                    r.id.and_then(|cid| project.clips.iter().find(|c| c.id == cid))
-                        .map(|c| c.as_ref())
+/// The requested musical address and the physical graph node for this lowering.
+pub(super) struct SignalTap {
+    pub node: String,
+    pub target: String,
+    pub kind: crate::render_clock::RenderTap,
+    pub owner: u64,
+    pub muted: bool,
+}
+
+/// The index belongs to this exact project snapshot. Eager preparation and
+/// cold documents can lower a score without retaining an editor session.
+pub(super) struct RangeSource<'a> {
+    pub project: &'a Project,
+    pub session: Option<&'a ClipSession>,
+}
+
+impl RangeSource<'_> {
+    fn matching_target_placements(
+        &self,
+        allowed_tracks: &[usize],
+        filter: &RangeFilter,
+    ) -> Result<(Vec<PlacementId>, Vec<usize>), String> {
+        let missing =
+            || "No matching clip, placement, instrument, or output found to isolate".to_string();
+        let matches = |clip: &oc_dsl::authored::ClipDefinition| {
+            if filter.clip_id.is_some_and(|id| id != clip.id.0) {
+                return false;
+            }
+            match &clip.content {
+                ClipContent::Automation(_) => false,
+                ClipContent::Sample(_) => {
+                    filter.instrument_id.is_none() && filter.output_id.is_none()
                 }
-            };
-            if clip_def.is_some_and(|c| matches!(c.content, ClipContent::Automation(_))) {
-                continue;
+                ClipContent::Instrument(body) => {
+                    filter
+                        .instrument_id
+                        .is_none_or(|id| body.instruments.iter().any(|inst| inst.id.0 == id))
+                        && filter
+                            .output_id
+                            .is_none_or(|id| body.outputs.iter().any(|out| out.id.0 == id))
+                }
             }
-            let matches_placement = placement_id.is_none_or(|id| placement.id.0 == id);
-            let matches_clip = clip_id.is_none_or(|id| p_clip_id == Some(id));
-            let matches_inst = instrument_id.is_none_or(|id| {
-                clip_def.is_some_and(|c| match &c.content {
-                    ClipContent::Instrument(body) => {
-                        body.instruments.iter().any(|inst| inst.id.0 == id)
+        };
+        if let Some(id) = filter.placement_id {
+            let id = PlacementId(id);
+            let (row, slot) =
+                ClipSession::placement_slot(self.session, self.project, id).ok_or_else(missing)?;
+            if allowed_tracks.binary_search(&row).is_err()
+                || !ClipSession::placed_clip_slot(self.session, self.project, row, slot)
+                    .and_then(|slot| slot.get(self.project))
+                    .is_some_and(|clip| matches(clip))
+            {
+                return Err(missing());
+            }
+            return Ok((vec![id], vec![row]));
+        }
+
+        // Evaluate instrument and output constraints once per definition.
+        // Repeated placements must not multiply a linear definition lookup.
+        let eligible: std::collections::HashSet<_> = self
+            .project
+            .clips
+            .iter()
+            .filter(|clip| matches(clip))
+            .map(|clip| clip.id)
+            .collect();
+        let mut placements = Vec::new();
+        let mut tracks = Vec::new();
+        for &index in allowed_tracks {
+            let before = placements.len();
+            for placement in &self.project.tracks[index].placements {
+                let selected = match &placement.content {
+                    PlacedContent::Inline(clip) => matches(clip),
+                    PlacedContent::Shared(reference) => {
+                        reference.id.is_some_and(|id| eligible.contains(&id))
                     }
-                    _ => false,
-                })
-            });
-            let matches_output = output_id.is_none_or(|id| {
-                clip_def.is_some_and(|c| match &c.content {
-                    ClipContent::Instrument(body) => body.outputs.iter().any(|out| out.id.0 == id),
-                    _ => false,
-                })
-            });
-            if matches_placement && matches_clip && matches_inst && matches_output {
-                placements.push(placement.id);
-                row_matched = true;
+                };
+                if selected {
+                    placements.push(placement.id);
+                }
+            }
+            if before != placements.len() {
+                tracks.push(index);
             }
         }
-        if row_matched {
-            track_indices.push(track_index);
+        if placements.is_empty() {
+            return Err(missing());
         }
+        Ok((placements, tracks))
     }
-    if placements.is_empty() {
-        return Err("No matching clip, placement, instrument, or output found to isolate".into());
-    }
-    Ok((placements, track_indices))
 }
 
 impl RangeRows {
@@ -99,6 +133,8 @@ impl RangeRows {
             owners: Vec::new(),
             names: BTreeMap::new(),
             clock: None,
+            signal_taps: Vec::new(),
+            row_tap: None,
         }
     }
 
@@ -107,14 +143,15 @@ impl RangeRows {
     }
 
     pub(super) fn lower(
-        project: &Project,
+        source: RangeSource<'_>,
         request: &RangeRequest,
         filter: Option<&RangeFilter>,
         sample_rate: u32,
         root: Option<&Path>,
         synchronized: bool,
         full_facts: impl FnOnce() -> Result<Arc<Capabilities>, String>,
-    ) -> Result<(Score, Self), String> {
+    ) -> Result<(Score, Self, Option<Plan>), String> {
+        let project = source.project;
         let exclude_tracks = filter.and_then(|f| f.exclude_tracks.as_ref());
         let dry = filter.is_some_and(|f| f.dry);
         if request.tracks.is_some() && exclude_tracks.is_some() {
@@ -146,14 +183,8 @@ impl RangeRows {
         }
         let target_filter = filter.filter(|f| f.is_targeted());
         let targeted_selection = if let Some(filter) = target_filter {
-            let (placements, owning_tracks) = matching_target_placements(
-                project,
-                &indices,
-                filter.clip_id,
-                filter.placement_id,
-                filter.instrument_id,
-                filter.output_id,
-            )?;
+            let (placements, owning_tracks) =
+                source.matching_target_placements(&indices, filter)?;
             indices = owning_tracks;
             Some((
                 placements,
@@ -165,62 +196,119 @@ impl RangeRows {
         } else {
             None
         };
-        let projected = targeted_selection.is_some() || indices.len() != project.tracks.len();
+        let tap = filter.and_then(|f| f.tap.as_ref());
+        let row_tap = tap.filter(|_| request.capture_buses.is_empty());
+        let projected = targeted_selection.is_some()
+            || indices.len() != project.tracks.len()
+            || row_tap.is_some();
         let mut rows = Self::new(indices, projected, targeted_selection.is_none() && !dry);
-        let mut score = if let Some((placements, target)) = targeted_selection {
-            let selection = oc_engine::authored_routes::selection_preview(
-                project,
-                &[],
-                &placements,
-                target,
-                sample_rate,
-                root,
-            )?;
-            let score = if request.stems {
-                let (_, export) = selection
+        let mut plan = None;
+        let mut score = if rows.projected {
+            let selection = if let Some((placements, target)) = targeted_selection {
+                oc_engine::authored_routes::selection_preview(
+                    project,
+                    &[],
+                    &placements,
+                    oc_engine::authored_routes::PreviewTarget {
+                        root: target,
+                        named_port: matches!(
+                            row_tap.and_then(|t| t.port.as_ref()),
+                            Some(oc_dsl::address::OutputSelector::Port(_))
+                        ),
+                    },
+                    sample_rate,
+                    root,
+                )?
+            } else {
+                let ids: Vec<_> = rows.indices.iter().map(|&i| project.tracks[i].id).collect();
+                oc_engine::authored_routes::row_preview(project, &ids, sample_rate, root)?
+            };
+            let (scope, score) = if request.stems || row_tap.is_some() {
+                let (scope, export) = selection
                     .lower_with_contributions()
                     .map_err(|e| e.to_string())?;
-                if let Some(export) = export {
+                let mut export = export;
+                if let Some(tap) = row_tap {
+                    let [row] = rows.indices.as_slice() else {
+                        return Err("A signal tap requires one track or placement.".into());
+                    };
+                    rows.row_tap = Some(
+                        export
+                            .as_mut()
+                            .ok_or("No active source for this tap.")?
+                            .row_tap(project.tracks[*row].id, tap)
+                            .map_err(|e| e.to_string())?,
+                    );
+                } else if let Some(export) = &export {
                     rows.index_sources(project, &export.contributions)?;
-                    Some(export.score)
-                } else {
-                    None
                 }
+                (scope, export.map(|export| export.score))
             } else {
-                selection.lower().map_err(|e| e.to_string())?.1
+                selection.lower().map_err(|e| e.to_string())?
             };
-            // A muted or disconnected selection owns the project clock with no audio sources.
+            plan = Some(scope);
+            // Muted or disconnected selections still own the project clock.
             score.unwrap_or_else(|| Score {
                 properties: project.properties(),
                 ..crate::state::default_project()
             })
-        } else if rows.projected {
-            let ids: Vec<_> = rows.indices.iter().map(|&i| project.tracks[i].id).collect();
-            let selection =
-                oc_engine::authored_routes::row_preview(project, &ids, sample_rate, root)?;
-            let score = if request.stems {
-                let (_, export) = selection
-                    .lower_with_contributions()
-                    .map_err(|e| e.to_string())?;
-                if let Some(export) = export {
-                    rows.index_sources(project, &export.contributions)?;
-                    Some(export.score)
-                } else {
-                    None
-                }
-            } else {
-                selection.lower().map_err(|e| e.to_string())?.1
-            };
-            // A muted selection owns the project clock but no audio sources.
-            score.unwrap_or_else(|| Score {
-                properties: project.properties(),
-                ..crate::state::default_project()
-            })
-        } else if request.stems {
-            let export = project
+        } else if request.stems || request.tap_count() > 0 {
+            let mut export = project
                 .lower_with_contributions_and_capabilities(full_facts()?.as_ref())
                 .map_err(|error| error.to_string())?;
-            rows.index_sources(project, &export.contributions)?;
+            if request.stems {
+                rows.index_sources(project, &export.contributions)?;
+            }
+            for name in &request.capture_buses {
+                let bus = project
+                    .buses
+                    .iter()
+                    .find(|bus| bus.name == *name)
+                    .ok_or_else(|| format!("no bus named '{name}' in this project"))?;
+                let slot = match tap {
+                    Some(tap) => export.bus_tap(bus, tap.point).map_err(|e| e.to_string())?,
+                    None => export
+                        .contributions
+                        .bus_output(bus.id)
+                        .ok_or("Missing lowered bus output")?,
+                };
+                let node = export
+                    .score
+                    .buses
+                    .get(slot)
+                    .ok_or("Missing lowered bus output")?;
+                rows.signal_taps.push(SignalTap {
+                    owner: bus.id.0,
+                    target: name.clone(),
+                    kind: crate::render_clock::RenderTap::BusOutput,
+                    node: node.name.clone(),
+                    muted: bus.muted,
+                });
+            }
+            for address in &request.capture_detectors {
+                let target = oc_dsl::address::parse_route_destination(address).map_err(
+                    |_| "Expected a sidechain destination such as bus(room).fx1.sidechain1",
+                )?;
+                let (slot, effect) = export
+                    .contributions
+                    .detector_input(&target)
+                    .ok_or("The sidechain must resolve to one active detector input")?;
+                let node = export
+                    .score
+                    .buses
+                    .get(slot)
+                    .ok_or("Missing lowered detector input")?;
+                if rows.signal_taps.iter().any(|tap| tap.node == node.name) {
+                    return Err("A detector input was requested twice".into());
+                }
+                rows.signal_taps.push(SignalTap {
+                    owner: effect.0,
+                    target: target.canonical_text(),
+                    kind: crate::render_clock::RenderTap::DetectorInput,
+                    node: node.name.clone(),
+                    muted: node.mute,
+                });
+            }
             if synchronized {
                 rows.clock = Some(RowClock::new(project, &export.contributions, &rows.owners)?);
             }
@@ -241,7 +329,7 @@ impl RangeRows {
                 master.effects.clear();
             }
         }
-        Ok((score, rows))
+        Ok((score, rows, plan))
     }
 
     pub(super) fn cache_key(&self) -> Option<&[usize]> {
@@ -255,27 +343,14 @@ impl RangeRows {
             .enumerate()
             .map(|(index, row)| (row.id, index))
             .collect();
-        let owner = |id| {
-            map.placements()
-                .get(&id)
-                .and_then(|p| rows.get(&p.row))
-                .copied()
-                .ok_or("Missing track for a rendered placement")
-        };
         for source in map.sources() {
-            let index = match &source.performance {
-                Performance::Instrument { placement, .. } => owner(*placement)?,
-                Performance::Sample { clips } => {
-                    let mut occurrences = clips.iter().map(|clip| owner(clip.placement));
-                    let row = occurrences.next().ok_or("Missing sample placement")??;
-                    for next in occurrences {
-                        if next? != row {
-                            return Err("This sample is shared across rows. Try selecting a single row, or disable stems if its detector uses the same sample.".into());
-                        }
-                    }
-                    row
-                }
+            let Some(row) = source.tap_row() else {
+                self.owners.push(None);
+                continue;
             };
+            let index = *rows
+                .get(&row)
+                .ok_or("Missing track for a rendered source")?;
             let selected = self.indices.binary_search(&index).is_ok();
             self.owners.push(selected.then_some(index));
             if selected {
@@ -339,6 +414,62 @@ mod tests {
     use oc_engine::render_cache::{RangeRenderRequest, RenderCache};
     use std::collections::HashMap;
 
+    #[test]
+    fn placement_scope_respects_row_and_definition_and_uses_the_whole_loop_clock() {
+        use crate::state::clip_document::Candidate;
+        let candidate = Candidate::parse(
+            r#"@project
+  tempo: 120
+@clip first | sample: "hit.wav"
+@clip second | sample: "other.wav"
+@track first_row
+  clip: first [0 - 1]
+@track second_row
+  clip: second [0 - 2]
+  clip: first [2 - 4], x3
+"#
+            .into(),
+        )
+        .unwrap();
+        let document = &candidate.document;
+        let project = &document.project;
+        let id = project.tracks[1].placements[1].id;
+        let mut filter = RangeFilter {
+            placement_id: Some(id.0),
+            clip_id: Some(project.clips[0].id.0),
+            ..Default::default()
+        };
+        let clock = |filter: &RangeFilter| {
+            super::super::range_seconds(
+                candidate.prepared_score(),
+                Some(document),
+                &RangeRequest::default(),
+                Some(filter),
+            )
+        };
+        assert_eq!(clock(&filter).unwrap(), (1.0, 4.0));
+        for session in [document.session.as_ref(), None] {
+            let source = RangeSource { project, session };
+            let select =
+                |rows: &[usize], f: &RangeFilter| source.matching_target_placements(rows, f);
+            assert_eq!(select(&[0, 1], &filter).unwrap(), (vec![id], vec![1]));
+            assert!(select(&[0], &filter).is_err());
+            let mut related = filter.clone();
+            related.placement_id = None;
+            assert_eq!(
+                select(&[0, 1], &related).unwrap(),
+                (vec![project.tracks[0].placements[0].id, id], vec![0, 1])
+            );
+            related.instrument_id = Some(42);
+            assert!(select(&[0, 1], &related).is_err());
+            related = filter.clone();
+            related.clip_id = Some(project.clips[1].id.0);
+            assert!(select(&[0, 1], &related).is_err());
+        }
+        filter.placement_id = Some(u64::MAX);
+        assert!(clock(&filter).unwrap_err().contains("not found"));
+    }
+
     fn render_selector(
         project: &Project,
         tracks: Option<Vec<usize>>,
@@ -352,11 +483,16 @@ mod tests {
             end_bar: None,
             tracks,
             stems: false,
+            capture_buses: Vec::new(),
+            capture_detectors: Vec::new(),
             pre_roll: None,
             float_wav: true,
         };
-        let (score, _rows) = RangeRows::lower(
-            project,
+        let (score, _rows, _) = RangeRows::lower(
+            RangeSource {
+                project,
+                session: None,
+            },
             &request,
             filter.as_ref(),
             rate,
@@ -404,22 +540,24 @@ mod tests {
 @bus sum
   effects:
     - duck | compression: threshold=-40dB, ratio=10:1, attack=0.1ms, release=100ms, knee=0dB, makeup=0dB, mix=100%
+@clip lead
+  - x | preset: p, routes: [sum]
+    @0 A4 w
+
+@clip key
+  - kick | preset: p, routes: [bus(sum).fx(duck).sidechain1: 100%]
+    @0 D3 q
+    @1 rest h
+    @3 D3 q
+
 @track selected
-  @clip lead [0 - 4]
-    - x | preset: p, routes: [sum]
-      A4 w
+  clip: lead [0 - 4]
 @track control
-  @clip key [0 - 4]
-    - kick | preset: p, routes: [bus(sum).fx(duck).sidechain1: 100%]
-      D3 q
-      rest h
-      D3 q
+  clip: key [0 - 4]
 "#;
         let project = oc_dsl::authored::parse(base_source).expect("parse sidechain case");
         let placement_id = project.tracks[0].placements[0].id.0;
-        let PlacedContent::Inline(lead_clip) = &project.tracks[0].placements[0].content else {
-            panic!("expected inline lead clip");
-        };
+        let lead_clip = &project.clips[0];
         let clip_id = lead_clip.id.0;
         let ClipContent::Instrument(body) = &lead_clip.content else {
             panic!("expected instrument clip");
@@ -499,9 +637,7 @@ mod tests {
         let audible_project =
             oc_dsl::authored::parse(&audible_key_source).expect("parse audible key case");
         let a_placement_id = audible_project.tracks[0].placements[0].id.0;
-        let PlacedContent::Inline(a_clip) = &audible_project.tracks[0].placements[0].content else {
-            panic!("expected inline lead clip");
-        };
+        let a_clip = &audible_project.clips[0];
         let a_clip_id = a_clip.id.0;
         let ClipContent::Instrument(a_body) = &a_clip.content else {
             panic!("expected instrument clip");

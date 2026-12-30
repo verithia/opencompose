@@ -19,18 +19,7 @@ fn event_ids(project: &Project, index: usize) -> Vec<EventId> {
 
 #[test]
 fn event_count_changes_keep_the_indexed_owner_and_exact_source() {
-    let source = concat!(
-        "// Arrangement\r\n",
-        "@preset p | source: builtin\r\n",
-        "@clip lead | length: 4q\r\n",
-        "  - keyboard | preset: p\r\n",
-        "    @0q C4 q  // keep 🎹  \r\n",
-        "@track row\r\n",
-        "  clip: lead [0q - 4q] // keep placement\r\n",
-        "@clip reply\r\n",
-        "  - keyboard | preset: p\r\n",
-        "    G4 q // keep reply\r\n",
-    );
+    let source = "// Arrangement\r\n@preset p | source: builtin\r\n@clip lead | length: 4q\r\n  - keyboard | preset: p\r\n    @0q C4 q  // keep 🎹  \r\n@track row\r\n  clip: lead [0q - 4q] // keep placement\r\n@clip reply\r\n  - keyboard | preset: p\r\n    @0 G4 q // keep reply\r\n";
     let original = Candidate::parse(source.to_owned()).unwrap();
     let project = &original.document.project;
     let lead = project.clips[0].id;
@@ -132,7 +121,7 @@ fn event_count_changes_keep_the_indexed_owner_and_exact_source() {
                 return Err(super::super::target());
             };
             body.instruments[0].events[0].position =
-                Some(Position::from_quarters(Rational::from_i128(0)));
+                Some(Position::from_quarters(Rational::from_i128(1)));
             Ok(())
         },
     )
@@ -144,7 +133,7 @@ fn event_count_changes_keep_the_indexed_owner_and_exact_source() {
     ));
     assert_eq!(
         updated.source,
-        deleted.source.replacen("G4 q", "@0 G4 1q", 1)
+        deleted.source.replacen("@0 G4 q", "@1 G4 1q", 1)
     );
     assert_eq!(event_ids(&updated.document.project, 1), [follower]);
 }

@@ -1,12 +1,15 @@
 //! Bounded, fail-closed collection of project-relative resources for Save As.
 //! Plugin binaries and opaque plugin-internal external libraries are not collected.
+use oc_audio::bounded_file::BoundedRegularFile;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
+use std::io::Seek;
 use std::path::{Component, Path, PathBuf};
 
 use oc_dsl::ast::Project;
 use oc_dsl::media::{self, MediaDeclaration, MediaKind};
 
+#[cfg(test)]
+use crate::edit_history::{SamplePaths, SampleRefs};
 use crate::project_ownership::ProjectOrigin;
 
 mod reservations;
@@ -20,8 +23,8 @@ pub(crate) use staged_resource::{
 
 /// Per-file and per-project bounds, checked before anything is written.
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
-const MAX_FILES: usize = 1024;
+pub(crate) const MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_FILES: usize = 1024;
 
 fn market_audio(path: &Path) -> bool {
     path.parent() == Some(Path::new(crate::samples::SAMPLES_SUBDIR))
@@ -151,7 +154,22 @@ pub(crate) fn stage_clips(
     new: &Path,
 ) -> Result<StagedFile, String> {
     let expected = test_expectation(new)?;
-    Ok(stage_clips_with_expectation(project, source, old, new, None, expected, None)?.file)
+    Ok(stage_clips_with_expectation(
+        project,
+        source,
+        old,
+        new,
+        None,
+        expected,
+        ClipSource::default(),
+    )?
+    .file)
+}
+
+#[derive(Default)]
+pub(crate) struct ClipSource<'a> {
+    pub origin: Option<&'a ProjectOrigin>,
+    pub media: crate::state::MediaHistory,
 }
 
 pub(crate) fn stage_clips_with_expectation(
@@ -161,13 +179,19 @@ pub(crate) fn stage_clips_with_expectation(
     new: &Path,
     library: Option<&Path>,
     expected: crate::project_ownership::FileExpectation,
-    origin: Option<&ProjectOrigin>,
+    ClipSource { origin, media }: ClipSource<'_>,
 ) -> Result<StagedProject<oc_dsl::authored::Project>, String> {
     use oc_dsl::authored::{ClipContent, PresetSource};
     if std::fs::symlink_metadata(new).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err("Refusing to save through a project symlink".into());
     }
     let (destination, mut collection) = collection_roots(old, new, origin)?;
+    // A generated print must pass its digest check even if declared below.
+    let history_samples = if collection.in_place {
+        Vec::new()
+    } else {
+        media.visit(|print| collection.add_print(print))?
+    };
     for clip in project.definitions() {
         if let ClipContent::Sample(sample) = &clip.content {
             let audio = Path::new(&sample.sample);
@@ -195,6 +219,14 @@ pub(crate) fn stage_clips_with_expectation(
     }
     for declaration in oc_dsl::media::authored_parameter_media(project) {
         collection.declare(&declaration)?;
+    }
+    // Only history-exclusive files need a journal-authorized read. Keep
+    // ordinary Save As semantics for assets the document already required.
+    for path in history_samples {
+        let path = Path::new(&path);
+        if !path.is_absolute() {
+            collection.add_history_sample(path)?;
+        }
     }
     let paths = collection.add_library_patches(library)?;
     let rewritten = if paths.is_empty() {
@@ -364,6 +396,12 @@ fn relative(path: &Path) -> Result<(), String> {
 fn is_sfz(path: &Path) -> bool {
     path.extension()
         .is_some_and(|value| value.eq_ignore_ascii_case("sfz"))
+}
+
+enum ResourceKind<'a> {
+    Declared,
+    HistoricalSample,
+    Print(&'a crate::edit_history::AudioPrint),
 }
 
 /// The media a Save As carries, gathered before anything is written.
@@ -586,6 +624,29 @@ impl Collection {
         }
     }
 
+    // The journal is untrusted. Only ordinary project-local audio qualifies.
+    fn add_history_sample(&mut self, path: &Path) -> Result<(), String> {
+        if self.files.contains_key(path) {
+            return Ok(());
+        }
+        relative(path)?;
+        if !oc_sample::store::is_sample_audio_path(path) {
+            return Err("History refers to an unsupported sample type.".into());
+        }
+        if self.reserve_reference(path, false)? {
+            return Ok(());
+        }
+        self.insert_resource(path, "Undo/Redo sample", ResourceKind::HistoricalSample)
+    }
+
+    fn add_print(&mut self, print: crate::edit_history::AudioPrint) -> Result<(), String> {
+        let path = print.relative();
+        if self.reserve_reference(&path, false)? {
+            return Ok(());
+        }
+        self.insert_resource(&path, "Undo/Redo audio", ResourceKind::Print(&print))
+    }
+
     fn add(&mut self, path: &Path, owner: &str) -> Result<(), String> {
         if self.reserve_reference(path, false)? {
             return Ok(());
@@ -612,31 +673,87 @@ impl Collection {
 
     /// Copy one file into the collection.
     fn insert(&mut self, path: &Path, owner: &str) -> Result<(), String> {
+        self.insert_resource(path, owner, ResourceKind::Declared)
+    }
+
+    fn insert_resource(
+        &mut self,
+        path: &Path,
+        owner: &str,
+        kind: ResourceKind<'_>,
+    ) -> Result<(), String> {
+        let print = match kind {
+            ResourceKind::Print(record) => Some(record),
+            _ => None,
+        };
         if self.files.contains_key(path) {
-            return Ok(());
+            // Each staged print is created by exactly one edit. Reject a
+            // corrupt journal before it can repeatedly hash the same payload.
+            return if print.is_some() {
+                Err("Duplicate generated audio record.".into())
+            } else {
+                Ok(())
+            };
         }
-        let source = self
-            .root
-            .join(path)
-            .canonicalize()
-            .map_err(|e| format!("{owner}: cannot read '{}': {e}", path.display()))?;
-        if !source.starts_with(&self.root) {
-            return Err(format!(
-                "{owner}: '{}' escapes the project directory",
-                path.display()
-            ));
-        }
+        let mut source = self.root.join(path);
+        let file_limit = resource_size_limit(path);
+        let captured = if matches!(kind, ResourceKind::Declared) {
+            source = source
+                .canonicalize()
+                .map_err(|e| format!("{owner}: cannot read '{}': {e}", path.display()))?;
+            if !source.starts_with(&self.root) {
+                return Err(format!(
+                    "{owner}: '{}' escapes the project directory",
+                    path.display()
+                ));
+            }
+            None
+        } else {
+            // Journal rows are data, not permission to follow a new path.
+            // Pin the entire walk, including parents, to the project root.
+            let opened;
+            let pin = if let Some((original, origin)) = &self.observed_source {
+                origin.pinned_resource_directory(original)
+            } else {
+                opened = crate::project_ownership::open_directory_handle(&self.root);
+                opened.as_ref()
+            }
+            .ok_or("The original project folder is unavailable or changed.")?;
+            let limit = print.map_or(file_limit, |_| {
+                crate::edit_history::AudioPrint::MAX_PCM_BYTES + 1024
+            });
+            Some(
+                BoundedRegularFile::open_beneath_directory(&self.root, pin, path, limit as usize)
+                    .map_err(|_| {
+                    format!(
+                        "{owner}: '{}' is missing, redirected or over budget.",
+                        path.display()
+                    )
+                })?,
+            )
+        };
         let parent = source
             .parent()
             .ok_or_else(|| format!("{owner}: missing resource folder"))?;
         let _reading = ResourceLocks::read_sample_directory(parent)
             .map_err(|_| format!("{owner}: cannot reserve the source folder for reading"))?;
-        if !source.is_file() {
-            return Err(format!("{owner}: '{}' is not a file", path.display()));
-        }
-        let size = source.metadata().map_err(|e| e.to_string())?.len();
-        let file_limit = resource_size_limit(path);
-        if size > file_limit {
+        let size = if let Some(file) = &captured {
+            file.metadata().len()
+        } else {
+            let metadata = source.metadata().map_err(|e| e.to_string())?;
+            if !metadata.is_file() {
+                return Err(format!("{owner}: '{}' is not a file", path.display()));
+            }
+            metadata.len()
+        };
+        if let Some(record) = print {
+            if source != self.root.join(path) || !record.matches_size(size) {
+                return Err(format!(
+                    "Generated audio '{}' changed size or location.",
+                    path.display()
+                ));
+            }
+        } else if size > file_limit {
             return Err(format!(
                 "{owner}: '{}' exceeds the {} MiB file limit for Save As",
                 path.display(),
@@ -644,7 +761,7 @@ impl Collection {
             ));
         }
         self.check_capacity(1, size as usize)?;
-        let large_credit = if size > MAX_FILE_BYTES {
+        let large_credit = if print.is_none() && size > MAX_FILE_BYTES {
             use crate::samples::credit;
             use oc_sample::store::{sample_sidecar_path, sidecar_describes_audio_size};
 
@@ -668,14 +785,34 @@ impl Collection {
         } else {
             None
         };
-        let mut bytes = Vec::new();
-        std::fs::File::open(&source)
-            .map_err(|e| e.to_string())?
-            .take(size + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| e.to_string())?;
+        let input = match captured {
+            Some(file) => file,
+            None => BoundedRegularFile::try_open_no_follow(&source, size as usize)
+                .map_err(|_| format!("{owner}: could not reopen '{}'.", path.display()))?,
+        };
+        let (bytes, mut file) = input
+            .read_with_handle()
+            .map_err(|_| format!("{owner}: could not read '{}'.", path.display()))?;
+        if matches!(kind, ResourceKind::HistoricalSample) {
+            file.rewind().map_err(|e| e.to_string())?;
+            oc_engine::audio_clip::probe_audio(path, file).map_err(|_| {
+                format!(
+                    "{owner}: '{}' has no readable audio header.",
+                    path.display()
+                )
+            })?;
+        }
         if bytes.len() as u64 != size {
             return Err("Resource changed during collection".into());
+        }
+        if let Some(record) = print
+            && crate::project_ownership::FileFingerprint::of_bytes(None, &bytes).sha256
+                != record.sha256
+        {
+            return Err(format!(
+                "Generated audio '{}' changed since it was printed.",
+                path.display()
+            ));
         }
         if let Some((credit_path, credit_bytes)) = large_credit {
             crate::samples::credit::verify_market_credit(&credit_bytes, path, &bytes)
@@ -1408,6 +1545,80 @@ mod tests {
         assert!(oc_dsl::media::missing(&reopened, &f.new_dir()).is_empty());
         std::fs::remove_file(f.old().join("tone.wav")).unwrap();
         assert_eq!(before, render(&reopened, f.new_dir()));
+    }
+
+    #[test]
+    fn historical_sample_names_are_bounded_and_must_be_local_audio() {
+        let f = Fixture::new();
+        let root = f.old().canonicalize().unwrap();
+        let mut c = Collection::new(&root);
+        let audio = root.join("valid.wav");
+        write_sample(&audio);
+        std::fs::write(root.join("private.txt"), b"unrelated").unwrap();
+        std::fs::write(root.join("fake.wav"), b"unrelated").unwrap();
+        assert!(c.add_history_sample(Path::new("fake.wav")).is_err());
+        for bad in [
+            audio.as_path(),
+            Path::new("private.txt"),
+            Path::new("../outside.wav"),
+            Path::new("missing.wav"),
+        ] {
+            assert!(c.add_history_sample(bad).is_err());
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&audio, root.join("alias.wav")).unwrap();
+            std::os::unix::fs::symlink(&root, root.join("alias")).unwrap();
+            for bad in ["alias.wav", "alias/valid.wav"] {
+                assert!(c.add_history_sample(Path::new(bad)).is_err());
+            }
+        }
+        assert!(c.files.is_empty());
+        c.add_history_sample(Path::new("valid.wav")).unwrap();
+        assert_eq!(c.files.len(), 1);
+
+        let mut refs = SamplePaths::default();
+        for i in 0..=crate::edit_history::MAX_SAMPLE_PATHS {
+            refs.record(&format!("{i}.wav"));
+        }
+        assert!(matches!(
+            refs.changed_refs(Default::default()),
+            SampleRefs::OverBudget
+        ));
+        let mut refs = SamplePaths::default();
+        assert!(refs.extend_refs(&SampleRefs::OverBudget).is_err());
+        let mut refs = SamplePaths::default();
+        assert!(
+            refs.extend_refs(&SampleRefs::Paths(vec![audio.display().to_string()]))
+                .is_err()
+        );
+        let mut refs = SamplePaths::default();
+        refs.record(&"x".repeat(128 * 1024 + 1));
+        assert!(refs.finish().is_err());
+    }
+
+    #[test]
+    fn generated_audio_requires_a_bounded_matching_record_for_the_larger_budget() {
+        use crate::edit_history::AudioPrint;
+        let mut print = AudioPrint {
+            original: None,
+            writer: 3,
+            serial: 21,
+            frames: AudioPrint::MAX_PCM_BYTES / 8,
+            bytes: AudioPrint::MAX_PCM_BYTES + 68,
+            sha256: [0; 32],
+            sample_rate: 48000,
+            bounce: true,
+            placements: vec![],
+        };
+        assert_eq!(resource_size_limit(&print.relative()), MAX_FILE_BYTES);
+        assert!(print.matches_size(print.bytes));
+        assert!(!print.matches_size(print.bytes - 1));
+        print.frames += 1;
+        print.bytes += 8;
+        assert!(!print.matches_size(print.bytes));
+        print.frames = u64::MAX;
+        assert!(!print.matches_size(print.bytes));
     }
 
     #[test]

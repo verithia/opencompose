@@ -1552,7 +1552,7 @@ fn a_nonzero_bus_range_writes_exactly_the_reported_frames_and_pcm() {
 }
 
 #[test]
-fn a_bus_range_keeps_full_sidechain_history_and_latency() {
+fn a_bus_range_keeps_full_sidechain_history_and_removes_only_the_graph_lead_in() {
     let source = BOUNDED_BUS_EVIDENCE.replace(
         "    - gain: factor=0.5",
         "    - compression: threshold=-40dB, ratio=20:1, attack=1ms, release=80ms, sidechain=key\n    - limiter: ceiling=-1dB, lookahead=5ms, true_peak=false",
@@ -1579,10 +1579,15 @@ fn a_bus_range_keeps_full_sidechain_history_and_latency() {
     };
     let start = 28000;
     let frames = 8000;
-    let expected = slice_padded(&bus_reference(&project), start, frames);
+    // The export includes the fixture's 5 ms limiter lookahead. The
+    // authored bus window must put the event at 4 s exactly.
+    let lead_in = 5 * rate as usize / 1000;
+    let exported = bus_reference(&project);
+    let expected = slice_padded(&exported, start + lead_in, frames);
+    assert_ne!(expected, slice_padded(&exported, start, frames));
     let mut unkeyed = project.clone();
     unkeyed.tracks.last_mut().unwrap().phrases.clear();
-    let unkeyed = slice_padded(&bus_reference(&unkeyed), start, frames);
+    let unkeyed = slice_padded(&bus_reference(&unkeyed), start + lead_in, frames);
     assert!(
         expected
             .iter()
@@ -1605,7 +1610,9 @@ fn a_bus_range_keeps_full_sidechain_history_and_latency() {
     )
     .unwrap();
     assert_eq!(result.frames, frames);
-    assert_eq!(read_preview(&result.path).1, expected);
+    let actual = read_preview(&result.path).1;
+    assert_eq!(actual.iter().position(|sample| *sample != 0.0), Some(8000));
+    assert_eq!(max_abs_difference(&actual, &expected), 0.0);
 
     let padded = render_range_for_agent(
         dir.path().join("tail.wav").display().to_string(),

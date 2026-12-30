@@ -8,6 +8,9 @@ use crate::state::{AppState, AppStateInner, MAX_UNDO, UndoEdit, UndoScope, UndoS
 
 fn entry(id: u64) -> StoredEntry {
     StoredEntry {
+        turn: Default::default(),
+        prints: Vec::new(),
+        samples: Default::default(),
         id,
         at_ms: id * 10,
         cause: super::EditCause::Edit,
@@ -181,6 +184,63 @@ fn a_failed_stream_rewinds_rows_already_written_by_the_batch() {
     assert_eq!(journal.len(), 1);
     journal.append(&[entry(3)]).unwrap();
     assert_eq!(journal.read_range(0..2).unwrap(), [entry(1), entry(3)]);
+}
+
+#[test]
+fn media_references_survive_journal_paging_on_both_sides_of_the_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut journal = Journal::open(&project_file(dir.path())).unwrap();
+    let ids = [1, 130, 131, 200];
+    let entries = (1..=200)
+        .map(|id| {
+            let mut row = entry(id);
+            if ids.contains(&id) {
+                row.samples =
+                    super::SampleRefs::Paths(vec!["common.wav".into(), format!("{id}.wav")]);
+                row.prints.push(super::AudioPrint {
+                    original: None,
+                    writer: 19,
+                    serial: id,
+                    bytes: 128,
+                    sha256: [id as u8; 32],
+                    sample_rate: 48000,
+                    frames: 6,
+                    bounce: true,
+                    placements: vec![],
+                });
+            }
+            row
+        })
+        .collect::<Vec<_>>();
+    journal.append(&entries).unwrap();
+    journal.write_state(130, SOURCE).unwrap();
+    let mut stack = UndoStack::new();
+    stack.attach_journal(journal).unwrap();
+    let pinned = stack.capture_media_history().unwrap();
+    stack.clear_older(100).unwrap();
+    let collect = |history: crate::state::MediaHistory| {
+        let mut found = vec![];
+        let paths = history
+            .visit(|record| {
+                found.push(record.serial);
+                Ok(())
+            })
+            .unwrap();
+        found.sort_unstable();
+        let mut expected = found
+            .iter()
+            .map(|id| format!("{id}.wav"))
+            .collect::<Vec<_>>();
+        expected.push("common.wav".into());
+        expected.sort_unstable();
+        assert_eq!(paths, expected);
+        found
+    };
+    assert_eq!(collect(pinned), ids);
+    assert_eq!(
+        collect(stack.capture_media_history().unwrap()),
+        [130, 131, 200]
+    );
 }
 
 #[test]
@@ -2135,4 +2195,18 @@ fn an_unchanged_history_has_no_outside_changes() {
         let mark = stack.mark();
         assert!(stack.since(&mark, "s1", &project.properties).is_none());
     }
+}
+
+#[test]
+fn history_sample_paths_are_bounded_during_decode() {
+    use super::{MAX_SAMPLE_PATHS, SampleRefs};
+
+    let decode = |paths| {
+        let bytes = serde_json::to_vec(&SampleRefs::Paths(paths)).unwrap();
+        serde_json::from_slice::<SampleRefs>(&bytes)
+    };
+    assert!(decode(vec!["s".into(); MAX_SAMPLE_PATHS]).is_ok());
+    assert!(decode(vec!["s".into(); MAX_SAMPLE_PATHS + 1]).is_err());
+    assert!(decode(vec!["x".repeat(128 * 1024)]).is_ok());
+    assert!(decode(vec!["x".repeat(128 * 1024), "y".into()]).is_err());
 }

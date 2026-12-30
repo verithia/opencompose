@@ -11,18 +11,20 @@ const SONG: &str = r#"@project Song
 @bus room
 @clip line
   - voice | preset: keys, routes: [room]
-    C4 q
+    @0 C4 q
     @2 [E4 G4] h mf
   - silent | preset: keys, routes: []
-    C3 q
+    @0 C3 q
 @clip env | automation: clip(line).voice.mix.vol
   @0 25%
   @3 100%
+@clip audio | sample: "hit.wav"
+
 @track Keys
   clip: line [0 - 4]
   clip: line [4 - 8]
   clip: env [0 - 4]
-  @clip audio [8 - 9] | sample: "hit.wav"
+  clip: audio [8 - 9]
 "#;
 
 fn state() -> AppState {
@@ -58,7 +60,7 @@ fn discovery_follows_authored_ids_and_selected_outputs() {
     let summary = get(&state, json!({"view":"summary"}));
     assert_eq!(summary["placement_count"], 4);
     assert_eq!(summary["clip_count"], 3);
-    assert_eq!(summary["shared_clip_count"], 2);
+    assert_eq!(summary["shared_clip_count"], 3);
     assert_eq!(summary["event_count"], 3);
     assert_eq!(summary["point_count"], 2);
     assert!(summary.get("authored").is_none());
@@ -70,7 +72,7 @@ fn discovery_follows_authored_ids_and_selected_outputs() {
     let rows = &placements["items"];
     assert_eq!(rows[0]["clip_id"], rows[1]["clip_id"]);
     assert_eq!(rows[0]["shared"], true);
-    assert_eq!(rows[3]["shared"], false);
+    assert_eq!(rows[3]["shared"], true);
     let parts = page(&state, "instruments", rows[0]["clip_id"].as_u64());
     assert_eq!(parts["count"], 2);
     let voice = &parts["items"][0];
@@ -122,13 +124,14 @@ fn discovery_follows_authored_ids_and_selected_outputs() {
         .find(|row| row["kind"] == "bus")
         .unwrap();
     assert_eq!(bus.get("affected_placements"), Some(&Value::Null));
-    let inline = targets["items"]
+    let definition = targets["items"]
         .as_array()
         .unwrap()
         .iter()
         .find(|item| item["clip_kind"] == "sample")
         .unwrap();
-    assert_eq!(inline["owner"], rows[3]["path"]);
+    assert_eq!(definition["path"], format!("clip:{}", rows[3]["clip_id"]));
+    assert_eq!(definition["affected_placements"], 1);
     let search = clips::dispatch(
         &state,
         ToolId::ProjectSearch,
@@ -160,12 +163,12 @@ fn preset_effect_counts_follow_each_selected_output_in_targets_and_search() {
       - trimNamed | gain: gain=4dB
 @clip single
   - voice | preset: keys
-    C4 q
+    @0 C4 q
 @clip pair
   - left | preset: keys{mix}
-    D4 q
+    @0 D4 q
   - right | preset: keys
-    E4 q
+    @0 E4 q
   - left.{left}
   - right.{right}
 @track Keys
@@ -281,7 +284,7 @@ fn abbreviated_ports_join_routes_by_output_id_and_extract_by_clip() {
 @bus room
 @clip line
   - voice | preset: keys
-    C4 q
+    @0 C4 q
   - voice.{prefix}a | routes: [room]
   - voice.{prefix}b | routes: [master]
 @track Keys
@@ -399,12 +402,13 @@ fn many_one_row_pages_reuse_the_prepared_index() {
     use std::sync::Arc;
     INDEX_BUILDS.set(0);
     WALKS.set(0);
-    let mut source = String::from("@track row\n");
+    let mut source = String::new();
     for i in 0..100 {
-        source.push_str(&format!(
-            "  @clip s{i} [{i}q - {}q] | sample: \"tone.wav\"\n",
-            i + 1
-        ));
+        source.push_str(&format!("@clip s{i} | sample: \"tone.wav\"\n"));
+    }
+    source.push_str("@track row\n");
+    for i in 0..100 {
+        source.push_str(&format!("  clip: s{i} [{i}q - {}q]\n", i + 1));
     }
     let state = Arc::new(from_source(source));
     let captured = Arc::clone(&state);

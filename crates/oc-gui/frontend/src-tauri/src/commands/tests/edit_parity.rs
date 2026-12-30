@@ -65,16 +65,18 @@ const SONG: &str = r#"@preset keys | source: builtin, plugin: "builtin.open_synt
     @1 C4 h
 @clip blip | length: 1/64q
   - voice | preset: keys
-    C5 q
+    @0 C5 q
 @clip fade | automation: clip(line).voice.mix.vol
   @0 50%
   @2 25%
+@clip take | sample: "take.wav"
+
 @track row // first row
   clip: line [0 - 4], name: first
   clip: line [4 - 8], name: second
 @clip pad
   - voice | preset: keys
-    G3 w
+    @0 G3 w
 @track pads
   clip: pad [0 - 4], name: pad_a
   clip: pad [4 - 8], name: pad_b
@@ -85,7 +87,7 @@ const SONG: &str = r#"@preset keys | source: builtin, plugin: "builtin.open_synt
 @track more_lanes
   clip: fade [8 - 12], name: late_lane
 @track audio
-  @clip take [0 - 8], offset: 1s, name: audio | sample: "take.wav"
+  clip: take [0 - 8], offset: 1s, name: audio
 "#;
 
 fn placement(project: &authored::Project, name: &str) -> (u64, u64) {
@@ -123,7 +125,13 @@ fn operations(project: &authored::Project, revision: u64) -> Vec<Value> {
         op(json!({"action":"trim","placement_id":audio,"edge":"start","position":"1:2"})),
         op(json!({"action":"make_unique","placement_id":pad,"name":"pad_copy"})),
         op(json!({"action":"mute","placement_id":first})),
+        op(json!({"action":"duplicate","placement_id":first})),
+        op(json!({"action":"duplicate","placement_id":placement(project,"tiny").1})),
+        op(json!({"action":"split","placement_id":first,"position":"2q","name":"right"})),
+        op(json!({"action":"split","placement_id":audio,"position":"3q"})),
         // Refused by the editor before validation.
+        op(json!({"action":"split","placement_id":first,"position":"2q","name":"pad_b"})),
+        op(json!({"action":"split","placement_id":first,"position":"0q"})),
         op(json!({"action":"move","placement_id":999_999,"track_id":row,"start":"3:1"})),
         op(json!({"action":"move","placement_id":first,"track_id":999_999,"start":"3:1"})),
         op(json!({"action":"move","placement_id":first,"track_id":row,"start":"nowhere"})),
@@ -162,7 +170,7 @@ fn compare(source: &str) -> Vec<String> {
         );
         let reference = outcome(
             request
-                .placement_operation(&project)
+                .placement_operation(&project, None)
                 .and_then(|operation| {
                     operation.stage_with::<Reference>(project.clone(), None, source)
                 })
@@ -207,6 +215,12 @@ fn typed_edits_match_the_reference_path_for_accepted_and_refused_gestures() {
         "accepted",
         "accepted",
         "accepted",
+        "accepted",
+        "accepted",
+        "accepted",
+        "accepted",
+        "clip.operation",
+        "clip.operation",
         "clip.operation",
         "clip.operation",
         "clip.position",

@@ -295,6 +295,70 @@ mod tests {
     }
 
     #[test]
+    fn edited_master_rechecks_source_deadlines_and_document_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("prefix.wav").display().to_string();
+        let source = r#"@ocp "0.1.0"
+@project "Prefix"
+  tempo: 120
+@preset keys | source: builtin, plugin: "builtin.open_synth"
+@clip line | length: 16q
+  - voice | preset: keys
+    @0 C4 q v=80
+    @8 D4 q v=80
+@clip detector | length: 16q
+  - pulse | preset: keys, routes: [bus(key)]
+    @0 C3 q v=70
+@track Keys
+  clip: line [0q - 16q]
+@track Trigger
+  clip: detector [0q - 16q]
+@bus key | routes: [master.fx1.sidechain1]
+@master
+  effects:
+    - compression: ratio=2:1
+"#;
+        let state = clip_state_from(source);
+        let render = |state: &AppState| {
+            let staged = stage_window(Some(output.clone()), excerpt(), None, state, None).unwrap();
+            let samples = staged.samples.clone();
+            (staged.publish(false).unwrap().rendered.cache_hit, samples)
+        };
+        let edit = |text: &str| {
+            let clip = Candidate::parse(text.into())
+                .unwrap()
+                .into_prepared()
+                .unwrap();
+            let mut inner = state.lock_inner();
+            inner.project = clip.score;
+            inner.authored = Some(clip.document);
+            inner.dsl_source = clip.source;
+            inner.bump_revision();
+        };
+        let (hit, original) = render(&state);
+        assert!(!hit && original.iter().any(|sample| *sample != 0.0));
+        let late = source.replace("D4 q v=80", "D4 q v=30");
+        edit(&late);
+        let (hit, reused) = render(&state);
+        assert!(hit);
+        assert!(reused == original && render(&clip_state_from(&late)).1 == reused);
+        let early = late.replace("C4 q v=80", "C4 q v=20");
+        edit(&early);
+        let (hit, changed) = render(&state);
+        assert!(!hit);
+        assert!(changed != original);
+        assert!(render(&clip_state_from(&early)).1 == changed);
+        let detector = early.replace("C3 q v=70", "C3 q v=30");
+        edit(&detector);
+        assert!(!render(&state).0);
+        let mixer = detector.replace("ratio=2:1", "ratio=3:1");
+        edit(&mixer);
+        assert!(!render(&state).0);
+        state.lock_inner().document_start += 1;
+        assert!(!render(&state).0);
+    }
+
+    #[test]
     fn omitted_range_pre_roll_resets_the_checked_out_cache() {
         let dir = tempfile::tempdir().unwrap();
         let state = clip_state();
@@ -389,18 +453,22 @@ mod tests {
   params: {{frequency: 440, amplitude: 0.25}}
 @clip later
   - line | preset: low
-{}@track first
-  @clip head_a [0q - 1q]
-    - a | preset: low
-      C4 q
+{}@clip head_a
+  - a | preset: low
+    @0 C4 q
+@clip head_b
+  - b | preset: high
+    @0 C4 q
+@track first
+  clip: head_a [0q - 1q]
   clip: later [2q - 34q]
 @track second
-  @clip head_b [0q - 1q]
-    - b | preset: high
-      C4 q
+  clip: head_b [0q - 1q]
   clip: later [2q - 34q]
 "#,
-            "    C4 1/128q\n".repeat(4096),
+            (0..4096)
+                .map(|index| format!("    @{index}/128q C4 1/128q\n"))
+                .collect::<String>(),
         );
         let dir = tempfile::tempdir().unwrap();
         let state = clip_state_from(&source);
@@ -448,25 +516,33 @@ mod tests {
   effects:
     - duck | compression: threshold=-40dB, ratio=10:1, attack=0.1ms, release=50ms, knee=0dB, makeup=0dB, mix=100%
     - delay: time_l=150ms, time_r=180ms, feedback=35%, mix=30%
+@clip sustained
+  - lead | preset: tone, routes: [sum]
+    @0 A4 q
+  - bass | preset: tone, routes: [sum]
+    @0 D3 q
+
+@clip trigger
+  - kick | preset: key, routes: [bus(sum).fx(duck).sidechain1: 100%]
+    @0 D3 q
+
+@clip muted_note
+  - voice | preset: tone
+    @0 C4 q
+
+@clip outside_note
+  - voice | preset: tone
+    @0 E4 q
+
 @track child
-  @clip sustained [0 - 1q]
-    - lead | preset: tone, routes: [sum]
-      A4 q
-    - bass | preset: tone, routes: [sum]
-      D3 q
+  clip: sustained [0 - 1q]
 @track detector
-  @clip trigger [0 - 1q]
-    - kick | preset: key, routes: [bus(sum).fx(duck).sidechain1: 100%]
-      D3 q
+  clip: trigger [0 - 1q]
 @track absent
 @track muted | mute
-  @clip muted_note [0 - 1q]
-    - voice | preset: tone
-      C4 q
+  clip: muted_note [0 - 1q]
 @track outside
-  @clip outside_note [2q - 3q]
-    - voice | preset: tone
-      E4 q
+  clip: outside_note [2q - 3q]
 "#;
         let dir = tempfile::tempdir().unwrap();
         let render = |name: &str, source: &str| {
@@ -571,6 +647,11 @@ mod tests {
         assert!(retain(&"0".repeat(64)).is_err());
         let result = retain(&digest).unwrap();
         assert_eq!(result["retention_limited"], false);
+        for track in [2, 3] {
+            let row = &result["retention_manifest"][track + 1usize];
+            assert_eq!(row["track_index"], track);
+            assert_eq!(row["status"], "tap_unavailable");
+        }
         let retained = result["retained_sources"].as_array().unwrap();
         assert_eq!(retained.len(), 3);
         let other_session = session();
@@ -582,8 +663,10 @@ mod tests {
             assert_eq!(clock, manifest.clock_for(entry).unwrap());
             render_clock::open_verified(&saved, &clock, None).unwrap();
         }
-        let without_key =
-            source.replace("      D3 q\n@track absent", "      rest q\n@track absent");
+        let without_key = source.replace(
+            "    @0 D3 q\n\n@clip muted_note",
+            "    @0 rest q\n\n@clip muted_note",
+        );
         let (other, _, _) = render("key-suppressed.wav", &without_key);
         let read = |path| {
             hound::WavReader::open(path)
@@ -607,6 +690,360 @@ mod tests {
     }
 
     #[test]
+    fn synchronized_detector_captures_the_actual_sum_and_rejects_duplicate_aliases() {
+        use crate::render_clock::{self, RenderTap};
+        let state = clip_state_from(
+            r#"@project
+  tempo: 120
+@preset tone | source: builtin, plugin: "builtin.test_tone"
+  params: {frequency: 220, amplitude: 0.22}
+@bus key | routes: [bus(room).fx1.sidechain1: 50%]
+@bus aux | routes: [bus(room).fx(duck).sidechain1: 25%]
+@bus room
+  effects:
+    - duck | compression: threshold=-40dB, ratio=10:1, attack=0.1ms, release=50ms, knee=0dB, makeup=0dB, mix=100%
+@clip line
+  - lead | preset: tone, routes: [room]
+    @0 A4 q
+  - kick | preset: tone, routes: [key]
+    @0 C4 q
+  - clap | preset: tone, routes: [aux]
+    @0.25 D4 q
+@track notes
+  clip: line [0 - 1q]
+"#,
+        );
+        state.lock_inner().audio.sample_rate = 48_000;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mix.wav").display().to_string();
+        let address = "bus(room).fx1.sidechain1";
+        let request = RangeRequest {
+            stems: true,
+            float_wav: true,
+            capture_buses: vec!["key".into(), "aux".into()],
+            capture_detectors: vec![address.into()],
+            ..excerpt()
+        };
+        let mut duplicate = request.clone();
+        duplicate
+            .capture_detectors
+            .push("bus(room).fx(duck).sidechain1".into());
+        let error = stage_window(Some(path.clone()), duplicate, None, &state, None)
+            .err()
+            .unwrap();
+        assert!(error.contains("requested twice"), "{error}");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        let mix = stage_window(Some(path), request, None, &state, None)
+            .unwrap()
+            .publish(false)
+            .unwrap()
+            .rendered;
+        let [key, aux, detector] = mix.signal_stems.as_slice() else {
+            panic!("missing synchronized tap")
+        };
+        let clock = render_clock::read(Path::new(&detector.path)).unwrap();
+        assert_eq!(
+            clock.context,
+            render_clock::read(Path::new(&key.path)).unwrap().context
+        );
+        assert_eq!(clock.source.tap, RenderTap::DetectorInput);
+        assert_eq!(clock.source.detector.as_deref(), Some(address));
+        assert!(clock.source.owner_id.is_some());
+        let read = |path: &str| {
+            hound::WavReader::open(path)
+                .unwrap()
+                .into_samples::<f32>()
+                .map(Result::unwrap)
+                .collect::<Vec<_>>()
+        };
+        let a = read(&key.path);
+        let b = read(&aux.path);
+        let sum = read(&detector.path);
+        assert_eq!(sum.len(), 24_000);
+        assert_eq!(a.len(), sum.len());
+        assert_eq!(b.len(), sum.len());
+        assert!(a[..10_000].iter().any(|v| v.abs() > 0.01));
+        assert!(b[14_000..].iter().any(|v| v.abs() > 0.01));
+        for ((x, y), z) in a.iter().zip(&b).zip(&sum) {
+            assert!((x * 0.5 + y * 0.25 - z).abs() < 1e-5, "{x} {y} {z}");
+        }
+    }
+
+    #[test]
+    fn synchronized_bus_and_single_return_resolve_the_same_authored_fader() {
+        use crate::render_clock::{self, RenderTap};
+        let state = clip_state_from(
+            r#"@project
+  tempo: 120
+  export: {container: wav, sample_rate: 48000}
+@preset tone | source: builtin, plugin: "builtin.test_tone"
+  params: {frequency: 220, amplitude: 0.22}
+@bus room | vol: -6dB, routes: [clean: {tap: pre_fx}, fx: {tap: pre}, master]
+  effects:
+    - limiter: lookahead=10ms
+    - gain: factor=0.5
+@bus clean
+@bus fx
+@clip line
+  - lead | preset: tone, routes: [room]
+    @0 A4 q
+@track notes
+  clip: line [0 - 1q]
+"#,
+        );
+        state.lock_inner().audio.sample_rate = 44_100;
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).display().to_string();
+        let request = RangeRequest {
+            stems: true,
+            float_wav: true,
+            capture_buses: vec!["fx".into(), "room".into(), "clean".into()],
+            ..excerpt()
+        };
+        for rejected in [
+            RangeRequest {
+                stems: false,
+                ..request.clone()
+            },
+            RangeRequest {
+                tracks: Some(vec![0]),
+                ..request.clone()
+            },
+            RangeRequest {
+                capture_buses: vec!["missing".into()],
+                ..request.clone()
+            },
+            RangeRequest {
+                capture_buses: vec!["room".into(), "room".into()],
+                ..request.clone()
+            },
+        ] {
+            assert!(stage_window(Some(path("invalid.wav")), rejected, None, &state, None).is_err());
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
+        let mix = stage_window(Some(path("mix.wav")), request, None, &state, None)
+            .unwrap()
+            .publish(false)
+            .unwrap()
+            .rendered;
+        let manifest = render_clock::read_manifest(
+            Path::new(mix.manifest_path.as_ref().unwrap()),
+            mix.manifest_sha256.as_ref().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(mix.signal_stems.len(), 3);
+        let samples = |path: &str| {
+            hound::WavReader::open(path)
+                .unwrap()
+                .into_samples::<f32>()
+                .map(Result::unwrap)
+                .collect::<Vec<_>>()
+        };
+        let mut stems = Vec::new();
+        for (stem, expected) in mix.signal_stems.iter().zip(["fx", "room", "clean"]) {
+            assert_eq!(stem.target, expected);
+            let clock = render_clock::read(Path::new(&stem.path)).unwrap();
+            assert_eq!(clock.context, manifest.context);
+            assert_eq!(clock.source.tap, RenderTap::BusOutput);
+            assert_eq!(clock.source.bus.as_deref(), Some(expected));
+            assert!(clock.source.owner_id.is_some());
+            stems.push(samples(&stem.path));
+        }
+        let [fx, room, clean] = stems.as_slice() else {
+            unreachable!()
+        };
+        assert!(clean.iter().any(|v| v.abs() > 0.01));
+        for ((&dry, &wet), &out) in clean.iter().zip(fx).zip(room) {
+            assert!((wet - dry * 0.5).abs() < 1e-5);
+            assert!((out - wet * 10f32.powf(-6.0 / 20.0)).abs() < 1e-5);
+        }
+        let single = stage_window(
+            Some(path("return.wav")),
+            RangeRequest {
+                float_wav: true,
+                ..excerpt()
+            },
+            Some("room"),
+            &state,
+            None,
+        )
+        .unwrap()
+        .publish(false)
+        .unwrap()
+        .rendered;
+        assert_eq!(single.bus.as_deref(), Some("room"));
+        assert_eq!(single.sample_rate, 48_000);
+        assert!(single.signal_stems.is_empty() && single.stems.is_empty());
+        assert!(single.manifest_path.is_none());
+        let actual = samples(&single.path);
+        assert_eq!(actual.len(), room.len());
+        let first = actual.iter().zip(room).position(|(a, b)| a != b);
+        assert_eq!(
+            first, None,
+            "single bus output differs from its simultaneous tap"
+        );
+    }
+
+    #[test]
+    fn authored_clap_preparation_owns_only_the_selected_performance() {
+        oc_host::application_main::ApplicationMainExecutor::ensure_test_executor()
+            .expect("test application executor");
+        let state = clip_state_from(
+            r#"@project
+  tempo: 120
+@preset p | source: clap, plugin: "test.fixture.clap.silent"
+@clip c
+  - voice | preset: p
+    @0 C4 q
+@track A
+  clip: c [0 - 1]
+@track B
+  clip: c [0 - 1]"#,
+        );
+        let request = RangeRequest {
+            tracks: Some(vec![0]),
+            ..excerpt()
+        };
+        let prepared = super::super::fork_offline_plugin_instances_with_cancel(
+            &state,
+            Default::default(),
+            None,
+            super::super::OfflinePurpose::Window {
+                request: &request,
+                filter: None,
+                reuse_master: false,
+                synchronized: false,
+            },
+        )
+        .unwrap();
+        let track = &prepared.project.as_ref().unwrap().tracks[0];
+        assert_eq!(prepared.instances.len(), 1);
+        assert!(
+            prepared
+                .instances
+                .contains_key(track.preset.as_ref().unwrap())
+        );
+        drop(prepared);
+        let all = super::super::fork_offline_plugin_instances(&state).unwrap();
+        assert_eq!(all.instances.len(), 2);
+        assert!(state.lock_inner().plugin_instances.is_empty());
+    }
+
+    #[test]
+    fn insert_taps_exclude_downstream_gain_and_keep_the_detector() {
+        use super::super::{RangeFilter, stage_window_filtered};
+        use oc_dsl::authored::lowering::contributions::{OutputTap, TapPoint};
+
+        let source = r#"@project
+  tempo: 120
+  export: {container: wav, sample_rate: 48000}
+@preset p | source: builtin, plugin: "builtin.test_tone"
+  params: {frequency: 220, amplitude: 0.1}
+  effects:
+    - gain: factor=0.5
+    - compression: threshold=-40dB, ratio=10:1, attack=0.1ms, release=50ms, knee=0dB, makeup=0dB, mix=100%
+@preset drum | source: builtin, plugin: "builtin.test_tone"
+  params: {frequency: 110, amplitude: 0.5}
+@bus room | vol: -6dB
+  effects:
+    - gain: factor=0.25
+@clip line
+  - part | preset: p, routes: [room], pan: 0.25, vol: -6dB
+    @0 C4 q mf
+@clip key
+  - beat | preset: drum, routes: [clip(line).part.out(main).fx2.sidechain1]
+    @0 D4 q mf
+@track notes
+  clip: line [0 - 1]
+@track kick
+  clip: key [0 - 1]"#;
+        let capture = |state: &AppState, point, bus: Option<&str>| {
+            let filter = RangeFilter {
+                tap: Some(OutputTap { point, port: None }),
+                ..Default::default()
+            };
+            let request = RangeRequest {
+                tracks: bus.is_none().then(|| vec![0]),
+                float_wav: true,
+                ..excerpt()
+            };
+            let mut staged =
+                stage_window_filtered(None, request, Some(&filter), bus, state, None, false)
+                    .unwrap();
+            assert_eq!(staged.rendered.sample_rate, 48_000);
+            assert_eq!(staged.rendered.frames, 12_000);
+            assert!(!staged.rendered.cache_hit);
+            std::mem::take(&mut staged.samples)
+        };
+        let state = clip_state_from(source);
+        state.lock_inner().audio.sample_rate = 44_100;
+        let dry = capture(&state, TapPoint::Source, None);
+        let gain = capture(&state, TapPoint::AfterInsert(1.try_into().unwrap()), None);
+        assert!(dry.iter().any(|s| s.abs() > 0.01));
+        assert!(dry.iter().zip(&gain).all(|(a, b)| *a * 0.5 == *b));
+        let wet = capture(&state, TapPoint::PostFx, None);
+        let energy = |pcm: &[f32]| pcm[2400..].iter().map(|s| s * s).sum::<f32>();
+        assert!(energy(&wet) > 0.0 && energy(&wet) < energy(&gain) * 0.1);
+        let no_key = clip_state_from(&source.replace("amplitude: 0.5", "amplitude: 0.00001"));
+        let unaffected = capture(&no_key, TapPoint::PostFx, None);
+        assert!(unaffected == gain);
+        let input = capture(&state, TapPoint::Source, Some("room"));
+        let output = capture(&state, TapPoint::PostFx, Some("room"));
+        assert!(energy(&input) > 0.0);
+        assert!(input.iter().zip(&output).all(|(a, b)| *a * 0.25 == *b));
+    }
+
+    #[test]
+    fn cancelled_range_drops_staged_audio_and_manifest_before_publication() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        for cancel_before_checkpoint in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = clip_state();
+            let mix = dir.path().join("mix.wav");
+            fs::write(&mix, b"existing mix").unwrap();
+            let token = Arc::new(AtomicBool::new(false));
+            let staged = stage_window(
+                Some(mix.display().to_string()),
+                RangeRequest {
+                    stems: true,
+                    float_wav: true,
+                    ..excerpt()
+                },
+                None,
+                &state,
+                Some(token.clone()),
+            )
+            .unwrap();
+            let RangeOutput::Files(files) = &staged.output else {
+                panic!("missing explicit output");
+            };
+            let staging = files.directory.path().to_owned();
+            let manifest = crate::render_clock::manifest_path(&mix);
+            assert!(staged.rendered.manifest_sha256.is_some());
+            if cancel_before_checkpoint {
+                token.store(true, Ordering::Release);
+            }
+            let check = |_: &crate::state::AppStateInner| {
+                assert!(!cancel_before_checkpoint);
+                token.store(true, Ordering::Release);
+                Err(oc_engine::render_cancel::CANCELLED_MESSAGE.into())
+            };
+            assert_eq!(
+                staged.publish_checked(false, Some(&check)).unwrap_err(),
+                oc_engine::render_cancel::CANCELLED_MESSAGE
+            );
+            assert_eq!(fs::read(&mix).unwrap(), b"existing mix");
+            assert!(!manifest.exists());
+            assert!(!staging.exists());
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
     fn range_publication_rechecks_revision_and_epoch_after_encoding() {
         for rollback in [false, true] {
             let dir = tempfile::tempdir().unwrap();
@@ -625,6 +1062,10 @@ mod tests {
             };
             assert!(files.files.len() > 1);
             let evidence = staged.rendered.clip_evidence.as_ref().unwrap();
+            assert_eq!(
+                Some(evidence.dsl_sha.clone()),
+                crate::project_data::content_sha256_bytes(state.lock_inner().dsl_source.as_bytes())
+            );
             assert!(evidence.output_sha256.is_some());
             assert_eq!(
                 evidence.output_sha256,

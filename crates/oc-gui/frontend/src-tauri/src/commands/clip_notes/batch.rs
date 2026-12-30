@@ -27,15 +27,44 @@ pub(super) enum MemberChange {
     },
 }
 
-pub(super) fn locate(
+pub(super) struct PreparedBatch {
+    edits: HashMap<usize, Members>,
+    inserts: Vec<MemberChange>,
+}
+
+pub(super) fn prepare(
     events: &[InstrumentEvent],
-    changes: &[MemberChange],
-) -> Result<HashMap<EventId, usize>, Issue> {
+    changes: Vec<MemberChange>,
+) -> Result<PreparedBatch, Issue> {
     if changes.len() > SourceLimits::default().max_index_entries {
         return Err(Issue::refusal("clip.limit", "Too many clip note changes."));
     }
     // The occurrence copy preserves order but creates its own event IDs.
-    Ok(events.iter().enumerate().map(|(i, e)| (e.id, i)).collect())
+    let indices: HashMap<_, _> = events.iter().enumerate().map(|(i, e)| (e.id, i)).collect();
+    let mut edits = HashMap::<usize, Members>::new();
+    let mut inserts = Vec::new();
+    for change in changes {
+        let (event, member) = match &change {
+            MemberChange::Update {
+                event_id, member, ..
+            }
+            | MemberChange::Delete { event_id, member } => (event_id, *member),
+            MemberChange::Insert { .. } => {
+                inserts.push(change);
+                continue;
+            }
+        };
+        let index = *indices.get(event).ok_or_else(target)?;
+        if edits
+            .entry(index)
+            .or_default()
+            .insert(member, change)
+            .is_some()
+        {
+            return Err(target());
+        }
+    }
+    Ok(PreparedBatch { edits, inserts })
 }
 
 #[derive(Clone)]
@@ -170,10 +199,8 @@ fn edit_event(event: &InstrumentEvent, changes: Members) -> Result<Vec<EventVari
                     if pad.is_some() {
                         return Err(target());
                     }
-                    if let Some(pitch) = pitch
-                        && key.checked_to_midi() != Some(pitch)
-                    {
-                        *key = Pitch::from_midi(pitch).ok_or_else(target)?;
+                    if let Some(pitch) = pitch {
+                        change_pitch(key, pitch)?;
                     }
                     Ok(())
                 },
@@ -219,121 +246,49 @@ fn edit_event(event: &InstrumentEvent, changes: Members) -> Result<Vec<EventVari
     }
 }
 
-fn quarters(position: &Position) -> Option<Rational> {
-    position
-        .exact()
-        .filter(|e| e.time.is_zero() && !e.anchored)
-        .map(|e| e.musical)
-}
-
-fn advance(step: StepMode, kind: &EventKind) -> Rational {
-    match step {
-        StepMode::Follow => length(kind),
-        StepMode::Fixed(step) => step,
-    }
-}
-
 pub(super) fn apply(
     events: &mut Vec<InstrumentEvent>,
-    changes: Vec<MemberChange>,
-    indices: HashMap<EventId, usize>,
-    step: StepMode,
+    PreparedBatch { mut edits, inserts }: PreparedBatch,
     inferred: bool,
     ids: &mut Ids,
 ) -> Result<NoteRetirements, Issue> {
-    if changes.is_empty() {
+    if edits.is_empty() && inserts.is_empty() {
         return Ok(NoteRetirements::default());
-    }
-    let mut edits = HashMap::<usize, Members>::new();
-    let mut inserts = Vec::new();
-    for change in changes {
-        let (event, member) = match &change {
-            MemberChange::Update {
-                event_id, member, ..
-            }
-            | MemberChange::Delete { event_id, member } => (event_id, *member),
-            MemberChange::Insert { .. } => {
-                inserts.push(change);
-                continue;
-            }
-        };
-        let index = *indices.get(event).ok_or_else(target)?;
-        if edits
-            .entry(index)
-            .or_default()
-            .insert(member, change)
-            .is_some()
-        {
-            return Err(target());
-        }
     }
 
     let mut deleted = NoteRetirements::default();
-    let mut original = mem::take(events).into_iter().enumerate().peekable();
-    let mut cursor = Some(Rational::zero());
-    let mut aligned = true;
-    while let Some((index, mut event)) = original.next() {
-        let start = event.position.as_ref().map_or(cursor, quarters);
-        let old_advance = advance(step, &event.kind);
-        cursor = start.and_then(|q| q.checked_add(old_advance).ok());
-        let pin = || {
-            start
-                .map(Position::from_quarters)
-                .ok_or_else(cursor_refusal)
-        };
+    for (index, mut event) in mem::take(events).into_iter().enumerate() {
         let Some(changes) = edits.remove(&index) else {
-            if !aligned && event.position.is_none() {
-                event.position = Some(pin()?);
-            }
             events.push(event);
-            aligned = true;
             continue;
         };
-        let mut next = edit_event(&event, changes)?;
-        if next.is_empty()
-            && (inferred || original.peek().is_some_and(|(_, e)| e.position.is_none()))
-        {
-            // Keep a cursor advance or an inferred extent when no chord member survives.
+        let next = edit_event(&event, changes)?;
+        if next.is_empty() && inferred {
+            // A rest can preserve an inferred extent after the last note is erased.
             let duration = match event.kind {
                 EventKind::Notes { performance, .. } | EventKind::Hits { performance, .. } => {
                     performance.duration
                 }
                 _ => return Err(target()),
             };
-            if !aligned && event.position.is_none() {
-                event.position = Some(pin()?);
-            }
             event.kind = EventKind::Rest { duration };
             event.channel = None;
-            if inferred {
-                deleted.rests.push(GeneratedRest {
-                    staged: events.len(),
-                    original: index,
-                });
-            }
+            deleted.rests.push(GeneratedRest {
+                staged: events.len(),
+                original: index,
+            });
             events.push(event);
-            aligned = true;
         } else if next.is_empty() {
             deleted.slots.push(index);
         } else {
-            for (member_group, variant) in next.drain(..).enumerate() {
-                let mut position = variant.position;
-                if position.is_none() && (!aligned || member_group != 0) {
-                    position = Some(pin()?);
-                }
-                aligned = (same_position(position.as_ref(), event.position.as_ref())
-                    || position
-                        .as_ref()
-                        .and_then(quarters)
-                        .is_some_and(|q| Some(q) == start))
-                    && advance(step, &variant.kind) == old_advance;
+            for (member_group, variant) in next.into_iter().enumerate() {
                 events.push(InstrumentEvent {
                     id: if member_group == 0 {
                         event.id
                     } else {
                         EventId(ids.next()?)
                     },
-                    position,
+                    position: variant.position,
                     channel: event.channel,
                     kind: variant.kind,
                 });

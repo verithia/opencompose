@@ -1,6 +1,6 @@
 //! Session IDs survive edits, parser IDs index source spans. Bridge the two
 //! by declaration order, never by assuming an ID is also a line number.
-use super::{ClipContent, Issue, Source, target};
+use super::{ClipContent, ClipDefinition, Issue, Source, target};
 use crate::state::clip_document::{
     SourcePatch,
     splice::{append_canonical_block, document_line, line_at, newline, render_splices},
@@ -28,7 +28,7 @@ pub(super) enum Change {
 
 #[derive(Clone, Copy)]
 pub(super) enum AnchorChange {
-    Insert(usize),
+    Insert { before: usize, new: usize },
     Remove(usize),
     Replace(usize, usize),
 }
@@ -63,27 +63,30 @@ impl Changes {
         after: &[AutomationPoint],
     ) -> Result<Vec<AnchorChange>, Issue> {
         let mut changes = vec![];
-        let mut old = before.iter().enumerate().peekable();
-        let mut new = after.iter().enumerate().peekable();
-        while let (Some(&(i, a)), Some(&(j, b))) = (old.peek(), new.peek()) {
-            if a.id == b.id {
-                if a != b {
-                    changes.push(AnchorChange::Replace(i, j));
+        // Multiple inserts can share one source anchor. Match survivors by
+        // identity so an insertion and deletion can cancel in length without
+        // turning subsequent points into replacements.
+        let mut old = 0;
+        let mut original_ids = None;
+        for (new, point) in after.iter().enumerate() {
+            if before.get(old).is_none_or(|prev| prev.id != point.id) {
+                let ids = original_ids
+                    .get_or_insert_with(|| before.iter().map(|p| p.id).collect::<HashSet<_>>());
+                if !ids.contains(&point.id) {
+                    changes.push(AnchorChange::Insert { before: old, new });
+                    continue;
                 }
-                old.next();
-                new.next();
-            } else if before.len() > after.len() {
-                changes.push(AnchorChange::Remove(i));
-                old.next();
-            } else if after.len() > before.len() {
-                changes.push(AnchorChange::Insert(j));
-                new.next();
-            } else {
-                return Err(target());
+                while before.get(old).is_some_and(|prev| prev.id != point.id) {
+                    changes.push(AnchorChange::Remove(old));
+                    old += 1;
+                }
             }
+            if before.get(old).ok_or_else(target)? != point {
+                changes.push(AnchorChange::Replace(old, new));
+            }
+            old += 1;
         }
-        changes.extend(old.map(|(i, _)| AnchorChange::Remove(i)));
-        changes.extend(new.map(|(i, _)| AnchorChange::Insert(i)));
+        changes.extend((old..before.len()).map(AnchorChange::Remove));
         Ok(changes)
     }
 
@@ -232,36 +235,94 @@ impl Changes {
         previous: Source,
         replacement: Source,
     ) -> Result<SourcePatch, Issue> {
-        let clip = previous.clip(reader.project()).ok_or_else(target)?;
-        let block = match previous {
-            Source::Definition(index) => reader.clip_block(index),
-            Source::Placement { row, .. } => {
-                let start = reader.line_span(clip.id.0).ok_or_else(target)?.start();
-                reader.track_block(row).and_then(|track| {
-                    track
-                        .children
-                        .into_iter()
-                        .find(|line| line.span.start() == start)
-                })
+        let edits = self.local_patches(reader, new, previous, replacement)?;
+        SourcePatch::new(reader.text(), edits).ok_or_else(target)
+    }
+
+    pub(super) fn local_patches(
+        &self,
+        reader: &OwnedEditSession,
+        new: &Document<'_>,
+        previous: Source,
+        replacement: Source,
+    ) -> Result<Vec<(Range<usize>, String)>, Issue> {
+        let (clip, block) = local_clip(reader, previous)?;
+        self.local_edits(reader, (&block, &clip.content), new, replacement)
+    }
+
+    /// Apply the edit to the original declaration bytes and give the private
+    /// copy its new name. An inline copy lifts only its clip body and trivia.
+    pub(super) fn isolated_copy(
+        &self,
+        reader: &OwnedEditSession,
+        new: &Document<'_>,
+        previous: Source,
+    ) -> Result<String, Issue> {
+        let (clip, block) = local_clip(reader, previous)?;
+        let replacement = Source::Definition(0);
+        let (updated, _) = selected(new, replacement)?;
+        let mut edits = self.local_edits(reader, (&block, &clip.content), new, replacement)?;
+        let source = reader.text();
+        let start = block.span.start();
+        let margin = margin(source, &block);
+        let subtree = reader.subtree_range(clip.id.0).ok_or_else(target)?;
+        let end = definition_end(source, subtree.end, margin.len());
+        match previous {
+            Source::Definition(_) => edits.push((
+                definition_symbol(source, &block).ok_or_else(target)?,
+                new.source.text[definition_symbol(new.source.text, updated).ok_or_else(target)?]
+                    .to_owned(),
+            )),
+            Source::Placement { .. } => {
+                // The original placement still owns its header comment.
+                let after = block.span.end();
+                let stop = source[after..]
+                    .find(['\r', '\n'])
+                    .map_or(source.len(), |offset| after + offset);
+                edits.push((start..stop, updated.text.to_owned()));
             }
         }
-        .ok_or_else(target)?;
-        let source = reader.text();
+        for (range, _) in &mut edits {
+            if range.start < start || range.end > end {
+                return Err(target());
+            }
+            *range = range.start - start..range.end - start;
+        }
+        let copy = render_splices(&source[start..end], edits)?;
+        if margin.is_empty() {
+            return Ok(copy);
+        }
+        let mut lines = copy.split_inclusive('\n');
+        let mut lifted = String::with_capacity(copy.len());
+        lifted.push_str(lines.next().ok_or_else(target)?);
+        for line in lines {
+            lifted.push_str(line.strip_prefix(margin).unwrap_or(line));
+        }
+        Ok(lifted)
+    }
+
+    fn local_edits(
+        &self,
+        reader: &OwnedEditSession,
+        (block, before): (&Line<'_>, &ClipContent),
+        new: &Document<'_>,
+        replacement: Source,
+    ) -> Result<Vec<(Range<usize>, String)>, Issue> {
         let mut edits = Vec::new();
         let (updated, content) = selected(new, replacement)?;
         let old_line = |id| {
             let at = reader.line_span(id).ok_or_else(target)?.start();
-            line_at(std::slice::from_ref(&block), at).ok_or_else(target)
+            line_at(std::slice::from_ref(block), at).ok_or_else(target)
         };
         self.collect(
-            (source, reader.newline()),
-            (&block, &clip.content),
+            (reader.text(), reader.newline()),
+            (block, before),
             old_line,
             (updated, content),
             new,
             &mut edits,
         )?;
-        SourcePatch::new(source, edits).ok_or_else(target)
+        Ok(edits)
     }
 
     fn merge_selected(
@@ -336,9 +397,12 @@ impl Changes {
             };
             for &change in changes {
                 let patch = match change {
-                    AnchorChange::Insert(index) => {
+                    AnchorChange::Insert {
+                        before: old,
+                        new: index,
+                    } => {
                         let next = line(new, after.points[index].id.0)?;
-                        if let Some(anchor) = before.points.get(index) {
+                        if let Some(anchor) = before.points.get(old) {
                             let following = old_line(anchor.id.0)?;
                             insert_before(source, following, next.text, newline)
                         } else {
@@ -347,7 +411,10 @@ impl Changes {
                     }
                     AnchorChange::Remove(index) => {
                         let previous = old_line(before.points[index].id.0)?;
-                        (span(previous), String::new())
+                        (
+                            remove_event(source, previous, newline, edits),
+                            String::new(),
+                        )
                     }
                     AnchorChange::Replace(i, j) => {
                         let previous = old_line(before.points[i].id.0)?;
@@ -427,6 +494,58 @@ impl Changes {
     }
 }
 
+fn definition_symbol(source: &str, line: &Line<'_>) -> Option<Range<usize>> {
+    let header = line.header_range()?;
+    let name = source
+        .get(header.clone())?
+        .split_once(char::is_whitespace)?
+        .1
+        .trim_start();
+    Some(header.end - name.len()..header.end)
+}
+
+fn local_clip(
+    reader: &OwnedEditSession,
+    previous: Source,
+) -> Result<(&ClipDefinition, Line<'_>), Issue> {
+    let clip = previous.clip(reader.project()).ok_or_else(target)?;
+    let block = match previous {
+        Source::Definition(index) => reader.clip_block(index),
+        Source::Placement { row, .. } => {
+            let start = reader.line_span(clip.id.0).ok_or_else(target)?.start();
+            reader.track_block(row).and_then(|track| {
+                track
+                    .children
+                    .into_iter()
+                    .find(|line| line.span.start() == start)
+            })
+        }
+    }
+    .ok_or_else(target)?;
+    Ok((clip, block))
+}
+
+pub(super) fn next_line(source: &str, at: usize) -> usize {
+    source[at..]
+        .find('\n')
+        .map_or(source.len(), |offset| at + offset + 1)
+}
+
+pub(super) fn definition_end(source: &str, last_token: usize, indent: usize) -> usize {
+    let mut end = next_line(source, last_token);
+    let mut cursor = end;
+    for line in source[end..].split_inclusive('\n') {
+        cursor += line.len();
+        let text = line.trim_start();
+        if text.starts_with("//") && line.len() - text.len() > indent {
+            end = cursor;
+        } else if !text.is_empty() {
+            break;
+        }
+    }
+    end
+}
+
 /// Source bytes that hold `key: value` with one separator, or the whole
 /// indented line when the property stands alone on it. The staged parse
 /// rejects any result that does not read back as the edited clip.
@@ -460,6 +579,16 @@ fn removal(source: &str, line: &Line<'_>, key: &str) -> Option<Range<usize>> {
     } else {
         return Some(start..value.end);
     };
+    // Keep the final line break as the shared anchor for new playback
+    // properties added in the same edit. Consume the preceding break instead.
+    if value.end == line.span.start() + block(source, line).len() && line_start > 0 {
+        let preceding = if source[..line_start].ends_with("\r\n") {
+            2
+        } else {
+            1
+        };
+        return Some(line_start - preceding..value.end + tail);
+    }
     Some(line_start..value.end + tail + end)
 }
 
@@ -613,51 +742,68 @@ pub(in crate::commands) fn preset_reference_source(
 }
 
 pub(crate) struct EffectSlot {
-    pub preset: usize,
-    pub group: usize,
+    pub chain: oc_dsl::authored::EffectChain,
     pub slot: usize,
 }
 
-/// Splice one recipe entry by ordinal, preserving the authored spelling of
-/// the other entries and any existing implicit main group.
+/// Splice one insert by ordinal without binding all of the old project syntax.
 pub(crate) fn effect_source(
-    old: &Document<'_>,
+    old: &OwnedEditSession,
     new: &Document<'_>,
-    EffectSlot {
-        preset,
-        group,
-        slot,
-    }: EffectSlot,
+    EffectSlot { chain, slot }: EffectSlot,
 ) -> Result<String, Issue> {
-    let source = old.source.text;
-    let before = old.project.presets.get(preset).ok_or_else(target)?;
-    let after = new.project.presets.get(preset).ok_or_else(target)?;
-    let fx = after
-        .effects
-        .get(group)
-        .and_then(|group| group.chain.get(slot))
+    use oc_dsl::authored::EffectChain;
+    let source = old.text();
+    let fx = chain
+        .effects(&new.project)
+        .and_then(|c| c.get(slot))
         .ok_or_else(target)?;
     let next = line(new, fx.id.0)?;
     let nl = newline(source);
-    let patch = if let Some(previous) = before.effects.get(group) {
-        if let Some(existing) = previous.chain.get(slot) {
-            (span(line(old, existing.id.0)?), next.text.to_owned())
-        } else if slot == previous.chain.len() {
-            let last = line(old, previous.chain.last().ok_or_else(target)?.id.0)?;
-            insert_after(source, last, &[next.text], nl, margin(source, last))
+    let patch = if let Some(previous) = chain.effects(old.project()).filter(|c| !c.is_empty()) {
+        if let Some(existing) = previous.get(slot) {
+            (
+                span(&old.insert_line(existing.id).ok_or_else(target)?),
+                next.text.to_owned(),
+            )
+        } else if slot == previous.len() {
+            let last = old
+                .insert_line(previous.last().ok_or_else(target)?.id)
+                .ok_or_else(target)?;
+            insert_after(source, &last, &[next.text], nl, margin(source, &last))
         } else {
             return Err(target());
         }
-    } else if group == before.effects.len() && slot == 0 {
+    } else if slot == 0 {
         let canonical = new.source.text;
-        let effects = |row: &'_ Line<'_>| {
+        let effects = |row: &Line<'_>| {
             row.children
                 .iter()
                 .position(|child| child.text == "effects:")
         };
-        let written = line(new, after.id.0)?;
+        let written = match chain {
+            EffectChain::Bus(i) => line(new, new.project.buses.get(i).ok_or_else(target)?.id.0)?,
+            EffectChain::Preset { preset, .. } => line(
+                new,
+                new.project.presets.get(preset).ok_or_else(target)?.id.0,
+            )?,
+            EffectChain::Master => new
+                .source
+                .blocks
+                .iter()
+                .find(|row| {
+                    row.header_range()
+                        .is_some_and(|r| &canonical[r] == "@master")
+                })
+                .ok_or_else(target)?,
+        };
+        if chain == EffectChain::Master && old.project().master.is_none() {
+            let mut result = source.to_owned();
+            append_canonical_block(&mut result, block(canonical, written), nl)?;
+            return Ok(result);
+        }
         let written = &written.children[effects(written).ok_or_else(target)?];
-        let original = line(old, before.id.0)?;
+        let original = &old.insert_owner_block(chain).ok_or_else(target)?;
         let (parent, added) = if let Some(index) = effects(original) {
             (
                 &original.children[index],

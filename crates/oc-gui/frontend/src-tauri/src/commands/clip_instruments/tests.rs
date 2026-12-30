@@ -9,7 +9,7 @@ const SONG: &str = r#"// Keep this comment
     - gain: factor=0.5
 @clip phrase
   - OpenSynth | preset: OpenSynth
-    C4 q
+    @0 C4 q
 @track keys
   clip: phrase [0 - 1]
   clip: phrase [1 - 2]
@@ -90,18 +90,20 @@ fn creating_an_instrument_isolates_only_its_occurrence_in_one_undo() {
 }
 
 #[test]
-fn linked_and_inline_reuse_keep_the_existing_preset_and_all_of_its_effects() {
+fn linked_and_single_use_reuse_keep_the_existing_preset_and_all_of_its_effects() {
     let unrelated = format!(
         "@clip unrelated\n  - untouched | preset: OpenSynth\n{}",
-        "    D4 q // unrelated\n".repeat(256)
+        (0..256)
+            .map(|onset| format!("    @{onset} D4 q // unrelated\n"))
+            .collect::<String>()
     );
-    for (inline, song) in [
+    for (single_use, song) in [
         (false, SONG.to_owned()),
         (
             true,
             SONG.replace(
-                "@clip phrase\n  - OpenSynth | preset: OpenSynth\n    C4 q\n@track keys\n  clip: phrase [0 - 1]\n  clip: phrase [1 - 2]\n",
-                "@track keys\n  @clip phrase [0 - 1]\n    - OpenSynth | preset: OpenSynth\n      C4 q // keep this note\n",
+                "@clip phrase\n  - OpenSynth | preset: OpenSynth\n    @0 C4 q\n@track keys\n  clip: phrase [0 - 1]\n  clip: phrase [1 - 2]\n",
+                "@clip phrase\n  - OpenSynth | preset: OpenSynth\n    @0 C4 q // keep this note\n\n@track keys\n  clip: phrase [0 - 1]\n",
             ),
         ),
     ] {
@@ -121,7 +123,7 @@ fn linked_and_inline_reuse_keep_the_existing_preset_and_all_of_its_effects() {
         };
         let request = request(
             &state,
-            if inline { "occurrence" } else { "linked" },
+            if single_use { "occurrence" } else { "linked" },
             json!({"kind":"reuse","preset_id":original.presets[0].id}),
         );
         let work = oc_dsl::probe::scope();
@@ -133,7 +135,7 @@ fn linked_and_inline_reuse_keep_the_existing_preset_and_all_of_its_effects() {
 
         let project = snap.authored.unwrap().project;
         assert_eq!(project.presets, original.presets);
-        assert_eq!(project.clips.len(), if inline { 1 } else { 2 });
+        assert_eq!(project.clips.len(), original.clips.len());
         let definition = project.placed_clip_slot(0, 0, None).unwrap();
         let ClipContent::Instrument(clip) = &definition.get(&project).unwrap().content else {
             panic!()
@@ -156,7 +158,7 @@ fn linked_and_inline_reuse_keep_the_existing_preset_and_all_of_its_effects() {
         let edited = inner.dsl_source.to_string();
         assert!(edited.ends_with(&unrelated.replace('\n', "\r\n")));
         assert!(edited.starts_with("// Keep this comment\r\n"));
-        if inline {
+        if single_use {
             assert!(edited.contains("C4 q // keep this note\r\n"));
         }
         // Verify the source roundtrip, then lower without a reuse cache
@@ -176,7 +178,7 @@ fn linked_and_inline_reuse_keep_the_existing_preset_and_all_of_its_effects() {
 
 #[test]
 fn an_empty_clip_accepts_a_kit_with_real_synthesized_voices() {
-    let (_dir, state) = opened("@track beats\n  @clip bars [0 - 1] | length: 1q\n");
+    let (_dir, state) = opened("@clip bars | length: 1q\n\n@track beats\n  clip: bars [0 - 1]\n");
     let snap = submit(&state, request(&state, "occurrence", json!({"kind":"kit"}))).unwrap();
     let document = snap.authored.unwrap();
     assert!(document.playback_gap.is_none());
@@ -303,9 +305,9 @@ const CHANGE: &str = r#"@preset old | source: builtin, plugin: "builtin.open_syn
 @bus room
 @clip phrase
   - first | preset: old
-    A4 q
+    @0 A4 q
   - second | preset: old, ch: 4, routes: [room: 50%] // keep routing
-    [C4 E4] q v=80 // keep performance
+    @0 [C4 E4] q v=80 // keep performance
 @track row
   clip: phrase [0 - 1]
   clip: phrase [1 - 2]
@@ -388,7 +390,9 @@ fn unplaced_definition_accepts_an_instrument_and_a_preset_change() {
 fn replace_preset_changes_only_the_reference_and_reopens_with_one_undo() {
     let unrelated = format!(
         "@clip unrelated\n  - untouched | preset: old\n{}",
-        "    D4 q // retain unrelated source\n".repeat(256)
+        (0..256)
+            .map(|onset| format!("    @{onset} D4 q // retain unrelated source\n"))
+            .collect::<String>()
     );
     let source = format!("{CHANGE}{unrelated}").replace('\n', "\r\n");
     let (_dir, state) = opened(&source);
@@ -509,7 +513,7 @@ fn replace_preset_requires_the_same_named_kit_notes() {
   pad tap | note: C2
 @clip song
   - hand | preset: old
-    tap q
+    @0 tap q
 @track row
   clip: song [0 - 1]
 "#;
@@ -608,8 +612,8 @@ fn inspect_preset_replacement_classifies_all_presets_kits_bindings_and_used_pads
       - gain: factor=0.5
 @clip groove
   - drums | preset: big
-    kick q
-    snare q
+    @0 kick q
+    @1 snare q
 @track row
   clip: groove [0 - 1]
 "#;
@@ -704,8 +708,8 @@ fn replace_preset_creates_new_synth_and_maps_kit_pads_atomically_in_one_undo() {
   pad sd | note: E2
 @clip groove
   - drums | preset: old
-    kick q v=95
-    snare q v=80
+    @0 kick q v=95
+    @1 snare q v=80
 @track row
   clip: groove [0 - 1]
 "#;
@@ -865,7 +869,7 @@ fn manage_preset_renames_duplicates_and_safely_deletes_unused_presets() {
     - gain: factor=0.5
 @clip motif
   - lead | preset: used
-    C4 q
+    @0 C4 q
 @track row
   clip: motif [0 - 1]
 "#;

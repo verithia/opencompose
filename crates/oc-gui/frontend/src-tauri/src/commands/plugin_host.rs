@@ -668,7 +668,10 @@ fn load_preset_on_main(app: &tauri::AppHandle, preset_name: &str) -> Result<(), 
 /// it runs off the main dispatch queue, and the assert traps the process
 /// instead of returning an error. Anything reachable from a worker thread goes
 /// through here; work that is already on the main thread runs inline.
-pub(crate) fn on_main<T, F>(app: &tauri::AppHandle, work: F) -> Result<T, String>
+pub(crate) fn on_main<T, F>(
+    app: &tauri::AppHandle<impl tauri::Runtime>,
+    work: F,
+) -> Result<T, String>
 where
     T: Send + 'static,
     F: FnOnce(&AppState) -> Result<T, String> + Send + 'static,

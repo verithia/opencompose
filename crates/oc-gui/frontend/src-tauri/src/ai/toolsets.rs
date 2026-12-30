@@ -11,13 +11,14 @@ use crate::private_fs;
 use crate::tool_registry::{self, ToolId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 /// User toolset file name.
 pub const FILE_NAME: &str = "toolsets.json";
 const VERSION: u32 = 1;
+const MAX_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_ID_CHARS: usize = 64;
 const MAX_TITLE_CHARS: usize = 80;
 const MAX_TOOLS_PER_SET: usize = 200;
@@ -39,10 +40,12 @@ const BUNDLED: &[(&str, &str, &str, &[ToolId], bool)] = &[
     (
         "dsl-edit",
         "DSL edit",
-        "Read a subtree, propose one whole-subtree replacement, and keep the goal and plan",
+        "Read local music, transform selected events or replace a subtree, and keep the goal and plan",
         &[
             ToolId::ProjectGet,
             ToolId::ProjectInsert,
+            ToolId::ClipQuery,
+            ToolId::ClipEdit,
             ToolId::ClipOperation,
             ToolId::PictureTimecode,
             ToolId::ProjectDsl,
@@ -225,6 +228,9 @@ pub struct ToolsetFile {
     pub version: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sets: Vec<Toolset>,
+    /// An initial projection of already selected Clip tools, never a grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_resident: Option<Vec<String>>,
 }
 
 fn default_version() -> u32 {
@@ -324,17 +330,39 @@ pub fn accept(file: ToolsetFile) -> (Vec<Toolset>, Vec<String>) {
     (sets, warnings)
 }
 
-/// Reads the file. Any problem yields the bundled sets plus a warning: the
-/// switchboard is an optional layer, never a reason to fail the panel.
-pub fn load_from(path: &Path) -> (Vec<Toolset>, Vec<String>) {
-    let text = match std::fs::read_to_string(path) {
+struct Settings {
+    sets: Vec<Toolset>,
+    resident: Option<Vec<String>>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            sets: bundled(),
+            resident: None,
+        }
+    }
+}
+
+fn settings(path: &Path) -> (Settings, Vec<String>) {
+    let text = match std::fs::File::open(path).and_then(|file| {
+        let mut text = String::new();
+        file.take(MAX_FILE_BYTES + 1).read_to_string(&mut text)?;
+        if text.len() as u64 > MAX_FILE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "toolset file exceeds 1 MiB",
+            ));
+        }
+        Ok(text)
+    }) {
         Ok(text) => text,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return (bundled(), Vec::new());
+            return (Settings::default(), Vec::new());
         }
         Err(error) => {
             return (
-                bundled(),
+                Settings::default(),
                 vec![format!(
                     "could not read {}: {error}; using the bundled toolsets",
                     path.display()
@@ -343,29 +371,52 @@ pub fn load_from(path: &Path) -> (Vec<Toolset>, Vec<String>) {
         }
     };
     match parse(&text) {
-        Ok(file) => accept(file),
+        Ok(mut file) => {
+            let resident = file.clip_resident.take();
+            let (sets, mut warnings) = accept(file);
+            let resident = resident.filter(|names| {
+                let valid = names.len() <= MAX_TOOLS_PER_SET
+                    && names.iter().all(|name| tool_registry::is_panel_tool(name));
+                if !valid {
+                    warnings.push(format!(
+                        "{FILE_NAME}: invalid clip_resident list, using the default projection"
+                    ));
+                }
+                valid
+            });
+            (Settings { sets, resident }, warnings)
+        }
         Err(error) => (
-            bundled(),
+            Settings::default(),
             vec![format!("{error}; using the bundled toolsets")],
         ),
     }
 }
 
-static SETS: LazyLock<Vec<Toolset>> = LazyLock::new(|| {
+#[cfg(test)]
+fn load_from(path: &Path) -> (Vec<Toolset>, Vec<String>) {
+    let (settings, warnings) = settings(path);
+    (settings.sets, warnings)
+}
+
+static SETTINGS: LazyLock<Settings> = LazyLock::new(|| {
     if cfg!(test) {
-        // Tests install their own file; never read the developer's home file.
-        return bundled();
+        return Settings::default();
     }
-    let (sets, warnings) = load_from(&path());
+    let (settings, warnings) = settings(&path());
     for warning in &warnings {
         log::warn!("[ai] {warning}");
     }
-    sets
+    settings
 });
+
+pub(super) fn clip_resident() -> Option<&'static [String]> {
+    SETTINGS.resident.as_deref()
+}
 
 /// The effective sets: bundled first, then the user file's valid additions.
 pub fn effective() -> Vec<Toolset> {
-    SETS.clone()
+    SETTINGS.sets.clone()
 }
 
 /// Tool names a selection offers, in registry order. Unknown set ids are
@@ -374,7 +425,11 @@ pub fn effective() -> Vec<Toolset> {
 pub fn resolve(selection: &[String]) -> Vec<String> {
     let selected: BTreeSet<&str> = selection.iter().map(String::as_str).collect();
     let mut allowed: BTreeSet<&str> = BTreeSet::new();
-    for set in SETS.iter().filter(|set| selected.contains(set.id.as_str())) {
+    for set in SETTINGS
+        .sets
+        .iter()
+        .filter(|set| selected.contains(set.id.as_str()))
+    {
         for name in &set.tools {
             allowed.insert(name.as_str());
         }
@@ -401,7 +456,8 @@ pub fn offers(name: &str, selection: &[String]) -> bool {
 /// The refusal a call deserves when its toolset is not selected. Names the set
 /// that would enable the tool, or the file to edit when no set carries it.
 pub fn refusal(name: &str, selection: &[String]) -> String {
-    let enablers: Vec<String> = SETS
+    let enablers: Vec<String> = SETTINGS
+        .sets
         .iter()
         .filter(|set| set.tools.iter().any(|tool| tool == name))
         .map(|set| format!("'{}' ({})", set.id, set.title))
@@ -622,6 +678,31 @@ mod tests {
         assert_eq!(sets.len(), bundled().len());
         assert!(warnings.iter().any(|w| w.contains("already defined")));
         assert!(warnings.iter().any(|w| w.contains("offers no panel tool")));
+    }
+
+    #[test]
+    fn resident_settings_are_optional_bounded_and_validate_panel_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        for names in [vec!["query".to_string()], vec![]] {
+            std::fs::write(
+                &path,
+                serde_json::json!({"clip_resident":names}).to_string(),
+            )
+            .unwrap();
+            let (settings, warnings) = settings(&path);
+            assert!(warnings.is_empty());
+            assert_eq!(settings.resident, Some(names));
+        }
+        for invalid in [
+            r#"{"clip_resident":["not_a_tool"]}"#.to_owned(),
+            format!("{{}}{}", " ".repeat(MAX_FILE_BYTES as usize)),
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            let (settings, warnings) = settings(&path);
+            assert!(settings.resident.is_none());
+            assert_eq!(warnings.len(), 1);
+        }
     }
 
     #[test]

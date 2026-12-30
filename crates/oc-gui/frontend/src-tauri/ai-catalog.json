@@ -1,5 +1,15 @@
 {
   "version": "2026-10-28",
+  "audio_families": [
+    {
+      "prefixes": ["gemini-", "google/gemini-", "models/gemini-"],
+      "audio_input": {"channels": 1, "sample_rate": 16000, "formats": ["wav", "mp3"], "tokens_per_second": 32}
+    },
+    {
+      "prefixes": ["mimo-", "xiaomi/mimo-"],
+      "audio_input": {"channels": 1, "sample_rate": 24000, "formats": ["wav", "mp3", "flac", "m4a", "ogg"]}
+    }
+  ],
   "providers": [
     {
       "id": "openai",

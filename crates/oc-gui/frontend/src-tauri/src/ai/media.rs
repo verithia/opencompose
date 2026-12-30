@@ -304,7 +304,7 @@ pub fn validate(entry: &AiProviderEntry, turns: &[Turn]) -> Result<(), ProviderE
 /// view the send gate uses: a user override for a provider whose saved id
 /// differs from the catalog id is still honoured.
 pub fn audio_supported(entry: &AiProviderEntry) -> bool {
-    limits::modality_allowed(entry, limits::InputModality::Audio)
+    limits::audio_input(entry).is_some()
 }
 
 /// Re-reads every file attachment, re-hashes it and replaces it with inline
@@ -1136,6 +1136,7 @@ mod tests {
             "image-fixture",
             "image-model",
             ModelLimits {
+                audio_input: None,
                 context: 128_000,
                 max_output: 1024,
                 input: InputModalities {

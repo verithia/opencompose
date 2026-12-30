@@ -11,7 +11,7 @@ use crate::state::{
         splice::{labels, track_metadata},
     },
 };
-use oc_dsl::authored::{ClipId, PlacementId, Project, RenameError, TrackId, parse_document};
+use oc_dsl::authored::{ClipId, PlacementId, Project, RenameError, TrackId};
 use serde::Deserialize;
 
 #[derive(Clone, Deserialize)]
@@ -93,11 +93,7 @@ impl LabelEdit {
     ) -> Result<Option<Candidate>, Issue> {
         use LabelEdit::*;
         let track = |project: &Project, id| {
-            project
-                .tracks
-                .iter()
-                .position(|row| row.id == id)
-                .ok_or_else(target)
+            ClipSession::track_slot(session, project, id).ok_or_else(target)
         };
         match self {
             PlacementMute { id, muted } => {
@@ -187,15 +183,7 @@ fn stage_label(
         Candidate::from_splice_reusing(project, session.map(|s| &**s), text.render(source))?
     } else {
         Candidate::from_edit_reusing(project, session.map(|s| &**s), |canonical| {
-            if let Some(reader) = reader {
-                // The reader retains its own parser IDs, independent of the edited session IDs.
-                reader
-                    .clone()
-                    .with_document(|original| labels(original, canonical))
-                    .1
-            } else {
-                labels(&parse_document(source)?, canonical)
-            }
+            labels(source, reader, canonical)
         })?
     };
     Ok(Some(candidate))

@@ -737,14 +737,18 @@ fn preview_switches_live_tracks_without_parking_the_replacement() {
     let source = r#"@project
 @preset tone | source: builtin, plugin: "builtin.test_tone"
   params: {frequency: 200, amplitude: 0.25}
+@clip one
+  - lead | preset: tone
+    @0 E4 w
+
+@clip two
+  - lead | preset: tone
+    @0 C4 w
+
 @track first
-  @clip one [0 - 8]
-    - lead | preset: tone
-      E4 w
+  clip: one [0 - 8]
 @track second
-  @clip two [4 - 12]
-    - lead | preset: tone
-      C4 w
+  clip: two [4 - 12]
 "#;
     let (base, ids) = {
         let mut inner = state.lock_inner();
@@ -781,13 +785,17 @@ fn preview_authored_stream_starts_paused_and_refuses_a_stale_base() {
   tempo: 120
 @preset tone | source: builtin, plugin: "builtin.test_tone"
   params: {frequency: 200, amplitude: 0.25}
+@clip earlier
+  - lead | preset: tone
+    @0 E4 q
+
+@clip later
+  - lead | preset: tone
+    @0 C4 q
+
 @track row
-  @clip earlier [0 - 1]
-    - lead | preset: tone
-      E4 q
-  @clip later [1 - 2]
-    - lead | preset: tone
-      C4 q
+  clip: earlier [0 - 1]
+  clip: later [1 - 2]
 "#;
     for controls in [
         "",
@@ -807,14 +815,18 @@ fn finished_authored_track_hands_output_back_to_the_parked_arrangement() {
   tempo: 120
 @preset tone | source: builtin, plugin: "builtin.test_tone"
   params: {frequency: 200, amplitude: 0.25}
+@clip opening
+  - lead | preset: tone
+    @0 C4 q
+
+@clip later
+  - lead | preset: tone
+    @0 E4 h
+
 @track preview
-  @clip opening [0 - 1]
-    - lead | preset: tone
-      C4 q
+  clip: opening [0 - 1]
 @track arrangement
-  @clip later [2 - 4]
-    - lead | preset: tone
-      E4 h
+  clip: later [2 - 4]
 "#;
     let dir = tempfile::tempdir().unwrap();
     let state = AppState::new();
@@ -973,10 +985,12 @@ fn a_refused_paused_authored_preview_releases_recording_admission() {
 
     let source = r#"@project
 @preset hosted | source: clap, plugin: "never-open-this-plugin"
+@clip block
+  - lead | preset: hosted
+    @0 C4 q
+
 @track row
-  @clip block [0 - 1]
-    - lead | preset: hosted
-      C4 q
+  clip: block [0 - 1]
 "#;
     let dir = tempfile::tempdir().unwrap();
     let state = AppState::new();

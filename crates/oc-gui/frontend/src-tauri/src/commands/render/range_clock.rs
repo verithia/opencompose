@@ -1,6 +1,6 @@
 //! Stage synchronized WAV provenance beside the audio in the range transaction.
 
-use super::RangeFiles;
+use super::{RangeFiles, range_rows::SignalTap};
 use crate::render_clock::{
     self, DependencyScope, ManifestArtifact, RenderClock, RenderManifest, RenderSource, RenderTap,
     RenderValidity,
@@ -26,6 +26,12 @@ pub(super) fn dependency_scope(project: &oc_dsl::ast::Project) -> DependencyScop
     }
 }
 
+pub(super) enum Signal<'a> {
+    Master,
+    Track(usize),
+    Explicit(&'a SignalTap),
+}
+
 pub(super) struct ClockWriter(RenderManifest);
 
 impl ClockWriter {
@@ -34,6 +40,8 @@ impl ClockWriter {
             tap: RenderTap::MasterOutput,
             validity: RenderValidity::Absent,
             track_index: None,
+            bus: None,
+            detector: None,
             owner_id: None,
             outputs: Vec::new(),
             attribution_limits: Vec::new(),
@@ -57,20 +65,50 @@ impl ClockWriter {
 
     pub(super) fn record(
         &mut self,
-        track_index: Option<usize>,
+        signal: Signal<'_>,
         path: &Path,
         staged: &Path,
         silent: bool,
         files: &mut RangeFiles,
         cancel: &CancelToken,
     ) -> Result<String, String> {
-        let slot = track_index.map_or(0, |index| index + 1);
+        let slot = match signal {
+            Signal::Master => 0,
+            Signal::Track(index) => index + 1,
+            Signal::Explicit(tap) => {
+                let slot = self.0.artifacts.len();
+                self.0.artifacts.push(ManifestArtifact {
+                    file: None,
+                    source: RenderSource {
+                        tap: tap.kind,
+                        bus: (tap.kind == RenderTap::BusOutput).then(|| tap.target.clone()),
+                        detector: (tap.kind == RenderTap::DetectorInput)
+                            .then(|| tap.target.clone()),
+                        owner_id: Some(tap.owner),
+                        track_index: None,
+                        validity: if tap.muted {
+                            RenderValidity::Muted
+                        } else {
+                            RenderValidity::Absent
+                        },
+                        outputs: Vec::new(),
+                        attribution_limits: Vec::new(),
+                        mix_sum_member: false,
+                    },
+                    output_sha256: None,
+                    encoded_bytes: None,
+                });
+                slot
+            }
+        };
         let artifact = self
             .0
             .artifacts
             .get_mut(slot)
             .ok_or("Missing range clock source")?;
-        if artifact.source.track_index != track_index {
+        if matches!(signal, Signal::Track(index) if artifact.source.track_index != Some(index))
+            || artifact.file.is_some()
+        {
             return Err("Mismatched range clock source".into());
         }
         let file = path
@@ -83,6 +121,8 @@ impl ClockWriter {
         artifact.encoded_bytes = Some(length);
         artifact.source.validity = if self.0.context.partial_render {
             RenderValidity::Partial
+        } else if artifact.source.validity == RenderValidity::Muted {
+            RenderValidity::Muted
         } else if silent {
             RenderValidity::Silent
         } else {

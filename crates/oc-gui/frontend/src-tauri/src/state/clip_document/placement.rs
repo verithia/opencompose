@@ -105,7 +105,7 @@ impl PlacementOperation {
             .single_edit()
             .ok_or_else(unsupported_placement_edit)?;
         if P::LOCAL
-            && matches!(op, Edit::Move { .. } | Edit::TrimBoundary { .. })
+            && !matches!(op, Edit::MakeClipUnique { .. })
             && let Some(session) = session
             && let Some(next) = local_placement(op, &editor, &gesture, session, source, id)
         {
@@ -119,6 +119,20 @@ impl PlacementOperation {
                 .ok_or_else(missing_source_owner)
         };
         P::preview(&editor, &gesture, proof, |next, canonical| {
+            if matches!(op, Edit::Split { .. } | Edit::Duplicate { .. }) {
+                let (row, slot) = ClipSession::placement_slot(session, editor.project(), id)
+                    .ok_or_else(missing_source_owner)?;
+                let anchor = insertion_anchor(op, editor.project(), row, slot);
+                return Ok(splice::grow_placement(
+                    source,
+                    None,
+                    editor.project(),
+                    next,
+                    row,
+                    anchor,
+                )?
+                .render(source));
+            }
             // Resolve source ordinals after the typed operation accepts the target.
             let before = index(editor.project())?;
             match op {
@@ -131,7 +145,6 @@ impl PlacementOperation {
                 Edit::MakeClipUnique { .. } => {
                     splice::isolate(&authored::parse_document(source)?, canonical, before)
                 }
-                Edit::Split { .. } | Edit::Duplicate { .. } => Ok(canonical.source.text.to_owned()),
                 _ => Err(unsupported_placement_edit()),
             }
         })
@@ -141,6 +154,15 @@ impl PlacementOperation {
 
 fn unsupported_placement_edit() -> Issue {
     Issue::refusal("clip.operation", "Unsupported placement edit.")
+}
+
+fn insertion_anchor(op: &Edit, project: &authored::Project, row: usize, slot: usize) -> usize {
+    if matches!(op, Edit::Duplicate { .. }) {
+        // The source placement was resolved in this row, so it is nonempty.
+        project.tracks[row].placements.len() - 1
+    } else {
+        slot
+    }
 }
 
 fn local_placement(
@@ -160,6 +182,12 @@ fn local_placement(
         Err(error) => return Some(Err(error.into())),
     };
     let next = staged.project();
+    if matches!(op, Edit::Split { .. } | Edit::Duplicate { .. }) {
+        let anchor = insertion_anchor(op, original, row, slot);
+        let patch =
+            splice::grow_placement(source, Some(readback), original, next, row, anchor).ok()?;
+        return Candidate::from_local_deferred(staged, session, &patch, row, None);
+    }
     if let Some((from, (destination, slot))) = staged.transfer_slots() {
         let after = next.tracks.get(destination)?.placements.get(slot)?;
         let changes =
@@ -180,7 +208,7 @@ fn local_placement(
         matches!(op, Edit::TrimBoundary { .. }),
     )
     .ok()?;
-    Candidate::from_local_deferred(staged, session, &text, row, slot)
+    Candidate::from_local_deferred(staged, session, &text, row, Some(slot))
 }
 
 pub(crate) enum PlacementMuteError {

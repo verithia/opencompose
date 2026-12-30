@@ -33,11 +33,8 @@ pub(crate) async fn compaction_summary<R: tauri::Runtime>(
         send(
             p,
             TurnRequest {
-                clips: false,
                 messages: compaction_request(input),
-                use_tools: false,
-                toolsets: None,
-                pager: false,
+                tools: Vec::new(),
                 output_limit: Some(ai::sessions::SUMMARY_OUTPUT_TOKENS),
             },
             TurnChannels::default(),
@@ -127,11 +124,8 @@ pub(crate) async fn compaction_summary_with_credential(
         send_http(
             provider,
             TurnRequest {
-                clips: false,
                 messages: compaction_request(input),
-                use_tools: false,
-                toolsets: None,
-                pager: false,
+                tools: Vec::new(),
                 output_limit: Some(ai::sessions::SUMMARY_OUTPUT_TOKENS),
             },
             TurnChannels::default(),

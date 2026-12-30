@@ -9,9 +9,8 @@
 //! the round cap, a provider failure or a crash), each completed call keeps
 //! its real result, a call that was running reads "outcome unknown", and one
 //! that never started reads "not run". This holds for text-protocol calls
-//! too: their id travels in the saved messages' metadata. No stop undoes an
-//! applied edit: the turn's batch commits on every ending, and a person who
-//! wants the project back reverts to before one of their own messages.
+//! too: their id travels in the saved messages' metadata. Committed Clip
+//! edits stay through a stop and retain their individual undo entries.
 //!
 //! The loop knows nothing about Tauri. A [`Host`] supplies the provider, the
 //! tools, the person (if any) and the store; the desktop and headless hosts
@@ -19,8 +18,12 @@
 
 pub mod gate;
 pub mod host;
+mod projection;
+#[cfg(test)]
+pub(crate) use projection::Projection;
 pub mod results;
 pub mod steering;
+mod transactions;
 pub mod wire;
 
 use crate::ai::sessions::tool_results::{FULL_RESULT, RESULT_SHA};
@@ -36,7 +39,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::watch;
 use wire::{Call, MAX_TOOL_ROUNDS, ROUNDS_LEFT_NOTICE};
 
-/// The transaction tools; the loop owns the turn's batch, so it never nests one.
+/// The transaction tools share the same owner as the turn's independent edits.
 const TRANSACTION_TOOLS: [&str; 3] = [
     "transaction_begin",
     "transaction_commit",
@@ -429,9 +432,9 @@ pub struct TurnStop {
     pub planned: usize,
     /// Calls the stop left unstarted; each reads "not run" in the transcript.
     pub not_run: usize,
-    /// Successful edits in the turn's batch.
+    /// Successful edits in this turn.
     pub edits: usize,
-    /// The batch committed where the turn stopped; the edits stayed.
+    /// This turn committed at least one edit.
     pub committed: bool,
     pub timed_out: bool,
     /// A failure ended the turn after it had edited; the edits stayed.
@@ -460,10 +463,12 @@ pub struct TurnOutcome {
     /// The provider or store failure that ended the turn.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<AiError>,
-    /// The typed facts the turn's committed batch produced, described once
-    /// from its base to its final document.
+    /// The bounded facts from the turn's committed edits and batches.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changes: Option<oc_dsl::change::ChangeSet>,
+    /// Undo entry IDs created by this turn, in commit order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub journal_entries: Vec<u64>,
 }
 
 /// What one turn is allowed to do.
@@ -473,7 +478,7 @@ pub struct TurnSpec {
     /// the host prepared them.
     pub wire: Vec<Value>,
     pub permission: SessionPermission,
-    /// Label of the turn's one undo entry.
+    /// Default label for the turn's edits.
     pub label: String,
     pub audio: Option<AudioShape>,
     /// Scopes `read_toolcall` pages to this conversation.
@@ -495,6 +500,17 @@ pub struct TurnSpec {
 /// Everything outside the loop. Every method that touches the project or
 /// the store is the same domain operation the panel and `/call` use.
 pub trait Host: Sync {
+    /// Re-read the active model's cost when the next round starts.
+    fn audio_token_rate(&self) -> Option<u32> {
+        None
+    }
+
+    /// Resolve the live profile once per listen. Receipt and delivery must
+    /// agree even when the user updates a profile during rendering.
+    fn listening_shape(&self, initial: Option<AudioShape>) -> Option<AudioShape> {
+        initial
+    }
+
     type PreparedEdit: Send;
 
     /// A running turn may accept user messages without interrupting its work.
@@ -509,11 +525,22 @@ pub trait Host: Sync {
         &self,
         wire: &[Value],
         round: usize,
+        tools: Vec<crate::ai::ToolSpec>,
+        output_limit: Option<u64>,
     ) -> impl Future<Output = Result<Value, AiError>> + Send;
-    /// Opens the turn's batch under the turn's own owner.
+    /// Opens a batch under the turn's own owner.
     fn begin_batch(&self, label: &str) -> impl Future<Output = Result<(), String>> + Send;
-    /// Commits the turn's batch as one undo entry and writes the project file.
-    fn commit_batch(&self) -> impl Future<Output = Result<(), CommitError>> + Send;
+    /// Commits the open batch and writes the project file.
+    fn commit_batch(&self) -> impl Future<Output = host::batch::BatchClose> + Send;
+    /// Discards the turn's unpublished batch after a stop or a refused edit.
+    fn abort_batch(&self) -> impl Future<Output = Result<Value, String>> + Send {
+        async {
+            self.call("transaction_rollback", &json!({}), &Cancel::default())
+                .await
+                .map(|reply| reply.value)
+                .map_err(|refusal| refusal.to_string())
+        }
+    }
     /// The typed facts of the open batch, read before its commit.
     fn batch_changes(&self) -> impl Future<Output = Option<oc_dsl::change::ChangeSet>> + Send;
     /// Dispatches one registry tool. A refusal is the payload the model reads.
@@ -523,6 +550,16 @@ pub trait Host: Sync {
         args: &Value,
         cancel: &Cancel,
     ) -> impl Future<Output = Result<Dispatched, Value>> + Send;
+    /// Archive an audition's live native handoff before publishing its receipt.
+    fn archive_audition(
+        &self,
+        _result: &mut Value,
+        _delivery: &mut Value,
+        _keep_listening: bool,
+        _cancel: &Cancel,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        async { Ok(()) }
+    }
     /// Asks the person; `None` when nobody is there to ask.
     fn ask(&self, request: ApprovalRequest) -> impl Future<Output = Option<Decision>> + Send;
     /// Asks the person a question; `None` when nobody is there to ask.
@@ -592,6 +629,7 @@ enum Ending {
     Cancelled,
     Cap,
     Repeated(String),
+    CommitFailed,
     Failed(AiError),
 }
 
@@ -603,14 +641,21 @@ struct Ran {
     declined: bool,
     mutates: bool,
     deferred: bool,
+    review_conflict: bool,
     /// Delivery rows the call produced after its result, such as the state
     /// rows a plan_update records for the round.
     rows: Vec<Value>,
 }
 
+struct ReviewRefusal {
+    payload: Value,
+    intervening_change: bool,
+}
+
 struct Turn<'a, H: Host> {
     host: &'a H,
     spec: TurnSpec,
+    tools: projection::Projection,
     cancel: Cancel,
     wire: Vec<Value>,
     expected: Document,
@@ -618,7 +663,12 @@ struct Turn<'a, H: Host> {
     known_base_epoch: Option<u64>,
     // Steering checkpoints survive a rollback of the next instruction.
     committed_edits: usize,
+    committed_changes: Option<oc_dsl::change::ChangeSet>,
+    journal_entries: Vec<u64>,
+    commit_error: Option<CommitError>,
     batch: bool,
+    explicit_batch: bool,
+    independent: bool,
     planned: usize,
     done: usize,
     edits: usize,
@@ -645,7 +695,12 @@ const MAX_MID_TURN_COMPACTIONS: usize = 2;
 
 /// Runs one turn to its end. Never returns with the batch open unless its
 /// commit failed, and never leaves a call of the last round unanswered.
-pub async fn run_turn<H: Host>(host: &H, spec: TurnSpec, cancel: Cancel) -> TurnOutcome {
+async fn run_projected<H: Host>(
+    host: &H,
+    spec: TurnSpec,
+    cancel: Cancel,
+    tools: projection::Projection,
+) -> TurnOutcome {
     let mut wire = spec.wire.clone();
     for message in &mut wire {
         if message.get("message_meta").is_none()
@@ -669,15 +724,22 @@ pub async fn run_turn<H: Host>(host: &H, spec: TurnSpec, cancel: Cancel) -> Turn
         .iter()
         .take_while(|message| message["role"] == "system")
         .count();
+    let independent = expected.epoch.is_some();
     let mut turn = Turn {
         host,
+        tools,
         spec,
         cancel,
         wire,
         expected,
         known_base_epoch: None,
         committed_edits: 0,
+        committed_changes: None,
+        journal_entries: Vec::new(),
+        commit_error: None,
         batch: false,
+        explicit_batch: false,
+        independent,
         planned: 0,
         done: 0,
         edits: 0,
@@ -691,20 +753,13 @@ pub async fn run_turn<H: Host>(host: &H, spec: TurnSpec, cancel: Cancel) -> Turn
         mid_compactions: 0,
         context_warned: [false; 2],
     };
-    turn.budget = wire::TokenBudget::new(
-        turn.spec.context_length,
-        wire::offered_tool_tokens(
-            turn.spec.toolsets.as_deref(),
-            true,
-            turn.expected.epoch.is_some(),
-        ),
-    )
-    .map(|budget| {
-        budget.for_compaction(
-            turn.spec.max_output,
-            crate::ai::compaction_prompt::prompt_tokens(),
-        )
-    });
+    turn.budget =
+        wire::TokenBudget::new(turn.spec.context_length, turn.tools.tokens()).map(|budget| {
+            budget.for_compaction(
+                turn.spec.max_output,
+                crate::ai::compaction_prompt::prompt_tokens(),
+            )
+        });
     turn.ask = wire::turn_ask(&turn.wire);
     turn.refresh_state_context();
     let ending = match turn.rounds().await {
@@ -722,8 +777,11 @@ impl<H: Host> Turn<'_, H> {
         for round in 0..MAX_TOOL_ROUNDS {
             self.stop_if_cancelled()?;
             self.deliver_steering(steering::Boundary::Continue).await?;
+            if let Some(budget) = &mut self.budget {
+                budget.audio_rate = self.host.audio_token_rate();
+            }
             self.compact_saved().await?;
-            self.fit_wire()?;
+            let output_limit = self.fit_wire()?;
             // A native reply can contain several calls. Its author has not
             // seen the reads from that reply until this next request, and
             // compaction may have removed the observation altogether.
@@ -741,7 +799,7 @@ impl<H: Host> Turn<'_, H> {
             let reply = tokio::select! {
                 biased;
                 () = self.cancel.cancelled() => return Err(Ending::Cancelled),
-                reply = self.host.send(&self.wire, round) => reply,
+                reply = self.host.send(&self.wire, round, self.tools.specs(), output_limit) => reply,
             };
             let reply = match reply {
                 Ok(reply) => {
@@ -839,6 +897,9 @@ impl<H: Host> Turn<'_, H> {
                     self.in_flight = Some(call.name.clone());
                     return Err(Ending::Cancelled);
                 }
+                if self.commit_error.is_some() {
+                    return Err(Ending::CommitFailed);
+                }
             }
             let remaining = MAX_TOOL_ROUNDS - round - 1;
             deliveries.extend(self.budget_notices(remaining));
@@ -885,41 +946,27 @@ impl<H: Host> Turn<'_, H> {
         }
         // A steering row is a rewind anchor. Its document must already
         // have a real journal position when the session records the row.
-        if self.batch && self.host.checkpoint_steering() {
-            let observed = self.host.refresh().await == self.expected;
-            let result = self.host.commit_batch().await;
-            if !matches!(&result,Err(e) if e.failure==CommitFailure::Commit) {
-                self.batch = false;
+        if self.batch
+            && !self.independent
+            && self.host.checkpoint_steering()
+            && let Err(error) = self.commit_open_batch().await.outcome
+        {
+            for row in pending {
+                let _ = row
+                    .receipt
+                    .send(Err(steering::Undelivered::Save(error.message.clone())));
             }
-            if let Err(error) = result {
-                for row in pending {
-                    let _ = row
-                        .receipt
-                        .send(Err(steering::Undelivered::Save(error.message.clone())));
-                }
-                return Err(Ending::Failed(AiError::new("session_save", error.message)));
-            }
-            self.committed_edits = self.edits;
-            self.known_base_epoch = None;
-            // An empty batch can close on a user's unseen change. Advance
-            // only the stamp of the exact working copy this turn edited.
-            let live = self.host.refresh().await;
-            if observed
-                && self.expected.dsl == live.dsl
-                && live.transaction_id.is_none()
-                && ((live.revision == self.expected.revision && live.epoch == self.expected.epoch)
-                    || (live.revision == self.expected.revision.saturating_add(1)
-                        && live.epoch == self.expected.epoch.map(|epoch| epoch.wrapping_add(1))))
-            {
-                self.expected = live;
-            }
+            return Err(Ending::Failed(AiError::new("session_save", error.message)));
         }
         let messages: Vec<Value> = pending.iter().map(|row| row.message.clone()).collect();
-        let result = self
-            .host
-            .record_steering(&messages)
-            .await
-            .map(|saved| self.extend_saved(saved));
+        // A message inside an explicit transaction belongs to this turn. Its
+        // provisional document has no corresponding committed rewind point.
+        let result = if self.independent && self.batch {
+            self.host.record(&messages).await
+        } else {
+            self.host.record_steering(&messages).await
+        }
+        .map(|saved| self.extend_saved(saved));
         for row in pending {
             let _ = row.receipt.send(match &result {
                 Ok(()) => Ok(()),
@@ -995,31 +1042,30 @@ impl<H: Host> Turn<'_, H> {
     /// rows into one summary row: the row and byte bounds the request
     /// validator enforces, and the model's window measured as the larger of
     /// the estimate and what the provider reported for the last round.
-    fn fit_wire(&mut self) -> Result<(), Ending> {
+    fn fit_wire(&mut self) -> Result<Option<u64>, Ending> {
         let limits = wire::FoldLimits::round(self.budget);
-        if limits.fits(&self.wire) {
-            return Ok(());
+        let measured = self
+            .budget
+            .map(|budget| (budget, budget.measure(&self.wire)));
+        if limits.fits_shape(&self.wire)
+            && measured.is_none_or(|(budget, used)| used <= budget.limit())
+        {
+            return Self::reply_space(measured);
         }
         let (rows, bytes) = wire::wire_budget(&self.wire);
         // A window no cut can reach still leaves the row and byte bounds to
         // meet, so the shape-only fold is the fallback.
         let fold = wire::fold_wire(&mut self.wire, &limits, self.ask)
             .or_else(|| wire::fold_wire(&mut self.wire, &wire::FoldLimits::round(None), self.ask));
-        if let Some(tokens) = self.budget
-            && tokens.measure(&self.wire) > tokens.window
-        {
-            return Err(Ending::Failed(AiError::new(
-                "context_overflow",
-                format!(
-                    "the request is about {} tokens and the model's window is {}; folding it cannot make it fit",
-                    tokens.measure(&self.wire),
-                    tokens.window
-                ),
-            )));
-        }
+        let output_limit = Self::reply_space(if fold.is_some() {
+            self.budget
+                .map(|budget| (budget, budget.measure(&self.wire)))
+        } else {
+            measured
+        })?;
         let Some(fold) = fold else {
             if rows <= crate::ai::MAX_WIRE_MESSAGES && bytes <= crate::ai::LIMIT {
-                return Ok(());
+                return Ok(output_limit);
             }
             return Err(Ending::Failed(AiError::new(
                 "config",
@@ -1038,7 +1084,25 @@ impl<H: Host> Turn<'_, H> {
             folded: fold.dropped,
             kept: fold.pairs,
         });
-        Ok(())
+        Ok(output_limit)
+    }
+
+    // A pinned request can exceed the soft compaction threshold. Limit the
+    // provider's generation to the space left by the actual folded request.
+    fn reply_space(measured: Option<(wire::TokenBudget, u64)>) -> Result<Option<u64>, Ending> {
+        let Some((budget, used)) = measured else {
+            return Ok(None);
+        };
+        if used >= budget.window {
+            return Err(Ending::Failed(AiError::new(
+                "context_overflow",
+                format!(
+                    "the request is about {used} tokens and the model's window is {}; folding leaves no room for a reply",
+                    budget.window
+                ),
+            )));
+        }
+        Ok(Some(budget.window - used))
     }
 
     /// Calibrates the token budget from the input the provider reported for
@@ -1057,7 +1121,7 @@ impl<H: Host> Turn<'_, H> {
         self.known_base_epoch = (self.expected == *live).then_some(live.epoch).flatten();
     }
 
-    /// Opens the turn's batch before its first edit.
+    /// Opens a transaction before applying an edit.
     async fn open_batch(&mut self) -> Result<(), Value> {
         if self.batch {
             return Ok(());
@@ -1085,6 +1149,7 @@ impl<H: Host> Turn<'_, H> {
             declined: false,
             mutates: gate.modifies,
             deferred: false,
+            review_conflict: false,
             rows: Vec::new(),
         };
         let args = match call.args() {
@@ -1095,8 +1160,27 @@ impl<H: Host> Turn<'_, H> {
                 return Ok(ran);
             }
         };
+        if name == projection::LOOKUP {
+            match self
+                .tools
+                .lookup(Value::Object(args), self.spec.text_protocol)
+            {
+                Ok(result) => {
+                    ran.result = result;
+                    if let Some(budget) = &mut self.budget {
+                        budget.fixed = self.tools.tokens();
+                    }
+                }
+                Err(message) => {
+                    ran.failed = true;
+                    ran.result = json!({"error": message});
+                }
+            }
+            return Ok(ran);
+        }
         if let Some(local) = LocalTool::parse(name) {
-            if let Some(selection) = self.spec.toolsets.as_deref()
+            if name != READ_TOOLCALL
+                && let Some(selection) = self.spec.toolsets.as_deref()
                 && !crate::ai::toolsets::offers(name, selection)
             {
                 ran.result =
@@ -1153,9 +1237,8 @@ impl<H: Host> Turn<'_, H> {
                 Some(_) => {}
             }
         }
-        // The turn is one batch: a commit from the model would publish it
-        // early, so the loop answers that call itself.
-        if transaction && self.batch && name != "transaction_rollback" {
+        // A score turn keeps its existing transaction lifetime.
+        if transaction && self.batch && !self.independent && name != "transaction_rollback" {
             ran.deferred = true;
             ran.result = if name == "transaction_commit" {
                 json!({ "committed": false, "note": "this turn commits as one transaction when it ends" })
@@ -1163,6 +1246,9 @@ impl<H: Host> Turn<'_, H> {
                 json!({ "active": true, "label": self.spec.label, "note": "this turn is already one transaction" })
             };
             return Ok(ran);
+        }
+        if self.independent && matches!(name, "transaction_begin" | "transaction_commit") {
+            return self.explicit_transaction(call, args, ran).await;
         }
         if gate.modifies
             && !transaction
@@ -1173,6 +1259,12 @@ impl<H: Host> Turn<'_, H> {
                 failed: true,
                 ..ran
             });
+        }
+        if matches!(
+            name,
+            "audition_range" | "audition_clip_source" | "audio_compare"
+        ) {
+            self.spec.audio = self.host.listening_shape(self.spec.audio);
         }
         let (shaped, answered) = shape_audio(name, &args, self.spec.audio);
         if let Some(result) = answered {
@@ -1211,8 +1303,9 @@ impl<H: Host> Turn<'_, H> {
             && let Some(written) = written
             && let Some(refusal) = self.check_written(written).await
         {
-            ran.result = refusal;
+            ran.result = refusal.payload;
             ran.failed = true;
+            ran.review_conflict = refusal.intervening_change;
         }
         Ok(ran)
     }
@@ -1269,21 +1362,23 @@ impl<H: Host> Turn<'_, H> {
     async fn read_toolcall(&self, args: &Map<String, Value>, mut ran: Ran) -> Ran {
         let id = args.get("id").and_then(Value::as_str).unwrap_or_default();
         let scope = &self.spec.scope;
-        let cached = results::with_results(|store| store.full(scope, id).is_some());
-        if !cached
-            && let Some(sha) = self.saved_result_sha(id)
-            && let Some(text) = self.host.stored_result(id, sha).await
-        {
-            results::with_results(|store| store.remember(scope, id, text));
+        let mut text = None;
+        if let Some(sha) = self.saved_result_sha(id) {
+            text = results::with_results(|store| store.full(scope, sha));
+            if text.is_none()
+                && let Some(body) = self.host.stored_result(id, sha).await
+            {
+                let body: Arc<str> = body.into();
+                results::with_results(|store| store.remember(scope, sha, body.clone()));
+                text = Some(body);
+            }
         }
-        let page = results::with_results(|store| {
-            store.page(
-                scope,
-                id,
-                args.get("offset").and_then(Value::as_f64),
-                args.get("limit").and_then(Value::as_f64),
-            )
-        });
+        let page = results::page(
+            text.as_deref(),
+            id,
+            args.get("offset").and_then(Value::as_f64),
+            args.get("limit").and_then(Value::as_f64),
+        );
         ran.failed = page.is_err();
         ran.result = page.unwrap_or_else(|refusal| refusal);
         ran
@@ -1463,7 +1558,7 @@ impl<H: Host> Turn<'_, H> {
     /// Validates the document a reviewed call wrote, and takes the call back
     /// as one undo step when it introduced errors. A provisional write can
     /// advance the content epoch while retaining the same public revision.
-    async fn check_written(&mut self, written: ReviewedWrite) -> Option<Value> {
+    async fn check_written(&mut self, written: ReviewedWrite) -> Option<ReviewRefusal> {
         let document = &written.document;
         // Clip writes carry the displaced source from a source-changing commit.
         // A score can add undo state whose canonical text is unchanged.
@@ -1482,30 +1577,47 @@ impl<H: Host> Turn<'_, H> {
         self.expected = match self.host.undo(written).await {
             Ok(document) => document,
             Err(error) => {
-                return Some(json!({
-                    "errors": errors,
-                    "error": format!("the edit did not validate and could not be undone: {error}"),
-                }));
+                return Some(ReviewRefusal {
+                    payload: json!({
+                        "errors": errors,
+                        "error": format!("the edit did not validate and could not be undone: {error}"),
+                    }),
+                    intervening_change: true,
+                });
             }
         };
-        Some(json!({
-            "undone": true,
-            "error": format!("the edit did not validate and was undone: {}", errors.join("; ")),
-            "errors": errors,
-        }))
+        Some(ReviewRefusal {
+            payload: json!({
+                "undone": true,
+                "error": format!("the edit did not validate and was undone: {}", errors.join("; ")),
+                "errors": errors,
+            }),
+            intervening_change: false,
+        })
     }
 
     /// The hash a saved result row recorded for `id`, if the row is still in
     /// the wire the turn holds.
     fn saved_result_sha(&self, id: &str) -> Option<&str> {
-        self.wire.iter().rev().find_map(|row| {
-            let answered = row["tool_call_id"]
-                .as_str()
-                .or_else(|| row["message_meta"]["text_call"]["id"].as_str());
-            (answered == Some(id))
-                .then(|| row[RESULT_SHA].as_str())
-                .flatten()
-        })
+        use crate::ai::sessions::turns::{answered_call, calls_of};
+        // Resolve the latest answer first. A small result with the same id
+        // shadows older pages, including pages still in the session cache.
+        let at = self
+            .wire
+            .iter()
+            .rposition(|row| answered_call(row).as_deref() == Some(id))?;
+        let sha = self.wire[at][RESULT_SHA].as_str()?;
+        let origin = self.wire[..at]
+            .iter()
+            .rev()
+            .find(|row| row["role"] == "assistant")?;
+        let (_, name) = calls_of(origin).into_iter().find(|(call, _)| call == id)?;
+        if let Some(selection) = self.spec.toolsets.as_deref()
+            && !crate::ai::toolsets::offers(&name, selection)
+        {
+            return None;
+        }
+        Some(sha)
     }
 
     async fn finish_call(
@@ -1518,12 +1630,13 @@ impl<H: Host> Turn<'_, H> {
     ) -> Result<(), Ending> {
         let name = call.name.as_str();
         let Ran {
-            result,
-            changes,
-            failed,
+            mut result,
+            mut changes,
+            mut failed,
             declined,
             mutates,
             deferred,
+            review_conflict,
             rows,
         } = ran;
         let transaction = TRANSACTION_TOOLS.contains(&name);
@@ -1552,7 +1665,7 @@ impl<H: Host> Turn<'_, H> {
                     self.expected = live;
                 } else if matches!(
                     name,
-                    "project_get" | "project_dsl" | "project_extract" | "project_context"
+                    "project_get" | "project_dsl" | "project_extract" | "project_context" | "query"
                 ) && live != self.expected
                 {
                     observed = Some(live);
@@ -1567,11 +1680,62 @@ impl<H: Host> Turn<'_, H> {
         let mut rolled_back = false;
         if transaction && !failed && !declined && !deferred {
             self.batch = name == "transaction_begin";
+            self.explicit_batch = self.batch;
             if !self.batch {
                 self.known_base_epoch = None;
                 rolled_back = name == "transaction_rollback";
                 if rolled_back {
                     self.edits = self.committed_edits;
+                }
+            }
+        }
+        if self.independent && self.batch && !self.explicit_batch && !transaction {
+            // A review can lose ownership of the newest write. Keep the
+            // intervening state when taking back the reviewed call was refused.
+            if !review_conflict && (failed || self.cancel.is_cancelled()) {
+                let receipt = self.abort_open_batch().await;
+                changes = None;
+                if !failed {
+                    result = json!({ "error": "The edit was cancelled before commit.", "rolled_back": receipt.is_some() });
+                    failed = true;
+                }
+            } else {
+                let report = self.commit_open_batch().await;
+                transactions::attach_commit(&mut result, &report);
+                if self
+                    .commit_error
+                    .as_ref()
+                    .is_some_and(|error| error.failure == CommitFailure::Commit)
+                {
+                    changes = None;
+                    failed = true;
+                }
+            }
+        }
+        let source = name == "audition_clip_source";
+        let mut delivery = wire::delivered_audio(&result, source);
+        if name == "audition_range"
+            && let Some(audio) = &mut delivery
+        {
+            let archived = self
+                .host
+                .archive_audition(&mut result, audio, self.spec.audio.is_some(), &self.cancel)
+                .await;
+            if let Err(error) = archived {
+                result = crate::ai::skill_hints::refusal(&error);
+                failed = true;
+                delivery = None;
+            } else {
+                let scratch_output = result["source_render"]
+                    .as_str()
+                    .is_some_and(|source| result["path"].as_str() == Some(source));
+                if let Some(object) = result.as_object_mut() {
+                    if scratch_output {
+                        object.remove("path");
+                    }
+                    object.remove("source_render");
+                    object.remove("source_render_sha256");
+                    object.remove("source_render_format");
                 }
             }
         }
@@ -1591,10 +1755,7 @@ impl<H: Host> Turn<'_, H> {
             };
             let (content, keep) = wire::bounded(&shaped, failed, &call.id);
             if keep {
-                let text = shaped.to_string();
-                let scope = self.spec.scope.clone();
-                results::with_results(|store| store.remember(&scope, &call.id, text.clone()));
-                full = Some(text);
+                full = Some(shaped.to_string());
             }
             content
         };
@@ -1602,27 +1763,40 @@ impl<H: Host> Turn<'_, H> {
         if let Some(changes) = changes {
             message["changes"] = json!(changes);
         }
-        if let Some(text) = full {
+        if let Some(text) = &full {
             // The append saves this text beside the conversation and keeps
             // only its hash on the row, so a restart still reads it.
             message[FULL_RESULT] = json!(text);
         }
         self.push(vec![message]).await?;
+        if let Some(text) = full
+            && let Some(sha) = self.wire.last().and_then(|row| row[RESULT_SHA].as_str())
+        {
+            let text = text.into();
+            results::with_results(|store| store.remember(&self.spec.scope, sha, text));
+        }
         if let (Some(row), Some(document)) = (self.wire.last(), observed) {
             *observation = Some((row.clone(), document));
         }
         if rolled_back {
             deliveries.push(host_notice(
-                "The host rolled back the current batch. Edits committed before a steering message remain in the project. Read the current project before editing again.",
+                "The host rolled back the current batch. Earlier committed edits remain in the project. Read the current project before editing again.",
             ));
         }
-        let source = name == "audition_clip_source";
-        match (wire::delivered_audio(&result, source), self.spec.audio) {
-            (Some(_), None) => deliveries.push(host_notice(if source {
-                "This model cannot listen to audio. Use audio_clip_transients to measure source attacks."
-            } else {
-                "This model cannot listen to audio; the clip was rendered and saved, and its analysis is available through audio_analyze."
-            })),
+        match (delivery, self.spec.audio) {
+            (Some(_), None) if source => deliveries.push(host_notice(
+                "This model cannot listen to audio. Use audio_clip_transients to measure source attacks.",
+            )),
+            (Some(_), None) => {
+                let notice = if let Some(reference) = result["native_reference"].as_str() {
+                    let mut notice = host_notice("This model cannot listen to audio. Pass the audition's native_reference as path to audio_analyze for measurements.");
+                    notice["native_reference"] = json!(reference);
+                    notice
+                } else {
+                    host_notice("This model cannot listen to audio. The native audition is unavailable in this conversation.")
+                };
+                deliveries.push(notice);
+            },
             (Some(audio), Some(_)) => deliveries.push(audio),
             (None, _) => {}
         }
@@ -1633,8 +1807,7 @@ impl<H: Host> Turn<'_, H> {
         Ok(())
     }
 
-    /// Closes the turn the same way for every ending: the round's unstarted
-    /// calls are answered, then the batch commits.
+    /// Answer the round's unstarted calls and settle its open transaction.
     async fn close(mut self, ending: Ending) -> TurnOutcome {
         let mut save_error = None;
         let mut not_run = 0;
@@ -1655,36 +1828,26 @@ impl<H: Host> Turn<'_, H> {
             }
             Err(error) => save_error = Some(error),
         }
-        let changes = if self.batch {
-            self.host.batch_changes().await
-        } else {
-            None
-        };
-        let commit_result = if self.batch {
-            let result = self.host.commit_batch().await;
-            // A save failure still committed: the batch is closed either way
-            // except when the commit itself failed.
-            if !matches!(&result, Err(error) if error.failure == CommitFailure::Commit) {
-                self.batch = false;
-                self.host.refresh().await;
+        if self.batch && self.commit_error.is_none() {
+            if self.independent && (!self.explicit_batch || matches!(&ending, Ending::Cancelled)) {
+                self.abort_open_batch().await;
+            } else {
+                self.commit_open_batch().await;
             }
-            result.err()
-        } else {
-            None
-        };
-        let commit_error = commit_result.as_ref().map(|error| error.message.clone());
-        let committed_in_memory = !commit_result
+        }
+        let commit_error = self
+            .commit_error
             .as_ref()
-            .is_some_and(|error| error.failure == CommitFailure::Commit);
+            .map(|error| error.message.clone());
         let mut stop = TurnStop {
             cancelled: false,
             done: self.done,
             planned: self.planned,
             not_run,
             edits: self.edits,
-            committed: self.edits > 0 && committed_in_memory,
+            committed: self.committed_edits > 0,
             commit_error: commit_error.clone(),
-            commit_failure: commit_result.as_ref().map(|error| error.failure),
+            commit_failure: self.commit_error.as_ref().map(|error| error.failure),
             in_flight: self.in_flight.take(),
             ..TurnStop::default()
         };
@@ -1693,7 +1856,7 @@ impl<H: Host> Turn<'_, H> {
                 text,
                 ..TurnOutcome::default()
             },
-            Ending::Answer(_) => TurnOutcome {
+            Ending::Answer(_) | Ending::CommitFailed => TurnOutcome {
                 text: stop_text(&stop),
                 failed: true,
                 stop: Some(stop),
@@ -1755,9 +1918,8 @@ impl<H: Host> Turn<'_, H> {
                 }
             }
         };
-        if committed_in_memory {
-            outcome.changes = changes;
-        }
+        outcome.changes = self.committed_changes;
+        outcome.journal_entries = self.journal_entries;
         if let Some(error) = save_error {
             outcome.failed = true;
             outcome.text = format!(
@@ -1790,6 +1952,9 @@ pub fn stop_text(stop: &TurnStop) -> String {
             Some(CommitFailure::Save) => format!(
                 "{} applied edits are committed, but the project file was not written: {error}",
                 stop.edits
+            ),
+            _ if stop.committed => format!(
+                "earlier committed edits were kept, and the open transaction could not be closed: {error}"
             ),
             _ => format!("the turn stopped and its edits could not be committed: {error}"),
         };
@@ -1916,8 +2081,7 @@ fn shape_audio(
                 .unwrap_or(default)
                 .trim()
                 .to_lowercase();
-            let fold =
-                paired && shape.channels == 1 && matches!(requested.as_str(), "stereo" | "both");
+            let fold = shape.channels == 1 && matches!(requested.as_str(), "stereo" | "both");
             let channel = if fold {
                 json!("mono")
             } else {
@@ -1926,7 +2090,12 @@ fn shape_audio(
                     .unwrap_or_else(|| json!(default))
             };
             shaped.insert("channel".into(), channel);
-            let rate = if paired {
+            let rate = if paired
+                || args
+                    .get("clip_sample_rate")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|rate| rate > u64::from(shape.sample_rate))
+            {
                 json!(shape.sample_rate)
             } else {
                 args.get("clip_sample_rate")

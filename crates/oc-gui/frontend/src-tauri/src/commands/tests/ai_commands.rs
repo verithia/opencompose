@@ -115,6 +115,7 @@ fn config_of(providers: Vec<AiProviderEntry>) -> AiProviderConfig {
 
 fn limits(context: u64, max_output: u64) -> ModelLimits {
     ModelLimits {
+        audio_input: None,
         context,
         max_output,
         input: InputModalities {

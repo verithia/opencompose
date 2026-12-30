@@ -3,13 +3,16 @@
 //! Files outlive individual sessions so a fork retains valid references, and a
 //! full archive evicts its oldest unreferenced file first.
 
-use super::{CONTEXT_AUDITION, MESSAGES_FILE, clip, message_protocol};
+use super::{CONTEXT_AUDITION, MESSAGES_FILE, Store, clip, message_protocol, native_audio};
 use crate::private_fs;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::UNIX_EPOCH;
 
 /// The stage file an MP3 encode writes before it is published.
 pub(super) const AUDITION_RENDER_STAGE: &str = ".audition-render.part";
@@ -25,24 +28,74 @@ pub(super) fn persist_auditions(
     persist_files(ArchiveSweep::new(root), messages, settings)
 }
 
-/// Only the live terminal response binds a staged output digest to the exact
-/// file handed to the archive. Explicit outputs have a separate scratch copy.
-pub(super) fn persist_terminal_audition(
-    root: &Path,
+struct Handoff(PathBuf);
+
+impl Drop for Handoff {
+    fn drop(&mut self) {
+        crate::commands::audition_scratch::finish_handoff(&self.0);
+    }
+}
+
+/// Bind the native grant and optional listening archive to the producer's
+/// live handoff. Explicit outputs have a separate immutable scratch copy.
+pub(super) fn persist_live_audition(
+    mut archive: ArchiveSweep<'_>,
+    session_dir: &Path,
     message: &mut Value,
-    result: &Value,
-    settings: &crate::gui_settings::SessionAudioSettings,
-) -> Result<Vec<EvictedAudition>, String> {
-    let mut archive = ArchiveSweep::new(root);
+    result: &mut Value,
+    settings: Option<&crate::gui_settings::SessionAudioSettings>,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), String> {
+    let _handoff = result["source_render"]
+        .as_str()
+        .map(|path| Handoff(path.into()));
+    let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Acquire));
+    if cancelled() {
+        return Err("Audition was cancelled before archiving".into());
+    }
+    let unavailable =
+        native_audio::retain_audition(&mut archive, session_dir, message, result, cancel).is_err();
+    result["native_reference_unavailable"] = json!(unavailable);
+    if cancelled() {
+        return Err("Audition was cancelled before archiving".into());
+    }
+    let Some(settings) = settings else {
+        return Ok(());
+    };
     if let Some(path) = result["source_render"].as_str()
-        && result["path"].as_str() == Some(path)
         && message["input_audio"]["source_path"].as_str() == Some(path)
     {
-        archive.terminal_sha = result["clip_evidence"]["output_sha256"]
+        archive.handoff_sha = result["source_render_sha256"]
             .as_str()
-            .filter(|hash| crate::project_data::is_sha256(hash));
+            .filter(|hash| crate::project_data::is_sha256(hash))
+            .map(str::to_owned);
     }
-    persist_files(archive, std::slice::from_mut(message), settings)
+    persist_files(archive, std::slice::from_mut(message), settings).map(|_| ())
+}
+
+impl Store {
+    pub(crate) fn archive_loop_audition(
+        &self,
+        session: &str,
+        incarnation: Option<&str>,
+        result: &mut Value,
+        delivery: &mut Value,
+        keep_listening: bool,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        let _lock = self.mutation_lock()?;
+        let (dir, _) = self.find(session)?;
+        super::super::session_usage::verify_at(&dir, incarnation).map_err(|error| error.message)?;
+        let settings = keep_listening.then(|| crate::gui_settings::load().session_audio);
+        persist_live_audition(
+            ArchiveSweep::new(&self.root),
+            &dir,
+            delivery,
+            result,
+            settings.as_ref(),
+            Some(cancel),
+        )
+    }
 }
 
 fn persist_files(
@@ -174,6 +227,9 @@ fn dir_usage(dir: &Path) -> (usize, u64) {
     let mut files = 0;
     let mut bytes = 0u64;
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
         let Ok(meta) = entry.metadata() else {
             continue;
         };
@@ -181,51 +237,93 @@ fn dir_usage(dir: &Path) -> (usize, u64) {
             continue;
         }
         files += 1;
-        bytes += meta.len();
+        bytes = bytes.saturating_add(meta.len());
     }
     (files, bytes)
 }
 
 /// Every hash a saved conversation names, and each session's version folder.
 pub(super) fn session_references(root: &Path) -> (std::collections::HashSet<String>, Vec<PathBuf>) {
-    let mut referenced = std::collections::HashSet::new();
+    let (mut inventory, version_dirs) = session_inventory(root, true);
+    inventory.referenced.extend(inventory.pinned);
+    (inventory.referenced, version_dirs)
+}
+
+#[derive(Default)]
+struct SessionInventory {
+    referenced: HashSet<String>,
+    pinned: HashSet<String>,
+}
+
+fn session_inventory(root: &Path, versions: bool) -> (SessionInventory, Vec<PathBuf>) {
+    #[cfg(test)]
+    tests::INVENTORIES.set(tests::INVENTORIES.get() + 1);
+    let mut inventory = SessionInventory::default();
     let mut version_dirs = Vec::new();
     for workspace in read_dirs(root) {
         for session in read_dirs(&workspace) {
-            version_dirs.push(session.join("versions"));
-            let Ok(text) = std::fs::read_to_string(session.join(MESSAGES_FILE)) else {
-                continue;
-            };
-            for token in text.split(|c: char| !c.is_ascii_hexdigit()) {
-                if token.len() == 64 {
-                    referenced.insert(token.to_ascii_lowercase());
+            if versions {
+                version_dirs.push(session.join("versions"));
+            }
+            inventory
+                .pinned
+                .extend(super::native_audio::active_pins(root, &session));
+            conversation_tokens(&session.join(MESSAGES_FILE), &mut inventory.referenced);
+        }
+    }
+    (inventory, version_dirs)
+}
+
+fn conversation_tokens(path: &Path, referenced: &mut HashSet<String>) {
+    let Ok(input) = oc_audio::bounded_file::open_regular_no_follow(path) else {
+        return;
+    };
+    let mut reader = input.take(super::MAX_SESSION_BYTES);
+    let mut buffer = [0; 16 * 1024];
+    let mut token = [0; 64];
+    let mut len = 0usize;
+    while let Ok(count) = reader.read(&mut buffer) {
+        if count == 0 {
+            break;
+        }
+        for &byte in &buffer[..count] {
+            if byte.is_ascii_hexdigit() {
+                if let Some(slot) = token.get_mut(len) {
+                    *slot = byte.to_ascii_lowercase();
                 }
+                len = (len + 1).min(65);
+            } else {
+                if len == token.len()
+                    && let Ok(value) = std::str::from_utf8(&token)
+                {
+                    referenced.insert(value.to_owned());
+                }
+                len = 0;
             }
         }
     }
-    (referenced, version_dirs)
-}
-
-fn referenced_tokens(root: &Path) -> std::collections::HashSet<String> {
-    session_references(root).0
+    if len == token.len()
+        && let Ok(value) = std::str::from_utf8(&token)
+    {
+        referenced.insert(value.to_owned());
+    }
 }
 
 /// The directories under `root`, so the archive beside the sessions is never
 /// read as a workspace.
-fn read_dirs(root: &Path) -> Vec<PathBuf> {
+pub(super) fn read_dirs(root: &Path) -> impl Iterator<Item = PathBuf> + use<> {
     std::fs::read_dir(root)
         .into_iter()
         .flatten()
         .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
         .filter(|path| {
             !path
                 .file_name()
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| name == "audition-media" || name == "audition-renders")
         })
-        .collect()
 }
 
 // A synchronized WAV and its adjacent clock share one session reference.
@@ -261,8 +359,9 @@ pub(super) fn sweep(dir: &Path, referenced: &std::collections::HashSet<String>, 
 /// this write already produced, and what it had to remove for room.
 pub(super) struct ArchiveSweep<'a> {
     root: &'a Path,
-    terminal_sha: Option<&'a str>,
-    referenced: Option<std::collections::HashSet<String>>,
+    handoff_sha: Option<String>,
+    inventory: Option<SessionInventory>,
+    used: Option<u64>,
     protected: std::collections::HashSet<String>,
     evicted: Vec<EvictedAudition>,
 }
@@ -271,28 +370,29 @@ impl<'a> ArchiveSweep<'a> {
     pub(super) fn new(root: &'a Path) -> Self {
         Self {
             root,
-            terminal_sha: None,
-            referenced: None,
+            handoff_sha: None,
+            inventory: None,
+            used: None,
             protected: std::collections::HashSet::new(),
             evicted: Vec::new(),
         }
     }
 
-    /// Reads the conversations once, and only when the archive is actually over
-    /// its budget.
-    pub(super) fn referenced(&mut self) -> std::collections::HashSet<String> {
-        self.referenced
-            .get_or_insert_with(|| referenced_tokens(self.root))
-            .clone()
+    fn used(&mut self) -> u64 {
+        *self.used.get_or_insert_with(|| archived_bytes(self.root))
     }
 
-    fn usage_requiring_eviction(&self, add: u64) -> Option<u64> {
-        let used = archived_bytes(self.root);
+    fn usage_requiring_eviction(&mut self, add: u64) -> Option<u64> {
+        let used = self.used();
         (used.saturating_add(add) > AUDITION_ARCHIVE_BUDGET).then_some(used)
     }
 
+    fn installed(&mut self, replaced: u64, bytes: u64) {
+        self.used = Some(self.used().saturating_sub(replaced).saturating_add(bytes));
+    }
+
     /// Makes room for `add` bytes, evicting the archive's oldest files.
-    pub(super) fn room(&mut self, add: u64) -> Result<(), String> {
+    fn room(&mut self, add: u64) -> Result<(), String> {
         let Some(used) = self.usage_requiring_eviction(add) else {
             return Ok(());
         };
@@ -302,11 +402,15 @@ impl<'a> ArchiveSweep<'a> {
                 AUDITION_ARCHIVE_BUDGET / (1024 * 1024)
             ));
         }
-        let referenced = self.referenced();
-        let evicted = make_room(self.root, add, &referenced, &self.protected);
+        let inventory = self
+            .inventory
+            .get_or_insert_with(|| session_inventory(self.root, false).0);
+        let evicted = make_room(self.root, used, add, inventory, &self.protected);
         let freed: u64 = evicted.iter().map(|entry| entry.bytes).sum();
+        let used = used.saturating_sub(freed);
+        self.used = Some(used);
         self.evicted.extend(evicted);
-        if used.saturating_add(add).saturating_sub(freed) > AUDITION_ARCHIVE_BUDGET {
+        if used.saturating_add(add) > AUDITION_ARCHIVE_BUDGET {
             return Err("The audition archive is full of files this turn is still writing".into());
         }
         Ok(())
@@ -327,6 +431,7 @@ impl<'a> ArchiveSweep<'a> {
         self.room(raw.len() as u64)?;
         private_fs::write_atomic(&path, raw)
             .map_err(|error| format!("Could not save audition audio: {error}"))?;
+        self.installed(0, raw.len() as u64);
         let duration_secs = hound::WavReader::new(std::io::Cursor::new(raw))
             .ok()
             .map(|wav| f64::from(wav.duration()) / f64::from(wav.spec().sample_rate));
@@ -351,44 +456,131 @@ impl<'a> ArchiveSweep<'a> {
         settings: &crate::gui_settings::SessionAudioSettings,
     ) -> Result<PathBuf, String> {
         let scratch = crate::commands::audition_scratch::pin_reader(source)?;
-        let expected = self.terminal_sha.take().filter(|_| {
+        let expected = self.handoff_sha.take().filter(|_| {
             scratch.is_some()
                 && matches!(
                     settings.format,
                     crate::gui_settings::SessionAudioFormat::Wav
                 )
         });
-        self.render_file(source, settings, expected)
+        self.render_file(source, settings, expected.as_deref())
     }
 
     /// Keep the exact float bytes. Equal audio produced by different owners or
     /// revisions must not share a clock, even when both WAVs are silent.
     pub(super) fn retain_capture(
         &mut self,
-        mut input: std::fs::File,
+        input: std::fs::File,
         clock: &crate::render_clock::ArtifactClock,
+        cancel: Option<&AtomicBool>,
     ) -> Result<PathBuf, String> {
         let metadata = serde_json::to_vec(clock).map_err(|error| error.to_string())?;
         let token = format!("{:x}", Sha256::digest(&metadata));
+        self.retain_native(
+            input,
+            &token,
+            clock.encoded_bytes,
+            &clock.output_sha256,
+            Some(&metadata),
+            cancel,
+        )
+    }
+
+    /// Verify the immutable producer bytes before making the file visible or evicting other audio.
+    pub(super) fn retain_native(
+        &mut self,
+        mut input: std::fs::File,
+        token: &str,
+        length: u64,
+        expected: &str,
+        clock: Option<&[u8]>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<PathBuf, String> {
+        let size = length.saturating_add(clock.map_or(0, |bytes| bytes.len() as u64));
+        if length == 0 || size > AUDITION_ARCHIVE_BUDGET {
+            return Err("Native audio exceeds the audition archive budget".into());
+        }
         let dir = render_dir(self.root);
         private_fs::ensure_dir(&dir).map_err(|error| error.to_string())?;
         let path = dir.join(format!("{token}.wav"));
         let sidecar = crate::render_clock::sidecar_path(&path);
-        let length = clock.encoded_bytes;
-        self.protected.insert(token);
-        self.room(length.saturating_add(metadata.len() as u64))?;
-        private_fs::write_atomic_with(&path, |output| {
-            if read_render_bytes(&mut input, output, length)? != clock.output_sha256 {
-                return Err(std::io::Error::other("Render changed during retention"));
-            }
-            Ok(())
-        })
-        .map_err(|error| error.to_string())?;
-        if let Err(error) = private_fs::write_atomic(&sidecar, &metadata) {
+        self.protected.insert(token.to_owned());
+        let copy_matches = |input: &mut std::fs::File, output: &mut dyn std::io::Write| {
+            read_render_bytes_cancellable(input, output, length, cancel)
+                .is_ok_and(|hash| hash == expected)
+        };
+        if let Ok(mut archived) = oc_audio::bounded_file::open_regular_no_follow(&path)
+            && copy_matches(&mut archived, &mut std::io::sink())
+            && clock.is_none_or(|metadata| {
+                oc_audio::bounded_file::BoundedRegularFile::try_open_no_follow(
+                    &sidecar,
+                    metadata.len(),
+                )
+                .and_then(|opened| {
+                    opened
+                        .read()
+                        .map_err(oc_audio::bounded_file::ReadError::Invalid)
+                })
+                .is_ok_and(|stored| stored == metadata)
+            })
+        {
+            return Ok(path);
+        }
+        let mut staged =
+            tempfile::NamedTempFile::new_in(self.root).map_err(|error| error.to_string())?;
+        if !copy_matches(&mut input, staged.as_file_mut()) {
+            return Err("Native audio changed during retention or was cancelled".into());
+        }
+        let old_wav = regular_len(&path);
+        let old_clock = regular_len(&sidecar);
+        let new_clock = clock.map_or(old_clock, |bytes| bytes.len() as u64);
+        let replaced = old_wav.saturating_add(old_clock);
+        // The old sidecar is still present when the WAV is replaced.
+        self.room(
+            length
+                .saturating_add(old_clock.max(new_clock))
+                .saturating_sub(replaced),
+        )?;
+        staged
+            .as_file()
+            .sync_all()
+            .map_err(|error| error.to_string())?;
+        staged.persist(&path).map_err(|error| error.to_string())?;
+        if let Some(metadata) = clock
+            && let Err(error) = private_fs::write_atomic(&sidecar, metadata)
+        {
             let _ = std::fs::remove_file(&path);
             return Err(error.to_string());
         }
+        self.installed(replaced, length.saturating_add(new_clock));
         Ok(path)
+    }
+
+    pub(super) fn open_native(
+        path: &Path,
+        length: u64,
+        digest: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<oc_audio::bounded_file::BoundedRegularFile, String> {
+        let limit = AUDITION_ARCHIVE_BUDGET as usize;
+        if length == 0 || length > AUDITION_ARCHIVE_BUDGET {
+            return Err("Invalid native audio length".into());
+        }
+        let file = oc_audio::bounded_file::BoundedRegularFile::try_open_no_follow(path, limit)
+            .map_err(|_| "Retained native audio expired")?;
+        let mut input = file
+            .handle()
+            .try_clone()
+            .map_err(|error| error.to_string())?;
+        if file.metadata().len() != length
+            || read_render_bytes_cancellable(&mut input, &mut std::io::sink(), length, cancel)
+                .map_err(|error| error.to_string())?
+                != digest
+        {
+            return Err("Retained native audio changed".into());
+        }
+        crate::render_clock::check_unchanged(&file)?;
+        Ok(file)
     }
 
     /// Import a workspace-contained reference audio file into the session's
@@ -456,7 +648,9 @@ impl<'a> ArchiveSweep<'a> {
                     info = Some(validate(staged)?);
                     self.room(bytes.len() as u64)
                         .map_err(std::io::Error::other)?;
-                    std::fs::rename(staged, &dest)
+                    std::fs::rename(staged, &dest)?;
+                    self.installed(0, bytes.len() as u64);
+                    Ok(())
                 })
                 .map_err(|error| format!("Could not save reference audio: {error}"))?;
                 info.ok_or("Missing validated reference audio")?
@@ -499,7 +693,7 @@ impl<'a> ArchiveSweep<'a> {
             ));
         }
         let samples = decoded.read_window(0..frames)?;
-        let stage = media_dir.join(format!(".ref-{}.part", std::process::id()));
+        let stage = self.root.join(format!(".ref-{}.part", std::process::id()));
         oc_engine::wav::write_stereo_f32_wav(&stage, &samples, decoded.sample_rate())?;
         let bytes = std::fs::read(&stage)
             .map_err(|error| format!("Could not read staged reference WAV: {error}"))?;
@@ -511,6 +705,7 @@ impl<'a> ArchiveSweep<'a> {
             self.room(bytes.len() as u64)?;
             private_fs::write_atomic(&dest, &bytes)
                 .map_err(|error| format!("Could not save reference audio: {error}"))?;
+            self.installed(0, bytes.len() as u64);
         }
         Ok((
             dest,
@@ -570,6 +765,7 @@ impl<'a> ArchiveSweep<'a> {
                     if self.usage_requiring_eviction(length).is_none() {
                         drop(wav);
                         write_verified(&mut input, &path, expected)?;
+                        self.installed(0, length);
                         self.protected.insert(key);
                         return Ok(path);
                     }
@@ -582,6 +778,7 @@ impl<'a> ArchiveSweep<'a> {
                     match write_converted_wav(&mut input, &path, &mut conversion, length, expected)
                     {
                         Ok(()) => {
+                            self.installed(0, conversion.encoded_len());
                             self.protected.insert(key);
                             return Ok(path);
                         }
@@ -623,6 +820,7 @@ impl<'a> ArchiveSweep<'a> {
                             drop(wav);
                             self.room(length)?;
                             write_original(&mut input, &path)?;
+                            self.installed(0, length);
                             return Ok(path);
                         }
                         if let Some(mut conversion) =
@@ -637,7 +835,10 @@ impl<'a> ArchiveSweep<'a> {
                                 &hash,
                             );
                             match saved {
-                                Ok(()) => return Ok(path),
+                                Ok(()) => {
+                                    self.installed(0, conversion.encoded_len());
+                                    return Ok(path);
+                                }
                                 Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {}
                                 Err(error) => {
                                     return Err(format!("Could not save audition audio: {error}"));
@@ -660,9 +861,11 @@ impl<'a> ArchiveSweep<'a> {
                         self.room(wav.len() as u64)?;
                         private_fs::write_atomic(&path, &wav)
                             .map_err(|error| format!("Could not save audition audio: {error}"))?;
+                        self.installed(0, wav.len() as u64);
                     } else {
                         self.room(length)?;
                         write_original(&mut input, &path)?;
+                        self.installed(0, length);
                     }
                 }
                 Ok(path)
@@ -750,17 +953,20 @@ impl<'a> ArchiveSweep<'a> {
                     if !wav.is_file() {
                         self.room(length)?;
                         write_original(&mut input, &wav)?;
+                        self.installed(0, length);
                     }
                     return Ok(wav);
                 }
-                let published = (|| {
+                let published: Result<(), String> = (|| {
                     verify_source()?;
                     let length = std::fs::metadata(&stage)
                         .map_err(|error| format!("Could not measure the archived MP3: {error}"))?
                         .len();
                     self.room(length)?;
                     std::fs::rename(&stage, &path)
-                        .map_err(|error| format!("Could not publish the archived MP3: {error}"))
+                        .map_err(|error| format!("Could not publish the archived MP3: {error}"))?;
+                    self.installed(0, length);
+                    Ok(())
                 })();
                 if published.is_err() {
                     let _ = std::fs::remove_file(&stage);
@@ -794,6 +1000,15 @@ fn read_render_bytes(
     output: &mut impl std::io::Write,
     length: u64,
 ) -> std::io::Result<String> {
+    read_render_bytes_cancellable(input, output, length, None)
+}
+
+fn read_render_bytes_cancellable(
+    input: &mut std::fs::File,
+    output: &mut (impl std::io::Write + ?Sized),
+    length: u64,
+    cancel: Option<&AtomicBool>,
+) -> std::io::Result<String> {
     use std::io::{Read, Seek};
     #[cfg(test)]
     tests::READS.set(tests::READS.get() + 1);
@@ -802,6 +1017,9 @@ fn read_render_bytes(
     let mut remaining = length;
     let mut buffer = [0; 64 * 1024];
     while remaining > 0 {
+        if cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
+            return Err(std::io::Error::other("Native audio read was cancelled"));
+        }
         let count = remaining.min(buffer.len() as u64) as usize;
         input.read_exact(&mut buffer[..count])?;
         hash.update(&buffer[..count]);
@@ -811,11 +1029,21 @@ fn read_render_bytes(
     if input.read(&mut buffer[..1])? != 0 {
         return Err(std::io::Error::other("The render grew while saving"));
     }
+    input.rewind()?;
     Ok(format!("{:x}", hash.finalize()))
 }
 
 pub(super) fn archived_bytes(root: &Path) -> u64 {
-    dir_usage(&clip_dir(root)).1 + dir_usage(&render_dir(root)).1
+    dir_usage(&clip_dir(root))
+        .1
+        .saturating_add(dir_usage(&render_dir(root)).1)
+}
+
+pub(super) fn regular_len(path: &Path) -> u64 {
+    path.symlink_metadata()
+        .ok()
+        .filter(|metadata| metadata.is_file())
+        .map_or(0, |metadata| metadata.len())
 }
 
 /// Removes the oldest files the archive may give up until `add` more bytes fit.
@@ -826,15 +1054,16 @@ pub(super) fn archived_bytes(root: &Path) -> u64 {
 /// file is gone. Never removes a file this write produced.
 fn make_room(
     root: &Path,
+    mut used: u64,
     add: u64,
-    referenced: &std::collections::HashSet<String>,
+    inventory: &SessionInventory,
     protected: &std::collections::HashSet<String>,
 ) -> Vec<EvictedAudition> {
-    let mut used = archived_bytes(root);
     if used.saturating_add(add) <= AUDITION_ARCHIVE_BUDGET {
         return Vec::new();
     }
-    let mut candidates: Vec<(bool, bool, SystemTime, String, String, u64)> = Vec::new();
+    let mut candidates = Vec::new();
+    let mut available = 0u64;
     for (dir, is_clip) in [(clip_dir(root), true), (render_dir(root), false)] {
         let label = dir
             .file_name()
@@ -843,7 +1072,7 @@ fn make_room(
             .to_string();
         for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             let path = entry.path();
-            if !path.is_file() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
                 continue;
             }
             // Evict clock metadata with its WAV. Orphaned metadata can
@@ -857,13 +1086,19 @@ fn make_room(
                 continue;
             }
             let stem = archive_token(&path);
-            if protected.contains(&stem) {
+            if protected.contains(&stem) || inventory.pinned.contains(&stem) {
                 continue;
             }
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
-            let referenced = referenced.contains(&stem);
+            let referenced = inventory.referenced.contains(&stem);
+            let bytes = meta.len();
+            available = available.saturating_add(bytes);
+            if path.extension().is_some_and(|extension| extension == "wav") {
+                available = available
+                    .saturating_add(regular_len(&crate::render_clock::sidecar_path(&path)));
+            }
             candidates.push((
                 referenced,
                 is_clip && referenced,
@@ -873,9 +1108,12 @@ fn make_room(
                     .and_then(|name| name.to_str())
                     .unwrap_or_default()
                     .to_string(),
-                meta.len(),
+                bytes,
             ));
         }
+    }
+    if used.saturating_add(add).saturating_sub(available) > AUDITION_ARCHIVE_BUDGET {
+        return Vec::new();
     }
     candidates.sort_by(|left, right| {
         left.0
@@ -1023,6 +1261,39 @@ mod tests {
 
     thread_local! {
         pub(super) static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static INVENTORIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn repeated_archive_evictions_reuse_one_session_inventory() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let dir = render_dir(root);
+        std::fs::create_dir_all(&dir).unwrap();
+        let half = AUDITION_ARCHIVE_BUDGET / 2;
+        let write_sparse = |name: &str| {
+            std::fs::File::create(dir.join(format!("{name}.wav")))
+                .unwrap()
+                .set_len(half)
+                .unwrap();
+        };
+        write_sparse("old-first");
+        write_sparse("old-second");
+        INVENTORIES.set(0);
+        let mut sweep = ArchiveSweep::new(root);
+        for name in ["new-first", "new-second"] {
+            sweep.room(half).unwrap();
+            write_sparse(name);
+            sweep.installed(0, half);
+            sweep.protected.insert(name.to_owned());
+            assert_eq!(archived_bytes(root), AUDITION_ARCHIVE_BUDGET);
+        }
+        assert!(sweep.room(1).is_err());
+        assert_eq!(sweep.evicted.len(), 2);
+        assert_eq!(INVENTORIES.get(), 1);
+        assert_eq!(archived_bytes(root), AUDITION_ARCHIVE_BUDGET);
+        assert!(dir.join("new-first.wav").is_file());
+        assert!(dir.join("new-second.wav").is_file());
     }
 
     #[test]
@@ -1118,7 +1389,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::fs::write(&source, &bytes).unwrap();
         let mut archive = ArchiveSweep::new(root);
-        archive.terminal_sha = Some(&digest);
+        archive.handoff_sha = Some(digest.clone());
         READS.set(0);
         assert_eq!(archive.render(&source, &Default::default()).unwrap(), path);
         assert_eq!(READS.get(), 2);

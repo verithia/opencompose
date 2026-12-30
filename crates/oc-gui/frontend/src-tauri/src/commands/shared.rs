@@ -52,7 +52,7 @@ impl DocumentBase {
         }
     }
 
-    pub(super) fn same_document(self, other: Self) -> bool {
+    pub(crate) fn same_document(self, other: Self) -> bool {
         self.document_start == other.document_start && self.workspace_epoch == other.workspace_epoch
     }
 

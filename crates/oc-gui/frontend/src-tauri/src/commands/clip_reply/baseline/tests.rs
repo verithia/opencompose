@@ -11,13 +11,16 @@ use crate::{
 };
 use serde_json::{Value, json};
 
-const SONG: &str = concat!(
-    "// 🎼 retiming fixture\n",
-    "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
-    "@clip melody | length: w\n  - voice | preset: p\n    C4 w\n",
-    "@track row\n  clip: melody [0 - 4], name: moving\n",
-    "@track other\n  clip: melody [16 - 20], name: retained\n",
-);
+const SONG: &str = r#"// 🎼 retiming fixture
+@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip melody | length: w
+  - voice | preset: p
+    @0 C4 w
+@track row
+  clip: melody [0 - 4], name: moving
+@track other
+  clip: melody [16 - 20], name: retained
+"#;
 
 fn opened() -> (tempfile::TempDir, AppState) {
     let dir = tempfile::tempdir().unwrap();
@@ -47,7 +50,7 @@ fn comment_clip(state: &AppState, owner: Option<&str>) -> Box<ScopedClipEdit> {
     let mut inner = state.lock_inner();
     let base = DocumentBase::capture(&inner);
     let current = inner.authored.as_ref().unwrap();
-    let start = inner.dsl_source.find("    C4 w").unwrap();
+    let start = inner.dsl_source.find("    @0 C4 w").unwrap();
     let patch = SourcePatch::new(
         &inner.dsl_source,
         vec![(start..start, "    // review\n".into())],

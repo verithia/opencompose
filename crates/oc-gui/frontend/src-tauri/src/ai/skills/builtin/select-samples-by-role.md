@@ -28,8 +28,9 @@ otherwise choose material with suitable terms or use an authorized local file.
 Use the returned media_path as the sample path. For example, replace the illustrative path below.
 ```ocp
 @project
+@clip hit | sample: "media/hit.wav"
 @track "Test"
-  @clip hit [1:1 - 2:1] | sample: "media/hit.wav"
+  clip: hit [1:1 - 2:1]
 ```
 Validate the addition in the current project and use edit_subtree, preserving existing music.
 Hear the placement with audition_range. To compare takes in a terminal session,
@@ -44,5 +45,4 @@ For melodic samples hear the actual root, chord motion and recording space.
 Prefer another candidate when heavy repair would erase its useful character.
 Choose one and state the role it fills, its audible compromise and its credit.
 
-Once a candidate works, keep its source and edits. For placement, read
-fit-loops-with-pitch-and-time or assemble-a-sampled-drum-kit.
+Keep the chosen source and its edits. For placement, read fit-loops-with-pitch-and-time or assemble-a-sampled-drum-kit.

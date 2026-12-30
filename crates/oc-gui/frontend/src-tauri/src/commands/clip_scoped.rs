@@ -8,14 +8,15 @@ use crate::state::{
     clip_document::{Candidate, ClipSession, Issue, PlaybackGap},
 };
 use oc_dsl::authored::{
-    ClipContent, ClipDefinition, ClipId, DefinitionSlot, EditOwner, PlacedContent, PlacementId,
-    Project, SessionProof, Shared, TrackRow,
+    ClipContent, ClipDefinition, ClipId, DefinitionSlot, EditOwner, MaterializedClip,
+    PlacedContent, PlacementId, Project, SessionProof, Shared, TrackRow,
     ops::{Edit, EditError, Editor},
     parse_document, serialize_clip, serialize_placement,
 };
 use serde::Deserialize;
-use std::{collections::BTreeSet, path::Path};
+use std::{collections::BTreeSet, ops::Range, path::Path};
 
+pub(super) mod pass;
 mod splice;
 #[cfg(test)]
 mod tests;
@@ -240,6 +241,32 @@ pub(super) fn prepare(
     prepare_with(project, session, selection, |_, _| Ok(())).map(|(prepared, ())| prepared)
 }
 
+fn shares_definition(
+    project: &Project,
+    session: Option<&ClipSession>,
+    definition: DefinitionSlot,
+    row: usize,
+    id: PlacementId,
+) -> bool {
+    let DefinitionSlot::TopLevel {
+        index,
+        id: original,
+    } = definition
+    else {
+        return false;
+    };
+    let shares = |track: &TrackRow| {
+        track.placements.iter().any(|p| {
+            p.id != id
+                && matches!(&p.content, PlacedContent::Shared(other) if other.id == Some(original))
+        })
+    };
+    match session.and_then(|session| session.clip_user_rows(index)) {
+        Some(rows) => rows > 1 || shares(&project.tracks[row]),
+        None => project.tracks.iter().any(|track| shares(track)),
+    }
+}
+
 pub(super) fn prepare_with<T>(
     mut project: Project,
     session: Option<&ClipSession>,
@@ -272,17 +299,7 @@ pub(super) fn prepare_with<T>(
         && let DefinitionSlot::TopLevel { index, .. } = definition
     {
         let id = project.tracks[row].placements[slot].id;
-        let shares = |track: &TrackRow| {
-            track.placements.iter().any(|p| {
-                p.id != id
-                    && matches!(&p.content, PlacedContent::Shared(other) if other.id == Some(original))
-            })
-        };
-        let shared = match indexed.and_then(|session| session.clip_user_rows(index)) {
-            Some(rows) => rows > 1 || shares(&project.tracks[row]),
-            None => project.tracks.iter().any(|track| shares(track)),
-        };
-        if shared {
+        if shares_definition(&project, indexed, definition, row, id) {
             let names: BTreeSet<_> = project.definitions().map(|c| c.name.as_str()).collect();
             let stem = format!("{}_{}", project.clips[index].name, id.0);
             let name = (0..=names.len())
@@ -330,6 +347,66 @@ pub(super) fn prepare_with<T>(
     ))
 }
 
+#[derive(Default)]
+pub(crate) struct BatchPatches {
+    pub edits: Vec<(Range<usize>, String)>,
+    pub added: Option<MaterializedClip>,
+    pub warnings: Vec<Issue>,
+}
+
+/// Prepare one content transform against the original batch source.
+pub(in crate::commands) fn batch_patches(
+    project: Project,
+    session: &ClipSession,
+    source: &str,
+    clip: ClipId,
+    request: Option<pass::Request>,
+    apply: impl FnOnce(&mut Project, ClipId, &mut Ids) -> Result<(), Issue>,
+) -> Result<BatchPatches, Issue> {
+    if let Some(request) = request {
+        return pass::batch_patches(project, session, source, clip, request, None, apply);
+    }
+    let prepared = prepare(project, Some(session), Target::Definition(clip))?;
+    batch_content_patches(prepared, session, source, apply)
+}
+
+fn batch_content_patches(
+    mut prepared: Prepared,
+    session: &ClipSession,
+    source: &str,
+    apply: impl FnOnce(&mut Project, ClipId, &mut Ids) -> Result<(), Issue>,
+) -> Result<BatchPatches, Issue> {
+    let definition = prepared.ids.selected_definition_slot()?;
+    let DefinitionSlot::TopLevel { index, .. } = definition else {
+        return Err(target());
+    };
+    let before = definition
+        .get(&prepared.project)
+        .ok_or_else(target)?
+        .clone();
+    apply(&mut prepared.project, prepared.selected, &mut prepared.ids)?;
+    let after = definition.get(&prepared.project).ok_or_else(target)?;
+    if !before.same_header(after) {
+        return Err(target());
+    }
+    if same_content(&before.content, &after.content) {
+        return Ok(BatchPatches::default());
+    }
+    let changes = splice::Changes::between(&before.content, &after.content)?;
+    let reader = session.readback(source).ok_or_else(target)?;
+    let canonical = serialize_clip(&prepared.project, index)?;
+    let edits = changes.local_patches(
+        reader,
+        &parse_document(&canonical)?,
+        definition.into(),
+        Source::Definition(0),
+    )?;
+    Ok(BatchPatches {
+        edits,
+        ..BatchPatches::default()
+    })
+}
+
 pub(super) fn stage(
     project: Project,
     session: Option<&ClipSession>,
@@ -367,11 +444,7 @@ pub(super) fn stage_prepared(
     let after = definition.get(&project).ok_or_else(target)?;
     // Keep equivalent note onsets as structured no-ops. Sample controls
     // expose authored numeric values, including the sign of zero.
-    let same_content = match (&before.content, &after.content) {
-        (ClipContent::Sample(a), ClipContent::Sample(b)) => a.same_spelling(b),
-        (a, b) => a == b,
-    };
-    if same_presets && same_content {
+    if same_presets && same_content(&before.content, &after.content) {
         return Ok(None);
     }
     let changes = splice::Changes::between(&before.content, &after.content)?;
@@ -391,6 +464,13 @@ pub(super) fn stage_prepared(
         changes.merge(source, canonical, selection)
     })
     .map(Some)
+}
+
+fn same_content(before: &ClipContent, after: &ClipContent) -> bool {
+    match (before, after) {
+        (ClipContent::Sample(a), ClipContent::Sample(b)) => a.same_spelling(b),
+        (a, b) => a == b,
+    }
 }
 
 fn stage_local_clip(

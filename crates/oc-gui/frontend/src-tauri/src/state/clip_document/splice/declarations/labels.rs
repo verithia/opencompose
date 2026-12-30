@@ -56,10 +56,33 @@ pub(crate) fn track_metadata(
     super::SourcePatch::new(source, changes).ok_or_else(missing)
 }
 
-pub(crate) fn labels(old: &Document<'_>, new: &Document<'_>) -> Result<String, Issue> {
+pub(crate) fn labels(
+    source: &str,
+    reader: Option<&super::OwnedEditSession>,
+    canonical: &Document<'_>,
+) -> Result<String, Issue> {
+    // Each reader's source map is keyed by its own parser IDs.
+    if let Some(reader) = reader {
+        reader
+            .clone()
+            .with_document(|old| label_splices(old, canonical))
+            .1
+    } else {
+        label_splices(&super::parse_document(source)?, canonical)
+    }
+}
+
+fn label_splices(old: &Document<'_>, new: &Document<'_>) -> Result<String, Issue> {
     let source = old.source.text;
     let canonical = new.source.text;
     let mut changes = Vec::new();
+    for (before, after) in old.project.presets.iter().zip(&new.project.presets) {
+        if before.name != after.name {
+            let a = line(old, before.id.0)?.header_range().ok_or_else(missing)?;
+            let b = line(new, after.id.0)?.header_range().ok_or_else(missing)?;
+            changes.push((a, canonical[b].to_owned()));
+        }
+    }
     let mut renamed_placement = None;
     for (before, after) in old.project.tracks.iter().zip(&new.project.tracks) {
         for (p, q) in before.placements.iter().zip(&after.placements) {
@@ -119,6 +142,18 @@ pub(crate) fn labels(old: &Document<'_>, new: &Document<'_>) -> Result<String, I
             }
         }
         match (&c.content, &d.content) {
+            (ClipContent::Instrument(x), ClipContent::Instrument(y)) => {
+                for (i, j) in x.instruments.iter().zip(&y.instruments) {
+                    if i.preset != j.preset {
+                        changes.push(property(
+                            line(old, i.id.0)?,
+                            line(new, j.id.0)?,
+                            "preset",
+                            canonical,
+                        )?);
+                    }
+                }
+            }
             (ClipContent::Automation(x), ClipContent::Automation(y)) if x.target != y.target => {
                 changes.push(property(a, b, "automation", canonical)?);
             }

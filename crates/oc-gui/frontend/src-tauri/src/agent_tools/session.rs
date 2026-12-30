@@ -15,7 +15,7 @@ impl ToolArguments for TransactionCommitArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-/// Discard this turn's agent transaction, restoring the project and undo history to before the turn's first edit. The panel asks the user before it runs.
+/// Discard only the open transaction. Earlier committed edits remain in the project. The panel asks the user before it runs.
 pub struct TransactionRollbackArgs {}
 
 impl ToolArguments for TransactionRollbackArgs {

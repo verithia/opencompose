@@ -1073,7 +1073,7 @@ fn apply_field<T>(field: Option<ValueEdit<T>>, target: &mut T) {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ProjectEdit {
     revision: u64,
@@ -1094,7 +1094,169 @@ pub(super) struct ProjectEdit {
     lengths: Option<ValueEdit<LengthSpellings>>,
 }
 
+// Read changed declarations directly, before the two deltas are compressed.
+// A Keep run or a change to notes, a track or a bus has no new sample path.
+pub(super) trait SampleChanges {
+    fn visit_samples(&self, visit: &mut dyn FnMut(&str));
+}
+
+fn sample(content: &ClipContent, visit: &mut dyn FnMut(&str)) {
+    if let ClipContent::Sample(s) = content {
+        visit(&s.sample);
+    }
+}
+
+impl SampleChanges for ClipEdit {
+    fn visit_samples(&self, visit: &mut dyn FnMut(&str)) {
+        match self {
+            Self::Replace(c) => sample(&c.content, visit),
+            Self::Fields { body, .. } => {
+                if let Some(ClipBody::Replace(content)) = body.as_deref() {
+                    sample(content, visit);
+                }
+            }
+            Self::Instrument { .. } | Self::Automation(_) => {}
+        }
+    }
+}
+
+impl SampleChanges for LocalEdit {
+    fn visit_samples(&self, visit: &mut dyn FnMut(&str)) {
+        if let DeclarationEdit::Clip { edit, .. } = &self.declaration {
+            edit.visit_samples(visit);
+        }
+    }
+}
+
+impl SampleChanges for Shared<PresetDefinition> {
+    fn visit_samples(&self, visit: &mut dyn FnMut(&str)) {
+        oc_dsl::media::visit_preset_samples(self, visit);
+    }
+}
+
+impl SampleChanges for Shared<ClipDefinition> {
+    fn visit_samples(&self, visit: &mut dyn FnMut(&str)) {
+        sample(&self.content, visit);
+    }
+}
+
+impl<T: SampleChanges, P: SampleChanges> SampleChanges for ListEdit<T, P> {
+    fn visit_samples(&self, visit: &mut dyn FnMut(&str)) {
+        if let Self::Edit { edits, .. } | Self::Changes { edits, .. } | Self::Layout { edits, .. } =
+            self
+        {
+            for (_, edit) in edits {
+                edit.visit_samples(visit);
+            }
+        }
+        let mut inserted = |items: &[T]| {
+            for item in items {
+                item.visit_samples(visit);
+            }
+        };
+        match self {
+            Self::Edit { .. } => {}
+            Self::Splice { insert, .. } => inserted(insert),
+            Self::Changes { splices, .. } => {
+                for splice in splices {
+                    inserted(&splice.insert);
+                }
+            }
+            Self::Layout { runs, .. } => {
+                for run in runs {
+                    if let ListRun::Insert(items) = run {
+                        inserted(items);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl SampleChanges for ProjectEdit {
+    fn visit_samples(&self, visit: &mut dyn FnMut(&str)) {
+        if let Some(clips) = &self.clips {
+            clips.visit_samples(visit);
+        }
+        if let Some(presets) = &self.presets {
+            presets.visit_samples(visit);
+        }
+    }
+}
+
 impl ProjectEdit {
+    pub(super) fn between_isolation(
+        a: &Project,
+        b: &Project,
+        row: usize,
+        first: usize,
+    ) -> Option<Self> {
+        let old = a.clips.get(first..)?;
+        let new = b.clips.get(first..)?;
+        if !(old.is_empty() ^ new.is_empty())
+            || old.len().max(new.len()) > 2
+            || a.tracks.len() != b.tracks.len()
+            || a.length_spellings != b.length_spellings
+        {
+            return None;
+        }
+        let track = TrackEdit::between(a.tracks.get(row)?, b.tracks.get(row)?);
+        if track.header.is_some() || track.placements.is_none() {
+            return None;
+        }
+        Some(Self {
+            revision: b.revision,
+            identity_high_water: b.identity_high_water,
+            tracks: Some(ListEdit::Edit {
+                len: a.tracks.len(),
+                edits: vec![(row, track)],
+            }),
+            clips: Some(ListEdit::Splice {
+                len: a.clips.len(),
+                start: first,
+                remove: old.len(),
+                insert: new.to_vec(),
+            }),
+            ..Self::default()
+        })
+    }
+
+    pub(super) fn isolation_shape(
+        &self,
+        row: usize,
+        first: usize,
+        before: usize,
+        after: usize,
+    ) -> bool {
+        if self.version.is_some()
+            || self.name.is_some()
+            || self.clock.is_some()
+            || self.export.is_some()
+            || self.sections.is_some()
+            || self.markers.is_some()
+            || self.groups.is_some()
+            || self.presets.is_some()
+            || self.buses.is_some()
+            || self.master.is_some()
+            || self.controls.is_some()
+            || self.lengths.is_some()
+        {
+            return false;
+        }
+        let Some(ListEdit::Edit { edits, .. }) = &self.tracks else {
+            return false;
+        };
+        let [(at, edit)] = edits.as_slice() else {
+            return false;
+        };
+        if *at != row || edit.header.is_some() || edit.placements.is_none() {
+            return false;
+        }
+        matches!(&self.clips, Some(ListEdit::Splice { len, start, remove, insert })
+            if *start == first && *len == first.saturating_add(before)
+                && *remove == before && insert.len() == after)
+    }
+
     pub(super) fn between(a: &Project, b: &Project) -> Self {
         Self {
             revision: b.revision,

@@ -149,11 +149,14 @@ impl Destination {
 
 /// Prepared copies are removed on refusal and on transaction rollback.
 pub(crate) struct HandoffMedia {
+    serial: u64,
+    pub(crate) print_record: Option<crate::edit_history::AudioPrint>,
     directory: PathBuf,
     handle: File,
     media_handle: File,
     versioned_root: ProjectMedia,
     stems: Vec<HandoffStem>,
+    sources: Vec<(PathBuf, FileStamp)>,
     keep: bool,
 }
 
@@ -214,6 +217,15 @@ impl HandoffMedia {
             return Err("The project path changed during stem import.".into());
         }
         self.check()?;
+        if self.sources.iter().any(|(path, stamp)| {
+            open_regular_no_follow(path)
+                .and_then(|file| FileStamp::read(&file))
+                .ok()
+                .as_ref()
+                != Some(stamp)
+        }) {
+            return Err("A source changed during audio rendering. Retry the edit.".into());
+        }
         if self.stems.iter().any(|stem| !stem.unchanged()) {
             return Err("A staged stem changed before publication.".into());
         }
@@ -228,9 +240,91 @@ impl HandoffMedia {
     ) -> Result<(), String> {
         let mut input = open_regular_no_follow(source)
             .map_err(|error| format!("Cannot read {}: {error}", source.display()))?;
+        self.stage_wav(target, |file| {
+            let copied = std::io::copy(&mut (&mut input).take(expected_bytes + 1), file)
+                .map_err(|error| format!("Cannot copy {}: {error}", source.display()))?;
+            if copied != expected_bytes {
+                return Err(format!(
+                    "{} changed while it was being imported.",
+                    source.display()
+                ));
+            }
+            Ok(copied)
+        })
+    }
+
+    pub(super) fn print(
+        media: &ProjectMedia,
+        pcm: &[f32],
+        rate: u32,
+        sources: Vec<(PathBuf, FileStamp)>,
+    ) -> Result<(Self, String), String> {
+        let root = media
+            .canonical_destination_root()?
+            .ok_or("Save the project before printing audio.")?;
+        let mut staged = Self::create(&root, media.clone())?;
+        staged.sources = sources;
+        let path = staged.directory.join("print.wav");
+        staged.stage_wav(path.clone(), |file| {
+            oc_engine::wav::write_stereo_f32_wav_to_file(file, pcm, rate)?;
+            file.metadata().map(|m| m.len()).map_err(|e| e.to_string())
+        })?;
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|_| "Invalid media destination.")?
+            .to_str()
+            .ok_or("Invalid media filename.")?
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        Ok((staged, relative))
+    }
+
+    pub(super) fn record_print(
+        &mut self,
+        sample_rate: u32,
+        frames: u64,
+        bounce: bool,
+        placements: &[oc_dsl::authored::PlacementId],
+    ) -> Result<String, String> {
+        let [stem] = self.stems.as_mut_slice() else {
+            return Err("Expected one staged print.".into());
+        };
+        let stamp = stem.stamp.ok_or("Missing print stamp.")?;
+        let fingerprint =
+            crate::project_ownership::FileFingerprint::of_handle(&mut stem.file, stamp.length)
+                .map_err(|err| format!("Cannot verify the generated audio: {err}"))?;
+        self.print_record = Some(crate::edit_history::AudioPrint {
+            original: fingerprint.identity,
+            writer: std::process::id(),
+            serial: self.serial,
+            bytes: fingerprint.length,
+            sha256: fingerprint.sha256,
+            sample_rate,
+            frames,
+            bounce,
+            placements: placements.to_vec(),
+        });
+        Ok(fingerprint.hex_digest())
+    }
+
+    pub(crate) fn register(mut self, inner: &mut AppStateInner) {
+        if let Some(transaction) = &mut inner.transaction {
+            transaction.handoff_media.push(self);
+        } else {
+            if let Some(print) = self.print_record.take() {
+                inner.attach_clip_print(print);
+            }
+            self.retain();
+        }
+    }
+
+    fn stage_wav(
+        &mut self,
+        target: PathBuf,
+        write: impl FnOnce(&mut File) -> Result<u64, String>,
+    ) -> Result<(), String> {
         self.check()?;
-        let file = File::create_new(&target)
-            .map_err(|error| format!("Cannot copy {}: {error}", source.display()))?;
+        let file =
+            File::create_new(&target).map_err(|error| format!("Cannot stage audio: {error}"))?;
         self.stems.push(HandoffStem {
             path: target,
             file,
@@ -240,14 +334,7 @@ impl HandoffMedia {
             .stems
             .last_mut()
             .expect("the stem is tracked before writing");
-        let copied = std::io::copy(&mut (&mut input).take(expected_bytes + 1), &mut stem.file)
-            .map_err(|error| format!("Cannot copy {}: {error}", source.display()))?;
-        if copied != expected_bytes {
-            return Err(format!(
-                "{} changed while it was being imported.",
-                source.display()
-            ));
-        }
+        let expected_bytes = write(&mut stem.file)?;
         let pin = open_regular_no_follow(&stem.path)
             .map_err(|error| format!("Cannot verify {}: {error}", stem.path.display()))?;
         let identity = identity_of(&pin)
@@ -283,7 +370,7 @@ impl HandoffMedia {
             .ok_or("The project media directory must be inside the project folder.")?;
         loop {
             let serial = IMPORT_SERIAL.fetch_add(1, Ordering::Relaxed);
-            let name = format!("handoff-{}-{serial}", std::process::id());
+            let name = crate::edit_history::AudioPrint::directory(std::process::id(), serial);
             let directory = media.join(name);
             versioned_root.destination_root()?;
             if !still_names_directory(&media, &media_handle) {
@@ -294,11 +381,14 @@ impl HandoffMedia {
                     let handle = open_directory_handle(&directory)
                         .ok_or("Cannot verify the staged project media directory.")?;
                     return Ok(Self {
+                        serial,
+                        print_record: None,
                         directory,
                         handle,
                         media_handle,
                         versioned_root,
                         stems: Vec::new(),
+                        sources: Vec::new(),
                         keep: false,
                     });
                 }
@@ -643,7 +733,7 @@ impl BroadcastOrigin {
 
 fn commit(
     inner: &mut AppStateInner,
-    mut prepared: Prepared,
+    prepared: Prepared,
     caller: Option<&str>,
 ) -> Result<HandoffSummary, String> {
     prepared.version.verify(inner, caller)?;
@@ -667,11 +757,7 @@ fn commit(
             UndoEdit::new("Import aligned stems", UndoScope::Project),
         )?;
     }
-    if let Some(transaction) = &mut inner.transaction {
-        transaction.handoff_media.push(prepared.media);
-    } else {
-        prepared.media.retain();
-    }
+    prepared.media.register(inner);
     Ok(HandoffSummary {
         revision: inner.revision,
         stem_count: prepared.stem_count,
@@ -743,6 +829,39 @@ mod tests {
     fn destination_fixture() -> (PathBuf, AppStateInner) {
         let (root, state) = state_fixture();
         (root, state.into_test_inner())
+    }
+
+    #[test]
+    fn print_checks_sources_at_publication_and_rollback_protects_replaced_media() {
+        let (root, mut inner) = destination_fixture();
+        let media = ProjectMedia::capture(&inner);
+        let input = root.join("source.wav");
+        write_stem(&input, 4096, 1.0);
+        let stamp = FileStamp::read(&File::open(&input).unwrap()).unwrap();
+        for replace in [false, true] {
+            inner
+                .begin_transaction("print".into(), "test".into())
+                .unwrap();
+            let (stage, path) =
+                HandoffMedia::print(&media, &[0.0; 64], 48000, vec![(input.clone(), stamp)])
+                    .unwrap();
+            let path = root.join(path);
+            stage.check_publication(&inner).unwrap();
+            if replace {
+                write_stem(&input, 8192, 1.0);
+                assert!(stage.check_publication(&inner).is_err());
+                fs::remove_file(&path).unwrap();
+                fs::write(&path, b"user data").unwrap();
+            }
+            stage.register(&mut inner);
+            inner.rollback_transaction().unwrap();
+            if replace {
+                assert_eq!(fs::read(&path).unwrap(), b"user data");
+            } else {
+                assert!(!path.exists());
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn write_stem(path: &Path, frames: usize, sign: f32) {

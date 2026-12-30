@@ -1,7 +1,7 @@
 //! Reversible history for authored source and its session identities.
 use crate::state::SourceEdit;
 use oc_dsl::{
-    authored::{ClipContent, EditOwner, OwnedEditSession, Project},
+    authored::{ClipContent, EditOwner, IsolationReadback, OwnedEditSession, Project},
     change::ChangeSet,
     diff::compressed,
     source_map::SourceLimits,
@@ -203,6 +203,29 @@ struct Delta<T, P = ProjectEdit> {
     text: Vec<TextEdit<T>>,
     project: P,
     description: ChangeSet,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scope: Option<ScopeProof>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    isolation: Option<IsolationProof>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ScopeProof {
+    from: Stamp,
+    to: Stamp,
+    starts: Vec<usize>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct IsolationProof {
+    row: usize,
+    first_clip: usize,
+    added_clips: usize,
+    added_clip_bytes: [usize; 2],
+    added_placements: usize,
+    append: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -215,6 +238,7 @@ pub(super) struct EncodedPair {
     pub(super) forward: Vec<u8>,
     pub(super) inverse: Vec<u8>,
     pub(super) provisional: Option<Vec<u8>>,
+    pub(super) samples: crate::edit_history::SampleRefs,
 }
 
 fn empty_description() -> ChangeSet {
@@ -224,21 +248,30 @@ fn empty_description() -> ChangeSet {
     }
 }
 
-fn encode_pair<'a, P: Serialize>(
+fn encode_pair<'a, P: Serialize + subtrees::SampleChanges>(
     header: &[u8],
     forward: Delta<&str, P>,
     inverse: impl FnOnce() -> Result<Delta<&'a str, P>>,
     mode: PairMode,
 ) -> Result<EncodedPair> {
+    let mut paths = crate::edit_history::SamplePaths::default();
+    forward
+        .project
+        .visit_samples(&mut |path| paths.record(path));
     let forward = encode_version(header, &forward)?;
     let mut inverse = inverse()?;
+    let mut previous = crate::edit_history::SamplePaths::default();
+    inverse
+        .project
+        .visit_samples(&mut |path| previous.record(path));
     let named_inverse = encode_version(header, &inverse)?;
     let provisional = match mode {
         PairMode::Journal => None,
         PairMode::WithProvisionalInverse => {
-            // The rollback budget uses the description-free encoding. Both
-            // representations use the same typed reverse operation.
+            // Provisional rollback uses the same typed reverse operation
+            // without the published description or selective-rewind proof.
             inverse.description = empty_description();
+            inverse.scope = None;
             Some(encode_version(header, &inverse)?)
         }
     };
@@ -246,6 +279,7 @@ fn encode_pair<'a, P: Serialize>(
         forward,
         inverse: named_inverse,
         provisional,
+        samples: paths.changed_refs(previous),
     })
 }
 
@@ -271,6 +305,9 @@ fn decode_local(bytes: &[u8]) -> Result<Delta<String, LocalEdit>> {
         compressed::decode_value(bytes.strip_prefix(LOCAL_HEADER).ok_or(INVALID)?, limits())
             .map_err(|reason| reason.to_string())?;
     delta.project.validate_watermark()?;
+    if delta.isolation.is_some() {
+        return Err(INVALID.into());
+    }
     Ok(delta)
 }
 
@@ -319,6 +356,8 @@ pub(super) fn pair_with_ranges(
         text,
         project: ProjectEdit::between(a, b),
         description: super::changes(a, b),
+        scope: None,
+        isolation: None,
     };
     encode_pair(
         HEADER,
@@ -346,6 +385,8 @@ pub(super) fn inverse(
         text,
         project: ProjectEdit::between(a, b),
         description: empty_description(),
+        scope: None,
+        isolation: None,
     })
 }
 
@@ -438,13 +479,24 @@ pub(super) fn local_pair(
 ) -> Option<Result<EncodedPair>> {
     let spans = local_spans(old, new, owner, proofs)?;
     let split = local_split(ranges, &spans, (old.1, new.1))?;
-    let direction = |from, to, text, a, b, proof: &Proof| {
+    let direction = |from, to, text, a, b, proof: &Proof, next: &Proof| {
         Ok::<_, String>(Delta {
             from,
             to,
             text,
             project: LocalEdit::between_with_split(a, b, owner, split).ok_or(INVALID)?,
             description: proof.describe(a, b, owner).ok_or(INVALID)?,
+            scope: Some(ScopeProof {
+                from: proof.scope_stamp(a, owner).ok_or(INVALID)?,
+                to: next.scope_stamp(b, owner).ok_or(INVALID)?,
+                starts: proof
+                    .ranges(owner)
+                    .ok_or(INVALID)?
+                    .into_iter()
+                    .map(|range| range.start)
+                    .collect(),
+            }),
+            isolation: None,
         })
     };
     let forward = ranges
@@ -462,8 +514,8 @@ pub(super) fn local_pair(
         let to = proofs.1.project_stamp(new.0, owner)?;
         encode_pair(
             LOCAL_HEADER,
-            direction(from, to, forward, old.0, new.0, proofs.0)?,
-            || direction(to, from, inverse, new.0, old.0, proofs.1),
+            direction(from, to, forward, old.0, new.0, proofs.0, proofs.1)?,
+            || direction(to, from, inverse, new.0, old.0, proofs.1, proofs.0),
             mode,
         )
     })())
@@ -493,7 +545,92 @@ pub(super) fn local_inverse(
                 text,
                 project,
                 description: empty_description(),
+                scope: None,
+                isolation: None,
             },
+        )
+    })())
+}
+
+/// Encode just the staged row and the definitions added at EOF. Both
+/// directions carry the same readback shape and use the installed proofs.
+pub(super) fn isolation_pair<'a>(
+    old: (&'a Project, &'a str),
+    new: (&'a Project, &'a str),
+    ranges: &[SourceEdit],
+    shape: IsolationReadback,
+    proofs: (&Proof, &Proof),
+    mode: PairMode,
+) -> Option<Result<EncodedPair>> {
+    let [(old_row, new_row), (old_tail, new_tail)] = ranges else {
+        return None;
+    };
+    let first_clip = old.0.clips.len();
+    if !(1..=2).contains(&shape.added_clips)
+        || shape.added_placements > 2
+        || old_tail != &(old.1.len()..old.1.len())
+        || new_tail != &(shape.append_at..new.1.len())
+        || proofs.0.range(EditOwner::Track(shape.row))? != *old_row
+        || new.0.clips.len() != first_clip.checked_add(shape.added_clips)?
+    {
+        return None;
+    }
+    let added_clip_bytes = proofs
+        .1
+        .appended_clip_bytes(first_clip, shape.added_clips)?;
+    let row = old.0.tracks.get(shape.row)?;
+    if shape.slot >= row.placements.len()
+        || new.0.tracks.get(shape.row)?.placements.len()
+            != row.placements.len().checked_add(shape.added_placements)?
+        || new.1.get(new_row.clone()).is_none()
+        || old.1.get(old_row.clone()).is_none()
+        || old_row.start != new_row.start
+        || old.1.len().checked_sub(old_row.end)? != new_tail.start.checked_sub(new_row.end)?
+    {
+        return None;
+    }
+    let forward_project = ProjectEdit::between_isolation(old.0, new.0, shape.row, first_clip)?;
+    let inverse_project = ProjectEdit::between_isolation(new.0, old.0, shape.row, first_clip)?;
+    let direction = |append: bool, from, to, project, description| {
+        let text = if append {
+            vec![
+                TextEdit::from_ranges(old_row.clone(), new_row.clone(), new.1),
+                TextEdit::from_ranges(old_tail.clone(), new_tail.clone(), new.1),
+            ]
+        } else {
+            vec![
+                TextEdit::from_ranges(new_row.clone(), old_row.clone(), old.1),
+                TextEdit::from_ranges(new_tail.clone(), old_tail.clone(), old.1),
+            ]
+        };
+        Delta {
+            from,
+            to,
+            text,
+            project,
+            description,
+            scope: None,
+            isolation: Some(IsolationProof {
+                row: shape.row,
+                first_clip,
+                added_clips: shape.added_clips,
+                added_clip_bytes,
+                added_placements: shape.added_placements,
+                append,
+            }),
+        }
+    };
+    Some((|| {
+        let from = proofs.0.isolation_stamp(old.0, shape.row, first_clip)?;
+        let to = proofs.1.isolation_stamp(new.0, shape.row, first_clip)?;
+        let owner = EditOwner::Track(shape.row);
+        let forward = proofs.0.describe(old.0, new.0, owner).ok_or(INVALID)?;
+        let backward = proofs.1.describe(new.0, old.0, owner).ok_or(INVALID)?;
+        encode_pair(
+            HEADER,
+            direction(true, from, to, forward_project, forward),
+            || Ok(direction(false, to, from, inverse_project, backward)),
+            mode,
         )
     })())
 }
@@ -557,6 +694,10 @@ pub(super) fn apply_cached(
         return Ok(Some(hint));
     }
     let delta = decode(bytes)?;
+    if let Some(isolation) = delta.isolation {
+        apply_isolation(delta, isolation, project, source, proof)?;
+        return Ok(None);
+    }
     if delta.from != stamp(project, source) {
         return Err(ReplayError::BaseChanged);
     }
@@ -567,6 +708,116 @@ pub(super) fn apply_cached(
     }
     *proof = None;
     Ok(None)
+}
+
+/// Verify the exact base and stage the changed row and EOF tail before
+/// swapping either representation. Reuse the declaration proof for replay
+/// across both directions, including checkpoint seeks.
+fn apply_isolation(
+    delta: Delta<String>,
+    edit: IsolationProof,
+    project: &mut Project,
+    source: &mut String,
+    cache: &mut Option<Proof>,
+) -> std::result::Result<(), ReplayError> {
+    let cold;
+    let proof = if let Some(proof) = cache.as_ref() {
+        proof
+    } else {
+        cold = cold_proof(project, source)?;
+        &cold
+    };
+    let (removed, added) = if edit.append {
+        (0, edit.added_clips)
+    } else {
+        (edit.added_clips, 0)
+    };
+    if !(1..=2).contains(&edit.added_clips)
+        || edit.added_placements > 2
+        || edit.added_clip_bytes[..edit.added_clips].contains(&0)
+        || edit.added_clip_bytes[edit.added_clips..]
+            .iter()
+            .any(|&len| len != 0)
+        || !delta
+            .project
+            .isolation_shape(edit.row, edit.first_clip, removed, added)
+    {
+        return Err(INVALID.into());
+    }
+    if edit.first_clip.checked_add(removed) != Some(project.clips.len())
+        || proof.source_len() != source.len()
+        || delta.from != proof.isolation_stamp(project, edit.row, edit.first_clip)?
+    {
+        return Err(ReplayError::BaseChanged);
+    }
+    let [row, tail] = delta.text.as_slice() else {
+        return Err(INVALID.into());
+    };
+    let owner = proof.range(EditOwner::Track(edit.row)).ok_or(INVALID)?;
+    let row_end = row.checked_end(source, owner.start, owner.end)?;
+    let tail_end = tail.checked_end(source, row_end, source.len())?;
+    let clip_bytes = edit.added_clip_bytes[0]
+        .checked_add(edit.added_clip_bytes[1])
+        .ok_or(INVALID)?;
+    if row.start != owner.start || row_end != owner.end.min(tail.start) || tail_end != source.len()
+    {
+        return Err(INVALID.into());
+    }
+    let separator = if edit.append {
+        if tail.start != source.len() {
+            return Err(INVALID.into());
+        }
+        let len = tail.insert.len().checked_sub(clip_bytes).ok_or(INVALID)?;
+        tail.insert.get(..len)
+    } else {
+        if !tail.insert.is_empty()
+            || proof.appended_clip_bytes(edit.first_clip, edit.added_clips)
+                != Some(edit.added_clip_bytes)
+        {
+            return Err(INVALID.into());
+        }
+        let clip_start = source.len().checked_sub(clip_bytes).ok_or(INVALID)?;
+        source.get(tail.start..clip_start)
+    };
+    if !matches!(separator, Some("" | "\n" | "\r\n")) {
+        return Err(INVALID.into());
+    }
+    let row_written_end = row.start.checked_add(row.insert.len()).ok_or(INVALID)?;
+    let row_length = project
+        .tracks
+        .get(edit.row)
+        .ok_or(INVALID)?
+        .placements
+        .len();
+    let expected = if edit.append {
+        row_length.checked_add(edit.added_placements)
+    } else {
+        row_length.checked_sub(edit.added_placements)
+    };
+    let mut next = project.clone();
+    delta.project.apply(&mut next)?;
+    if Some(next.tracks[edit.row].placements.len()) != expected {
+        return Err(INVALID.into());
+    }
+    let length = source
+        .len()
+        .checked_sub(row.removed)
+        .and_then(|length| length.checked_sub(tail.removed))
+        .and_then(|length| length.checked_add(row.insert.len()))
+        .and_then(|length| length.checked_add(tail.insert.len()))
+        .filter(|&length| length <= SourceLimits::default().document.max_encoded_bytes)
+        .ok_or(INVALID)?;
+    let text = compose_text(&delta.text, source, 0..source.len(), length);
+    let revised = proof
+        .replay_isolation(project, &next, &text, edit, row_end..row_written_end)
+        .ok_or(INVALID)?;
+    if delta.to != revised.isolation_stamp(&next, edit.row, edit.first_clip)? {
+        return Err(INVALID.into());
+    }
+    *project = next;
+    *source = text;
+    *cache = Some(revised);
+    Ok(())
 }
 
 fn cold_proof(project: &Project, source: &str) -> Result<Proof> {
@@ -639,7 +890,7 @@ pub(super) fn apply_local(
         cold = cold_proof(project, source)?;
         &cold
     };
-    let checked = check_local_delta(delta, project, source, proof)?;
+    let checked = check_local_delta(delta, project, source, proof, false)?;
     checked.staged.apply(project);
     *cache = Some(checked.source.proof.clone());
     Ok(Some((checked.hint, checked.source)))
@@ -660,17 +911,52 @@ pub(super) fn verifies_local_reversal(
     if delta.project.owner() != owner || to.1.project_stamp(to.0, owner).ok() != Some(delta.to) {
         return false;
     }
-    check_local_delta(delta, from.0, from.1, from.2).is_ok()
+    check_local_delta(delta, from.0, from.1, from.2, false).is_ok()
+}
+
+/// Rebase a reversal only when its authored owners still match the exact
+/// bytes and identities the entry installed. A moved source offset within
+/// the document is harmless when those owner proofs still match.
+pub(super) fn rewind_cached(
+    bytes: &[u8],
+    project: &mut Project,
+    source: &mut String,
+    cache: &mut Option<Proof>,
+) -> std::result::Result<(), ReplayError> {
+    let revision = project.revision;
+    let watermark = project.identity_high_water;
+    if !bytes.starts_with(LOCAL_HEADER) {
+        apply_cached(bytes, project, source, cache)?;
+        project.revision = revision;
+        project.identity_high_water = watermark.max(project.identity_high_water);
+        return Ok(());
+    }
+    let delta = decode_local(bytes)?;
+    let cold;
+    let proof = if let Some(proof) = cache.as_ref() {
+        proof
+    } else {
+        cold = cold_proof(project, source)?;
+        &cold
+    };
+    let checked = check_local_delta(delta, project, source, proof, true)?;
+    checked.staged.apply(project);
+    project.revision = revision;
+    project.identity_high_water = watermark.max(project.identity_high_water);
+    *cache = Some(checked.source.proof.clone());
+    checked.source.apply(source);
+    Ok(())
 }
 
 fn check_local_delta(
-    delta: Delta<String, LocalEdit>,
+    mut delta: Delta<String, LocalEdit>,
     project: &Project,
     source: &str,
     proof: &Proof,
+    rebase: bool,
 ) -> std::result::Result<CheckedLocalEdit, ReplayError> {
     let owner = delta.project.owner();
-    if proof.source_len() != source.len() || proof.project_stamp(project, owner)? != delta.from {
+    if proof.source_len() != source.len() {
         return Err(ReplayError::BaseChanged);
     }
     let spans = proof.ranges(owner).ok_or(INVALID)?;
@@ -679,6 +965,24 @@ fn check_local_delta(
     if count > MAX_TEXT_EDITS || first > count || (spans.len() == 1 && first != count) {
         return Err(INVALID.into());
     }
+    let rebased_to = if proof.project_stamp(project, owner)? == delta.from {
+        None
+    } else if rebase
+        && let Some(scope) = delta.scope
+        && proof.scope_stamp(project, owner) == Some(scope.from)
+        && scope.starts.len() == spans.len()
+    {
+        let (left, right) = delta.text.split_at_mut(first);
+        for ((span, old_start), edits) in spans.iter().zip(scope.starts).zip([left, right]) {
+            for edit in edits {
+                let relative = edit.start.checked_sub(old_start).ok_or(INVALID)?;
+                edit.start = span.start.checked_add(relative).ok_or(INVALID)?;
+            }
+        }
+        Some(scope.to)
+    } else {
+        return Err(ReplayError::BaseChanged);
+    };
     let (left, right) = delta.text.split_at(first);
     let mut ranges = Vec::with_capacity(count);
     let (mut removed, mut added) = (0, 0);
@@ -730,7 +1034,10 @@ fn check_local_delta(
     let next = proof
         .replay(project, &staged.declaration, &fragments)
         .ok_or(INVALID)?;
-    if next.edited_stamp(&staged.declaration)? != delta.to {
+    if match rebased_to {
+        Some(to) => next.scope_stamp(project, owner) != Some(to),
+        None => next.edited_stamp(&staged.declaration)? != delta.to,
+    } {
         return Err(INVALID.into());
     }
     let placement_slot = placement.and_then(|(row, slot)| {
@@ -776,7 +1083,14 @@ pub(super) fn verify_result_cached(
         let actual = proof.project_stamp(project, delta.project.owner())?;
         (delta.to, actual, Some(proof))
     } else {
-        (decode(bytes)?.to, stamp(project, source), None)
+        let delta = decode(bytes)?;
+        if let Some(isolation) = delta.isolation {
+            let proof = cold_proof(project, source)?;
+            let actual = proof.isolation_stamp(project, isolation.row, isolation.first_clip)?;
+            (delta.to, actual, Some(proof))
+        } else {
+            (delta.to, stamp(project, source), None)
+        }
     };
     if expected != actual {
         return Err(ReplayError::BaseChanged);
@@ -967,7 +1281,9 @@ fn source_ranges_keep_distant_unchanged_blocks_out_of_insertions_and_moves() {
 
 #[cfg(test)]
 fn many_events() -> Project {
-    let notes = "    C4 q\n".repeat(500);
+    let notes = (0..500)
+        .map(|onset| format!("    @{onset} C4 q\n"))
+        .collect::<String>();
     let source = format!(
         "@preset keys | source: builtin, plugin: \"builtin.open_synth\"\n@clip line\n  - voice | preset: keys\n{notes}"
     );

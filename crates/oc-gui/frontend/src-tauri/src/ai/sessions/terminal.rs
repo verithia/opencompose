@@ -1,8 +1,8 @@
 //! External activity is host context, never an assistant reply or a human
 //! prompt. Archive audio and append its references under the same store lock.
 use super::{
-    MessageKind, SessionMeta, Store, journal::TerminalLookup, message_meta, now, read_view,
-    saved_message, turn_record, write_meta,
+    MessageKind, SessionMeta, Store, journal::TerminalLookup, message_meta, native_audio, now,
+    read_view, saved_message, turn_record, write_meta,
 };
 use crate::ai::host_notice::{ExternalCallEntry, ExternalSource, HostNotice, notice_row};
 use serde_json::{Value, json};
@@ -122,6 +122,7 @@ impl Store {
                             return Ok(TerminalArchive::AudioExpired);
                         }
                         attach_result(&self.root, result, &row);
+                        self.restore_native_receipt(session, result, &row);
                     }
                     return Ok(TerminalArchive::Recorded {
                         rows: vec![row],
@@ -160,15 +161,18 @@ impl Store {
                 "{text} Rendered {} to {} seconds for the external client.",
                 result["start_s"], result["end_s"]
             ));
-            super::audition_archive::persist_terminal_audition(
-                &self.root,
+            super::audition_archive::persist_live_audition(
+                super::audition_archive::ArchiveSweep::new(&self.root),
+                &dir,
                 &mut row,
                 result,
-                &crate::gui_settings::load().session_audio,
+                Some(&crate::gui_settings::load().session_audio),
+                None,
             )?;
             let object = result.as_object_mut().ok_or("Missing render")?;
             object.remove("path");
             object.remove("source_render");
+            object.remove("source_render_sha256");
             object.remove("source_render_unavailable");
             object
                 .get_mut("audio")
@@ -225,6 +229,9 @@ impl Store {
         session: &str,
         path: &str,
     ) -> Result<std::path::PathBuf, String> {
+        if path.starts_with("native:") {
+            return self.native_render_path(session, path);
+        }
         let path = Path::new(path);
         if !path.is_absolute() {
             return Err("Missing path".into());
@@ -297,6 +304,7 @@ impl Store {
 
     /// Accept only the manifest fingerprint produced by this dispatch. The
     /// workspace is mutable, so no path or clock supplied by a caller suffices.
+    #[cfg(test)]
     pub(crate) fn retain_render_set(
         &self,
         session: &str,
@@ -305,33 +313,79 @@ impl Store {
         manifest_sha256: &str,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<Value, String> {
-        use crate::render_clock::{self, RenderTap};
+        self.retain_render_set_prioritized(session, workspace, mix, manifest_sha256, &[], cancel)
+    }
+
+    pub(crate) fn retain_render_set_prioritized(
+        &self,
+        session: &str,
+        workspace: &Path,
+        mix: &Path,
+        manifest_sha256: &str,
+        preferred_track_indices: &[usize],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Value, String> {
+        use crate::render_clock::{self, ManifestArtifact, RenderTap, RenderValidity};
         use std::sync::atomic::Ordering;
         // Bound the receipt and history independently of the WAV budget.
-        const SOURCE_LIMIT: usize = 16;
+        use crate::render_clock::MAX_EXPLICIT_TAPS;
+        if preferred_track_indices.len() > render_clock::MAX_ROWS {
+            return Err("Too many requested native capture rows".into());
+        }
+        let preferred: std::collections::HashMap<_, _> = preferred_track_indices
+            .iter()
+            .copied()
+            .rev()
+            .enumerate()
+            .map(|(index, track)| (track, preferred_track_indices.len() - index - 1))
+            .collect();
         let manifest_path = render_clock::manifest_path(mix);
         let parent = mix.parent().ok_or("Missing capture directory")?;
         if !parent.starts_with(workspace) || parent.canonicalize().ok().as_deref() != Some(parent) {
             return Err("Capture directory changed".into());
         }
         let manifest = render_clock::read_manifest(&manifest_path, manifest_sha256)?;
-        let (masters, rows): (Vec<_>, Vec<_>) = manifest
+        let (masters, mut sources_to_retain): (Vec<_>, Vec<_>) = manifest
             .artifacts
             .iter()
-            .filter(|entry| entry.file.is_some())
             .partition(|entry| entry.source.tap == RenderTap::MasterOutput);
         let [master] = masters.as_slice() else {
             return Err("Missing unique master capture".into());
         };
+        // Stable sorting keeps explicitly requested taps in manifest order.
+        sources_to_retain.sort_by_key(|entry| match entry.source.tap {
+            RenderTap::BusOutput | RenderTap::DetectorInput => (0, 0),
+            _ => (
+                1,
+                entry
+                    .source
+                    .track_index
+                    .and_then(|track| preferred.get(&track).copied())
+                    .unwrap_or(usize::MAX),
+            ),
+        });
         let _lock = self.mutation_lock()?;
         let (dir, mut meta) = self.find(session)?;
         let mut sweep = super::audition_archive::ArchiveSweep::new(&self.root);
         let mut notices = Vec::new();
         let mut sources = Vec::new();
         let mut result = json!({});
-        let mut limited = rows.len() > SOURCE_LIMIT;
+        let mut grants = Vec::new();
+        let mut retention_manifest = Vec::new();
+        for &track in preferred.keys() {
+            if !sources_to_retain
+                .iter()
+                .any(|entry| entry.source.track_index == Some(track))
+            {
+                retention_manifest.push(json!({"track_index":track,"owner_id":null,
+                    "tap":"visible_row_track_outputs","validity":null,"requested":true,
+                    "attribution_limits":[],"status":"capture_not_found"}));
+            }
+        }
         let mut total = 0u64;
-        for entry in std::iter::once(*master).chain(rows.into_iter().take(SOURCE_LIMIT)) {
+        let retain = |sweep: &mut super::audition_archive::ArchiveSweep<'_>,
+                      entry: &ManifestArtifact|
+         -> Result<_, String> {
             if cancel.load(Ordering::Acquire) {
                 return Err("Cancelled".into());
             }
@@ -345,49 +399,129 @@ impl Store {
                 return Err("Capture does not match the requested mix".into());
             }
             let clock = manifest.clock_for(entry).ok_or("Missing capture digest")?;
-            total = total.saturating_add(clock.encoded_bytes);
-            if !is_mix && total > super::audition_archive::AUDITION_ARCHIVE_BUDGET {
-                limited = true;
-                break;
-            }
             let (canonical, input) = open_workspace_audio(workspace, &path)?;
             if canonical != path {
                 return Err("Capture path changed".into());
             }
-            let retained = match sweep.retain_capture(input, &clock) {
-                Ok(path) => path,
+            let grant = native_audio::Grant::capture(&input, clock.clone())?;
+            let retained = sweep.retain_capture(input, &clock, Some(cancel))?;
+            Ok((retained, clock, grant))
+        };
+        for entry in std::iter::once(*master).chain(sources_to_retain) {
+            if cancel.load(Ordering::Acquire) {
+                return Err("Cancelled".into());
+            }
+            let is_mix = entry.source.tap == RenderTap::MasterOutput;
+            let requested = matches!(
+                entry.source.tap,
+                RenderTap::BusOutput | RenderTap::DetectorInput
+            ) || entry
+                .source
+                .track_index
+                .is_some_and(|track| preferred.contains_key(&track));
+            let validity = if manifest.context.partial_render {
+                RenderValidity::Partial
+            } else {
+                entry.source.validity
+            };
+            let mut row_status = json!({"track_index":entry.source.track_index,"owner_id":entry.source.owner_id,
+                "tap":entry.source.tap,"validity":validity,
+                "requested":requested,"attribution_limits":entry.source.attribution_limits});
+            if let Some(bus) = &entry.source.bus {
+                row_status["bus"] = json!(bus);
+            }
+            if let Some(detector) = &entry.source.detector {
+                row_status["detector"] = json!(detector);
+            }
+            let excluded = if validity == RenderValidity::Partial {
+                Some("partial_capture")
+            } else if is_mix {
+                None
+            } else if entry.file.is_none() {
+                Some("tap_unavailable")
+            } else if sources.len() >= MAX_EXPLICIT_TAPS {
+                Some("row_limit")
+            } else if total.saturating_add(entry.encoded_bytes.unwrap_or_default())
+                > super::audition_archive::AUDITION_ARCHIVE_BUDGET
+            {
+                Some("byte_budget")
+            } else {
+                None
+            };
+            if let Some(status) = excluded {
+                row_status["status"] = json!(status);
+                retention_manifest.push(row_status);
+                continue;
+            }
+            let (retained, clock, grant) = match retain(&mut sweep, entry) {
+                Ok(retained) => retained,
+                Err(_) if cancel.load(Ordering::Acquire) => return Err("Cancelled".into()),
                 Err(_) if !is_mix => {
-                    limited = true;
-                    break;
+                    row_status["status"] = json!("source_unavailable");
+                    retention_manifest.push(row_status);
+                    continue;
                 }
                 Err(error) => return Err(error),
             };
+            total = total.saturating_add(clock.encoded_bytes);
+            row_status["status"] = json!("retained");
+            let mut source = row_status.clone();
+            source["source_render"] = json!(retained);
+
+            grant.receipt(&mut source)?;
             let row = json!({
                 "role":"user", "message_meta":message_meta(MessageKind::HostNotice),
-                "content": format!("Retained synchronized render '{name}'."),
+                "content": "Retained synchronized render audio.",
                 "source_render":retained,
+                "native_reference":source["native_reference"],
             });
             notices.push(saved_message(&row).ok_or("Invalid render notice")?);
             if is_mix {
-                result["source_render"] = json!(retained);
-                result["source_render_format"] = json!(retained_format(
+                source["source_render_format"] = json!(retained_format(
                     &retained,
                     clock.context.realized.start_frame as f64
                         / f64::from(clock.context.sample_rate)
                 ));
+                result = source;
             } else {
-                sources.push(json!({"track_index":entry.source.track_index,
-                    "owner_id":entry.source.owner_id,"source_render":retained}));
+                sources.push(source);
             }
+            retention_manifest.push(row_status);
+            grants.push(grant);
         }
-        let (mut view, _) = read_view(&dir)?;
-        view.extend_from_slice(&notices);
-        let written = self.append(&dir, &[turn_record(&now(), notices)])?;
-        meta.tokens = written.kept_tokens(&view);
-        meta.updated = self.recency_stamp();
-        write_meta(&dir, &meta)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err("Cancelled".into());
+        }
+        if !grants.is_empty() {
+            native_audio::Grant::register_many(&dir, &grants)?;
+            let (mut view, _) = read_view(&dir)?;
+            view.extend_from_slice(&notices);
+            let written = self.append(&dir, &[turn_record(&now(), notices)])?;
+            meta.tokens = written.kept_tokens(&view);
+            meta.updated = self.recency_stamp();
+            write_meta(&dir, &meta)?;
+        }
+        retention_manifest.sort_by_key(|row| match row["tap"].as_str() {
+            Some("master_output") => (0, None),
+            Some("bus_output" | "detector_input") => (1, None),
+            _ => (2, row["track_index"].as_u64()),
+        });
+        result["retention_limited"] =
+            json!(
+                retention_manifest
+                    .iter()
+                    .any(|row| match row["status"].as_str() {
+                        Some("retained") => false,
+                        // Silent output has a WAV. Muted or absent rows have no
+                        // capture to lose, unless specifically requested.
+                        Some("tap_unavailable")
+                            if matches!(row["validity"].as_str(), Some("muted" | "absent")) =>
+                            row["requested"] == true,
+                        _ => true,
+                    })
+            );
+        result["retention_manifest"] = json!(retention_manifest);
         result["retained_sources"] = Value::Array(sources);
-        result["retention_limited"] = json!(limited);
         Ok(result)
     }
 
@@ -395,11 +529,18 @@ impl Store {
     /// path into a file read, even if someone changes the saved JSON.
     pub(crate) fn terminal_artifact(&self, session: &str, result: &Value) -> Result<Value, String> {
         let path = result["clip"]["path"].as_str().ok_or("No clip")?;
+        let mut saved = None;
         self.terminal_rows(session, |row| {
-            super::is_audition(row)
+            let matches = super::is_audition(row)
                 && row["media"][0] == result["clip"]
                 && (result["source_render"].is_null()
                     || row["source_render"] == result["source_render"])
+                && (result["native_reference"].is_null()
+                    || row["native_reference"] == result["native_reference"]);
+            if matches && !result["native_reference"].is_null() {
+                saved = result["native_reference"].as_str().map(str::to_owned);
+            }
+            matches
         })?;
         let preview = crate::commands::read_saved_audition(&self.root, Path::new(path))?;
         let render = result["source_render"].as_str().and_then(|path| {
@@ -411,16 +552,28 @@ impl Store {
                     .and_then(|format| serde_json::to_value(format).ok())
             })
         });
-        Ok(
-            json!({"ok":true,"audio":preview,"source_render":render,"clip":result["clip"],
+        let mut artifact = json!({"ok":true,"audio":preview,"source_render":render,"clip":result["clip"],
             "source_render_unavailable":render.is_none(),
             "start_s":result["start_s"],"end_s":result["end_s"],"truncated":result["truncated"],
             "next_start_s":result["next_start_s"],
             "full_render_frames":result["full_render_frames"],
             "full_render_format":result["full_render_format"],
             "inline_audio_format":result["inline_audio_format"],
-            "source_render_format":source_render_format}),
-        )
+            "source_render_format":source_render_format});
+        self.restore_native_receipt(session, &mut artifact, &json!({"native_reference":saved}));
+        Ok(artifact)
+    }
+
+    fn restore_native_receipt(&self, session: &str, result: &mut Value, row: &Value) {
+        if let Some(reference) = row["native_reference"].as_str() {
+            let unavailable = self.native_receipt(session, reference, result).is_err();
+            if unavailable {
+                for key in ["native_reference", "native_format", "clock"] {
+                    result[key] = Value::Null;
+                }
+            }
+            result["native_reference_unavailable"] = json!(unavailable);
+        }
     }
 }
 

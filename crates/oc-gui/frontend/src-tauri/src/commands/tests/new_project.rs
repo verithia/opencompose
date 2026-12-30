@@ -265,6 +265,22 @@ fn starter_is_written_complete_with_builtins_before_installation() {
     let saved = oc_dsl::authored::parse(&saved_text).unwrap();
     assert_eq!(saved.name.as_deref(), Some("My sketch"));
     assert_eq!(saved.tracks.len(), 3);
+    assert_eq!(saved.clips.len(), 3);
+    for (row, definition) in saved.tracks.iter().zip(&saved.clips) {
+        let oc_dsl::authored::PlacedContent::Shared(reference) = &row.placements[0].content else {
+            panic!("expected a reference to the starter clip");
+        };
+        assert_eq!(reference.id, Some(definition.id));
+        let oc_dsl::authored::ClipContent::Instrument(clip) = &definition.content else {
+            panic!("expected an instrument clip");
+        };
+        assert!(
+            clip.instruments[0]
+                .events
+                .iter()
+                .all(|event| event.position.is_some())
+        );
+    }
     assert!(!snap.dirty);
     assert!(inner.audio.render_thread.is_none());
 }

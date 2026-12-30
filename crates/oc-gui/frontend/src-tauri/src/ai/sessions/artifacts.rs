@@ -166,6 +166,8 @@ pub(super) fn strip_inventory(text: &str) -> &str {
     text.split_once(MARKER).map_or(text, |(head, _)| head)
 }
 
+/// Generate the inventory at the compaction boundary. Later turns have their
+/// own rows, so a fork or rewind can cut them without copying their results.
 pub(super) fn append(summary: &mut String, view: &[Value]) {
     let inventory = collect(view);
     if inventory.records.is_empty() && inventory.omitted_records == 0 {
@@ -177,25 +179,6 @@ pub(super) fn append(summary: &mut String, view: &[Value]) {
             .unwrap_or_else(|_| json!({"error":"inventory unavailable"}).to_string()),
     );
 }
-/// Reconstruct only from surviving structured results, not old prose or guessed
-/// paths. Older compacted files may have permanently discarded the originals.
-pub(super) fn repair(view: &mut [Value]) {
-    let Some(index) = view.iter().position(|message| {
-        message["content"]
-            .as_str()
-            .is_some_and(|text| text.starts_with("Conversation summary written "))
-    }) else {
-        return;
-    };
-    let original = view[index]["content"].as_str().unwrap();
-    let mut summary = original
-        .split_once(MARKER)
-        .map_or(original, |(base, _)| base)
-        .to_owned();
-    append(&mut summary, view);
-    view[index]["content"] = Value::String(summary);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,7 +225,7 @@ mod tests {
         assert!(second.contains("124.0"));
     }
     #[test]
-    fn session_artifacts_repair_surviving_results_and_report_overflow() {
+    fn session_artifacts_bound_inventory_and_report_overflow() {
         let mut view = vec![
             json!({"role":"user","content":"Conversation summary written old; results were keys only"}),
         ];
@@ -253,16 +236,13 @@ mod tests {
                 json!({"path":format!("/render/{index}.wav")}),
             ));
         }
-        repair(&mut view);
-        let text = view[0]["content"].as_str().unwrap();
+        let mut text = "Conversation summary written fixture".to_owned();
+        append(&mut text, &view);
         let inventory: Inventory =
             serde_json::from_str(text.split_once(MARKER).unwrap().1).unwrap();
         assert_eq!(inventory.records.len(), 64);
         assert_eq!(inventory.omitted_records, 16);
         assert!(text.contains("/render/79.wav"));
         assert!(text.len() < MAX_BYTES + 200);
-        let before = view[0].clone();
-        repair(&mut view);
-        assert_eq!(view[0], before, "repair must be idempotent");
     }
 }

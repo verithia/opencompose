@@ -1,5 +1,6 @@
 //! Tauri commands for MIDI import/export, plus the progress/cancel registry.
 
+mod clip_import;
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Write};
@@ -13,8 +14,8 @@ use tauri::{AppHandle, Manager};
 use oc_dsl::ast::Project;
 use oc_engine::midi::MidiError as CoreMidiError;
 
-use crate::commands::score_ipc::{desktop_score_envelope, score_command};
 use crate::commands::{self, HandoffVersion, ProjectSnapshot};
+use crate::commands::{DocumentBase, clip_reply::EditReply};
 use crate::midi_bridge::{
     self, ExportOptions, ExportReport, ImportOptions, ImportResult, ImportStage, ImportSummary,
 };
@@ -122,30 +123,45 @@ impl MidiJobs {
 
 #[derive(Debug, Serialize)]
 /// Result of applying a MIDI import.
-pub struct MidiImportOutcome<S = ProjectSnapshot> {
+pub struct MidiImportOutcome {
     pub summary: ImportSummary,
-    pub snapshot: S,
+    pub snapshot: EditReply,
 }
 
-desktop_score_envelope!(MidiImportOutcome { snapshot, summary });
+#[derive(Clone, Copy)]
+enum ImportMode {
+    Preview,
+    Apply,
+}
 
-fn project_base(app: &AppHandle) -> Project {
-    app.state::<AppState>().lock_inner().project.clone()
+enum ImportDocument {
+    Preview,
+    Score(Box<Project>),
+    Clips(Box<crate::state::clip_document::Candidate>),
+}
+
+struct PreparedImport {
+    document: ImportDocument,
+    summary: ImportSummary,
 }
 
 /// The document an import plans against, read together with its revision.
-fn import_base(app: &AppHandle) -> (Project, u64) {
+fn import_base(app: &AppHandle) -> (clip_import::Destination, DocumentBase) {
     let state = app.state::<AppState>();
     let inner = state.lock_inner();
-    (inner.project.clone(), inner.revision)
+    (
+        clip_import::Destination::capture(&inner),
+        DocumentBase::capture(&inner),
+    )
 }
 
 fn import_blocking(
     path: String,
     options: ImportOptions,
-    base: Project,
+    base: clip_import::Destination,
+    mode: ImportMode,
     job: Option<&(AppHandle, String, Arc<AtomicBool>)>,
-) -> Result<ImportResult, MidiImportFailure> {
+) -> Result<PreparedImport, MidiImportFailure> {
     if let Some((app, id, _)) = job {
         app.state::<MidiJobs>().set(id, ImportStage::Parse, 0.0);
     }
@@ -162,28 +178,82 @@ fn import_blocking(
             app.state::<MidiJobs>().set(id, stage, fraction);
         }
     };
-    let result =
-        midi_bridge::import_smf_cancellable(&data, name, &options, &base, cancel, &mut report)
+    let result = match base {
+        clip_import::Destination::Clips(base) => {
+            let (incoming, summary, clock) = base
+                .plan(&data, name, Some(options), cancel, &mut report)
+                .map_err(|error| {
+                    if cancel.load(Ordering::SeqCst) {
+                        MidiImportFailure::Cancelled
+                    } else {
+                        MidiImportFailure::failed(error)
+                    }
+                })?;
+            if cancel.load(Ordering::SeqCst) {
+                return Err(MidiImportFailure::Cancelled);
+            }
+            let document = match mode {
+                ImportMode::Preview => ImportDocument::Preview,
+                ImportMode::Apply => ImportDocument::Clips(Box::new(
+                    base.apply(incoming, clock)
+                        .map_err(MidiImportFailure::failed)?,
+                )),
+            };
+            PreparedImport { document, summary }
+        }
+        clip_import::Destination::Score(base) => {
+            let ImportResult { project, summary } = midi_bridge::import_smf_cancellable(
+                &data,
+                name,
+                &options,
+                &base,
+                cancel,
+                &mut report,
+            )
             .map_err(MidiImportFailure::from_core)?;
+            PreparedImport {
+                document: ImportDocument::Score(Box::new(project)),
+                summary,
+            }
+        }
+    };
     if let Some((app, id, _)) = job {
         app.state::<MidiJobs>().set(id, ImportStage::Commit, 1.0);
     }
     Ok(result)
 }
 
-/// Commit an imported project through the same undo path as UI edits.
-///
-/// `base_revision` is the revision the import planned against. A document that
-/// moved while the file was parsed makes every mapping stale, so the import is
-/// refused before anything is replaced.
-pub(crate) fn commit_import(
-    app: &AppHandle,
-    result: ImportResult,
-    base_revision: u64,
-) -> Result<ProjectSnapshot, String> {
-    let state = app.state::<AppState>();
-    let mut inner = state.lock_inner();
-    commit_import_inner(&mut inner, result, base_revision)
+/// Check the complete publication stamp. Undo can restore a revision
+/// while changing the content epoch, and Save As can change the file base.
+fn commit_prepared(
+    inner: &mut AppStateInner,
+    result: PreparedImport,
+    base: DocumentBase,
+) -> Result<EditReply, String> {
+    if base != DocumentBase::capture(inner) {
+        return Err("The document changed during MIDI import. Review the mappings again.".into());
+    }
+    match result.document {
+        ImportDocument::Preview => Err("A MIDI preview cannot be committed.".into()),
+        ImportDocument::Score(project) => commit_import_inner(
+            inner,
+            ImportResult {
+                project: *project,
+                summary: result.summary,
+            },
+            base.revision,
+        )
+        .map(Into::into),
+        ImportDocument::Clips(candidate) => {
+            let previous = inner.commit_clip(
+                *candidate,
+                UndoEdit::new("MIDI import", UndoScope::Project),
+                base.revision,
+                None,
+            )?;
+            Ok(EditReply::published(base, previous.as_ref(), inner))
+        }
+    }
 }
 
 pub(crate) fn commit_import_inner(
@@ -213,16 +283,16 @@ pub async fn midi_import_preview(
     options: ImportOptions,
     app: AppHandle,
 ) -> Result<ImportSummary, String> {
-    let base = project_base(&app);
+    let (base, _) = import_base(&app);
     let result = tauri::async_runtime::spawn_blocking(move || {
-        import_blocking(path, options, base, None).map(|result| result.summary)
+        import_blocking(path, options, base, ImportMode::Preview, None).map(|result| result.summary)
     })
     .await
     .map_err(|error| format!("MIDI preview worker failed: {error}"))?;
     result.map_err(|error| error.to_string())
 }
 
-score_command! { []
+#[tauri::command]
 /// Apply a MIDI import as one undoable edit.
 pub async fn midi_import_apply(
     path: String,
@@ -235,7 +305,7 @@ pub async fn midi_import_apply(
     let cancel_flag = Arc::clone(&cancel);
     let job = (app.clone(), job_id.clone(), cancel);
     let result = match tauri::async_runtime::spawn_blocking(move || {
-        import_blocking(path, options, base, Some(&job))
+        import_blocking(path, options, base, ImportMode::Apply, Some(&job))
     })
     .await
     {
@@ -259,7 +329,12 @@ pub async fn midi_import_apply(
         return Err(MidiImportFailure::Cancelled);
     }
     let summary = result.summary.clone();
-    let snapshot = match commit_import(&app, result, base_revision) {
+    let committed = commit_prepared(
+        &mut app.state::<AppState>().lock_inner(),
+        result,
+        base_revision,
+    );
+    let snapshot = match committed {
         Ok(snapshot) => snapshot,
         Err(error) => {
             app.state::<MidiJobs>().finish(&job_id);
@@ -268,7 +343,6 @@ pub async fn midi_import_apply(
     };
     app.state::<MidiJobs>().finish(&job_id);
     Ok(MidiImportOutcome { summary, snapshot })
-}
 }
 
 #[tauri::command]
@@ -286,13 +360,20 @@ pub fn midi_import_cancel(job_id: String, app: AppHandle) -> Result<bool, String
     Ok(app.state::<MidiJobs>().cancel(&job_id))
 }
 
-/// Take the same playable, committed snapshot for the loss report and the file.
-/// An authored document with a playback gap has no usable score to export.
-fn export_project(app: &AppHandle) -> Result<Project, String> {
-    let state = app.state::<AppState>();
-    let inner = state.lock_inner();
+fn export_source(inner: &AppStateInner) -> Result<midi_bridge::ExportSource, String> {
+    inner.refuse_in_preview()?;
+    inner.refuse_in_transaction()?;
+    if let Some(doc) = &inner.authored {
+        return Ok(midi_bridge::ExportSource::Clips(doc.project.clone()));
+    }
     inner.require_playback()?;
-    Ok(crate::commands::published_score(&inner, &inner.project).clone())
+    Ok(midi_bridge::ExportSource::Score(
+        commands::published_score(inner, &inner.project).clone(),
+    ))
+}
+
+fn export_project(app: &AppHandle) -> Result<midi_bridge::ExportSource, String> {
+    export_source(&app.state::<AppState>().lock_inner())
 }
 
 #[tauri::command]
@@ -303,7 +384,7 @@ pub async fn midi_export_report(
 ) -> Result<ExportReport, String> {
     let project = export_project(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
-        midi_bridge::export_smf(&project, &options).map(|result| result.report)
+        project.encode(&options).map(|result| result.report)
     })
     .await
     .map_err(|error| format!("MIDI export worker failed: {error}"))?
@@ -318,10 +399,7 @@ pub async fn midi_export_write(
 ) -> Result<ExportReport, String> {
     let project = export_project(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let result = midi_bridge::export_smf(&project, &options)?;
-        std::fs::write(&path, &result.bytes)
-            .map_err(|error| format!("Failed to write {path}: {error}"))?;
-        Ok(result.report)
+        write_midi(Path::new(&path), project.encode(&options)?)
     })
     .await
     .map_err(|error| format!("MIDI export worker failed: {error}"))?
@@ -336,8 +414,8 @@ pub(crate) fn preview_for_agent(
     path: &str,
     options: ImportOptions,
 ) -> Result<ImportSummary, String> {
-    let base = project_base(app);
-    import_blocking(path.to_string(), options, base, None)
+    let (base, _) = import_base(app);
+    import_blocking(path.to_string(), options, base, ImportMode::Preview, None)
         .map(|result| result.summary)
         .map_err(|error| error.to_string())
 }
@@ -346,13 +424,21 @@ pub(crate) fn apply_for_agent(
     app: &AppHandle,
     path: &str,
     options: ImportOptions,
-) -> Result<(ImportSummary, ProjectSnapshot), String> {
+) -> Result<serde_json::Value, String> {
     let (base, base_revision) = import_base(app);
-    let result = import_blocking(path.to_string(), options, base, None)
+    let result = import_blocking(path.to_string(), options, base, ImportMode::Apply, None)
         .map_err(|error| error.to_string())?;
+    let state = app.state::<AppState>();
+    let mut inner = state.lock_inner();
     let summary = result.summary.clone();
-    let snapshot = commit_import(app, result, base_revision)?;
-    Ok((summary, snapshot))
+    commit_prepared(&mut inner, result, base_revision)?;
+    Ok(serde_json::json!({
+        "summary": summary,
+        "revision": inner.revision,
+        "content_epoch": inner.content_epoch,
+        "track_count": inner.authored.as_ref().map_or(inner.project.tracks.len(), |doc| doc.project.tracks.len()),
+        "dirty": inner.dirty,
+    }))
 }
 
 pub(crate) fn export_for_agent(
@@ -360,10 +446,17 @@ pub(crate) fn export_for_agent(
     path: &str,
     options: ExportOptions,
 ) -> Result<ExportReport, String> {
-    let project = project_base(app);
-    let result = midi_bridge::export_smf(&project, &options)?;
-    std::fs::write(path, &result.bytes)
-        .map_err(|error| format!("Failed to write {path}: {error}"))?;
+    write_midi(Path::new(path), export_project(app)?.encode(&options)?)
+}
+
+fn write_midi(path: &Path, result: midi_bridge::ExportResult) -> Result<ExportReport, String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    stage_midi(parent, &result.bytes)?
+        .persist(path)
+        .map_err(|error| format!("Failed to write {}: {error}", path.display()))?;
     Ok(result.report)
 }
 
@@ -379,7 +472,7 @@ pub(crate) fn import_handoff_for_agent(
     let (version, base) = {
         let inner = state.lock_inner();
         let version = HandoffVersion::capture(&inner, expected_revision, caller)?;
-        (version, inner.project.clone())
+        (version, clip_import::Destination::capture(&inner))
     };
     if !path
         .extension()
@@ -397,6 +490,26 @@ pub(crate) fn import_handoff_for_agent(
         .file_stem()
         .and_then(|name| name.to_str())
         .map(str::to_owned);
+    let base = match base {
+        clip_import::Destination::Clips(base) => {
+            let (incoming, summary, clock) =
+                base.plan(&bytes, name, None, &AtomicBool::new(false), &mut |_, _| {})?;
+            let candidate = base.apply(incoming, clock)?;
+            let mut inner = state.lock_inner();
+            version.verify(&inner, caller)?;
+            if version.project_root()? != root {
+                return Err("The project directory moved during the MIDI handoff.".into());
+            }
+            inner.commit_clip(
+                candidate,
+                UndoEdit::new("MIDI import", UndoScope::Project),
+                expected_revision,
+                caller,
+            )?;
+            return Ok((summary, inner.revision));
+        }
+        clip_import::Destination::Score(base) => base,
+    };
     let options =
         midi_bridge::handoff_import_options(base.tracks.is_empty() && base.sections.is_empty());
     let mut result = midi_bridge::import_smf_cancellable(
@@ -437,27 +550,37 @@ pub(crate) fn export_handoff_for_agent(
     expected_revision: u64,
     options: ExportOptions,
 ) -> Result<MidiHandoffExport, String> {
-    let require_committed = |inner: &AppStateInner| {
-        inner.refuse_in_transaction().map_err(|_| {
-            "Finish the active edit transaction before exporting MIDI. In the AI panel, export in a new turn."
-                .to_string()
-        })
-    };
+    export_checked(state, expected_revision, options, |_| Ok(()))
+}
+
+/// Stage the bytes outside the document lock. A session reserves its final
+/// publication turn only after rechecking the document and output directory.
+pub(crate) fn export_checked(
+    state: &AppState,
+    expected_revision: u64,
+    options: ExportOptions,
+    before_publish: impl FnOnce(&AppStateInner) -> Result<(), String>,
+) -> Result<MidiHandoffExport, String> {
     let (version, project) = {
         let inner = state.lock_inner();
-        require_committed(&inner)?;
         let version = HandoffVersion::capture(&inner, expected_revision, None)?;
-        (version, inner.project.clone())
+        (version, export_source(&inner)?)
     };
     let root = version.project_root()?;
-    let result = midi_bridge::export_smf(&project, &options)?;
+    let result = project.encode(&options)?;
+    let folder = commands::ensure_handoff_folder(&root)?;
+    let pin = crate::project_ownership::open_directory_handle(&folder)
+        .ok_or("Cannot access the project handoff directory.")?;
+    let staged = stage_midi(&folder, &result.bytes)?;
     let inner = state.lock_inner();
-    require_committed(&inner)?;
     version.verify(&inner, None)?;
-    if version.project_root()? != root {
-        return Err("The project directory moved during the MIDI handoff.".into());
+    if version.project_root()? != root
+        || !crate::project_ownership::still_names_directory(&folder, &pin)
+    {
+        return Err("The project handoff folder moved during export.".into());
     }
-    let filename = write_handoff_midi(&root, &result.bytes)?;
+    before_publish(&inner)?;
+    let filename = publish_handoff(&folder, staged)?;
     Ok(MidiHandoffExport {
         path: format!("handoff/{filename}"),
         revision: inner.revision,
@@ -465,18 +588,20 @@ pub(crate) fn export_handoff_for_agent(
     })
 }
 
-fn write_handoff_midi(root: &Path, bytes: &[u8]) -> Result<String, String> {
-    let folder = commands::ensure_handoff_folder(root)?;
-
+fn stage_midi(folder: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile, String> {
     let mut staged = tempfile::Builder::new()
         .prefix(".opencompose-midi-")
-        .tempfile_in(&folder)
+        .tempfile_in(folder)
         .map_err(|error| format!("Cannot stage the MIDI export: {error}"))?;
     staged
         .write_all(bytes)
         .and_then(|()| staged.as_file().sync_all())
         .map_err(|error| format!("Cannot write the MIDI export: {error}"))?;
-    if folder.canonicalize().ok().as_deref() != Some(folder.as_path()) {
+    Ok(staged)
+}
+
+fn publish_handoff(folder: &Path, mut staged: tempfile::NamedTempFile) -> Result<String, String> {
+    if folder.canonicalize().ok().as_deref() != Some(folder) {
         return Err("The project handoff folder moved during export.".into());
     }
     for suffix in 1..=1000 {
@@ -511,6 +636,88 @@ mod tests {
             inner.file_path = Some(path.to_path_buf());
         }
         state
+    }
+
+    #[test]
+    fn midi_handoff_desktop_preserves_unselected_parts_as_skips_and_refuses_stale_commit() {
+        let folder = tempfile::tempdir().unwrap();
+        let state = AppState::new();
+        let source = r#"@project "Original"
+  tempo: 99
+@preset pad | source: builtin, plugin: "builtin.open_synth"
+@clip line | length: 4q
+  - first | preset: pad, ch: 2
+    @0 C4 q
+  - second | preset: pad, ch: 3
+    @0 cc64 127
+    @1 G4 q
+    @3 cc64 0
+@track intro
+  clip: line [0 - 4] // retained
+"#;
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        commands::install_clip_project(
+            &mut inner,
+            folder.path().join("take.ocp"),
+            crate::state::clip_document::Candidate::parse(source.into()).unwrap(),
+            true,
+        )
+        .unwrap();
+        let before = inner.dsl_source.clone();
+        let stamp = DocumentBase::capture(&inner);
+        let path = folder.path().join("take.mid");
+        let result = export_source(&inner)
+            .unwrap()
+            .encode(&ExportOptions::default())
+            .unwrap();
+        write_midi(&path, result).unwrap();
+        let prepare = |options, mode| {
+            import_blocking(
+                path.to_str().unwrap().into(),
+                options,
+                clip_import::Destination::capture(&inner),
+                mode,
+                None,
+            )
+            .unwrap()
+        };
+        let mut options = midi_bridge::handoff_import_options(false);
+        let preview = prepare(options.clone(), ImportMode::Preview);
+        assert!(matches!(preview.document, ImportDocument::Preview));
+        let mut parts = preview.summary.tracks.iter().filter(|row| !row.dropped);
+        let one = parts.next().unwrap();
+        let two = parts.next().unwrap();
+        options.mappings = serde_json::from_value(serde_json::json!([
+            {"source_track":one.source_track,"channel":one.channel,"target":"Drop","name":null},
+            {"source_track":two.source_track,"channel":two.channel,"target":"NewTrack","name":"Chosen"}
+        ])).unwrap();
+        let late = prepare(options.clone(), ImportMode::Apply);
+        let apply = prepare(options, ImportMode::Apply);
+        assert_eq!(DocumentBase::capture(&inner), stamp);
+        assert_eq!(
+            apply
+                .summary
+                .tracks
+                .iter()
+                .filter_map(|r| r.target_track)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+        let reply = commit_prepared(&mut inner, apply, stamp).unwrap();
+        let wire = serde_json::to_value(reply).unwrap();
+        assert!(
+            wire.get("edit_patch").is_some() || wire.get("packed_edit").is_some(),
+            "{wire}"
+        );
+        assert!(inner.dsl_source.starts_with(before.as_str()));
+        let project = &inner.authored.as_ref().unwrap().project;
+        assert_eq!(project.tracks.len(), 2);
+        assert_eq!(project.tracks[1].name, "Chosen");
+        assert_eq!(project.presets.len(), 2);
+        let after = inner.dsl_source.clone();
+        assert!(commit_prepared(&mut inner, late, stamp).is_err());
+        assert_eq!(inner.dsl_source.as_str(), after.as_str());
     }
 
     const SOURCE: &str = r#"@project "Take"

@@ -8,7 +8,16 @@ use crate::{
 use crate::{edit_history::journal::Journal, state::UndoStack};
 use std::fs;
 
-const SONG: &str = "// étude\n@project \"Duet\"\n@preset keys | source: builtin, plugin: \"builtin.open_synth\"\n@clip line\n  - voice | preset: keys\n    C4 q\n@track row\n  clip: line [0 - 1], name: first\n  clip: line [1 - 2], name: second\n";
+const SONG: &str = r#"// étude
+@project "Duet"
+@preset keys | source: builtin, plugin: "builtin.open_synth"
+@clip line
+  - voice | preset: keys
+    @0 C4 q
+@track row
+  clip: line [0 - 1], name: first
+  clip: line [1 - 2], name: second
+"#;
 
 fn saved_song() -> String {
     SONG.replacen(
@@ -193,7 +202,7 @@ fn clip_candidate_defers_native_detector_alias_until_device_preparation() {
       - duck | compression: ratio=2:1
 @clip c
   - i | preset: p
-    C4 q
+    @0 C4 q
   - i.Snare
 @bus key | routes: [clip(c).i.out(out2).fx1.sidechain1]
 @track t
@@ -322,7 +331,10 @@ fn clip_history_description_can_read_a_stored_edit_without_preparing_the_source(
 
 #[test]
 fn authored_delta_stores_a_note_subtree_and_restores_exact_source_and_ids() {
-    let source = SONG.replace("    C4 q", &format!("{}    C4 q", "    A4 q\n".repeat(256)));
+    let notes = (0..256)
+        .map(|onset| format!("    @{onset} A4 q\n"))
+        .collect::<String>();
+    let source = SONG.replace("    @0 C4 q", &format!("{notes}    @256 C4 q"));
     let before = Candidate::parse(source).unwrap();
     let changed = before.source.replace("C4 q", "D4 q // réglage 🎵");
     let mut after = Candidate::parse_edit(changed, &before.document.project).unwrap();
@@ -616,7 +628,7 @@ fn clip_following_checkpoint_validates_recovery_and_survives_branch_truncation()
     let mut inner = state.lock_inner();
     let path = dir.path().join("Clip.ocp");
     let initial_watermark = inner.authored.as_ref().unwrap().project.identity_high_water;
-    edit_scoped_note(&mut inner, "C4 q\n    F4 q");
+    edit_scoped_note(&mut inner, "C4 q\n    @1 F4 q");
     let watermark = inner.authored.as_ref().unwrap().project.identity_high_water;
     assert!(watermark > initial_watermark);
     inner.undo_step().unwrap();
@@ -841,7 +853,10 @@ fn clip_branch_reserves_ids_from_the_truncated_tip() {
     edit_source(&mut inner, first.clone());
     inner.try_sync_history().unwrap();
     let initial = inner.authored.as_ref().unwrap().project.identity_high_water;
-    edit_source(&mut inner, SONG.replace("C4 q", "C4 q\n    G4 q\n    E4 q"));
+    edit_source(
+        &mut inner,
+        SONG.replace("C4 q", "C4 q\n    @1 G4 q\n    @2 E4 q"),
+    );
     let high = inner.authored.as_ref().unwrap().project.identity_high_water;
     assert!(high > initial);
     inner.try_sync_history().unwrap();
@@ -956,8 +971,11 @@ fn clip_inline_cursor_keeps_reserved_ids_when_branching_back_to_zero() {
     let (dir, state) = opened();
     let mut inner = state.lock_inner();
     let path = dir.path().join("Clip.ocp");
-    edit_source(&mut inner, SONG.replace("C4 q", "C4 q\n    F4 q"));
-    edit_source(&mut inner, SONG.replace("C4 q", "C4 q\n    F4 q\n    E4 q"));
+    edit_source(&mut inner, SONG.replace("C4 q", "C4 q\n    @1 F4 q"));
+    edit_source(
+        &mut inner,
+        SONG.replace("C4 q", "C4 q\n    @1 F4 q\n    @2 E4 q"),
+    );
     let high = inner.authored.as_ref().unwrap().project.identity_high_water;
     inner.try_sync_history().unwrap();
     inner.undo_step().unwrap();
@@ -1609,9 +1627,11 @@ fn first_clip_batch_step_shares_reverse_preparation_with_the_journal() {
 fn waveform_requests_use_only_current_clip_sample_references() {
     assert!(clip_command("audio_clip_peaks"));
     let source = r#"@clip loop1 | sample: "assets/loop.wav"
+@clip hit | sample: "assets/hit.wav"
+
 @track row
   clip: loop1 [0 - 1]
-  @clip hit [1 - 2] | sample: "assets/hit.wav"
+  clip: hit [1 - 2]
 "#;
     let doc = Candidate::parse(source.into()).unwrap().document;
     assert!(doc.references_sample("assets/loop.wav"));
@@ -1775,7 +1795,10 @@ fn assert_structured_sample_unmute_refuses(settings: &str, reason: &str) {
     }
 
     // Raw source tools may keep unsupported text in an undoable document.
-    let unmuted = muted.replace(", mute", "");
+    // A root write expands shorthand even on the otherwise unchanged voice.
+    let unmuted = muted
+        .replace(", mute", "")
+        .replace("    C4 q", "    @0 C4 q");
     let published = clip_tool(
         &state,
         "project_edit",
@@ -1845,7 +1868,7 @@ fn agent_subtree_replacement_checks_owner_before_semantic_diagnostics() {
     for (dsl, code) in [
         ("@track replacement", "clip.scope"),
         (
-            "@clip replacement\n  - voice | preset: keys\n    C4 q",
+            "@clip replacement\n  - voice | preset: keys\n    @0 C4 q",
             "authored.missing_clip",
         ),
     ] {
@@ -2187,8 +2210,10 @@ fn clip_workspace_save_as_reopens_with_only_the_copied_assets() {
   state: "media/keys.ocstate"
   effects:
     - plugin("room"): state_file="media/room.bin"
+@clip muted | sample: "media/take.wav"
+
 @track takes
-  @clip muted [0 - 1], mute | sample: "media/take.wav"
+  clip: muted [0 - 1], mute
 "#;
     let assets = [
         "media/kick.wav",
@@ -2607,9 +2632,9 @@ fn edits_keep_comments_crlf_and_history_framing_and_refuse_a_forged_splice() {
 
 #[test]
 fn scoped_formatting_reuses_playback_and_keeps_fresh_warning_spans() {
-    let advisory = "@clip advisory | length: q\n  - voice | preset: keys\n    C4 2q";
+    let advisory = "@clip advisory | length: q\n  - voice | preset: keys\n    @0 C4 2q";
     let original = format!("{SONG}{advisory}\n");
-    let first = original.replace("    C4 q", "    // entré 🎼\n    C4 q");
+    let first = original.replace("    @0 C4 q", "    // entré 🎼\n    @0 C4 q");
     let second = first.replace(advisory, &advisory.replace("length: q", "length:    q"));
     let folder = tempfile::tempdir().unwrap();
     let state = AppState::new();
@@ -2627,8 +2652,8 @@ fn scoped_formatting_reuses_playback_and_keeps_fresh_warning_spans() {
 
     for (removed, replacement, expected, validations) in [
         (
-            "    C4 q",
-            "    // entré 🎼\n    C4 q".to_owned(),
+            "    @0 C4 q",
+            "    // entré 🎼\n    @0 C4 q".to_owned(),
             &first,
             0,
         ),
@@ -2747,7 +2772,7 @@ fn seeking_across_equal_canonical_edits_restores_the_historical_note_id() {
     };
     clip.instruments[0].events[0].id = replacement;
 
-    let start = SONG.find("    C4 q").unwrap();
+    let start = SONG.find("    @0 C4 q").unwrap();
     let comment = "    // first\n";
     let patch = SourcePatch::new(&inner.dsl_source, vec![(start..start, comment.into())]).unwrap();
     let retake = Candidate::from_subtree(
@@ -2946,30 +2971,30 @@ fn a_forged_history_step_cannot_change_swing_outside_the_refreshed_row() {
 }
 
 #[test]
-fn inline_note_history_uses_the_same_identity_and_validation_scope_as_editing() {
-    let source = SONG.replace(
-        "clip: line [1 - 2], name: second",
-        "@clip inline [1 - 2], name: second\n    - voice | preset: keys\n      E4 q",
-    );
+fn single_use_clip_note_history_uses_the_same_identity_and_validation_scope_as_editing() {
+    let source = SONG
+        .replace(
+            "@track row",
+            "@clip variation\n  - voice | preset: keys\n    @0 E4 q\n@track row",
+        )
+        .replace(
+            "clip: line [1 - 2], name: second",
+            "clip: variation [1 - 2], name: second",
+        );
     let dir = tempfile::tempdir().unwrap();
     let state = AppState::new();
     let mut inner = state.lock_inner();
     inner.audio.set_automatic_preload(false);
     commands::install_clip_project(
         &mut inner,
-        dir.path().join("Inline.ocp"),
+        dir.path().join("Variation.ocp"),
         Candidate::parse(source.clone()).unwrap(),
         true,
     )
     .unwrap();
     let current = inner.authored.as_ref().unwrap();
     let mut project = current.project.clone();
-    let authored::PlacedContent::Inline(clip) =
-        &mut project.tracks[0].make_mut().placements[1].content
-    else {
-        panic!("expected an inline clip");
-    };
-    let authored::ClipContent::Instrument(score) = &mut clip.make_mut().content else {
+    let authored::ClipContent::Instrument(score) = &mut project.clips[1].make_mut().content else {
         panic!("expected an instrument");
     };
     let authored::EventKind::Notes { pitches, .. } = &mut score.instruments[0].events[0].kind
@@ -2983,8 +3008,8 @@ fn inline_note_history_uses_the_same_identity_and_validation_scope_as_editing() 
         &project,
         current.session.as_ref().unwrap(),
         &patch,
-        authored::EditOwner::Track(0),
-        Some(1),
+        authored::EditOwner::Clip(1),
+        None,
     )
     .unwrap()
     .unwrap();

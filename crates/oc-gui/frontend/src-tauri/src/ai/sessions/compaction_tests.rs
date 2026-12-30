@@ -75,6 +75,81 @@ fn rounds() -> Vec<Value> {
 }
 
 #[test]
+fn corrections_and_unresolved_evidence_survive_two_compactions_and_reopen() {
+    let (store, project) = fixture("reopen-continuity");
+    let session = store
+        .create(Some(project.parent().unwrap()), Some(&project), None, None)
+        .unwrap();
+    let correction = "Correction: leave the chorus alone.\nUse the shorter verse.";
+    let next = "Keep the chorus untouched, including its pickup.";
+    let reference = format!("native:{}", "f".repeat(64));
+    let mut first = vec![
+        user("Start with the existing arrangement."),
+        user(correction),
+        round(&["lost-reply"]),
+        json!({"role":"tool","tool_call_id":"lost-reply","content": "{\"outcome_unknown\":true}"}),
+        json!({"role":"user","content":"Historical render", "native_reference": reference,
+            "message_meta":{"version":1,"kind":"audition"}}),
+    ];
+    first.extend(rounds());
+    store.append_turn(&session.id, &first, None).unwrap();
+    store.compact(&session.id, None, &facts()).unwrap();
+    let reopened = Store::new(store.root());
+    let loaded = reopened.load(&session.id).unwrap();
+    let before = loaded
+        .messages
+        .iter()
+        .find(|row| is_compaction_summary(row))
+        .unwrap();
+    let source = before["message_meta"]["user_excerpts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["text"] == correction)
+        .unwrap()["source"]
+        .clone();
+
+    let mut next_view = vec![user(next)];
+    next_view.extend(rounds());
+    reopened.append_turn(&session.id, &next_view, None).unwrap();
+    reopened.compact(&session.id, None, &facts()).unwrap();
+    let again = Store::new(store.root()).load(&session.id).unwrap();
+    let row = again
+        .messages
+        .iter()
+        .find(|row| is_compaction_summary(row))
+        .unwrap();
+    let meta = &row["message_meta"];
+    let quoted = meta["user_excerpts"].as_array().unwrap();
+    let older = quoted
+        .iter()
+        .position(|row| row["text"] == correction)
+        .unwrap();
+    let newer = quoted.iter().position(|row| row["text"] == next).unwrap();
+    assert!(older < newer);
+    assert_eq!(quoted[older]["source"], source);
+    let evidence = meta["evidence"].as_array().unwrap();
+    assert!(
+        evidence
+            .iter()
+            .any(|row| row["kind"] == "indeterminate" && row["call"] == "lost-reply")
+    );
+    assert!(
+        evidence
+            .iter()
+            .any(|row| row["kind"] == "native_audio" && row["reference"] == reference)
+    );
+    assert!(
+        row["content"]
+            .as_str()
+            .unwrap()
+            .contains("Resolve it before repeating")
+    );
+    assert!(row.get("input_audio").is_none());
+    std::fs::remove_dir_all(store.root().parent().unwrap()).unwrap();
+}
+
+#[test]
 fn the_pending_ask_after_a_tool_round_keeps_its_image_or_audio() {
     for media in [image(), audio()] {
         let mut view = rounds();
@@ -140,6 +215,7 @@ fn recall_to_the_newest_message_works_after_auto_compaction_with_a_snapshot() {
         level: 1,
         at: Some(42),
         max_id: 42,
+        turn: None,
     };
     let prepared = store
         .prepare(
@@ -149,10 +225,7 @@ fn recall_to_the_newest_message_works_after_auto_compaction_with_a_snapshot() {
             PrepareContext {
                 snapshot: Some("@project\n  tempo: 120\n"),
                 history: Some(&history),
-                overhead: 0,
-                context_length: window,
-                max_output: 0,
-                prompt_tokens: 0,
+                budget: crate::ai::sessions::TokenBudget::new(window, 0),
                 facts: &facts(),
                 provider: "p",
                 model: "m",
@@ -204,7 +277,10 @@ fn retained_pairs_name_every_call_of_a_parallel_batch() {
 fn a_placeholder_window_never_compacts_a_small_conversation() {
     let view = vec![user("hello"), reply("hi"), user("again")];
     for window in [0, 1] {
-        assert!(!should_compact(&view, 0, window, 0, 0), "{window}");
+        assert!(
+            !should_compact(&view, TokenBudget::new(window, 0)),
+            "{window}"
+        );
     }
 }
 
@@ -213,10 +289,33 @@ fn attachments_count_toward_the_compaction_threshold() {
     let mut view = vec![user(&"words ".repeat(400)), reply("ok")];
     let text = estimate_tokens(&view);
     let window = text * 2;
-    assert!(!should_compact(&view, 0, window, 0, 0));
+    assert!(!should_compact(&view, TokenBudget::new(window, 0)));
     view[0]["media"] = json!([image(), image()]);
     assert!(media_tokens(&view) >= 2 * IMAGE_TOKENS);
-    assert!(should_compact(&view, 0, window, 0, 0));
+    assert!(should_compact(&view, TokenBudget::new(window, 0)));
+}
+
+#[test]
+fn profile_audio_cost_matches_saved_and_live_compaction() {
+    for window in [32_768, 65_536] {
+        let mut live = TokenBudget::new(window, 300)
+            .unwrap()
+            .for_compaction(4096, 10);
+        let system = json!({"role":"system","content":"use tools"});
+        let mut row = user("");
+        row["media"] = json!([audio()]);
+        let overhead = estimate_tokens(std::slice::from_ref(&system));
+        let pad = live.limit() - overhead - live.measure(std::slice::from_ref(&row));
+        row["content"] = json!("abcd".repeat(pad as usize));
+        let saved = [row.clone()];
+        let wire = [system, row];
+        for rate in [None, Some(64), Some(8)] {
+            live.audio_rate = rate;
+            let store = live.with_overhead(overhead);
+            assert_eq!(live.measure(&wire), store.measure(&saved));
+            assert_eq!(should_compact(&saved, Some(store)), rate == Some(64));
+        }
+    }
 }
 
 #[test]
@@ -275,10 +374,7 @@ fn a_failed_auto_compaction_is_reported_and_the_turn_still_prepares() {
             PrepareContext {
                 snapshot: None,
                 history: None,
-                overhead: 0,
-                context_length: 0,
-                max_output: 0,
-                prompt_tokens: 0,
+                budget: None,
                 facts: &facts(),
                 provider: "p",
                 model: "m",
@@ -324,10 +420,7 @@ fn a_refused_admission_saves_nothing() {
     let context = || PrepareContext {
         snapshot: Some("@project\n"),
         history: None,
-        overhead: 0,
-        context_length: 0,
-        max_output: 0,
-        prompt_tokens: 0,
+        budget: None,
         facts: &project_facts,
         provider: "p",
         model: "m",
@@ -396,10 +489,7 @@ fn a_landed_compaction_succeeds_even_when_its_metadata_cannot_be_written() {
             PrepareContext {
                 snapshot: None,
                 history: None,
-                overhead: 0,
-                context_length: 0,
-                max_output: 0,
-                prompt_tokens: 0,
+                budget: None,
                 facts: &facts(),
                 provider: "p",
                 model: "m",
@@ -433,10 +523,7 @@ fn a_second_requested_compaction_of_the_same_state_is_a_conflict() {
             PrepareContext {
                 snapshot: None,
                 history: None,
-                overhead: 0,
-                context_length: 0,
-                max_output: 0,
-                prompt_tokens: 0,
+                budget: None,
                 facts: &facts(),
                 provider: "p",
                 model: "m",

@@ -159,6 +159,14 @@ pub(crate) fn pin_reader(path: &Path) -> Result<Option<File>, String> {
     Ok(Some(directory_lock(&dir, true)?))
 }
 
+/// A new native grant requires a live publisher handoff from the scratch pool.
+pub(crate) fn pin_handoff(path: &Path) -> Result<Option<File>, String> {
+    let Some(pin) = pin_reader(path)? else {
+        return Ok(None);
+    };
+    Ok(waiting_for_archive(path, SystemTime::now())?.then_some(pin))
+}
+
 fn handoff_path(path: &Path) -> PathBuf {
     path.with_extension("wav.handoff")
 }

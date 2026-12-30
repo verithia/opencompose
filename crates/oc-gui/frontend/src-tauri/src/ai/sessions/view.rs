@@ -55,6 +55,7 @@ pub(super) struct Tail {
     pub skipped: u64,
     /// Whether any compaction record is in the file.
     pub compacted: bool,
+    pub last_kind: Option<RecordKind>,
     /// Names the newest replacing record; it changes whenever positions in
     /// the view can change.
     pub revision: String,
@@ -63,7 +64,7 @@ pub(super) struct Tail {
 /// The messages of the view, before media, protocol and pairing repair.
 pub(super) fn read_tail(dir: &Path) -> Result<Tail, String> {
     let path = dir.join(MESSAGES_FILE);
-    let mut file = match std::fs::File::open(&path) {
+    let mut file = match oc_audio::bounded_file::open_regular_no_follow(&path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(Tail {
@@ -73,6 +74,13 @@ pub(super) fn read_tail(dir: &Path) -> Result<Tail, String> {
         }
         Err(error) => return Err(format!("sessions: {error}")),
     };
+    let length = file
+        .metadata()
+        .map_err(|error| format!("sessions: {error}"))?
+        .len();
+    if length > super::MAX_SESSION_BYTES {
+        return Err("Session transcript exceeds the session byte limit".into());
+    }
     let index = read_index(dir).filter(|index| index_holds(&mut file, index));
     let start = index.as_ref().map_or(0, |index| index.offset);
     file.seek(SeekFrom::Start(start))
@@ -86,7 +94,7 @@ pub(super) fn read_tail(dir: &Path) -> Result<Tail, String> {
     let mut newest: Option<ViewIndex> = index.clone();
     let mut compacted_before = tail.compacted;
     let mut skipped_before = tail.skipped;
-    let mut reader = std::io::BufReader::new(file);
+    let mut reader = std::io::BufReader::new(file.take(length.saturating_sub(start)));
     let mut line = Vec::new();
     let mut offset = start;
     loop {
@@ -107,6 +115,7 @@ pub(super) fn read_tail(dir: &Path) -> Result<Tail, String> {
             tail.skipped += 1;
             continue;
         };
+        tail.last_kind = Some(record.kind);
         match record.kind {
             RecordKind::Turn => tail.messages.extend(record.messages),
             RecordKind::Compaction | RecordKind::Trim => {
@@ -154,10 +163,10 @@ fn revision_of(index: Option<&ViewIndex>) -> String {
 }
 
 fn read_index(dir: &Path) -> Option<ViewIndex> {
-    let bytes = std::fs::read(dir.join(VIEW_INDEX)).ok()?;
-    if bytes.len() > 4096 {
-        return None;
-    }
+    let file =
+        oc_audio::bounded_file::BoundedRegularFile::try_open_no_follow(&dir.join(VIEW_INDEX), 4096)
+            .ok()?;
+    let bytes = file.read().ok()?;
     let index: ViewIndex = serde_json::from_slice(&bytes).ok()?;
     (index.v == INDEX_VERSION && index.len <= MAX_INDEXED_LINE).then_some(index)
 }
@@ -345,6 +354,15 @@ mod tests {
         let end = bytes.iter().position(|byte| *byte == b'\n').unwrap();
         bytes[..end].fill(b'x');
         std::fs::write(&path, bytes).unwrap();
+    }
+
+    #[test]
+    fn oversized_transcript_is_refused_before_the_view_is_read() {
+        let root = tempfile::tempdir().unwrap();
+        let file = std::fs::File::create(root.path().join(MESSAGES_FILE)).unwrap();
+        file.set_len(super::super::MAX_SESSION_BYTES + 1).unwrap();
+        let error = read_tail(root.path()).unwrap_err();
+        assert!(error.contains("exceeds the session byte limit"));
     }
 
     #[test]

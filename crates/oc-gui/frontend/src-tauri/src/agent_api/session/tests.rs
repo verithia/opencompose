@@ -19,6 +19,11 @@ use std::{
 use tauri::test::{MockRuntime, mock_builder, mock_context, noop_assets};
 
 mod desktop_permit;
+mod form;
+mod local_edits;
+mod midi;
+mod native_archive;
+mod recent;
 
 const CLIPS: &str = include_str!("../../../../src/ai/clip-example.ocp");
 const SCORE: &str = "@ocp \"0.1.0\"\n@project \"Score\"\n  tempo: 120\n";
@@ -464,6 +469,9 @@ fn reopened_standalone_confirms_publication_and_journal_after_a_lost_ack() {
     let reopened = Rig::new(dir.path(), true, Some(session));
     let revision = reopened.revision();
     assert_eq!(reopened.source(), next);
+    let recent = reopened.send(json!({"action":"recent"}));
+    assert_eq!(recent["items"][0]["id"], "lost-standalone-ack");
+    assert_eq!(recent["items"][0]["state"], "committed");
     let retry = reopened.send(request.clone());
     assert_eq!(retry["ok"], true, "{retry}");
     assert_eq!(retry["outcome"]["journaled"]["state"], "done");
@@ -601,7 +609,7 @@ fn a_small_agent_edit_does_not_republish_unrelated_project_diagnostics() {
     );
     for i in 0..50 {
         source.push_str(&format!(
-            "@clip c{i} | length: 257/256q\n  - i | preset: p\n    C4 q\n"
+            "@clip c{i} | length: 257/256q\n  - i | preset: p\n    @0 C4 q\n"
         ));
     }
     source.push_str("@track t\n  clip: c0 [0 - 1]\n");
@@ -863,6 +871,15 @@ fn desktop_binding_preserves_unsaved_music_and_refuses_unapproved_or_stale_work(
         true
     );
     assert_eq!(rig.source(), unsaved);
+    let denied = rig.call(
+        "undo-person",
+        "undo",
+        json!({"expected_revision":current+2}),
+    );
+    assert_eq!(denied["tool_code"], "clip.history", "{denied}");
+    assert_eq!(rig.source(), unsaved);
+    assert_eq!(rig.revision(), current + 2);
+    assert!(rig.state().lock_inner().undo.can_redo());
     assert_eq!(fs::read_to_string(&rig.binding.project).unwrap(), CLIPS);
     assert_eq!(
         rig.send(json!({"action":"shutdown","proof":"invalid"}))["code"],
@@ -1282,7 +1299,7 @@ fn cancelled_audio_compare_skips_retained_archive_resolution() {
         "reference": dir.path().join("unretained-reference.wav"),
         "candidate": dir.path().join("unretained-candidate.wav"),
     });
-    let flag = std::sync::atomic::AtomicBool::new(true);
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let compare = || {
         client.dispatch_scoped(
             ToolId::AudioCompare,
@@ -3133,8 +3150,10 @@ fn placement_mute_persists_once_per_change_without_rewriting_the_shared_definiti
 #[test]
 fn structured_unmute_refuses_new_gaps_but_source_repair_reports_the_final_gap() {
     let dir = tempfile::tempdir().unwrap();
-    let source = r#"@track row
-  @clip a [0 - 2], mute | sample: "a.wav", tempo_follow: true"#;
+    let source = r#"@clip a | sample: "a.wav", tempo_follow: true
+
+@track row
+  clip: a [0 - 2], mute"#;
     fs::write(dir.path().join("Two voices Ω.ocp"), source).unwrap();
     let rig = Rig::new(dir.path(), true, None);
     let revision = rig.revision();
@@ -3158,11 +3177,15 @@ fn structured_unmute_refuses_new_gaps_but_source_repair_reports_the_final_gap() 
     let reply = rig.send(request.clone());
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(reply["playback_gap_code"], "not_yet_playable");
+    assert_eq!(reply["playback_gap"]["code"], reply["playback_gap_code"]);
+    assert!(reply["playback_gap"]["form"].is_string());
+    assert!(reply["playback_gap"]["message"].is_string());
     assert_eq!(rig.send(request), reply);
     let restored = rig
         .send(json!({"action":"invoke","id":"restore","calls":[placement_toggle(&rig, "mute")]}));
     assert_eq!(restored["ok"], true, "{restored}");
     assert!(restored.get("playback_gap_code").is_none());
+    assert!(restored.get("playback_gap").is_none());
 }
 
 #[test]
@@ -3276,12 +3299,14 @@ fn terminal_render_preview_keeps_source_identity_without_archive_paths() {
     let preview = super::outcome::archive_preview(&json!({
         "manifest_path":"/private/manifest", "source_render":"/private/master",
         "stems":[{"path":"/private/file", "frames":480}],
+        "signal_stems":[{"path":"/private/bus","target":"room"}],
         "retained_sources":[{"source_render":"/private/row", "owner_id":7}]
     }));
     assert_eq!(
         preview,
         json!({
-            "stems":[{"frames":480}], "retained_sources":[{"owner_id":7}]
+            "stems":[{"frames":480}], "retained_sources":[{"owner_id":7}],
+            "signal_stems":[{"target":"room"}]
         })
     );
 }
@@ -3523,7 +3548,14 @@ fn project_insert_and_chained_project_edit_batch_and_range_inspection() {
         "insert-1",
         "project_insert",
         json!({
-            "dsl": "@preset extra_synth | source: builtin\n@clip extra | length: 4q\n  - lead | preset: extra_synth\n    E4 q\n    G4 q\n@track Counter\n  clip: extra [1:1 - 2:1]\n  clip: extra [1:1 - 2:1]",
+            "dsl": r#"@preset extra_synth | source: builtin
+@clip extra | length: 4q
+  - lead | preset: extra_synth
+    @0 E4 q
+    @1 G4 q
+@track Counter
+  clip: extra [1:1 - 2:1]
+  clip: extra [1:1 - 2:1]"#,
             "expected_revision": rev,
             "base": base,
         }),
@@ -3614,7 +3646,7 @@ fn project_insert_and_chained_project_edit_batch_and_range_inspection() {
                 "tool": "project_edit",
                 "args": {
                     "path": format!("clip:{extra_id}"),
-                    "dsl": "@clip extra | length: 4q\n  - lead | preset: extra_synth\n    F4 q\n    A4 q",
+                    "dsl": "@clip extra | length: 4q\n  - lead | preset: extra_synth\n    @0 F4 q\n    @1 A4 q",
                     "expected_revision": batch_rev,
                     "base": batch_base,
                 }
@@ -3693,30 +3725,20 @@ fn reference_attach_enforces_workspace_containment_and_unlocks_analysis_tools() 
     );
     assert_eq!(refused["ok"], false, "{refused}");
 
-    // Simulate render publication from the same fixture to exercise the
-    // session-only retention adapter independently of the render engine.
     let render = json!({"action":"invoke","id":"render-retained","binding":rig.binding,
         "calls":[{"tool":"render_range","args":{"path":"render.wav","start":0,"end":1,"retain_audio":true}}]});
     let render_path = dir.path().canonicalize().unwrap().join("render.wav");
-    let dispatch = |id, args: &Value, _: &str| {
-        assert_eq!(id, ToolId::RenderRange);
-        assert_eq!(args["path"], json!(render_path));
-        assert!(args.get("retain_audio").is_none());
-        fs::copy(&inside_wav, &render_path).unwrap();
-        Ok(json!({"path":render_path,"frames":44100}).into())
-    };
-    let client = rig.client(&dispatch, &|_| true, &|_| true);
-    let retained_render = client.handle(render.to_string().as_bytes());
+    let retained_render = rig.send(render.clone());
     assert_eq!(retained_render["ok"], true, "{retained_render}");
+    assert!(render_path.is_file());
     assert_eq!(
         retained_render["result"]["source_render_unavailable"],
         false
     );
-    assert_eq!(retained_render["result"]["source_render"], retained);
-    assert_eq!(
-        retained_render["result"]["source_render_format"]["frames"],
-        44100
-    );
+    let archived = retained_render["result"]["source_render"].as_str().unwrap();
+    assert_ne!(std::path::Path::new(archived), render_path);
+    let format = &retained_render["result"]["source_render_format"];
+    assert_eq!(format["frames"], format["sample_rate"], "{format}");
     assert_eq!(rig.send(render), retained_render);
     let before = rig.call(
         "render-analysis",
@@ -3933,7 +3955,7 @@ fn session_workspace_outputs_refuse_symlinks_and_separation_defaults_inside() {
             &args,
             &rig.binding,
             "test",
-            &std::sync::atomic::AtomicBool::new(false),
+            &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         )
     };
     for path in ["dangling", "dangling/escaped.wav", "outside/escaped.wav"] {
@@ -4122,6 +4144,16 @@ fn retained_audition_reports_file_geometry_and_compares_to_a_48k_reference() {
     );
     assert_eq!(attached["result"]["source_render_format"]["frames"], 24_000);
 
+    let default = rig.call(
+        "listen-default",
+        "audition_range",
+        json!({"start": 0.25, "end": 0.5}),
+    );
+    assert_eq!(
+        default["result"]["inline_audio_format"]["sample_rate"], 48_000,
+        "{default}"
+    );
+
     for rate in [16_000, 44_100, 48_000] {
         let id = format!("listen-{rate}");
         let reply = rig.call(
@@ -4134,6 +4166,14 @@ fn retained_audition_reports_file_geometry_and_compares_to_a_48k_reference() {
         assert_eq!(result["full_render_format"]["sample_rate"], 48_000);
         assert_eq!(result["full_render_format"]["frames"], 12_000);
         assert_eq!(result["full_render_frames"], 12_000);
+        assert_eq!(result["native_reference_unavailable"], false, "{result}");
+        assert_eq!(result["native_format"]["sample_rate"], 48_000);
+        assert_eq!(result["native_format"]["frames"], 12_000);
+        assert_eq!(result["native_format"]["encoding"], "float32");
+        let native = rig.send(json!({"action":"native_audio","id":format!("pcm-{rate}"),
+            "reference":result["native_reference"],"start_frame":1,"frame_count":10}));
+        assert_eq!(native["next_frame"], 11, "{native}");
+        assert_eq!(native["native_format"], result["native_format"]);
         let candidate = result["source_render"].as_str().unwrap();
         let wav = hound::WavReader::open(candidate).unwrap();
         let retained = &result["source_render_format"];

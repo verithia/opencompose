@@ -78,8 +78,14 @@ pub(crate) fn terminal_clip_skill(skill: &mut Value, names: &std::collections::B
                 .next()
                 .unwrap_or_default()
                 .to_owned();
+            if names.contains("query") {
+                text.push_str("Use query with op placements or events and a selector. Page with document_start, expected_revision and expected_content_epoch from the first reply.\n");
+                if names.contains("edit") {
+                    text.push_str("Use edit on the same base and selector for transform_notes or transform_points. A definition affects all uses. To isolate one repeat, use placement(id).pass(n) with make_unique: true. Use transform.readback_selector from the committed receipt to query the new placement.\n");
+                }
+            }
             if names.contains("clip_operation") {
-                text.push_str("Use clip_operation with placement_id, expected_revision and expected_content_epoch. Use mute or unmute for one placement, including its repeats. Choose move with track_id and start, trim with edge and position, or make_unique with a fresh name. Refresh the IDs after editing.\n");
+                text.push_str("Use clip_operation with placement_id, expected_revision and expected_content_epoch. Use mute or unmute for one placement, including its repeats. Choose move with track_id and start, trim with edge and position, or make_unique with a fresh name. Duplicate advances by the full repeated length unless delta_quarters is set. After a split or duplicate use readback_selector for the new placement. Refresh IDs after reopening.\n");
             }
             if names.contains("project_validate") {
                 text.push_str("Validate the replacement path and dsl with project_validate.\n");

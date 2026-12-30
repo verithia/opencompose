@@ -11,7 +11,10 @@ use crate::state::{
     AppState,
     clip_document::{
         Candidate, ClipSession, EditSource, Issue, RouteFactsRead,
-        splice::{MixOwner, mix_patch, mix_property},
+        splice::{
+            MixOwner, append_canonical_block, bus_mute_patch, mix_patch, mix_property, newline,
+            remove_bus,
+        },
     },
 };
 use oc_device_schema::clip_controls::{OUTPUT_GAIN_DB, SEND_LEVEL_DB};
@@ -565,9 +568,10 @@ async fn clip_manage_bus_inner(
         state,
         base,
         label,
-        move |mut project, session, _, _| {
+        move |mut project, session, source, _| {
             let proof = session.map(|s| &**s);
-            match request.action {
+            let reader = session.and_then(|session| session.readback(source));
+            let changed = match request.action {
                 BusAction::Create { name } => {
                     let trimmed = name.trim();
                     if trimmed.is_empty() {
@@ -595,6 +599,14 @@ async fn clip_manage_bus_inner(
                         }
                         .into(),
                     );
+                    let block = oc_dsl::authored::serialize_bus(&project, project.buses.len() - 1)?;
+                    let mut changed = source.to_owned();
+                    append_canonical_block(
+                        &mut changed,
+                        block.trim_end_matches('\n'),
+                        newline(source),
+                    )?;
+                    changed
                 }
                 BusAction::Delete { bus_id } => {
                     let index = bus(&project, bus_id)?;
@@ -609,6 +621,7 @@ async fn clip_manage_bus_inner(
                             "Cannot delete a bus while tracks, clips, or other buses route to it.",
                         ));
                     }
+                    remove_bus(source, reader, index)?
                 }
                 BusAction::SetMute { bus_id, muted } => {
                     let index = bus(&project, bus_id)?;
@@ -616,12 +629,22 @@ async fn clip_manage_bus_inner(
                         return Ok(None);
                     }
                     project.buses[index].make_mut().muted = muted;
+                    let patch = bus_mute_patch(source, reader, index, muted)?;
+                    if let Some(session) = session
+                        && let Some(candidate) = Candidate::from_subtree(
+                            &project,
+                            session,
+                            &patch,
+                            oc_dsl::authored::EditOwner::Bus(index),
+                            None,
+                        )
+                    {
+                        return candidate.map(Some);
+                    }
+                    patch.render(source)
                 }
-            }
-            Candidate::from_edit_reusing(project, proof, |canonical| {
-                Ok(canonical.source.text.to_owned())
-            })
-            .map(Some)
+            };
+            Candidate::from_splice_reusing(project, proof, changed).map(Some)
         },
         |_| Ok(()),
     )

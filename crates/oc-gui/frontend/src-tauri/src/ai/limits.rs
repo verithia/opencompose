@@ -3,17 +3,20 @@
 //! and merged over the bundled catalog at read time, so an override for a model
 //! the catalog does not know creates a usable entry instead of being ignored.
 //!
-//! A corrupt or invalid file never blocks the AI panel: the store falls back to
-//! the bundled catalog and records a warning.
-use super::catalog::{Catalog, CatalogModel};
+//! Invalid updates keep the last valid layer and record a warning.
+use super::catalog::{AudioInput, AudioInputFields, Catalog, CatalogModel};
 use crate::commands::{AiCapabilities, AiProviderEntry};
 use crate::private_fs;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, RwLock};
+
+pub(super) mod live_file;
+use live_file::LiveFile;
 
 /// Model override file name.
 pub const FILE_NAME: &str = "models.json";
@@ -138,11 +141,16 @@ pub struct ModelLimits {
     pub input: InputModalities,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub price: Option<Price>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_input: Option<AudioInputFields>,
 }
 
 impl ModelLimits {
     /// Validate context/output limits, modalities and price.
     pub fn validate(&self, path: &str) -> Result<(), String> {
+        if let Some(input) = &self.audio_input {
+            input.validate(&format!("{path}.audio_input"))?;
+        }
         if self.context == 0 {
             return Err(format!("{path}.context must be greater than 0"));
         }
@@ -192,7 +200,7 @@ impl ModelLimits {
     /// A catalog entry for a model the bundled catalog does not declare.
     pub fn to_model(&self, id: &str) -> CatalogModel {
         CatalogModel {
-            audio_input: None,
+            audio_input: self.audio_input.clone(),
             id: id.to_owned(),
             name: id.to_owned(),
             context: self.context,
@@ -224,6 +232,12 @@ impl ModelLimits {
         if self.price.is_some() {
             model.price = self.price.clone();
         }
+        if let Some(input) = &self.audio_input {
+            model
+                .audio_input
+                .get_or_insert_with(Default::default)
+                .apply(Some(input));
+        }
         model.capabilities.text = self.input.text;
         model.capabilities.audio_in = self.input.audio;
     }
@@ -237,6 +251,9 @@ pub struct Overrides {
     pub version: u32,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub providers: BTreeMap<String, BTreeMap<String, ModelLimits>>,
+    /// Defaults for a saved provider or catalog provider ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provider_audio_input: BTreeMap<String, AudioInputFields>,
 }
 
 impl Default for Overrides {
@@ -244,6 +261,7 @@ impl Default for Overrides {
         Self {
             version: VERSION,
             providers: BTreeMap::new(),
+            provider_audio_input: BTreeMap::new(),
         }
     }
 }
@@ -262,11 +280,15 @@ impl Overrides {
             ));
         }
         for (provider_id, models) in &self.providers {
-            validate_key("provider", provider_id, MAX_PROVIDER_ID_CHARS)?;
+            validate_provider_key(provider_id)?;
             for (model_id, limits) in models {
-                validate_key("model", model_id, MAX_MODEL_ID_CHARS)?;
+                validate_model_key(model_id)?;
                 limits.validate(&format!("providers.{provider_id}.{model_id}"))?;
             }
+        }
+        for (provider, fields) in &self.provider_audio_input {
+            validate_provider_key(provider)?;
+            fields.validate(&format!("provider_audio_input.{provider}"))?;
         }
         Ok(())
     }
@@ -301,6 +323,14 @@ impl Overrides {
     }
 }
 
+pub(super) fn validate_provider_key(value: &str) -> Result<(), String> {
+    validate_key("provider", value, MAX_PROVIDER_ID_CHARS)
+}
+
+pub(super) fn validate_model_key(value: &str) -> Result<(), String> {
+    validate_key("model", value, MAX_MODEL_ID_CHARS)
+}
+
 fn validate_key(kind: &str, value: &str, max_chars: usize) -> Result<(), String> {
     if value.is_empty() {
         return Err(format!("{FILE_NAME}: a {kind} id is empty"));
@@ -331,8 +361,9 @@ pub fn parse(text: &str) -> Result<Overrides, String> {
 
 /// Reads the file. Any problem yields an empty store plus a warning: overrides
 /// are an optional layer, never a reason to fail startup.
+#[cfg(test)]
 pub fn load_from(path: &Path) -> (Overrides, Option<String>) {
-    let text = match std::fs::read_to_string(path) {
+    let text = match live_file::read(path) {
         Ok(text) => text,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return (Overrides::default(), None);
@@ -356,28 +387,9 @@ pub fn load_from(path: &Path) -> (Overrides, Option<String>) {
     }
 }
 
-#[derive(Debug, Default)]
-struct State {
-    overrides: Overrides,
-}
-
-static STATE: LazyLock<RwLock<State>> = LazyLock::new(|| RwLock::new(initial_state()));
-
-fn initial_state() -> State {
-    #[cfg(test)]
-    {
-        // Tests install their own layer; never read the developer's home file.
-        State::default()
-    }
-    #[cfg(not(test))]
-    {
-        let (overrides, warning) = load_from(&path());
-        if let Some(warning) = &warning {
-            log::warn!("[ai] {warning}");
-        }
-        State { overrides }
-    }
-}
+static STATE: LazyLock<RwLock<LiveFile<Overrides>>> = LazyLock::new(Default::default);
+#[cfg(test)]
+static TEST_OVERRIDES: LazyLock<RwLock<Overrides>> = LazyLock::new(Default::default);
 
 #[cfg(test)]
 static TEST_PATH: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
@@ -426,10 +438,26 @@ impl Drop for TestPathGuard {
 }
 
 pub fn overrides() -> Overrides {
-    STATE
-        .read()
-        .map(|state| state.overrides.clone())
-        .unwrap_or_default()
+    let layer = STATE
+        .write()
+        .map(|mut state| state.refresh(&path(), parse).clone())
+        .unwrap_or_default();
+    #[cfg(not(test))]
+    return layer;
+    #[cfg(test)]
+    {
+        let mut layer = layer;
+        if let Ok(test) = TEST_OVERRIDES.read() {
+            for (provider, models) in &test.providers {
+                layer
+                    .providers
+                    .entry(provider.clone())
+                    .or_default()
+                    .extend(models.clone());
+            }
+        }
+        layer
+    }
 }
 
 /// The file a write may use. In a test build the path must come from
@@ -461,16 +489,22 @@ fn mutate(apply: impl FnOnce(&mut Overrides) -> bool) -> Result<PathBuf, String>
     let mut state = STATE
         .write()
         .map_err(|_| "Model limits lock failed".to_string())?;
-    let mut next = state.overrides.clone();
+    let mut next = state.refresh(&path, parse).clone();
+    if let Some(warning) = state.warning() {
+        return Err(warning.to_owned());
+    }
     if !apply(&mut next) {
         return Ok(path);
     }
     let mut text = serde_json::to_string_pretty(&next)
         .map_err(|_| "Could not serialize model limits".to_string())?;
     text.push('\n');
+    if text.len() as u64 > live_file::MAX_BYTES {
+        return Err(format!("{FILE_NAME} exceeds 2 MiB"));
+    }
     private_fs::write_atomic(&path, text.as_bytes())
         .map_err(|error| format!("Could not save {}: {error}", path.display()))?;
-    state.overrides = next;
+    state.install(&path, next);
     Ok(path)
 }
 
@@ -486,12 +520,12 @@ pub fn put_many(
     provider_id: &str,
     models: &BTreeMap<String, ModelLimits>,
 ) -> Result<PathBuf, String> {
-    validate_key("provider", provider_id, MAX_PROVIDER_ID_CHARS)?;
+    validate_provider_key(provider_id)?;
     if models.is_empty() {
         return writable_path();
     }
     for (model_id, limits) in models {
-        validate_key("model", model_id, MAX_MODEL_ID_CHARS)?;
+        validate_model_key(model_id)?;
         limits.validate(&format!("providers.{provider_id}.{model_id}"))?;
     }
     mutate(|overrides| {
@@ -500,8 +534,32 @@ pub fn put_many(
             .entry(provider_id.to_owned())
             .or_default();
         for (model_id, limits) in models {
-            entry.insert(model_id.clone(), limits.clone());
+            let mut updated = limits.clone();
+            if let Some(mut audio) = entry
+                .get(model_id)
+                .and_then(|prior| prior.audio_input.clone())
+            {
+                audio.apply(updated.audio_input.as_ref());
+                updated.audio_input = Some(audio);
+            }
+            entry.insert(model_id.clone(), updated);
         }
+        true
+    })
+}
+
+/// Restore an earlier saved override exactly after a settings transaction fails.
+pub(crate) fn restore(
+    provider_id: &str,
+    model_id: &str,
+    limits: ModelLimits,
+) -> Result<PathBuf, String> {
+    mutate(|overrides| {
+        overrides
+            .providers
+            .entry(provider_id.to_owned())
+            .or_default()
+            .insert(model_id.to_owned(), limits);
         true
     })
 }
@@ -587,14 +645,34 @@ pub fn context_length(entry: &AiProviderEntry) -> u64 {
 }
 
 /// Effective input modalities for a saved entry.
-pub fn input_modalities(entry: &AiProviderEntry) -> InputModalities {
+fn declared_modalities(entry: &AiProviderEntry) -> InputModalities {
     model_for(entry)
         .map(|model| model.inputs())
         .unwrap_or_else(|| InputModalities::from_capabilities(&entry.capabilities))
 }
 
+/// Effective audio profile for the selected endpoint and model. Unsupported
+/// models have no profile. Keep this value for the lifetime of a request.
+pub fn audio_input(entry: &AiProviderEntry) -> Option<AudioInput> {
+    super::catalog::audio_input(entry)
+}
+
+/// Estimated audio positions per second for request admission and accounting.
+pub(crate) fn audio_token_rate(entry: &AiProviderEntry) -> Option<u32> {
+    audio_input(entry).and_then(|profile| profile.tokens_per_second)
+}
+
+pub fn input_modalities(entry: &AiProviderEntry) -> InputModalities {
+    let mut input = declared_modalities(entry);
+    input.audio = audio_input(entry).is_some();
+    input
+}
+
 pub fn modality_allowed(entry: &AiProviderEntry, modality: InputModality) -> bool {
-    input_modalities(entry).allows(modality)
+    match modality {
+        InputModality::Audio => audio_input(entry).is_some(),
+        _ => declared_modalities(entry).allows(modality),
+    }
 }
 
 fn model_label(entry: &AiProviderEntry) -> String {
@@ -745,12 +823,12 @@ fn part_modality(part: &Value) -> Option<InputModality> {
 /// Drops an installed fixture without touching the developer's own layer.
 #[cfg(test)]
 pub(crate) fn clear_for_test(provider_id: &str, model_id: &str) {
-    if let Ok(mut state) = STATE.write()
-        && let Some(models) = state.overrides.providers.get_mut(provider_id)
+    if let Ok(mut overrides) = TEST_OVERRIDES.write()
+        && let Some(models) = overrides.providers.get_mut(provider_id)
     {
         models.remove(model_id);
         if models.is_empty() {
-            state.overrides.providers.remove(provider_id);
+            overrides.providers.remove(provider_id);
         }
     }
 }
@@ -758,9 +836,8 @@ pub(crate) fn clear_for_test(provider_id: &str, model_id: &str) {
 #[cfg(test)]
 pub(crate) fn install_for_test(provider_id: &str, model_id: &str, limits: ModelLimits) {
     // In memory only: a test must never write the developer's own layer.
-    if let Ok(mut state) = STATE.write() {
-        state
-            .overrides
+    if let Ok(mut overrides) = TEST_OVERRIDES.write() {
+        overrides
             .providers
             .entry(provider_id.to_owned())
             .or_default()
@@ -779,6 +856,7 @@ mod tests {
             max_output,
             input,
             price: None,
+            audio_input: None,
         }
     }
 
@@ -932,6 +1010,7 @@ mod tests {
             "openai",
             "gpt-6.1-sol",
             ModelLimits {
+                audio_input: None,
                 context: 200_000,
                 max_output: 1_234,
                 input: InputModalities {
@@ -1145,6 +1224,59 @@ mod tests {
             .count();
         assert_eq!(leftovers, 0, "the temporary file is renamed");
         std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
+    fn saving_model_limits_preserves_omitted_audio_fields() {
+        let dir = temp_path("audio-override-save");
+        let path = dir.join(FILE_NAME);
+        let _guard = test_path(path.clone());
+        let mut base = fixture(32_000, 2_048, everything());
+        base.audio_input = Some(AudioInputFields {
+            channels: Some(2),
+            sample_rate: Some(24_000),
+            formats: Some(vec!["wav".into()]),
+            tokens_per_second: None,
+        });
+        let mut initial = overrides("custom", "new", base);
+        initial.provider_audio_input.insert(
+            "custom".into(),
+            AudioInputFields {
+                sample_rate: Some(44_100),
+                ..Default::default()
+            },
+        );
+        private_fs::write_atomic(&path, serde_json::to_string(&initial).unwrap().as_bytes())
+            .unwrap();
+        put("custom", "new", fixture(64_000, 2_048, everything())).unwrap();
+        let mut partial = fixture(64_000, 4_096, everything());
+        partial.audio_input = Some(AudioInputFields {
+            sample_rate: Some(32_000),
+            ..Default::default()
+        });
+        put("custom", "new", partial).unwrap();
+        let (saved, warning) = load_from(&path);
+        assert!(warning.is_none());
+        assert_eq!(saved.provider_audio_input, initial.provider_audio_input);
+        let audio = saved
+            .get("custom", "new")
+            .unwrap()
+            .audio_input
+            .as_ref()
+            .unwrap();
+        assert_eq!(audio.channels, Some(2));
+        assert_eq!(audio.sample_rate, Some(32_000));
+        assert_eq!(
+            audio.formats.as_deref(),
+            Some(["wav".to_owned()].as_slice())
+        );
+        remove("custom", "new").unwrap();
+        assert!(get("custom", "new").is_none());
+        assert_eq!(
+            super::overrides().provider_audio_input,
+            initial.provider_audio_input
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

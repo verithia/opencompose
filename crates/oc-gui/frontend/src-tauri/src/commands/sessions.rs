@@ -795,7 +795,7 @@ fn fitted_request(
     }
     if let Some(tokens) = tokens {
         let measured = tokens.measure(&outbound);
-        if measured > tokens.window {
+        if measured >= tokens.window {
             return Err(PrepareTurnError::ContextOverflow {
                 tokens: measured,
                 window: tokens.window,
@@ -881,7 +881,16 @@ where
             facts(&inner),
             inner.dsl_source.clone(),
             outside,
-            crate::ai::sessions::HistoryAt::of(&inner),
+            crate::ai::sessions::HistoryAt::of(&inner).map(|history| {
+                let turn = inner
+                    .authored
+                    .as_ref()
+                    .and(binding.request_id)
+                    .map(|request| {
+                        crate::ai::sessions::HistoryAt::turn_key(request, binding.incarnation)
+                    });
+                history.for_turn(turn.as_deref())
+            }),
         )
     };
     if let Some(expected) = binding.project {
@@ -912,12 +921,14 @@ where
     // What a request carries besides the saved conversation counts against
     // the window too: the system prompt and the tool list. Attachments ride
     // in the conversation and are measured there.
-    let overhead = sessions::estimate_tokens(&system) + binding.tool_tokens;
+    let overhead = sessions::estimate_tokens(&system);
     let context = crate::ai::limits::context_length(provider);
     let max_output = crate::ai::limits::max_output(provider);
     let prompt_tokens = crate::ai::compaction_prompt::prompt_tokens();
-    let tokens = wire::TokenBudget::new(context, binding.tool_tokens)
-        .map(|budget| budget.for_compaction(max_output, prompt_tokens));
+    let tokens = wire::TokenBudget::new(context, binding.tool_tokens).map(|mut budget| {
+        budget.audio_rate = crate::ai::limits::audio_token_rate(provider);
+        budget.for_compaction(max_output, prompt_tokens)
+    });
     let (store_id, store_incoming, store_project) =
         (session_id.clone(), incoming.to_vec(), project.clone());
     let (store_source, store_history, store_facts) = (source, history.clone(), facts.clone());
@@ -934,10 +945,7 @@ where
                 crate::ai::sessions::PrepareContext {
                     snapshot: Some(&store_source),
                     history: store_history.as_ref(),
-                    overhead,
-                    context_length: context,
-                    max_output,
-                    prompt_tokens,
+                    budget: tokens.map(|budget| budget.with_overhead(overhead)),
                     facts: &store_facts,
                     provider: &store_provider,
                     model: &store_model,
@@ -1208,6 +1216,18 @@ mod fit_tests {
         );
         assert_eq!(outbound[2]["content"], "continue the arrangement");
         assert_eq!(turns::check_pairing(&outbound[1..]), Ok(()));
+    }
+
+    #[test]
+    fn admission_needs_space_for_a_reply_before_saving_the_turn() {
+        let saved = [user("keep this request")];
+        let window = sessions::estimate_tokens(&saved);
+        let fit = |extra| fitted_request(&[], &saved, wire::TokenBudget::new(window + extra, 0));
+        assert!(matches!(
+            fit(0),
+            Err(PrepareTurnError::ContextOverflow { .. })
+        ));
+        assert_eq!(fit(1).unwrap(), saved);
     }
 
     #[test]

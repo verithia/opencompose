@@ -30,9 +30,18 @@ pub struct HistoryAt {
     /// pruned history from a rewritten one.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub max_id: u64,
+    /// The Clip turn that follows this message or steering checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) turn: Option<String>,
 }
 
 impl HistoryAt {
+    /// The accounting incarnation keeps a reused request ID from claiming a
+    /// previous turn's entries in the same conversation.
+    pub(crate) fn turn_key(request: &str, incarnation: &str) -> String {
+        digest(&format!("turn:{request}:{incarnation}"))
+    }
+
     /// The open document's position, when it has a file to name.
     pub fn of(inner: &AppStateInner) -> Option<Self> {
         let path = inner.file_path.as_deref()?;
@@ -42,7 +51,13 @@ impl HistoryAt {
             level: inner.undo.applied_level(),
             at: mark.at,
             max_id: mark.max_id,
+            turn: None,
         })
+    }
+
+    pub(crate) fn for_turn(mut self, turn: Option<&str>) -> Self {
+        self.turn = turn.map(str::to_owned);
+        self
     }
 
     /// Reads a saved row field, rejecting anything this shape cannot mean.
@@ -66,6 +81,11 @@ impl HistoryAt {
             level,
             at,
             max_id,
+            turn: object
+                .get("turn")
+                .and_then(Value::as_str)
+                .filter(|value| crate::ai::agent_loop::host::valid_request_id(value))
+                .map(str::to_owned),
         })
     }
 }
@@ -97,12 +117,13 @@ pub(super) fn save(dir: &Path, dsl: &str) -> Result<String, String> {
     Ok(hash)
 }
 
-pub(super) fn read(dir: &Path, hash: &str) -> Result<String, String> {
+pub(crate) fn read(dir: &Path, hash: &str) -> Result<String, String> {
     if hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err("Not a DSL snapshot id".into());
     }
     let path = dir.join("versions").join(format!("{hash}.ocp"));
-    let file = std::fs::File::open(&path).map_err(|error| format!("sessions: {error}"))?;
+    let file = oc_audio::bounded_file::open_regular_no_follow(&path)
+        .map_err(|error| format!("sessions: {error}"))?;
     if file.metadata().map_err(|error| error.to_string())?.len() > limit() as u64 {
         return Err("DSL snapshot exceeds the document byte limit".into());
     }
@@ -196,10 +217,7 @@ mod tests {
                     PrepareContext {
                         snapshot: Some(dsl),
                         history: None,
-                        overhead: 0,
-                        context_length: 1_000_000,
-                        max_output: 0,
-                        prompt_tokens: 0,
+                        budget: crate::ai::sessions::TokenBudget::new(1_000_000, 0),
                         facts: &facts,
                         provider: "fixture",
                         model: "fixture",
@@ -247,14 +265,12 @@ mod tests {
             level: 4,
             at: Some(9),
             max_id: 9,
+            turn: None,
         };
         let context = || PrepareContext {
             snapshot: Some("first document"),
             history: Some(&history),
-            overhead: 0,
-            context_length: 1_000_000,
-            max_output: 0,
-            prompt_tokens: 0,
+            budget: crate::ai::sessions::TokenBudget::new(1_000_000, 0),
             facts: &facts,
             provider: "fixture",
             model: "fixture",
@@ -331,10 +347,7 @@ mod tests {
                     PrepareContext {
                         snapshot: Some("document"),
                         history: None,
-                        overhead: 0,
-                        context_length: 1_000_000,
-                        max_output: 0,
-                        prompt_tokens: 0,
+                        budget: crate::ai::sessions::TokenBudget::new(1_000_000, 0),
                         facts: &facts,
                         provider: "fixture",
                         model: "fixture",
@@ -366,10 +379,7 @@ mod tests {
                 PrepareContext {
                     snapshot: None,
                     history: None,
-                    overhead: 0,
-                    context_length: 1_000_000,
-                    max_output: 0,
-                    prompt_tokens: 0,
+                    budget: crate::ai::sessions::TokenBudget::new(1_000_000, 0),
                     facts: &facts,
                     provider: "fixture",
                     model: "fixture",

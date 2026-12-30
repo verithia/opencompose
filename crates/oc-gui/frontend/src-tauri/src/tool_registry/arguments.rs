@@ -1,11 +1,46 @@
 //! Typed tool arguments and their provider-facing JSON schemas.
 
 use schemars::JsonSchema;
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{ToolId, ToolSpec};
+
+const MAX_WRITE_ARGS_BYTES: usize = 1024 * 1024;
+
+pub(crate) const MAX_BATCH_OPERATIONS: usize = 16;
+
+/// Count serialized argument bytes without materializing another JSON buffer.
+pub(crate) fn within_write_budget<'a>(args: impl IntoIterator<Item = &'a Value>) -> bool {
+    within_json_budget(args, MAX_WRITE_ARGS_BYTES)
+}
+
+/// Check the combined encoded size without allocating a JSON buffer.
+pub(crate) fn within_json_budget<T: Serialize>(
+    items: impl IntoIterator<Item = T>,
+    limit: usize,
+) -> bool {
+    struct Budget(usize);
+    impl std::io::Write for Budget {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(bytes.len())
+                .ok_or(std::io::ErrorKind::InvalidData)?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut budget = Budget(limit);
+    items
+        .into_iter()
+        .all(|item| serde_json::to_writer(&mut budget, &item).is_ok())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// Kind of typed-argument failure.
@@ -249,8 +284,8 @@ pub fn subtree_path_schema(
 macro_rules! typed_arguments {
     ($($(#[$struct_attribute:meta])* $visibility:vis struct $request:ident => $id:ident { $($(#[$attribute:meta])* $field_visibility:vis $field:ident: $field_type:ty),* $(,)? })+) => {
         $(
-            $(#[$struct_attribute])*
             #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+            $(#[$struct_attribute])*
             $visibility struct $request { $($(#[$attribute])* $field_visibility $field: $field_type),* }
             impl $crate::tool_registry::arguments::ToolArguments for $request {
                 const ID: $crate::tool_registry::ToolId = $crate::tool_registry::ToolId::$id;

@@ -201,8 +201,10 @@ mod tests {
         let project = dir.path().join("grid.ocp");
         std::fs::write(
             &project,
-            r#"@track drums
-  @clip hit [1:1 - 2:1] | sample: "missing.wav"
+            r#"@clip hit | sample: "missing.wav"
+
+@track drums
+  clip: hit [1:1 - 2:1]
 @project // Clock follows the track declaration.
   tempo: 110
     @2:1 80

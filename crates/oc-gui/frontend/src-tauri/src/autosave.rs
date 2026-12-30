@@ -191,6 +191,11 @@ fn parse_file_name(name: &str) -> Option<(u64, &str)> {
     Some((stamp.parse().ok()?, key))
 }
 
+fn copy_stamp(name: &std::ffi::OsStr, key: &str) -> Option<u64> {
+    let (stamp, owner) = parse_file_name(name.to_str()?)?;
+    (owner == key).then_some(stamp)
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -275,7 +280,9 @@ fn rekey(root: &Path, from_key: &str, to_path: &Path) -> std::io::Result<()> {
     let mut unknown = false;
     for entry in std::fs::read_dir(&from)?.filter_map(Result::ok) {
         let name = entry.file_name();
-        let Some((stamp, _)) = name.to_str().and_then(parse_file_name) else {
+        let Some(stamp) = copy_stamp(&name, from_key)
+            .filter(|_| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        else {
             unknown = true;
             continue;
         };
@@ -296,10 +303,64 @@ fn rekey(root: &Path, from_key: &str, to_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Read only the eligible recovery folders for this move. Listing the UI's
+/// recovery entries would also refresh owner markers and sweep other projects.
+/// The project lock is held, but no document lock is held while reading.
+pub(crate) fn visit_move_copies(
+    root: &Path,
+    from: &Path,
+    mut visit: impl FnMut(&[u8]),
+) -> Result<(), String> {
+    use crate::project_ownership::{open_directory_handle, project_source_limit};
+    use oc_audio::bounded_file::BoundedRegularFile;
+
+    let failure = |error: std::io::Error| format!("Cannot inspect recovery copies: {error}");
+    for key in candidate_keys(Some(from), "") {
+        let directory = root.join(&key);
+        match directory.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(failure(e)),
+            Ok(meta) if !meta.is_dir() => return Err("Invalid recovery directory.".into()),
+            Ok(_) => (),
+        }
+        if read_owner(root, &key)
+            .is_some_and(|owner| owner != crate::project_data::canonical_path(from))
+        {
+            return Err(WRONG_PROJECT.into());
+        }
+        let pin = open_directory_handle(&directory).ok_or("Cannot open recovery directory.")?;
+        let mut remaining = MAX_COPIES;
+        for entry in std::fs::read_dir(&directory).map_err(failure)? {
+            let entry = entry.map_err(failure)?;
+            let name = entry.file_name();
+            if copy_stamp(&name, &key).is_none() {
+                continue;
+            }
+            remaining = remaining
+                .checked_sub(1)
+                .ok_or("Recovery copy limit exceeded.")?;
+            let file = BoundedRegularFile::open_beneath_directory(
+                &directory,
+                &pin,
+                Path::new(&name),
+                project_source_limit(),
+            )
+            .map_err(|_| "Cannot safely open a recovery copy before moving the project.")?;
+            visit(&file.read()?);
+        }
+    }
+    Ok(())
+}
+
 /// Give a project's copies to its new path, for Move Project.
 pub(crate) fn relocate_copies(root: &Path, from: &Path, to: &Path) {
     for key in candidate_keys(Some(from), "") {
-        if root.join(&key).is_dir()
+        if root
+            .join(&key)
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.is_dir())
+            && read_owner(root, &key)
+                .is_none_or(|owner| owner == crate::project_data::canonical_path(from))
             && let Err(error) = rekey(root, &key, to)
         {
             log::warn!("[recovery] the copies of {} stay: {error}", from.display());
@@ -461,12 +522,9 @@ fn copies_for(
                 continue;
             }
             let name = entry.file_name();
-            let Some((saved_at_ms, name_key)) = name.to_str().and_then(parse_file_name) else {
+            let Some(saved_at_ms) = copy_stamp(&name, key) else {
                 continue;
             };
-            if name_key != key {
-                continue;
-            }
             let path = entry.path();
             let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
             let source = recovery_source(&path).ok();
@@ -1298,6 +1356,164 @@ mod tests {
             inner.autosave_digest = digest(&request.dsl_source);
         }
         Ok((project, path.display().to_string()))
+    }
+
+    #[test]
+    fn move_reads_only_owned_recovery_rows_and_limits_their_count() {
+        let fixture = Fixture::new();
+        let (from, _, _) = fixture.project("source");
+        let (other, _, _) = fixture.project("other");
+        let key = copy_key(Some(&from), "");
+        let dir = fixture.0.join(&key);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join(file_name(42, "foreign")), b"unrelated").unwrap();
+        for stamp in 0..MAX_COPIES {
+            std::fs::write(dir.join(file_name(stamp as u64, &key)), b"valid").unwrap();
+        }
+        let read = || {
+            let mut count = 0;
+            visit_move_copies(&fixture.0, &from, |bytes| {
+                assert_eq!(bytes, b"valid");
+                count += 1;
+            })?;
+            Ok::<_, String>(count)
+        };
+        assert_eq!(read().unwrap(), MAX_COPIES);
+        write_owner(&fixture.0, &key, &other);
+        assert_eq!(read().unwrap_err(), WRONG_PROJECT);
+        write_owner(&fixture.0, &key, &from);
+        let extra = dir.join(file_name(MAX_COPIES as u64, &key));
+        std::fs::write(&extra, b"valid").unwrap();
+        assert!(read().unwrap_err().contains("limit"));
+        std::fs::remove_file(&extra).unwrap();
+        #[cfg(unix)]
+        {
+            let path = dir.join(file_name(0, &key));
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(&other, &path).unwrap();
+            assert!(read().is_err());
+            std::fs::remove_file(path).unwrap();
+        }
+        let dest = fixture.0.join("moved.ocp");
+        relocate_copies(&fixture.0, &from, &dest);
+        assert!(dir.join(file_name(42, "foreign")).is_file());
+    }
+
+    #[test]
+    fn moving_a_clip_project_keeps_samples_exclusive_to_restore_points() {
+        use crate::state::clip_document::Candidate;
+        use std::fs;
+
+        let fixture = Fixture::new();
+        let from = fixture.0.join("from");
+        let to = fixture.0.join("to");
+        fs::create_dir(&from).unwrap();
+        fs::create_dir(&to).unwrap();
+        let old = from.join("session.ocp");
+        let new = to.join("moved.ocp");
+        let document = |file: &str| {
+            format!(
+                "@ocp \"0.1.0\"\n@project \"Session\"\n@clip vocal | sample: \"{file}\"\n@track vox\n  clip: vocal [0 - 1]\n{}",
+                match file {
+                    "recovery.wav" =>
+                        "@kit drums\n  pad kick | note: C2\n  layer kick | low: 1, high: 127, sample: \"kick.wav\"\n",
+                    "backup.wav" =>
+                        "@preset keys | source: builtin, plugin: \"builtin.sampler\", params: {sampler.sample_file: \"keys.wav\"}\n",
+                    _ => "",
+                }
+            )
+        };
+        let files = [
+            "current.wav",
+            "recovery.wav",
+            "backup.wav",
+            "kick.wav",
+            "keys.wav",
+        ];
+        for (i, file) in files.iter().enumerate() {
+            fs::write(
+                from.join(file),
+                oc_engine::wav::mono_wav_bytes(&vec![0.1 * (i + 1) as f32; 24000], 48000).unwrap(),
+            )
+            .unwrap();
+        }
+        fs::write(&old, document(files[0])).unwrap();
+        fs::write(
+            crate::project_persist::backup_path(&old),
+            document(files[2]),
+        )
+        .unwrap();
+        let state = AppState::new();
+        let root = app_root();
+        {
+            let mut inner = state.lock_inner();
+            inner.audio.set_automatic_preload(false);
+            crate::commands::install_clip_project(
+                &mut inner,
+                old.clone(),
+                Candidate::parse(document(files[0])).unwrap(),
+                false,
+            )
+            .unwrap();
+        }
+        let stamp = now_ms() + 60_000;
+        write_copy(&root, Some(&old), None, "", &document(files[1]), stamp).unwrap();
+        let copy = fixture.0.join("copy");
+        fs::create_dir(&copy).unwrap();
+        let mut independent = crate::commands::snapshot_for_save(
+            Some(copy.join("song.ocp").display().to_string()),
+            &state,
+        )
+        .unwrap();
+        crate::commands::write_save_with_library(&mut independent, &fixture.0).unwrap();
+        drop(independent);
+        assert!(copy.join(files[0]).is_file());
+        assert!(!copy.join(files[1]).exists());
+        assert!(!copy.join(files[2]).exists());
+
+        for missing in &files[1..] {
+            let asset = from.join(missing);
+            let held = fixture.0.join("held");
+            fs::rename(&asset, &held).unwrap();
+            let error = crate::commands::move_project_inner(&state, new.clone())
+                .expect_err("an incomplete move must be refused");
+            assert!(String::from(error).contains(*missing));
+            assert_eq!(state.lock_inner().file_path.as_ref(), Some(&old));
+            assert_eq!(fs::read_to_string(&old).unwrap(), document(files[0]));
+            assert!(fs::read_dir(&to).unwrap().next().is_none());
+            fs::rename(held, asset).unwrap();
+        }
+        crate::commands::move_project_inner(&state, new.clone()).unwrap();
+        let key = copy_key(Some(&new), "");
+        let moved_copy = root.join(&key).join(file_name(stamp, &key));
+        let moved_backup = crate::project_persist::backup_path(&new);
+        assert_eq!(fs::read_to_string(&moved_copy).unwrap(), document(files[1]));
+        assert_eq!(
+            fs::read_to_string(&moved_backup).unwrap(),
+            document(files[2])
+        );
+        let hidden = fixture.0.join("unreachable");
+        fs::rename(&from, &hidden).unwrap();
+        for file in files {
+            assert_eq!(
+                fs::read(to.join(file)).unwrap(),
+                fs::read(hidden.join(file)).unwrap()
+            );
+        }
+        for (path, name) in [(moved_copy, files[1]), (moved_backup, files[2])] {
+            let request = restore_request(&state.lock_inner(), &root, &path).unwrap();
+            let next = Candidate::parse(restore_source(&request).unwrap()).unwrap();
+            let epoch = crate::commands::begin_project_load(&state);
+            let result = commit_clip_recovery(&state, epoch, &request, next).unwrap();
+            assert_eq!(result.dsl_source, document(name));
+            assert!(
+                to.join(name).is_file(),
+                "missing sample after restoring {name}"
+            );
+            let mut inner = state.lock_inner();
+            inner.undo_step().unwrap();
+            assert_eq!(inner.dsl_source, document(files[0]));
+        }
     }
 
     #[test]

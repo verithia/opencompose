@@ -405,7 +405,7 @@ pub fn run_with_options(path: Option<String>, diag: DiagOptions) {
             // MIDI import / export
             midi_commands::midi_import_preview,
             commands::import_aligned_stems::import_aligned_stems,
-            midi_commands::midi_import_apply::midi_import_apply,
+            midi_commands::midi_import_apply,
             midi_commands::midi_import_progress,
             midi_commands::midi_import_cancel,
             midi_commands::midi_export_report,

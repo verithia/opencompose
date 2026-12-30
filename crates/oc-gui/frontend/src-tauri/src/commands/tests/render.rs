@@ -1194,7 +1194,7 @@ fn an_authored_seek_supersedes_active_preparation_and_edits_requalify_listening(
   params: {frequency: 440, amplitude: 0.25}
 @clip melody
   - lead | preset: lead
-    A4 q
+    @0 A4 q
 @track melody_row
   clip: melody [0q - 1q]
   clip: melody [10q - 11q]
@@ -1609,14 +1609,16 @@ fn authored_ranges_select_and_report_visible_track_rows() {
   params: {frequency: 110, amplitude: 0.25}
 @clip melody
   - lead | preset: lead
-    A4 q
+    @0 A4 q
+@clip bassline
+  - bass | preset: bass
+    @0 A2 q
+
 @track melody_row
   clip: melody [0q - 1q]
   clip: melody [2q - 3q]
 @track bass_row
-  @clip bassline [4q - 5q]
-    - bass | preset: bass
-      A2 q
+  clip: bassline [4q - 5q]
 "#;
     let dir = tempfile::tempdir().unwrap();
     let state = AppState::new();
@@ -1776,8 +1778,6 @@ fn authored_range_keeps_shared_sample_uses_in_their_own_rows() {
         )
         .unwrap();
     }
-    let refused = dir.path().join("ambiguous");
-    std::fs::create_dir(&refused).unwrap();
     let request = |tracks| crate::commands::RangeRequest {
         start_s: Some(0.0),
         end_s: Some(2.0),
@@ -1786,16 +1786,16 @@ fn authored_range_keeps_shared_sample_uses_in_their_own_rows() {
         float_wav: true,
         ..Default::default()
     };
-    let error = crate::commands::render_range(
-        refused.join("full.wav").display().to_string(),
-        request(None),
-        &state,
-    )
-    .unwrap_err();
-    assert!(error.contains("shared across rows"), "{error}");
-    assert_eq!(std::fs::read_dir(refused).unwrap().count(), 0);
+    let path = dir.path().join("full.wav");
+    let full =
+        crate::commands::render_range(path.display().to_string(), request(None), &state).unwrap();
+    assert_audible_seconds(&path, &[true, true]);
+    assert_eq!(full.stems.len(), 2);
 
     for (row, name, audible) in [(0, "first", [true, false]), (1, "second", [false, true])] {
+        let tap = &full.stems[row];
+        assert_eq!((tap.track_index, tap.name.as_str()), (row, name));
+        assert_audible_seconds(std::path::Path::new(&tap.path), &audible);
         let path = dir.path().join(format!("row-{row}.wav"));
         let result = crate::commands::render_range(
             path.display().to_string(),
@@ -1835,14 +1835,16 @@ fn authored_range_keeps_the_detector_without_rendering_its_dry_signal_or_stem() 
 @bus sum
   effects:
     - duck | compression: threshold=-40dB, ratio=10:1, attack=0.1ms, release=100ms, knee=0dB, makeup=0dB, mix=100%
+@clip lead
+  - x | preset: p, routes: [sum]
+    @0 {lead} q
+@clip key
+  - kick | preset: p, routes: [master, bus(sum).fx(duck).sidechain1: {amount}]
+    @0 D3 q
 @track selected
-  @clip lead [0 - 1]
-    - x | preset: p, routes: [sum]
-      {lead} q
+  clip: lead [0 - 1]
 @track detector
-  @clip key [0 - 1]
-    - kick | preset: p, routes: [master, bus(sum).fx(duck).sidechain1: {amount}]
-      D3 q"#
+  clip: key [0 - 1]"#
         );
         let state = AppState::new();
         {
@@ -1910,15 +1912,17 @@ fn authored_ranges_probe_named_hosted_outputs_only_when_they_can_affect_the_sele
 @bus sum
   effects:
     - duck | compression: ratio=4:1
+@clip melody_clip
+  - lead | preset: tone, routes: [sum]
+    @0 A4 q
+@clip hosted_clip
+  - key | preset: hosted
+    @0 D3 q
+  - key.room | routes: [{route}]
 @track melody
-  @clip melody_clip [0 - 1]
-    - lead | preset: tone, routes: [sum]
-      A4 q
+  clip: melody_clip [0 - 1]
 @track hosted_row
-  @clip hosted_clip [0 - 1]
-    - key | preset: hosted
-      D3 q
-    - key.room | routes: [{route}]
+  clip: hosted_clip [0 - 1]
 {controls}"#
         );
         let state = AppState::new();
@@ -3116,12 +3120,14 @@ fn disconnected_authored_track_survives_stem_exports_without_reaching_the_mix() 
   params: {frequency: 200, amplitude: 0.25}
 @clip a
   - first | preset: tone, routes: []
-    C4 q
+    @0 C4 q
+@clip b
+  - second | preset: tone
+    @0 E4 q
+
 @track row
   clip: a [0q - 1q]
-  @clip b [1q - 2q]
-    - second | preset: tone
-      E4 q
+  clip: b [1q - 2q]
   clip: a [2q - 3q]
 "#;
     let dir = tempfile::tempdir().unwrap();

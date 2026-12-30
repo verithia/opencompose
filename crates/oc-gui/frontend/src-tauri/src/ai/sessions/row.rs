@@ -40,6 +40,8 @@ struct SavedRow<'a> {
     /// provider replay never reads the whole render into the request.
     #[serde(skip_serializing_if = "Option::is_none")]
     source_render: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_reference: Option<&'a str>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     source_render_unavailable: bool,
     /// The snapshot a message was sent against. Restoring the document from
@@ -112,6 +114,12 @@ pub(super) fn saved_message(message: &Value) -> Option<Value> {
             .get("source_render")
             .and_then(Value::as_str)
             .filter(|path| !path.is_empty() && path.chars().count() <= MAX_PROJECT_PATH),
+        native_reference: message["native_reference"].as_str().filter(|reference| {
+            matches!(
+                message_protocol::kind(message),
+                Some(MessageKind::HostNotice | MessageKind::Audition)
+            ) && super::native_audio::reference_token(reference).is_some()
+        }),
         source_render_unavailable: message["source_render_unavailable"].as_bool() == Some(true),
         dsl_sha: message["dsl_sha"]
             .as_str()

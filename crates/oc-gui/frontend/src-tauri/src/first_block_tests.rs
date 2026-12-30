@@ -1061,7 +1061,7 @@ fn review_first_block_after_clip_preset_replace() {
     - gain: factor=0
 @clip phrase
   - keys | preset: silent
-    A4 w
+    @0 A4 w
 @track keys
   clip: phrase [0 - 4]
 "#

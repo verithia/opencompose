@@ -156,6 +156,8 @@ typed_arguments! {
         pub candidate: String,
         #[schemars(description = "reference matches by waveform (default). project_clock compares synchronized render_range float WAVs on their native frame spans with zero applied shift.", with = "Option<InlineAlignment>")]
         pub alignment: Option<ComparisonAlignment>,
+        /// For project_clock only. Compare two committed revisions of the same tap by naming the reference and candidate capture IDs in that order. Omit for strict same-version comparison.
+        pub revision_pair:Option<[String;2]>,
         #[schemars(description = "Reference passage start in source seconds, default 0. Requires duration.") ]
         pub reference_start: Option<f64>,
         #[schemars(description = "Candidate passage start in source seconds, default 0. Requires duration.") ]
@@ -169,7 +171,7 @@ typed_arguments! {
         #[schemars(description = "Listening copies only: mono (default), left, right or stereo") ]
         pub channel: Option<String>,
         #[schemars(with = "Option<i64>")]
-        #[schemars(description = "Listening copies only: delivery rate in Hz, 8000..48000; default 16000") ]
+        #[schemars(description = "Listening copies only: delivery rate in Hz, 8000..48000. Defaults to the model profile or 48000 without a profile.") ]
         pub clip_sample_rate: Option<u32>,
         #[schemars(description = "Use the narrower stem alignment window (default false)") ]
         pub stems: Option<bool>,

@@ -49,6 +49,7 @@ mod dispatch_policy;
 mod edit_publication;
 mod mutation_reply;
 mod project_clock_comparison;
+mod window;
 use dispatch_policy::{DispatchOptions, InstallPolicy};
 pub(crate) use edit_publication::describe_edit;
 use edit_publication::{changes_baseline, published_revision, reviewed_score_write, tool_changes};
@@ -1116,13 +1117,14 @@ async fn complete_turn(
             .as_ref()
             .map_or(&request.messages, |saved| &saved.messages);
         let credential = crate::ai_service::resolve_credential(&entry).await?;
-        let (mut turn, _notices) =
-            crate::ai::request_from_wire(&entry, outbound.clone(), request.tools, None)
-                .map_err(|error| AiError::new("request", error.message))?;
-        if app.is_some_and(|app| state(app).lock_inner().authored.is_some()) {
-            turn.tools
-                .retain(|tool| crate::agent_tools::clips::offers(&tool.name));
-        }
+        let tools = if request.tools {
+            let clips = app.is_some_and(|app| state(app).lock_inner().authored.is_some());
+            crate::ai::agent_loop::wire::offered_tool_specs(None, false, clips)
+        } else {
+            Vec::new()
+        };
+        let (mut turn, _notices) = crate::ai::request_with_tools(&entry, outbound.clone(), tools)
+            .map_err(|error| AiError::new("request", error.message))?;
         if let Some(max_tokens) = request.max_tokens {
             turn.max_tokens = max_tokens;
         }
@@ -1682,6 +1684,9 @@ pub(crate) fn transaction_close(
         TransactionAction::Commit => {
             receipt["committed"] = true.into();
             receipt["publish"] = closed.publish.into();
+            if let Some(id) = closed.journal_entry {
+                receipt["journal_entry"] = id.into();
+            }
         }
         TransactionAction::Rollback => receipt["rolled_back"] = true.into(),
     }
@@ -2026,6 +2031,7 @@ fn guard_mutation(state: &AppState, tool: &str, args: &Value, caller: &str) -> R
             id,
             ToolId::ProjectEdit
                 | ToolId::ProjectInsert
+                | ToolId::ClipEdit
                 | ToolId::ClipOperation
                 | ToolId::Undo
                 | ToolId::Redo
@@ -2307,6 +2313,12 @@ pub(crate) fn audio_compare_cancellable_request(
     if args.alignment == Some(ComparisonAlignment::ProjectClock) {
         return project_clock_comparison::compare(args, flag, cancel);
     }
+    if args.revision_pair.is_some() {
+        return Err(ToolError::new(
+            "project_clock_arguments",
+            "revision_pair requires alignment=project_clock.",
+        ));
+    }
     let reference = args.reference;
     let candidate = args.candidate;
     let options = oc_engine::analysis::CompareOptions {
@@ -2328,7 +2340,7 @@ pub(crate) fn audio_compare_cancellable_request(
         let channel = commands::AuditionChannel::parse(&args.channel.unwrap_or_default())?;
         let rate = args
             .clip_sample_rate
-            .unwrap_or(commands::AUDITION_SAMPLE_RATE);
+            .unwrap_or(crate::ai::catalog::AudioInput::DEFAULT_SAMPLE_RATE);
         Some((channel, rate.clamp(8_000, 48_000)))
     } else {
         None
@@ -3544,7 +3556,7 @@ fn open_clip(
     ))?)
 }
 
-fn dispatch_audition(
+pub(crate) fn dispatch_audition(
     state: &AppState,
     args: &Value,
     caller: &str,
@@ -3553,31 +3565,40 @@ fn dispatch_audition(
     use crate::tool_registry::arguments::ToolArguments;
     let request = crate::agent_tools::render::AuditionRangeArgs::decode(args)
         .map_err(|error| error.to_string())?;
-    let range = commands::RangeRequest {
+    let mut range = commands::RangeRequest {
         start_s: request.start,
         end_s: request.end,
         start_bar: request.start_bar,
         end_bar: request.end_bar,
         tracks: request.tracks,
         stems: false,
+        capture_buses: Vec::new(),
+        capture_detectors: Vec::new(),
         pre_roll: request.pre_roll,
-        float_wav: request.float_wav.unwrap_or(false),
+        float_wav: request.path.is_none() || request.float_wav.unwrap_or(false),
     };
-    let filter = commands::RangeFilter {
+    let mut filter = commands::RangeFilter {
         exclude_tracks: request.exclude_tracks,
         clip_id: request.clip_id,
         placement_id: request.placement_id,
         instrument_id: request.instrument_id,
         output_id: request.output_id,
         dry: request.dry.unwrap_or(false),
+        ..Default::default()
     };
+    let mut bus = request.bus;
+    window::resolve(
+        state,
+        request.selector.as_deref(),
+        &mut range,
+        &mut filter,
+        &mut bus,
+    )?;
     let filter_ref = (filter.exclude_tracks.is_some()
-        || filter.clip_id.is_some()
-        || filter.placement_id.is_some()
-        || filter.instrument_id.is_some()
-        || filter.output_id.is_some()
-        || filter.dry)
-        .then_some(&filter);
+        || filter.is_targeted()
+        || filter.dry
+        || filter.resolved_on.is_some())
+    .then_some(&filter);
     let channel =
         commands::AuditionChannel::parse(&request.channel.unwrap_or_else(|| "mono".into()))?;
     // The clip is shaped for the active model's audio input: a provider
@@ -3585,13 +3606,13 @@ fn dispatch_audition(
     // full-rate render stays on disk for the session archive.
     let target_rate = request
         .clip_sample_rate
-        .unwrap_or(commands::AUDITION_SAMPLE_RATE);
+        .unwrap_or(crate::ai::catalog::AudioInput::DEFAULT_SAMPLE_RATE);
     let handoff = crate::state::caller_conversation(caller).is_some();
     to_value(commands::audition_cancellable_filtered(
         request.path,
         range,
         filter_ref,
-        request.bus.as_deref(),
+        bus.as_deref(),
         channel,
         target_rate.clamp(8_000, 48_000),
         state,
@@ -3671,12 +3692,13 @@ fn dispatch_tool(
             });
         }
     };
-    let dispatched = match crate::agent_tools::clips::dispatch_with_changes(
+    let dispatched = match crate::agent_tools::clips::dispatch_controlled(
         &state(app),
         id,
         args,
         caller,
         options.attach_changes,
+        options.cancel,
     ) {
         Some(result) => result,
         None => dispatch_builtin_tool(
@@ -3695,6 +3717,58 @@ fn dispatch_tool(
     })
 }
 
+pub(crate) fn dispatch_render_range(
+    state: &AppState,
+    args: &Value,
+    control: commands::RangeRenderControl<'_>,
+) -> Result<Value, ToolError> {
+    use crate::tool_registry::arguments::ToolArguments;
+    let request = crate::agent_tools::render::RenderRangeArgs::decode(args)
+        .map_err(|error| error.to_string())?;
+    let mut range = commands::RangeRequest {
+        start_s: request.start,
+        end_s: request.end,
+        start_bar: request.start_bar,
+        end_bar: request.end_bar,
+        tracks: request.tracks,
+        stems: request.stems.unwrap_or(false),
+        capture_buses: request.capture_buses.unwrap_or_default(),
+        capture_detectors: request.capture_detectors.unwrap_or_default(),
+        pre_roll: request.pre_roll.or(request.pre_roll_alias),
+        float_wav: request.float_wav.unwrap_or(false),
+    };
+    let mut filter = commands::RangeFilter {
+        exclude_tracks: request.exclude_tracks,
+        clip_id: request.clip_id,
+        placement_id: request.placement_id,
+        instrument_id: request.instrument_id,
+        output_id: request.output_id,
+        dry: request.dry.unwrap_or(false),
+        ..Default::default()
+    };
+    let mut bus = request.bus;
+    window::resolve(
+        state,
+        request.selector.as_deref(),
+        &mut range,
+        &mut filter,
+        &mut bus,
+    )?;
+    let filter_ref = (filter.exclude_tracks.is_some()
+        || filter.is_targeted()
+        || filter.dry
+        || filter.resolved_on.is_some())
+    .then_some(&filter);
+    to_value(commands::render_range_for_agent_controlled(
+        request.path,
+        range,
+        filter_ref,
+        bus,
+        state,
+        control,
+    )?)
+}
+
 fn dispatch_builtin_tool(
     app: &AppHandle,
     id: ToolId,
@@ -3704,7 +3778,9 @@ fn dispatch_builtin_tool(
     cancel: Option<&AtomicBool>,
 ) -> Result<Value, ToolError> {
     match id {
-        ToolId::ClipOperation => Err("Open a clip project first.".into()),
+        ToolId::ClipOperation | ToolId::ClipEdit | ToolId::ClipQuery => {
+            Err("Open a clip project first.".into())
+        }
         ToolId::ListSkills | ToolId::ReadSkill => dispatch_skill(id, args)
             .ok_or_else(|| format!("No reference handler for '{}'", id.name()))?
             .map_err(ToolError::from),
@@ -3839,7 +3915,7 @@ fn dispatch_builtin_tool(
             let channel = commands::AuditionChannel::parse(&request.channel.unwrap_or_default())?;
             let target_rate = request
                 .clip_sample_rate
-                .unwrap_or(commands::AUDITION_SAMPLE_RATE);
+                .unwrap_or(crate::ai::catalog::AudioInput::DEFAULT_SAMPLE_RATE);
             let mut result = to_value(commands::audition_source_window(
                 &path,
                 clip_index,
@@ -4089,15 +4165,8 @@ fn dispatch_builtin_tool(
             use crate::tool_registry::arguments::ToolArguments;
             let request = crate::agent_tools::midi::MidiImportApplyArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            let (summary, snapshot) =
-                midi_commands::apply_for_agent(app, &request.path, request.import_options())?;
-            Ok(json!({
-                "summary": summary,
-                "revision": snapshot.revision,
-                "content_epoch": snapshot.content_epoch,
-                "track_count": snapshot.track_count,
-                "dirty": snapshot.dirty,
-            }))
+            midi_commands::apply_for_agent(app, &request.path, request.import_options())
+                .map_err(Into::into)
         }
         ToolId::MidiExport => {
             use crate::tool_registry::arguments::ToolArguments;
@@ -4718,44 +4787,14 @@ fn dispatch_builtin_tool(
                 request.path, pre_roll, sample_format, request.dither, state(app)
             ))? }))
         }
-        ToolId::RenderRange => {
-            use crate::tool_registry::arguments::ToolArguments;
-            let request = crate::agent_tools::render::RenderRangeArgs::decode(args)
-                .map_err(|error| error.to_string())?;
-            let range = commands::RangeRequest {
-                start_s: request.start,
-                end_s: request.end,
-                start_bar: request.start_bar,
-                end_bar: request.end_bar,
-                tracks: request.tracks,
-                stems: request.stems.unwrap_or(false),
-                pre_roll: request.pre_roll.or(request.pre_roll_alias),
-                float_wav: request.float_wav.unwrap_or(false),
-            };
-            let filter = commands::RangeFilter {
-                exclude_tracks: request.exclude_tracks,
-                clip_id: request.clip_id,
-                placement_id: request.placement_id,
-                instrument_id: request.instrument_id,
-                output_id: request.output_id,
-                dry: request.dry.unwrap_or(false),
-            };
-            let filter_ref = (filter.exclude_tracks.is_some()
-                || filter.clip_id.is_some()
-                || filter.placement_id.is_some()
-                || filter.instrument_id.is_some()
-                || filter.output_id.is_some()
-                || filter.dry)
-                .then_some(&filter);
-            to_value(commands::render_range_for_agent_filtered(
-                request.path,
-                range,
-                filter_ref,
-                request.bus,
-                &state(app),
-                crate::state::terminal_caller(caller),
-            )?)
-        }
+        ToolId::RenderRange => dispatch_render_range(
+            &state(app),
+            args,
+            commands::RangeRenderControl {
+                require_canonical_output: crate::state::terminal_caller(caller),
+                ..Default::default()
+            },
+        ),
         ToolId::RenderCompatReport => {
             use crate::tool_registry::arguments::ToolArguments;
             let _ = crate::agent_tools::render::RenderCompatReportArgs::decode(args)
@@ -5631,10 +5670,7 @@ providers:
                 crate::ai::sessions::PrepareContext {
                     snapshot: None,
                     history: None,
-                    overhead: 0,
-                    context_length: 1_000_000,
-                    max_output: 0,
-                    prompt_tokens: 0,
+                    budget: crate::ai::sessions::TokenBudget::new(1_000_000, 0),
                     facts: &crate::ai::sessions::ProjectFacts::default(),
                     provider: "fixture",
                     model: "fixture",
@@ -5704,10 +5740,7 @@ providers:
                 crate::ai::sessions::PrepareContext {
                     snapshot: None,
                     history: None,
-                    overhead: 0,
-                    context_length: 0,
-                    max_output: 0,
-                    prompt_tokens: 0,
+                    budget: None,
                     facts: &facts,
                     provider: "test",
                     model: "test",
@@ -5724,10 +5757,7 @@ providers:
                 crate::ai::sessions::PrepareContext {
                     snapshot: None,
                     history: None,
-                    overhead: 0,
-                    context_length: 0,
-                    max_output: 0,
-                    prompt_tokens: 0,
+                    budget: None,
                     facts: &facts,
                     provider: "test",
                     model: "test",
@@ -6795,8 +6825,8 @@ providers:
         for entry in tools() {
             let name = entry["name"].as_str().unwrap();
             let property = &entry["inputSchema"]["properties"]["expected_revision"];
-            if name == "project_get" {
-                // Summary starts a read. Only subsequent pages require the pair.
+            if matches!(name, "project_get" | "query") {
+                // An initial read binds subsequent pages to the same document version.
                 assert!(!is_mutation_tool(name));
                 assert_eq!(property["type"], "integer");
                 assert_eq!(
@@ -7189,6 +7219,7 @@ providers:
             "device_preset_apply",
             "device_presets_list",
             "devices_catalog",
+            "edit",
             "effects_add",
             "effects_import_curve",
             "effects_remove",
@@ -7243,6 +7274,7 @@ providers:
             "project_set_name",
             "project_set_tempo",
             "project_validate",
+            "query",
             "read_skill",
             "redo",
             "render_compat_report",
@@ -7373,13 +7405,18 @@ providers:
 
     #[test]
     fn the_headless_tool_surface_is_the_panel_surface() {
-        // No query is the panel's default: enabled tools plus its local one.
         let names = tool_names(&panel_tools_body("/ai/tools"));
-        let expected: Vec<String> = crate::tool_registry::panel_tools_for(None)
-            .into_iter()
-            .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
-            .collect();
-        assert_eq!(names, expected);
+        let authored = tool_names(&panel_tools_body_for("/ai/tools", true));
+        for (clips, actual) in [(false, &names), (true, &authored)] {
+            let expected: Vec<_> = crate::agent_tools::clips::panel_tools(None, clips)
+                .into_iter()
+                .map(|tool| tool["name"].as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(actual, &expected);
+            for family in ["query", "edit"] {
+                assert_eq!(actual.iter().any(|name| name == family), clips);
+            }
+        }
         assert!(names.contains(&"edit_subtree".to_string()));
         assert!(names.contains(&"audition_range".to_string()));
         // The MCP-only catalog stays out: the panel refuses these.
@@ -9908,6 +9945,7 @@ providers:
             reference: reference.to_string_lossy().into_owned(),
             candidate: candidate.to_string_lossy().into_owned(),
             alignment: None,
+            revision_pair: None,
             reference_start: None,
             candidate_start: None,
             duration: Some(1.0),

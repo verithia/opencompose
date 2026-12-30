@@ -7,9 +7,9 @@ const SOURCE: &str = r#"// Arrangement comment.
 @bus aux
   effects:
     - amp | gain: factor=1
-@clip fade | automation: bus(aux).fx(amp).factor, step: q, length: 4q, mapping(linear) // Keep the target.
+@clip fade | automation: bus(aux).fx(amp).factor, length: 4q, mapping(linear) // Keep the target.
   @0 0.1 // Opening.
-  0.6 curve=smooth tension=0.5 // Fixed-step anchor.
+  @1 0.6 curve=smooth tension=0.5 // Fixed-step anchor.
   @3q 0.8 // Closing.
 @track controls
   clip: fade [0q - 4q]
@@ -66,6 +66,132 @@ fn points(project: &Project, index: usize) -> &[AutomationPoint] {
     &automation(&project.definitions().nth(index).unwrap().content)
         .unwrap()
         .points
+}
+
+fn set_point(point_id: PointId, value: &str) -> PointTransform {
+    serde_json::from_value(json!({"op": "set_value", "point_id": point_id, "value": value}))
+        .unwrap()
+}
+
+#[test]
+fn prepared_point_values_change_only_frozen_existing_anchors_and_undo_together() {
+    let source = r#"// Sweep
+@master | vol: -1dB
+@clip sweep | automation: master.vol, length: 9q
+  @0q -8dB // opening
+  @2q -6dB curve=smooth tension=0.5 // first selected anchor
+  @4q -4dB // second selected anchor
+  @6q -2dB // excluded endpoint
+  @8q -8dB // ending
+@track controls
+  clip: sweep [0q - 9q]
+"#;
+    let (_dir, state) = opened(source);
+    let inner = state.lock_inner();
+    let original = &inner.authored.as_ref().unwrap().project;
+    let clip = original.clips[0].id;
+    let base = Base::capture(&inner);
+    let old = points(original, 0).to_vec();
+    drop(inner);
+
+    let submit = |changes: Vec<PointTransform>| {
+        tauri::async_runtime::block_on(clip_scoped::edit_staged_with_result(
+            &state,
+            base,
+            "Edit automation points",
+            move |project, session, source, _| {
+                let (prepared, transform) = clip_scoped::prepare_with(
+                    project,
+                    session,
+                    clip_scoped::Target::Definition(clip),
+                    |_, definition| prepare_point_transform(definition, &[1, 1, 2], &changes),
+                )?;
+                let stats = transform.stats();
+                let candidate =
+                    clip_scoped::stage_prepared(prepared, session, source, |project, id, ids| {
+                        transform.apply(project, id, ids, Rational::zero())
+                    })?;
+                Ok((candidate, stats))
+            },
+            |_| Ok(()),
+        ))
+    };
+    let (_, unchanged) = submit(vec![
+        set_point(old[1].id, "-8dB"),
+        set_point(old[1].id, "-6dB"),
+    ])
+    .unwrap();
+    assert_eq!(unchanged, PointTransformStats::default());
+    assert_eq!(state.lock_inner().undo.applied_level(), 0);
+    let invalid = submit(vec![
+        set_point(old[1].id, "-12dB"),
+        set_point(old[2].id, "1Hz"),
+    ]);
+    assert_eq!(invalid.unwrap_err().code, "authored.invalid_value");
+    assert_eq!(state.lock_inner().dsl_source, source);
+    assert_eq!(state.lock_inner().undo.applied_level(), 0);
+    assert_eq!(
+        submit(vec![set_point(old[3].id, "-12dB")])
+            .unwrap_err()
+            .code,
+        "clip.target"
+    );
+
+    let (_, changed) = submit(vec![
+        set_point(old[1].id, "-12dB"),
+        set_point(old[2].id, "-10dB"),
+    ])
+    .unwrap();
+    assert_eq!(
+        changed,
+        PointTransformStats {
+            changed_points: 2,
+            ..PointTransformStats::default()
+        }
+    );
+    let mut expected = old.clone();
+    expected[1].value = oc_dsl::authored::parse_automation_value("-12dB").unwrap();
+    expected[2].value = oc_dsl::authored::parse_automation_value("-10dB").unwrap();
+    let changed_source = source
+        .replace("@2q -6dB", "@2q -12dB")
+        .replace("@4q -4dB", "@4q -10dB");
+    let mut inner = state.lock_inner();
+    assert_eq!(
+        points(&inner.authored.as_ref().unwrap().project, 0),
+        expected
+    );
+    assert_eq!(inner.dsl_source, changed_source);
+    assert_eq!(inner.undo.applied_level(), 1);
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, source);
+    inner.redo_step().unwrap();
+    assert_eq!(inner.dsl_source, changed_source);
+}
+
+#[test]
+fn prepared_point_values_refuse_an_id_when_the_range_has_no_anchors() {
+    let project = oc_dsl::authored::parse(SOURCE).unwrap();
+    let empty = prepare_point_transform(&project.clips[0], &[], &[]).unwrap();
+    assert_eq!(empty.stats(), PointTransformStats::default());
+    let point_id = points(&project, 0)[0].id;
+    assert_eq!(
+        prepare_point_transform(&project.clips[0], &[], &[set_point(point_id, "0.5")])
+            .unwrap_err()
+            .code,
+        "clip.target"
+    );
+    assert!(
+        serde_json::from_value::<PointTransform>(json!({
+            "op":"set_value", "point_id":point_id, "value":"0.5\n@2q 0.2"
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<PointTransform>(json!({
+            "op":"set_value", "point_id":point_id, "value":{"Number":0.5}
+        }))
+        .is_err()
+    );
 }
 
 #[test]
@@ -147,10 +273,12 @@ fn definition_automation_uses_only_a_placement_of_that_definition_as_its_clock()
 @clip fade | automation: bus(aux).fx(amp).factor, mapping(linear)
   @1s 0.1 // Keep elapsed time.
   @1.5q 0.8
+@clip another | automation: bus(aux).fx(amp).factor, mapping(linear)
+  @0q 0.5
+  @1q 0.7
+
 @track controls
-  @clip another [0q - 4q] | automation: bus(aux).fx(amp).factor, mapping(linear)
-    @0q 0.5
-    @1q 0.7
+  clip: another [0q - 4q]
   clip: fade [4q - 8q]
   clip: fade [8q - 12q]
 "#;
@@ -186,7 +314,8 @@ fn definition_automation_uses_only_a_placement_of_that_definition_as_its_clock()
         .unwrap()
         .project;
     assert_eq!(edited.tracks, original.tracks);
-    assert_eq!(edited.clips.len(), 1);
+    assert_eq!(edited.clips.len(), 2);
+    assert_eq!(edited.clips[1], original.clips[1]);
     let points = points(&edited, 0);
     assert_eq!(
         points[0].position.as_ref().unwrap().authored.as_deref(),
@@ -316,12 +445,7 @@ fn occurrence_edits_copy_only_once_and_failures_do_not_split() {
 
 #[test]
 fn inline_insertion_and_deletion_round_trip_crlf_and_keep_adjacent_comments() {
-    let source = concat!(
-        "@bus aux\r\n  effects:\r\n    - amp | gain: factor=1\r\n",
-        "@track controls\r\n",
-        "  @clip fade [0q - 4q] | automation: bus(aux).fx(amp).factor, length: 4q\r\n",
-        "    @1q 0.4 // Keep.\r\n    @3q 0.8 // Tail."
-    );
+    let source = "@bus aux\r\n  effects:\r\n    - amp | gain: factor=1\r\n@clip fade | automation: bus(aux).fx(amp).factor, length: 4q\r\n  @1q 0.4 // Keep.\r\n  @3q 0.8 // Tail.\r\n\r\n@track controls\r\n  clip: fade [0q - 4q]";
     let (_dir, state) = opened(source);
     let insert = |position, value, shape: serde_json::Value| {
         request(
@@ -687,5 +811,110 @@ fn bezier_clip_edit_rejects_invalid_shapes_even_without_a_placement() {
         let inner = state.lock_inner();
         assert_eq!(inner.dsl_source, source);
         assert_eq!(inner.undo.applied_level(), 0);
+    }
+}
+
+#[test]
+fn prepared_point_changes_preserve_existing_ids_and_explicit_anchors() {
+    let original = Candidate::parse(SOURCE.to_owned()).unwrap();
+    let doc = &original.document;
+    let clip = &doc.project.clips[0];
+    let before = points(&doc.project, 0);
+    let insert: PointTransform = serde_json::from_value(json!({
+        "op":"insert", "position":"2q", "value":"0.4",
+    }))
+    .unwrap();
+    let delete: PointTransform = serde_json::from_value(json!({
+        "op":"delete", "point_id":before[1].id,
+    }))
+    .unwrap();
+
+    // Insertion has its own anchor. It can be prepared with no matched keys.
+    let empty_match = prepare_point_transform(clip, &[], &[insert]).unwrap();
+    assert_eq!(empty_match.stats().changed_points, 1);
+    assert_eq!(empty_match.stats().inserted_points, 1);
+
+    // Removal still needs a matched identity, even when the lane is known.
+    assert_eq!(
+        prepare_point_transform(clip, &[0, 2], &[delete])
+            .unwrap_err()
+            .code,
+        "clip.target"
+    );
+    let operations = [
+        serde_json::from_value(json!({"op":"insert", "position":"2q", "value":"0.4"})).unwrap(),
+        serde_json::from_value(json!({"op":"delete", "point_id":before[1].id})).unwrap(),
+        set_point(before[2].id, "0.9"),
+    ];
+    let transform = prepare_point_transform(clip, &[1, 2], &operations).unwrap();
+    assert_eq!(
+        transform.stats(),
+        PointTransformStats {
+            changed_points: 3,
+            inserted_points: 1,
+            deleted_points: 1,
+        }
+    );
+    let next = clip_scoped::stage(
+        doc.project.clone(),
+        doc.session.as_ref(),
+        SOURCE,
+        clip_scoped::Target::Definition(clip.id),
+        move |project, clip, ids| transform.apply(project, clip, ids, Rational::zero()),
+    )
+    .unwrap()
+    .unwrap();
+    let after = points(&next.document.project, 0);
+    assert_eq!(after[0], before[0]);
+    assert_eq!(after[2].id, before[2].id);
+    assert_eq!(after[2].position, before[2].position);
+    assert_eq!(after[2].value, Value::Number(0.9));
+    assert_eq!(after[1].value, Value::Number(0.4));
+    assert!(before.iter().all(|point| point.id != after[1].id));
+    assert!(next.source.contains("@3q 0.9 // Closing."));
+    assert!(next.source.contains("@0 0.1 // Opening."));
+}
+
+#[test]
+fn prepared_insert_orders_elapsed_positions_at_the_selected_repeat_origin() {
+    let source = r#"@project "Tempo map"
+  tempo: 120
+    @2q 60
+@bus aux
+  effects:
+    - amp | gain: factor=1
+@clip fade | automation: bus(aux).fx(amp).factor, length: 4q
+  @0 0.1
+  @1s 0.6
+@track controls
+  clip: fade [0q - 4q], x2
+"#;
+    let original = Candidate::parse(source.into()).unwrap();
+    let doc = &original.document;
+    let clock = doc.project.prepared_clock().unwrap();
+    let placement = &doc.project.tracks[0].placements[0];
+    let span = clock.placement_span(placement).unwrap();
+    let id = doc.project.clips[0].id;
+    for (pass, index) in [(1, 1), (2, 2)] {
+        let window = clock.pass_window(placement, span, pass).unwrap();
+        let transform = prepare_point_transform(
+            &doc.project.clips[0],
+            &[],
+            &[serde_json::from_value(json!({
+                "op":"insert", "position":"3/2q", "value":"0.4",
+            }))
+            .unwrap()],
+        )
+        .unwrap();
+        let mut staged = clip_scoped::prepare(
+            doc.project.clone(),
+            doc.session.as_ref(),
+            clip_scoped::Target::Definition(id),
+        )
+        .unwrap();
+        transform
+            .apply(&mut staged.project, id, &mut staged.ids, window.origin)
+            .unwrap();
+        assert_eq!(points(&staged.project, 0)[index].value, Value::Number(0.4));
     }
 }

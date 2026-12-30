@@ -77,10 +77,12 @@ fn project() -> Arc<AppState> {
   tempo: 240
 @preset tone | source: builtin, plugin: "builtin.test_tone"
   params: {frequency: 220, amplitude: 0.2}
+@clip bar1
+  - v | preset: tone
+    @0 C4 h
+
 @track lead
-  @clip bar1 [0 - 2]
-    - v | preset: tone
-      C4 h
+  clip: bar1 [0 - 2]
 "#,
     )
     .unwrap()

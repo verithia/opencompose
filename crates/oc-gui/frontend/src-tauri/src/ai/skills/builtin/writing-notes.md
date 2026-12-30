@@ -8,22 +8,22 @@ tools: [project_get, project_extract, edit_subtree, project_validate, clip_opera
 ---
 Read `dsl-subtree-paths` to distinguish a shared clip from one placement.
 For a Parse error or Syntax error at line, inspect the first marked token. For a trailing comma, comma list, “rest is not a chord member” or Unknown pattern reference in a score, confirm the workspace before editing.
-A track places the music. Each instrument inside the clip has its own cursor.
+Define clips at the top level, place them using `clip:` on a track and start every timed event with its clip-local position.
 ```ocp
 @project
   tempo: 112
 @preset piano | source: soundfont, program: 0
 @clip intro | length: 4q
   - keys | preset: piano
-    G4 q mf
-    rest q
+    @0 G4 q mf
+    @1 rest q
     @2 [C4 E4 G4] q v=90
     @3 C3 q f articulation=accent
 @track "Keys"
   clip: intro [1:1 - 2:1], x4
 ```
 MIDI pitches span `C-1` through `G9`. Durations include `w h q 8th 16th 32nd 64th`, dotted `q.` and triplet `q3:2`.
-In follow mode `rest q` advances a quarter. A fixed `step: 8th` advances an eighth even for a long note.
+A rest marks an interval from its written position. Changing its duration leaves the other onsets in place.
 `@1.5` places an onset 1.5 quarters from clip start. One bar repeats four times above, ending at 5:1.
 A bracket chord shares duration and velocity. Use separate lines at the same position for different values.
 ## Shape the part

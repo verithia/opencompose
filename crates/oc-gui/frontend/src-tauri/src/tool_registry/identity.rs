@@ -52,7 +52,7 @@ macro_rules! tool_ids {
                 let document_write = self.metadata().mutation;
                 let workspace_write = matches!(
                     self,
-                    Self::SamplePull
+                    Self::ClipEdit | Self::SamplePull
                         | Self::RenderRange
                         | Self::RenderOffline
                         | Self::RenderStems
@@ -85,6 +85,8 @@ macro_rules! tool_ids {
 
 tool_ids! {
     SystemCapabilities => ("system_capabilities", "system", Panel::Excluded("host details are not a musical action"), false, Automatic, Backend),
+    ClipQuery => ("query", "project", Panel::Enabled, false, Automatic, Backend),
+    ClipEdit => ("edit", "project", Panel::Enabled, true, Automatic, Backend),
     ClipOperation => ("clip_operation", "project", Panel::Enabled, true, Automatic, Backend),
     ProjectGet => ("project_get", "project", Panel::Enabled, false, Automatic, Backend),
     AudioClipsList => ("audio_clips_list", "project", Panel::Enabled, false, Automatic, Backend),
@@ -219,4 +221,41 @@ tool_ids! {
     PlanUpdate => ("plan_update", "sessions", Panel::Enabled, false, Automatic, PanelLocal),
     AskUser => ("ask_user", "project", Panel::Enabled, false, Automatic, PanelLocal),
     PluginIndexStatus => ("plugin_index_status", "unmapped", Panel::Excluded("not enabled for the built-in panel"), false, Automatic, HiddenBackend),
+}
+
+impl ToolId {
+    /// Navigation only. Which of these operations is available is determined
+    /// by the caller's existing panel or session policy, never by this label.
+    pub(crate) fn family(self) -> &'static str {
+        use ToolId::*;
+        match self {
+            Undo | Redo | UndoHistory | UndoState => "history",
+            AuditionRange | AuditionClipSource => "audition",
+            RenderRange | RenderOffline | RenderStems | MidiExportHandoff | MidiExport
+            | PresetBundleExport => "export",
+            AudioClipTransients | SeparateStems | AnalyzeNotes | AudioAnalyze | AudioCompare
+            | MeterSnapshot => "analyze",
+            SampleSearch | SamplePull | SoundfontsList | PluginSearch | ContentLibraries
+            | DevicesCatalog | DevicePresetsList | AudioReferenceAttach | ReadSkill
+            | ListSkills => "resource",
+            EditSubtree | ProjectEdit | TransactionBegin | TransactionCommit
+            | TransactionRollback | PlanUpdate => "edit",
+            _ if self.metadata().mutation => "edit",
+            _ => "query",
+        }
+    }
+}
+
+/// A compact directory for native model calls and terminal onboarding.
+/// Only pass IDs admitted by the corresponding host.
+pub(crate) fn directory(ids: impl IntoIterator<Item = ToolId>) -> String {
+    let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for id in ids {
+        groups.entry(id.family()).or_default().push(id.name());
+    }
+    groups
+        .into_iter()
+        .map(|(group, names)| format!("{}: {}", group.to_ascii_uppercase(), names.join(", ")))
+        .collect::<Vec<_>>()
+        .join("\n")
 }

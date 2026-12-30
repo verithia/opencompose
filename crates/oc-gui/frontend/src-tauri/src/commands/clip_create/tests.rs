@@ -264,14 +264,14 @@ fn definition_audition_uses_its_own_audio_and_authored_mix() {
 "#;
     let melody = r#"@clip melody | length: 2q
   - lead | preset: tone, routes: [sum]
-    A4 q
+    @0 A4 q
   - own_key | preset: tone, routes: [clip(melody).lead.out(main).fx(duck).sidechain1]
-    D3 q
+    @0 D3 q
 "#;
     let arrangement = r#"@bus foreign | routes: [bus(sum).fx(duck).sidechain1]
 @clip outside
   - trigger | preset: tone, routes: [foreign]
-    C4 q
+    @0 C4 q
 @clip level | automation: bus(sum).vol, hold, length: 1q
   @0 10%
 @clip cutoff | automation: preset(tone).filter.cutoff, hold, length: 1q
@@ -347,24 +347,24 @@ fn definition_audition_uses_its_own_audio_and_authored_mix() {
 }
 
 #[test]
-fn definition_audition_resolves_an_inline_clip_by_its_definition_id() {
+fn definition_audition_resolves_a_muted_clip_by_its_definition_id() {
     let original = Candidate::parse(
         r#"@project
   tempo: 100
 @preset p | source: builtin, plugin: "builtin.open_synth"
+@clip line | length: 2q
+  - x | preset: p
+    @0 C4 q
+
 @track take | mute
-  @clip line [3 - 4], offset: 1q, loop: 2q, mute | length: 2q
-    - x | preset: p
-      C4 q
+  clip: line [3 - 4], offset: 1q, loop: 2q, mute
 "#
         .into(),
     )
     .unwrap()
     .document
     .project;
-    let PlacedContent::Inline(clip) = &original.tracks[0].placements[0].content else {
-        panic!("expected an inline definition");
-    };
+    let clip = &original.clips[0];
     let (audition, selected) = definition_project(&original, clip.id).unwrap();
     let prepared = oc_engine::clip_preview::prepare(&audition, &[], &[selected], None, None)
         .unwrap()

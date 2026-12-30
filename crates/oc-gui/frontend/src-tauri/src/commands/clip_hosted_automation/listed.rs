@@ -92,7 +92,7 @@ mod tests {
     - unit | plugin("{plugin}"):
 @clip melody
   - keys | preset: keys
-    C4 q
+    @0 C4 q
 @track music
   clip: melody [1:1 - 2:1]
 "#

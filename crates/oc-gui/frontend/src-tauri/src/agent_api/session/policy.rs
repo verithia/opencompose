@@ -17,33 +17,30 @@ impl Call {
     }
 }
 
-const MAX_WRITE_ARGS_BYTES: usize = 1024 * 1024;
-
 pub(super) fn check_envelope(calls: &[Call]) -> Result<()> {
-    struct Budget(usize);
-    impl std::io::Write for Budget {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = self
-                .0
-                .checked_sub(bytes.len())
-                .ok_or(std::io::ErrorKind::InvalidData)?;
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    if calls.is_empty() || calls.len() > 16 {
+    use crate::tool_registry::arguments::{MAX_BATCH_OPERATIONS, within_write_budget};
+    if calls.is_empty() || calls.len() > MAX_BATCH_OPERATIONS {
         return Err(Error::Arguments);
     }
-    let mut budget = Budget(MAX_WRITE_ARGS_BYTES);
-    for call in calls
-        .iter()
-        .filter(|call| call.identity().is_some_and(|id| id.metadata().mutation))
-    {
-        serde_json::to_writer(&mut budget, &call.args).map_err(|_| Error::TooLarge)?;
+    let mut operations = 0usize;
+    for call in calls {
+        let count = if call.identity() == Some(ToolId::ClipEdit) && call.args["op"] == "batch" {
+            call.args["changes"].as_array().map_or(1, Vec::len)
+        } else {
+            1
+        };
+        operations = operations.saturating_add(count);
+    }
+    if operations > MAX_BATCH_OPERATIONS {
+        return Err(Error::Arguments);
+    }
+    if !within_write_budget(
+        calls
+            .iter()
+            .filter(|c| c.identity().is_some_and(|id| id.metadata().mutation))
+            .map(|c| &c.args),
+    ) {
+        return Err(Error::TooLarge);
     }
     Ok(())
 }
@@ -56,7 +53,7 @@ pub(super) struct Checked {
 pub(super) fn access(id: ToolId, meta: &SessionMeta, clips: bool, edits: bool) -> Result<()> {
     use ToolId::*;
     if (clips && !crate::agent_tools::clips::allowed(id))
-        || (!clips && matches!(id, ClipOperation | ProjectInsert))
+        || (!clips && matches!(id, ClipOperation | ClipEdit | ClipQuery | ProjectInsert))
     {
         return Err(Error::Unavailable);
     }
@@ -85,14 +82,17 @@ pub(super) fn access(id: ToolId, meta: &SessionMeta, clips: bool, edits: bool) -
         return Ok(());
     }
     match id {
+        MidiImportHandoff | MidiExportHandoff if clips => Ok(()),
         ProjectGet | ProjectDsl | ProjectContext | ProjectValidate | ProjectExtract
         | ProjectDiff | ProjectSearch | PictureTimecode | ListSkills | ReadSkill
         | DevicesCatalog | DevicePresetsList | UndoState | UndoHistory | ContentLibraries
         | SoundfontsList | SampleSearch | SamplePull | AnalyzeNotes | AudioAnalyze
         | AudioCompare | AudioReferenceAttach | AudioClipTransients | SeparateStems
         | RenderRange | AuditionRange | AuditionClipSource | ImportAlignedStems
-        | ProjectSetTempo | ProjectSetName | ProjectEdit | ProjectInsert | ClipOperation | Undo
-        | Redo | TempoMapSet | PictureClockSet | TimeSignatureSet => Ok(()),
+        | ProjectSetTempo | ProjectSetName | ProjectEdit | ProjectInsert | ClipOperation
+        | ClipQuery | ClipEdit | Undo | Redo | TempoMapSet | PictureClockSet | TimeSignatureSet => {
+            Ok(())
+        }
         _ => Err(Error::Unavailable),
     }
 }
@@ -214,7 +214,7 @@ fn describe(spec: &ToolSpec, meta: &SessionMeta, clips: bool, edits: bool) -> Va
             for key in &["path", "reference", "candidate"] {
                 if let Some(field) = value["inputSchema"]["properties"].get_mut(*key) {
                     field["description"] = json!(
-                        "Retained source_render from an audition, a render with retain_audio, or audio_reference_attach in this conversation."
+                        "Retained native_reference or source_render from an audition, a render with retain_audio, or audio_reference_attach in this conversation."
                     );
                 }
             }
@@ -229,7 +229,7 @@ fn describe(spec: &ToolSpec, meta: &SessionMeta, clips: bool, edits: bool) -> Va
                 // `listening_only`, `channel`, and `clip_sample_rate` are
                 // excluded in terminal sessions.
                 value["description"] = json!(
-                    "Compare two retained conversation audio files (reference and candidate from audition_range, render_range with retain_audio, or audio_reference_attach): LUFS delta, per-octave and body deltas, envelope and waveform correlation, max sample difference, level-matched log-mel error, tilt, crest/attack, bass harmonics and headline score. For a passage, specify duration (up to 30 seconds) and independent reference_start and candidate_start in source seconds. A passage must fit both files. Passage comparisons resample the candidate to the reference rate by default and report comparison_sample_rate. Set allow_mismatch=false to require equal rates and frame counts. Whole-file comparisons are strict by default. Use measurement_validity (oc.audio_measurement_validity.v1) to check aligned frames, band coverage and exact or bounded deltas. Its score reports eligible weight and uses supported terms. The top-level score retains the historical definition. Set alignment=project_clock with two retained synchronized WAVs generated by render_range with stems=true, float_wav=true and retain_audio=true. Use source_render for the mix and retained_sources for the available stems. This compares the complete native frame span with zero applied shift and reports the measured lag separately. Use source_render_format to check the retained file's rate, channels and frame count."
+                    "Compare two retained conversation audio files (reference and candidate from audition_range, render_range with retain_audio, or audio_reference_attach): LUFS delta, per-octave and body deltas, envelope and waveform correlation, max sample difference, level-matched log-mel error, tilt, crest/attack, bass harmonics and headline score. For a passage, specify duration (up to 30 seconds) and independent reference_start and candidate_start in source seconds. A passage must fit both files. Passage comparisons resample the candidate to the reference rate by default and report comparison_sample_rate. Set allow_mismatch=false to require equal rates and frame counts. Whole-file comparisons are strict by default. Use measurement_validity (oc.audio_measurement_validity.v1) to check aligned frames, band coverage and exact or bounded deltas. Its score reports eligible weight and uses supported terms. The top-level score retains the historical definition. Set alignment=project_clock with two retained synchronized WAVs generated by render_range with stems=true, float_wav=true and retain_audio=true. Use native_reference for the mix and retained_sources for the available stems. To compare two committed revisions of one tap, pass revision_pair with both ordered capture IDs. This compares the complete native frame span with zero applied shift and reports the measured lag separately. Use source_render_format to check the retained file's rate, channels and frame count."
                 );
                 value["inputSchema"]["description"] = value["description"].clone();
             }
@@ -241,6 +241,11 @@ fn describe(spec: &ToolSpec, meta: &SessionMeta, clips: bool, edits: bool) -> Va
             value["inputSchema"]["description"] = value["description"].clone();
         }
         ToolId::RenderRange => {
+            value["inputSchema"]["properties"]["retain_tracks"] = json!({
+                "type":"array","maxItems":16,"minItems":1,"uniqueItems":true,
+                "items":{"type":"integer","minimum":0,"maximum":crate::render_clock::MAX_ROWS - 1},
+                "description":"Prioritize zero-based rows for retention without isolating them. Rows, bus outputs and detector inputs share 16 slots. Use retain_audio, stems and float_wav with the full mix."
+            });
             value["inputSchema"]["properties"]["retain_audio"] = json!({
                 "type": "boolean",
                 "description": "Retain the rendered mix in this conversation for direct audio analysis. The response returns source_render if archive limits permit. A synchronized float WAV capture also returns up to 16 retained_sources and a retention_limited flag. Defaults to false."
@@ -342,6 +347,13 @@ pub(super) fn check(
             }
             tool_registry::validate_args_detailed(&spec, &args)
                 .map_err(|err| invalid(err.reason, err.to_string(), err.field))?;
+            if id == ToolId::RenderRange && args.get("retain_tracks").is_some() && !valid_retention_scope(&args) {
+                return Err(invalid(
+                    "retention_scope",
+                    "Request distinct rows with retain_audio, stems and float_wav on a full mix. Buses, detectors and priority rows share 16 slots.".into(),
+                    Some("retain_tracks".into()),
+                ));
+            }
             if spec.mutation {
                 let expected = args["expected_revision"].as_u64().ok_or_else(|| {
                     invalid(
@@ -350,11 +362,50 @@ pub(super) fn check(
                         Some("expected_revision".to_owned()),
                     )
                 })?;
-                if expected != revision {
+                if expected != revision && !(id == ToolId::ClipEdit && expected < revision && args["event_base"].is_string()) {
                     return Err(fail(Error::Stale));
                 }
             }
             Ok(Checked { id, args })
         })
         .collect()
+}
+
+fn valid_retention_scope(args: &Value) -> bool {
+    use crate::state::clip_document::selector::Selector;
+    let Some(rows) = args["retain_tracks"].as_array() else {
+        return false;
+    };
+    if rows.is_empty()
+        || rows.len()
+            + args["capture_buses"].as_array().map_or(0, Vec::len)
+            + args["capture_detectors"].as_array().map_or(0, Vec::len)
+            > crate::render_clock::MAX_EXPLICIT_TAPS
+        || args["retain_audio"] != true
+        || args["stems"] != true
+        || args["float_wav"] != true
+        || args["dry"] == true
+    {
+        return false;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    rows.iter()
+        .all(|row| row.as_u64().is_some_and(|n| seen.insert(n)))
+        && [
+            "tracks",
+            "exclude_tracks",
+            "clip_id",
+            "instrument_id",
+            "placement_id",
+            "output_id",
+            "bus",
+        ]
+        .iter()
+        .all(|key| args.get(*key).is_none())
+        && args.get("selector").is_none_or(|value| {
+            value
+                .as_str()
+                .and_then(|s| Selector::parse(s).ok())
+                .is_some_and(|s| s.is_full_mix())
+        })
 }

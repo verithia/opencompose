@@ -40,6 +40,8 @@ pub fn import_smf_cancellable(
     oc_engine::midi::import_smf_cancellable(data, name, options, Some(base), cancel, progress)
 }
 
+pub(crate) use oc_engine::midi::import_clip_rows as import_clips;
+
 /// Portable handoffs retain key gates, pedal lanes and controller-only tracks.
 pub(crate) fn handoff_import_options(import_clock: bool) -> ImportOptions {
     ImportOptions {
@@ -72,6 +74,24 @@ pub(crate) fn preserve_non_midi_properties(imported: &mut Project, base: &Projec
 
 pub fn export_smf(project: &Project, options: &ExportOptions) -> Result<ExportResult, String> {
     oc_engine::midi::export_smf(project, options).map_err(|error| error.to_string())
+}
+
+/// The published editor can own a score or an authored clip document. MIDI
+/// projection is independent of whether native audio devices can play it.
+pub(crate) enum ExportSource {
+    Score(Project),
+    Clips(oc_dsl::authored::Project),
+}
+
+impl ExportSource {
+    pub(crate) fn encode(&self, options: &ExportOptions) -> Result<ExportResult, String> {
+        match self {
+            Self::Score(score) => export_smf(score, options),
+            Self::Clips(doc) => {
+                oc_engine::midi::export_clip_smf(doc, options).map_err(|e| e.to_string())
+            }
+        }
+    }
 }
 
 #[cfg(test)]
