@@ -41,6 +41,10 @@ enum Phase {
 
 #[derive(Deserialize, Serialize)]
 struct Record {
+    // A cached or transient reply can differ from what the caller saw.
+    // Publish the discovery hint atomically with the corresponding phase.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    discovery: Option<recent::State>,
     hash: String,
     scope: String,
     tools: Vec<String>,
@@ -260,6 +264,7 @@ impl Receipt {
             });
         }
         let record = Record {
+            discovery: None,
             hash,
             scope: entry.scope.clone(),
             tools: tools.iter().map(|id| id.name().to_owned()).collect(),
@@ -268,7 +273,7 @@ impl Receipt {
             cache: None,
             reply: None,
         };
-        let receipt = Self {
+        let mut receipt = Self {
             entry,
             record,
             cacheable,
@@ -285,8 +290,12 @@ impl Receipt {
     }
 
     pub fn commit(&mut self, commit: Commit) -> Result<()> {
+        self.record.phase = Some(Phase::Started);
         self.record.committed = Some(commit);
+        // A failed marker can become an error reply. Never serialize the
+        // unrecorded commit alongside it or a retry could resume its archive.
         self.write(false)
+            .inspect_err(|_| self.record.committed = None)
     }
 
     pub fn committed(&self) -> Option<Commit> {
@@ -303,21 +312,20 @@ impl Receipt {
         digest(json!([self.entry.scope, key]).to_string())
     }
 
-    fn write(&self, new: bool) -> Result<()> {
-        self.write_with_summary(new, self.record.reply.as_ref())
+    fn write(&mut self, new: bool) -> Result<()> {
+        self.write_with_summary(
+            new,
+            recent::Summary::from_receipt(self, self.record.reply.as_ref()),
+        )
     }
 
-    fn write_with_summary(&self, new: bool, reply: Option<&Value>) -> Result<()> {
+    fn write_with_summary(&mut self, new: bool, summary: Option<recent::Summary>) -> Result<()> {
+        self.record.discovery = summary.as_ref().map(|item| item.state);
         let bytes = serde_json::to_vec(&self.record).map_err(|_| Error::Indeterminate)?;
         if bytes.len() > MAX_RESULT + 4096 {
             return Err(Error::Indeterminate);
         }
-        ledger::write(
-            &self.entry.path,
-            &bytes,
-            new,
-            recent::Summary::from_receipt(self, reply),
-        )
+        ledger::write(&self.entry.path, &bytes, new, summary)
     }
 
     pub fn acknowledge(mut self, mut commit: Commit, recorded: bool) -> Value {
@@ -343,7 +351,7 @@ impl Receipt {
     pub(super) fn finish_transient(mut self, reply: Value) -> Result<Value> {
         // A replay must never return trial audio or an expired preparation ID.
         self.record.reply = Some(Error::ResultExpired.reply());
-        self.write_with_summary(false, Some(&reply))
+        self.write_with_summary(false, recent::Summary::from_receipt(&self, Some(&reply)))
             .map_err(|_| Error::Indeterminate)?;
         Ok(reply)
     }
@@ -356,7 +364,7 @@ impl Receipt {
         } else {
             self.record.reply = Some(reply.clone());
         }
-        self.write_with_summary(false, Some(&reply))
+        self.write_with_summary(false, recent::Summary::from_receipt(&self, Some(&reply)))
             .map_err(|_| Error::Indeterminate)?;
         Ok(reply)
     }

@@ -40,6 +40,22 @@ pub(super) struct RangeClock {
 }
 
 impl RangeClock {
+    pub(super) fn for_source_batch(dependencies: CaptureDependencies) -> Self {
+        Self {
+            dependencies: Some(dependencies),
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn for_track_window(&self) -> Self {
+        Self {
+            start_frame: self.start_frame,
+            output_frames: self.output_frames,
+            dependencies: self.dependencies.as_ref().map(|_| Default::default()),
+            ..Default::default()
+        }
+    }
+
     pub(super) fn capture(
         &mut self,
         graph: &AudioGraph,
@@ -158,6 +174,12 @@ pub struct RangeStageOutput {
 }
 
 impl RenderCache {
+    pub(super) fn proving_dependencies(&self) -> bool {
+        self.range_clock
+            .as_ref()
+            .is_some_and(|clock| clock.dependencies.is_some())
+    }
+
     /// Capture the master and pre-routing track taps on the same project clock.
     pub fn render_synchronized_range(
         &mut self,

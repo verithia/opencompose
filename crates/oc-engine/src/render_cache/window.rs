@@ -688,7 +688,7 @@ impl RenderCache {
 
     /// Render only `selected` in a fresh cache; `window_end` bounds the program
     /// (a window), `None` keeps the whole program.
-    fn render_selection_scratch(
+    pub(super) fn render_selection_scratch(
         &mut self,
         project: &Project,
         soundfont_path: &Path,
@@ -722,7 +722,8 @@ impl RenderCache {
         scratch.set_pre_roll_seconds(self.pre_roll_seconds)?;
         if matches!(
             purpose,
-            ScratchPurpose::Sampler { .. }
+            ScratchPurpose::StemWindow(_)
+                | ScratchPurpose::Sampler { .. }
                 | ScratchPurpose::TrackTaps(_)
                 | ScratchPurpose::Prefix { terminal: true, .. }
         ) {
@@ -768,6 +769,22 @@ impl RenderCache {
             stems,
         });
         let scope = match purpose {
+            ScratchPurpose::StemWindow(request) => {
+                scratch
+                    .track_clip_fingerprints
+                    .clone_from(&self.track_clip_fingerprints);
+                scratch.configure_stem_window(
+                    request,
+                    selected,
+                    project.tracks.len(),
+                    self.range_clock.as_ref(),
+                )?;
+                if selected.len() == project.tracks.len() {
+                    RenderScope::Full
+                } else {
+                    RenderScope::Tracks(selected)
+                }
+            }
             ScratchPurpose::TrackTaps(taps) => RenderScope::TrackTaps(taps),
             ScratchPurpose::TrackWidths { reference, inputs } => {
                 if window.is_some() {

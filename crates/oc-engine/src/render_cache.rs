@@ -89,6 +89,7 @@ pub(crate) use vst2_runtime::encode_vst2_score;
 pub(crate) use vst2_runtime::queue_translated_score;
 mod source_horizon;
 mod spill;
+mod stem_window;
 pub(crate) use spill::disk_pool as render_disk_pool;
 pub(crate) use spill::is_direct_audio_clip_track;
 mod vst2_batch;
@@ -444,6 +445,7 @@ struct RangeRenderPass<'a> {
 
 #[derive(Clone, Copy)]
 enum ScratchPurpose<'a> {
+    StemWindow(&'a RangeRenderRequest),
     TrackTaps(TrackTaps<'a>),
     Audio,
     Prefix {
@@ -545,6 +547,8 @@ pub struct RenderCache {
     full_mix_widths: Vec<SourceWidth>,
     /// Exact zero spans observed when the offline mixer released track PCM.
     spilled_silence: Vec<bool>,
+    /// In-memory track taps for a disposable interval on the block graph.
+    stem_window: Option<stem_window::StemWindow>,
     /// Requested output window to retain when a scratch pass spills to blocks.
     spill_retain_window: Option<std::ops::Range<usize>>,
     /// Output frame origin of `master` when a spilled pass retained only the
@@ -667,6 +671,7 @@ impl RenderCache {
             post_fx_clock: 0,
             full_mix_widths: Vec::new(),
             spilled_silence: Vec::new(),
+            stem_window: None,
             spill_retain_window: None,
             spilled_window_start: None,
             audition_plan: None,
@@ -789,12 +794,15 @@ impl RenderCache {
         self.pattern_previews = enabled;
     }
 
-    /// A prefix may have a different graph. Keep only a complete master
-    /// whose own graph proved there is no difference between origins.
+    /// A shorter prefix may have a different graph. Only retain a mix
+    /// whose full graph proved there is no difference between origins.
     pub fn set_range_origin(&mut self, origin: RangeOrigin) {
         if self.range_origin != origin {
             self.range_origin = origin;
-            self.bounded_range = None;
+            if !matches!(&self.bounded_range, Some(window::bounded::BoundedRange::Rendered(prefix)) if prefix.origins_match)
+            {
+                self.bounded_range = None;
+            }
             if self.master_origins_match && self.master_buffer.is_some() {
                 return;
             }

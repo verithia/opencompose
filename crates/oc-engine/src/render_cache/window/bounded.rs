@@ -7,7 +7,7 @@ use std::fmt::Write;
 const AUDIO_BUDGET: usize = 128 * 1024 * 1024;
 const PROJECT_TEXT_BUDGET: usize = 1024 * 1024;
 const MASTER_TEXT_BUDGET: usize = 4 * PROJECT_TEXT_BUDGET;
-pub(super) const PREFIX_MASTER_BUDGET: usize = AUDIO_BUDGET - MASTER_TEXT_BUDGET;
+pub(in crate::render_cache) const PREFIX_MASTER_BUDGET: usize = AUDIO_BUDGET - MASTER_TEXT_BUDGET;
 
 /// A cache owns at most one partial timeline. Both forms share every
 /// invalidation point, including capture changes and failed renders.
@@ -17,6 +17,7 @@ pub(in crate::render_cache) enum BoundedRange {
 }
 
 pub(in crate::render_cache) struct BoundedPrefix {
+    pub(in crate::render_cache) origins_match: bool,
     project: Arc<Project>,
     audio: PrefixAudio,
     rate: u32,
@@ -517,7 +518,12 @@ impl RenderCache {
         if dependencies.is_none() && !full_eligible && !eligible_master(project) {
             return;
         }
-        let audio = if full_eligible
+        // Only a stem window saw the complete source program and full graph.
+        // A truncated prefix can omit a later source of lookahead.
+        let stem_mix = source.stem_window.take().is_some();
+        let origins_match = stem_mix && source.master_origins_match;
+        let audio = if !stem_mix
+            && full_eligible
             && selected.is_none()
             && !source.is_dirty()
             && audio_bytes(&source).is_some_and(|bytes| bytes <= AUDIO_BUDGET - description)
@@ -543,6 +549,7 @@ impl RenderCache {
             }
         };
         self.bounded_range = Some(BoundedRange::Rendered(Box::new(BoundedPrefix {
+            origins_match,
             project: Arc::new(snapshot),
             audition_start,
             audio,

@@ -24,6 +24,12 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static BEFORE_AUDITION_MARKER: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// The caller's admitted operations and whether they form an atomic batch.
 pub(super) struct Invocation {
     pub(super) calls: Vec<policy::Call>,
@@ -224,6 +230,7 @@ impl Drop for Batch<'_> {
 
 enum Delivery {
     Reply(Value),
+    AuditionMarkerFailed(Error),
     Committed { commit: Box<Commit>, recorded: bool },
 }
 
@@ -724,12 +731,12 @@ impl Client<'_> {
             self.execute(binding, version, &meta, calls, &mut receipt, &mut entries)
                 .map_err(Error::reply)
         });
-        let mut reply = match delivery {
+        let (mut reply, archive_activity) = match delivery {
             Ok(Delivery::Committed { commit, recorded }) => {
                 return Ok(receipt.acknowledge(*commit, recorded));
             }
-            Ok(Delivery::Reply(reply)) => reply,
-            Err(reply) => reply,
+            Ok(Delivery::AuditionMarkerFailed(error)) => (error.reply(), false),
+            Ok(Delivery::Reply(reply)) | Err(reply) => (reply, true),
         };
         reply["host"] = json!(binding.host);
         if !reply["revision"].is_u64() {
@@ -743,14 +750,16 @@ impl Client<'_> {
         let status = finish_activity(&mut entries, &reply);
         (self.release_ui)();
         self.publish_activity(binding, &operation, activity_revision, status, &entries);
-        self.settle_uncommitted_activity(
-            binding,
-            &operation,
-            activity_revision,
-            status,
-            &entries,
-            receipt.recovering,
-        );
+        if archive_activity {
+            self.settle_uncommitted_activity(
+                binding,
+                &operation,
+                activity_revision,
+                status,
+                &entries,
+                receipt.recovering,
+            );
+        }
         if transient_listening && reply["ok"] == true {
             return receipt.finish_transient(reply);
         }
@@ -1549,9 +1558,6 @@ impl Client<'_> {
                 entry.changed = false;
             }
         }
-        if audition {
-            receipt.start()?;
-        }
         reply["result"] = if audition {
             archive_preview(&result)
         } else {
@@ -1587,7 +1593,19 @@ impl Client<'_> {
         };
         // The terminal writer keeps the committed document private until its
         // marker is stored. Files, history and notifications follow that point.
-        let recorded = receipt.commit(commit.clone()).is_ok();
+        // Audition has no document mutation. Its first durable effect is the
+        // archive below. Publish Started with the recoverable commit, and
+        // never append a session row if that publication failed.
+        #[cfg(test)]
+        if audition && let Some(inject) = BEFORE_AUDITION_MARKER.take() {
+            inject();
+        }
+        let published = receipt.commit(commit.clone());
+        let recorded = published.is_ok();
+        if audition && let Err(error) = published {
+            entries[0].status = None;
+            return Ok(Delivery::AuditionMarkerFailed(error));
+        }
         if edit {
             self.settle_document(binding, &mut commit);
         }

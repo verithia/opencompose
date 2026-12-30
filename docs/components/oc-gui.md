@@ -486,6 +486,19 @@ Retry joins the original vote or repeats a read after a confirmed release.
 A publication can supersede a recovery read. In that case the old request
 must leave the new status and editor alone. See [terminal sessions](../terminal-sessions.md).
 
+## Terminal audition receipts
+
+A hit in the audio cache skips synthesis. A fresh request ID still reserves
+space, records a recoverable result before archiving audio, and publishes the
+acknowledgement. Under the conversation lock the receipt ledger records the
+previous count and byte total before a new request. Compact receipts up to
+64 KiB share this reservation. Each atomic receipt replacement includes the
+current discovery state, even for transient results. Recent request lookup
+and handoff read only the pending record to settle its actual size and state.
+Larger receipts use an exact-size intent, with a digest when replacement
+lengths match. A failed audition marker cannot publish session activity.
+Document mutations still persist their started marker before applying an edit.
+
 ## Track preview and playback preparation
 
 A track preview submits one transport position for the new mix. It retains
