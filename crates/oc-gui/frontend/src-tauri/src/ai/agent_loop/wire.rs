@@ -804,8 +804,25 @@ pub fn fold_wire(
         .filter(|(_, message)| message["context"] == crate::ai::session_state::CONTEXT_STATE)
         .map(|(index, _)| index)
         .collect();
+    let latest_state = crate::ai::session_state::latest_state_rows(messages);
+    let mut delivery_rows = vec![false; messages.len()];
+    let mut group_start = head;
+    for end in (head + 1..messages.len())
+        .filter(|&index| is_boundary(&messages[index]))
+        .chain(std::iter::once(messages.len()))
+    {
+        if messages[group_start..end]
+            .iter()
+            .any(crate::ai::media::carries_media)
+        {
+            delivery_rows[group_start..end].fill(true);
+        }
+        group_start = end;
+    }
     let pinned = |index: usize| {
-        Some(index) == summary
+        delivery_rows[index]
+            || latest_state.iter().any(|(row, _)| *row == index)
+            || Some(index) == summary
             || notices.contains(&index)
             || state_context.contains(&index)
             || ask.is_some_and(|ask| {
@@ -845,7 +862,11 @@ pub fn fold_wire(
             .map(|index| &messages[index]);
         folded.push(fold_summary(dropped, rows, context));
         folded.extend_from_slice(&messages[cut..]);
-        if (paired && turns::check_pairing(&folded[head..]).is_err()) || !limits.fits(&folded) {
+        if (paired && turns::check_pairing(&folded[head..]).is_err())
+            || !crate::ai::media::preserves_deliveries(messages, &folded)
+            || !crate::ai::sessions::continuity::preserves_unresolved(messages, &folded)
+            || !limits.fits(&folded)
+        {
             continue;
         }
         let fold = Fold {
@@ -1070,6 +1091,42 @@ mod tests {
         assert_eq!(delivery["input_audio"]["data"], "AAAA");
         assert_eq!(delivery["message_meta"]["audio_range"]["end_seconds"], 2.0);
         assert!(delivered_audio(&json!({"ok": true}), false).is_none());
+    }
+
+    #[test]
+    fn folding_keeps_the_entire_old_listening_round() {
+        let comparison = delivered_comparison(&json!({"listening":{
+            "reference_audio":{"base64":"AAAA"}, "candidate_audio":{"base64":"AAAB"}
+        }}));
+        assert_eq!(comparison.len(), 2);
+        let mut wire = vec![
+            json!({"role":"user","content":"earlier"}),
+            json!({"role":"assistant","tool_calls":[{"id":"hear","function":{"name":"audio_compare","arguments":"{}"}}]}),
+            json!({"role":"tool","tool_call_id":"hear","content":"{}"}),
+        ];
+        wire.extend(comparison);
+        let listening_round = wire[1..].to_vec();
+        for round in 0..30 {
+            wire.push(json!({"role":"user","content":format!("turn {round}")}));
+            wire.push(json!({"role":"assistant","content":"reply"}));
+        }
+        let limits = FoldLimits {
+            rows: 12,
+            bytes: 64_000,
+            tokens: None,
+        };
+        let ask = turn_ask(&wire);
+        fold_wire(&mut wire, &limits, ask).expect("text folds without losing listening");
+        assert!(
+            wire.windows(listening_round.len())
+                .any(|rows| rows == listening_round)
+        );
+        assert!(turns::check_pairing(&wire).is_ok());
+        let before = wire.clone();
+        let too_small = FoldLimits { rows: 3, ..limits };
+        let ask = turn_ask(&wire);
+        assert!(fold_wire(&mut wire, &too_small, ask).is_none());
+        assert_eq!(wire, before);
     }
 
     #[test]

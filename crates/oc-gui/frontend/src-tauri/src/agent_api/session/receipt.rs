@@ -111,6 +111,7 @@ impl Entry {
         if entry.scope != self.scope {
             return Err(Error::Binding);
         }
+        authorize_tools(&entry.tools, authorize)?;
         if hash.is_some_and(|hash| entry.hash != hash) {
             return Err(Error::RequestConflict);
         }
@@ -121,7 +122,6 @@ impl Entry {
         {
             return Err(Error::Indeterminate);
         }
-        authorize_tools(&entry.tools, authorize)?;
         Ok(entry)
     }
 
@@ -357,6 +357,10 @@ impl Receipt {
     }
 
     pub fn finish(mut self, reply: Value) -> Result<Value> {
+        #[cfg(test)]
+        if FAIL_ACK.replace(false) {
+            return Err(Error::Indeterminate);
+        }
         let bytes = serde_json::to_vec(&reply).map_err(|_| Error::Indeterminate)?;
         if self.cacheable && bytes.len() > INLINE {
             let key = cache_read(&self.entry.cache()?, &bytes, READ_CACHE)?;

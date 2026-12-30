@@ -392,6 +392,7 @@ function rowAction(title: string, action: "Rename" | "Fork" | "Compact" | "Delet
 }
 
 beforeEach(() => {
+  askDialogMock.mockReset();
   invokeMock.mockReset();
   backend.sessions = [session({ id: "s1", title: "intro idea", updated: "2026-10-28T09:00:00.000Z" })];
   backend.conversations = { s1: [{ role: "user", content: "an intro" }, { role: "assistant", content: "Here is an intro." }] };
@@ -1826,7 +1827,22 @@ describe("conversation switcher", () => {
     await waitFor(() => expect(backend.newCalls).toEqual([{ parent: "s1", through: 4 }]));
   });
 
+  it("warns about earlier audio before switching to compact a conversation", async () => {
+    backend.sessions = [session({ id: "s2", title: "punchier kick" })];
+    backend.conversations = { s2: CONVERSATION };
+    askDialogMock.mockResolvedValueOnce(false);
+    await mountPanel();
+    await openSwitcher();
+    fireEvent.click(rowAction("punchier kick", "Compact"));
+    await waitFor(() => expect(askDialogMock).toHaveBeenCalledWith(
+      i18n.t("ai.command.compactConfirm"), expect.objectContaining({ kind: "warning" }),
+    ));
+    expect(backend.compacted).toEqual([]);
+    expect(openTitle()).not.toBe("punchier kick");
+  });
+
   it("compacts a conversation now and appends one line saying what it dropped", async () => {
+    askDialogMock.mockResolvedValueOnce(true);
     backend.sessions = [session({ id: "s2", title: "punchier kick" })];
     backend.conversations = { s2: CONVERSATION };
     await mountPanel();
@@ -2966,10 +2982,6 @@ describe("a stopped turn", () => {
 
 
 describe("compaction failures and clearing history", () => {
-  beforeEach(() => {
-    askDialogMock.mockReset();
-  });
-
   it("writes a localized row when the summary call failed", async () => {
     backend.sessions = [session({ id: "s1", title: "intro idea" })];
     backend.conversations = { s1: [{ role: "user", content: "an intro" }] };

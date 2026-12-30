@@ -1,10 +1,10 @@
-//! The saved conversation as the agent loop writes it: one message at a time,
-//! in order, with every tool call answered exactly once.
+//! The saved conversation as the agent loop writes it, in order, with every
+//! tool call answered exactly once.
 //!
 //! The loop owns the transcript. It appends the user message, each assistant
-//! round, each tool result as soon as the call returns, and the deliveries that
-//! follow a round. Nothing is matched by text: the loop says what it appends
-//! and the store checks that the result is still a well-formed conversation.
+//! round, each tool result as soon as the call returns, and the deliveries
+//! that follow a round. A plan update and its result share a record. The store
+//! checks pairing by ids and message kinds.
 //!
 //! A call that started but never returned is the one outcome the store cannot
 //! know. The loop marks a call as started before it dispatches it, so a crash
@@ -18,9 +18,11 @@
 
 use super::message_protocol::{self, MessageKind, MessageMeta};
 use super::{Store, VERSION, now, read_view, saved_message, write_meta};
+use crate::ai::agent_loop::PLAN_UPDATE;
+use crate::ai::session_state::{SessionState, StateAuthor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// The file that names the calls a running loop has dispatched but not yet
@@ -125,29 +127,32 @@ pub fn answered_call(message: &Value) -> Option<String> {
 
 /// Checks the invariant every saved conversation keeps: each call is answered
 /// exactly once, by a result that follows it, before any other kind of message
-/// except host deliveries of the same round. The last round may still be open.
+/// except host deliveries of the same round. State saved with a plan result
+/// can precede still-open siblings. The last round may still be open.
 ///
 /// Ids are scoped to their round. A provider may number its calls per reply or
 /// per process (`call_0`, `gemini_call_1`), so the same id in a later round is
 /// a new call; within one round an id is unique and answered once.
 pub fn check_pairing(view: &[Value]) -> Result<(), PairingError> {
-    let mut seen_calls: HashSet<String> = HashSet::new();
+    let mut seen_calls = HashMap::new();
     let mut answered: HashSet<String> = HashSet::new();
     let mut open: Vec<String> = Vec::new();
+    let mut plan_result = false;
     for message in view {
         if let Some(id) = answered_call(message) {
-            if !seen_calls.contains(&id) {
+            let Some(tool) = seen_calls.get(&id) else {
                 return Err(PairingError::OrphanResult(id));
-            }
+            };
             if !answered.insert(id.clone()) {
                 return Err(PairingError::DuplicateResult(id));
             }
+            plan_result = tool == PLAN_UPDATE;
             open.retain(|call| call != &id);
             continue;
         }
-        // A delivery the round produced (audio, a comparison clip) may follow
-        // its results; it never closes or opens calls.
-        if is_round_delivery(message) && open.is_empty() {
+        if (open.is_empty() && is_round_delivery(message))
+            || (plan_result && is_agent_state(message))
+        {
             continue;
         }
         if !open.is_empty() {
@@ -156,8 +161,9 @@ pub fn check_pairing(view: &[Value]) -> Result<(), PairingError> {
         // Any other message ends the previous round: its ids are spent.
         seen_calls.clear();
         answered.clear();
-        for (id, _) in calls_of(message) {
-            if !seen_calls.insert(id.clone()) {
+        plan_result = false;
+        for (id, tool) in calls_of(message) {
+            if seen_calls.insert(id.clone(), tool).is_some() {
                 return Err(PairingError::DuplicateCall(id));
             }
             open.push(id);
@@ -180,14 +186,18 @@ pub fn repair_pairing(view: &mut Vec<Value>) {
         return;
     }
     let mut out: Vec<Value> = Vec::with_capacity(view.len());
-    let mut seen_calls: HashSet<String> = HashSet::new();
+    let mut seen_calls = HashMap::new();
     let mut answered: HashSet<String> = HashSet::new();
     let mut open: Vec<String> = Vec::new();
     let mut external = Vec::new();
     let mut round_start = 0;
+    let mut plan_result = false;
     for message in view.drain(..) {
         if let Some(id) = answered_call(&message) {
-            if seen_calls.contains(&id) && answered.insert(id.clone()) {
+            if let Some(tool) = seen_calls.get(&id)
+                && answered.insert(id.clone())
+            {
+                plan_result = tool == PLAN_UPDATE;
                 open.retain(|call| call != &id);
                 out.push(message);
                 if open.is_empty() {
@@ -196,7 +206,9 @@ pub fn repair_pairing(view: &mut Vec<Value>) {
             }
             continue;
         }
-        if is_round_delivery(&message) && open.is_empty() {
+        if (open.is_empty() && is_round_delivery(&message))
+            || (plan_result && is_agent_state(&message))
+        {
             out.push(message);
             continue;
         }
@@ -219,13 +231,14 @@ pub fn repair_pairing(view: &mut Vec<Value>) {
         }
         seen_calls.clear();
         answered.clear();
+        plan_result = false;
         let calls = calls_of(&message);
         let mut ids = HashSet::new();
         if calls.iter().any(|(id, _)| !ids.insert(id.clone())) {
             continue;
         }
-        for (id, _) in calls {
-            seen_calls.insert(id.clone());
+        for (id, tool) in calls {
+            seen_calls.insert(id.clone(), tool);
             open.push(id);
         }
         round_start = out.len();
@@ -239,6 +252,24 @@ pub fn repair_pairing(view: &mut Vec<Value>) {
 
 fn has_calls(message: &Value) -> bool {
     !calls_of(message).is_empty()
+}
+
+/// Only a validated agent update can travel beside a plan result while the
+/// round is open. A person's state waits for the next turn.
+pub(crate) fn is_agent_state(message: &Value) -> bool {
+    message_protocol::read(message).is_some_and(|meta| {
+        matches!(
+            meta.state(),
+            Some(
+                SessionState::GoalSet {
+                    author: StateAuthor::Agent,
+                    ..
+                } | SessionState::GoalCleared {
+                    author: StateAuthor::Agent
+                } | SessionState::PlanSet { .. }
+            )
+        )
+    })
 }
 
 /// The calls an assistant round opens, `(id, tool)`, for either protocol.
@@ -610,7 +641,8 @@ impl Store {
         if point.message != expected.message {
             return Err(CutFailure::ConversationChanged);
         }
-        let kept: Vec<Value> = view[..index].to_vec();
+        let mut kept = view[..index].to_vec();
+        super::summary::scope_summary_to_cut(&mut kept);
         // A trim record replaces the view and keeps the turns before it on
         // disk, as a compaction does, so the original history stays readable.
         let record = super::Record {
@@ -624,6 +656,7 @@ impl Store {
             tokens_before: Some(super::estimate_tokens(&view)),
             tokens_after: Some(super::estimate_tokens(&kept)),
             truncated: None,
+            pending_goal: Some(super::PendingGoal::Resolved),
             messages: kept.clone(),
         };
         let appended = self.append(&dir, &[record])?;
@@ -631,6 +664,7 @@ impl Store {
         // marker or the metadata cannot follow it, and both are derived state
         // a reload rebuilds from the record.
         spend_started(&dir, &HashSet::new());
+        meta.pending_state = None;
         meta.tokens = appended.kept_tokens(&kept);
         meta.updated = self.recency_stamp();
         if let Err(error) = write_meta(&dir, &meta) {

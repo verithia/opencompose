@@ -39,6 +39,8 @@ struct World {
     user_questions: Vec<UserQuestion>,
     /// Cancel when this tool is dispatched, after it ran.
     cancel_on: Option<String>,
+    /// Pause after the journal accepts an agent state update.
+    hold_plan_record: bool,
     /// Fail the store write after this many records.
     record_budget: Option<usize>,
     invalid: bool,
@@ -74,6 +76,7 @@ struct World {
 }
 
 mod clip_workflow;
+mod plan_updates;
 
 struct Fake {
     clips: Option<crate::state::AppState>,
@@ -83,6 +86,7 @@ struct Fake {
     cancel: Cancel,
     steering: steering::Steering,
     compaction_started: tokio::sync::Notify,
+    plan_recorded: tokio::sync::Notify,
     _root: tempfile::TempDir,
 }
 
@@ -119,6 +123,7 @@ impl Fake {
             cancel: Cancel::default(),
             steering: steering::Steering::default(),
             compaction_started: tokio::sync::Notify::new(),
+            plan_recorded: tokio::sync::Notify::new(),
             _root: root,
         }
     }
@@ -482,7 +487,24 @@ impl Host for Fake {
                 *budget -= 1;
             }
         }
-        self.store.append_turn(&self.session, messages, None)
+        let saved = self.store.append_turn(&self.session, messages, None)?;
+        if saved.iter().any(crate::ai::sessions::turns::is_agent_state) {
+            let (cancel, hold) = {
+                let world = self.world();
+                (
+                    world.cancel_on.as_deref() == Some(PLAN_UPDATE),
+                    world.hold_plan_record,
+                )
+            };
+            if cancel {
+                self.cancel.cancel();
+            }
+            if hold {
+                self.plan_recorded.notify_one();
+                std::future::pending::<()>().await;
+            }
+        }
+        Ok(saved)
     }
 
     async fn stored_result(&self, _call: &str, sha: &str) -> Option<String> {
@@ -2066,6 +2088,50 @@ fn listening_profile_limits_only_the_delivered_copy() {
         }),
     );
     assert_eq!(&fresh, args);
+}
+
+#[test]
+fn an_oversized_comparison_preserves_the_earlier_audio_and_refuses_both_sides() {
+    let fake = Fake::new(vec![]);
+    fake.world().text_protocol = false;
+    let mut first = true;
+    fake.world().scripted_reply = Some(Box::new(move |host, wire| {
+        if first {
+            first = false;
+            let args = json!({"blind":{"op":"prepare","reference":"left.wav","candidate":"right.wav",
+                "duration":8.0,"channel":"stereo","clip_sample_rate":48000}});
+            return json!({"role":"assistant","content":null,"tool_calls":[
+                {"id":"pair","type":"function","function":{"name":"audio_compare","arguments":args.to_string()}}
+            ]});
+        }
+        let results = host.results();
+        let refusal = &results.last().unwrap().1;
+        assert_eq!(refusal["code"], "listening.request_budget", "{refusal}");
+        assert_eq!(refusal["used_bytes"], 18_432_540);
+        assert_eq!(refusal["requested_bytes"], 4_096_120);
+        let shorter = refusal["max_seconds_per_excerpt"].as_f64().unwrap();
+        assert!(shorter > 0.0 && shorter < 8.0);
+        assert_eq!(wire.iter().filter(|row| row["media"].is_array()).count(), 9);
+        assert!(wire.iter().all(|row| row.get("input_audio").is_none()));
+        json!({"role":"assistant","content":"Choose a shorter pair."})
+    }));
+    let mut spec = fake.spec(SessionPermission::RequireApproval);
+    spec.audio = Some(AudioShape {
+        channels: 2,
+        sample_rate: 48000,
+    });
+    spec.wire.splice(
+        1..1,
+        (0..9).map(|i| {
+            json!({
+                "role":"user","content":format!("Take {i}"),
+                "media":[{"kind":"audio","name":"take.wav","path":"take.wav","mime":"audio/wav",
+                "bytes":1_536_044,"duration_secs":8.0,"sha256":format!("{i:064x}")}]
+            })
+        }),
+    );
+    let outcome = block_on(run_turn(&fake, spec, fake.cancel.clone()));
+    assert_eq!(outcome.text, "Choose a shorter pair.");
 }
 
 #[test]

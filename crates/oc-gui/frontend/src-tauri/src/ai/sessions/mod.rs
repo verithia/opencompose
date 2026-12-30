@@ -79,7 +79,7 @@ use super::session_state::{self, SessionState, StateAuthor};
 use crate::edit_history::HistoryMark;
 use crate::private_fs;
 pub use audition_archive::{
-    AUDITION_ARCHIVE_BUDGET, AuditionArchive, EvictedAudition, audition_archive, bound_media_replay,
+    AUDITION_ARCHIVE_BUDGET, AuditionArchive, EvictedAudition, audition_archive,
 };
 use audition_archive::{
     AUDITION_RENDER_STAGE, clip_dir, persist_auditions, render_dir, session_references, sweep,
@@ -92,8 +92,9 @@ use journal::append_records;
 #[cfg(test)]
 use journal::newest_that_fit;
 use journal::{
-    AppendOutcome, Dropped, Record, RecordKind, VERSION, append_records_under, compaction_indices,
-    read_current, read_meta, read_records, read_view, write_meta, write_records,
+    AppendOutcome, Dropped, PendingGoal, Record, RecordKind, VERSION, append_records_under,
+    compaction_indices, read_current, read_meta, read_records, read_view, write_meta,
+    write_records,
 };
 pub use journal::{read_meta_for_storage, read_original};
 pub use message_protocol::MessageKind;
@@ -214,8 +215,8 @@ pub struct SessionMeta {
     /// host notice before that turn's message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_binding: Option<PendingBinding>,
-    /// A goal change a person made while the conversation had an open round.
-    /// The next admitted turn writes it before that turn's message.
+    /// Legacy on disk. The newest journal entry takes precedence over this
+    /// field; the panel receives the resulting pending edit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_state: Option<SessionState>,
     /// The project's history cursor after this conversation's previous turn,
@@ -653,8 +654,9 @@ impl Store {
         let (inherited, parent) = match fork {
             Some(fork) => {
                 let (parent_dir, parent_meta) = self.find(fork.parent)?;
-                let (mut messages, _) = read_view(&parent_dir)?;
-                let at_head = fork.through.is_none_or(|through| through == messages.len());
+                let current = read_current(&parent_dir)?;
+                let pending = current.queued_goal(&parent_meta).cloned();
+                let mut messages = current.messages;
                 if let Some(through) = fork.through {
                     // A cut that names no message is refused: an empty fork or
                     // one past the end would otherwise read as a whole copy.
@@ -665,12 +667,7 @@ impl Store {
                         ));
                     }
                     messages.truncate(through);
-                }
-                if at_head {
-                    // A child has no dispatcher for its inherited open round.
-                    // Capture recovery facts while the parent markers are current.
-                    close_unanswered_round(&parent_dir, &mut messages, &[]);
-                } else {
+                    summary::scope_summary_to_cut(&mut messages);
                     // A historical cut cannot consult today's dispatch markers.
                     trim_unanswered_call(&mut messages);
                     if !turns::open_calls(&messages).is_empty() {
@@ -681,6 +678,13 @@ impl Store {
                             "session '{}' has no completed turn to fork from",
                             fork.parent
                         ));
+                    }
+                } else {
+                    // A child has no dispatcher for its inherited open round.
+                    // Capture recovery facts while the parent markers are current.
+                    close_unanswered_round(&parent_dir, &mut messages, &[]);
+                    if let Some(state) = pending {
+                        messages.push(session_state::state_row(&state));
                     }
                 }
                 (Some(messages), Some(parent_meta))
@@ -861,11 +865,9 @@ impl Store {
         Ok(meta)
     }
 
-    /// Records a person's goal change. Each call appends one `session_state`
-    /// row, so a rewind before it restores the previous goal. While the
-    /// conversation has an open round the change waits in the metadata: a row
-    /// may not follow calls that have no result yet, and the next admitted
-    /// turn writes it before that turn's message.
+    /// Records a person's goal change in the journal. While a turn is active
+    /// the edit waits outside the messages, so the next admitted turn can
+    /// place it between completed tool results and the next request.
     pub fn set_goal(
         &self,
         id: &str,
@@ -892,19 +894,33 @@ impl Store {
         }
         let _lock = self.mutation_lock()?;
         let (dir, mut meta) = self.find(id)?;
-        let (view, _) = read_view(&dir)?;
-        let open_round = turn_running || !turns::open_calls(&view).is_empty();
-        meta.updated = self.recency_stamp();
-        if open_round {
-            meta.pending_state = Some(state);
-            write_meta(&dir, &meta)?;
-            return Ok(meta);
+        let mut current = read_current(&dir)?;
+        let open_round = turn_running || !turns::open_calls(&current.messages).is_empty();
+        // Once a human edit is queued, keep the latest value in that same
+        // slot until preparation materializes it. A later idle edit cannot
+        // leave an older queued value to override it on restart.
+        let queued = open_round || current.queued_goal(&meta).is_some();
+        let record = if queued {
+            Record {
+                pending_goal: Some(PendingGoal::Queued {
+                    state: state.clone(),
+                }),
+                ..turn_record(&now(), Vec::new())
+            }
+        } else {
+            turn_record(&now(), vec![session_state::state_row(&state)])
+        };
+        let written = self.append(&dir, std::slice::from_ref(&record))?;
+        if !queued || matches!(written, AppendOutcome::Trimmed { .. }) {
+            current.messages.extend(record.messages);
+            meta.tokens = written.kept_tokens(&current.messages);
         }
-        let row = session_state::state_row(&state);
-        let written = self.append(&dir, &[turn_record(&now(), vec![row])])?;
-        let (view, _) = read_view(&dir)?;
-        meta.tokens = written.kept_tokens(&view);
-        write_meta(&dir, &meta)?;
+        meta.updated = self.recency_stamp();
+        meta.pending_state = None;
+        if let Err(error) = write_meta(&dir, &meta) {
+            log::warn!("[ai] session {id} goal saved, but its metadata was not updated: {error}");
+        }
+        meta.pending_state = queued.then_some(state);
         Ok(meta)
     }
 
@@ -928,8 +944,9 @@ impl Store {
     // ---- conversation ---------------------------------------------------
 
     pub fn load(&self, id: &str) -> Result<Loaded, String> {
-        let (dir, meta) = self.find(id)?;
+        let (dir, mut meta) = self.find(id)?;
         let current = read_current(&dir)?;
+        meta.pending_state = current.queued_goal(&meta).cloned();
         Ok(self.loaded(
             id,
             meta,
@@ -966,15 +983,16 @@ impl Store {
     /// The conversation with only its newest `turns` turns, for the panel to
     /// open; older pages come from [`Store::page`].
     pub fn open_page(&self, id: &str, turns: usize) -> Result<LoadedPage, String> {
-        let (dir, meta) = self.find(id)?;
+        let (dir, mut meta) = self.find(id)?;
         let mut current = read_current(&dir)?;
         let total = current.messages.len();
         let mut state = session_state::latest_states(&current.messages);
-        // A change recorded while a round is open waits in the metadata for
+        // A change recorded while a round is open waits in the journal for
         // the next turn; it is still the conversation's newest state, so the
         // page carries it as if its row were already written.
+        meta.pending_state = current.queued_goal(&meta).cloned();
         if let Some(pending) = meta.pending_state.clone() {
-            state.retain(|saved| saved.is_plan() != pending.is_plan());
+            state.retain(SessionState::is_plan);
             state.push(pending);
         }
         let start = view::page_start(&current.messages, total, turns);
@@ -1160,7 +1178,7 @@ impl Store {
                 "This conversation was just compacted; nothing new has been added since.",
             ));
         }
-        Ok(self.compact_view(&dir, &mut meta, &current.messages, target_tokens, facts)?)
+        Ok(self.compact_view(&dir, &mut meta, current, target_tokens, facts)?)
     }
 
     #[cfg(test)]
@@ -1171,22 +1189,27 @@ impl Store {
         facts: &ProjectFacts,
     ) -> Result<Compaction, String> {
         let (dir, mut meta) = self.find(id)?;
-        let (view, _) = read_view(&dir)?;
-        self.compact_view(&dir, &mut meta, &view, target_tokens, facts)
+        let current = read_current(&dir)?;
+        self.compact_view(&dir, &mut meta, current, target_tokens, facts)
     }
 
     fn compact_view(
         &self,
         dir: &Path,
         meta: &mut SessionMeta,
-        view: &[Value],
+        current: view::Tail,
         target_tokens: Option<u64>,
         facts: &ProjectFacts,
     ) -> Result<Compaction, String> {
-        let outcome = plan_compaction(view, target_tokens.unwrap_or(0), facts, &meta.id)?;
+        let outcome = plan_compaction(
+            &current.messages,
+            target_tokens.unwrap_or(0),
+            facts,
+            &meta.id,
+        )?;
         // Append, never rewrite: the turns this summary replaces stay on disk so
         // the user can still read them (the panel's original view).
-        self.append_compaction(dir, meta, &outcome)?;
+        self.append_compaction(dir, meta, &outcome, current.pending_goal)?;
         Ok(outcome)
     }
 
@@ -1200,8 +1223,8 @@ impl Store {
     ) -> Result<CompactionCommit, SessionError> {
         let _lock = self.mutation_lock()?;
         let (dir, mut meta) = self.find(&plan.id)?;
-        let (view, _) = read_view(&dir)?;
-        if view_digest(&view) != plan.view_digest {
+        let current = read_current(&dir)?;
+        if view_digest(&current.messages) != plan.view_digest {
             return Err(SessionError::new(
                 SessionErrorKind::Conflict,
                 "The conversation changed while its summary was being written.",
@@ -1209,6 +1232,12 @@ impl Store {
         }
         let planned = planned_messages(&plan, summary);
         let messages = planned.messages;
+        if !summary::preserves_round_deliveries(&current.messages, &messages) {
+            return Err(SessionError::new(
+                SessionErrorKind::Conflict,
+                "Automatic compaction would change active media deliveries, their tool rounds or an unresolved outcome.",
+            ));
+        }
         if !strips_replay_state(&messages) {
             return Err(SessionError::new(
                 SessionErrorKind::SessionStore,
@@ -1226,7 +1255,7 @@ impl Store {
             tokens_after,
             retained_pairs: plan.retained_pairs,
         };
-        self.append_compaction(&dir, &mut meta, &outcome)?;
+        self.append_compaction(&dir, &mut meta, &outcome, current.pending_goal)?;
         Ok(CompactionCommit {
             compaction: outcome,
             summary_failure: planned.failure,
@@ -1242,6 +1271,7 @@ impl Store {
         dir: &Path,
         meta: &mut SessionMeta,
         outcome: &Compaction,
+        pending_goal: Option<PendingGoal>,
     ) -> Result<(), String> {
         let record = Record {
             v: VERSION,
@@ -1254,6 +1284,7 @@ impl Store {
             tokens_before: Some(outcome.tokens_before),
             tokens_after: Some(outcome.tokens_after),
             truncated: None,
+            pending_goal,
             messages: outcome.messages.clone(),
         };
         let written = self.append(dir, &[record])?;
@@ -1323,7 +1354,7 @@ impl Store {
     ) -> Result<CompactionPlan, String> {
         let _lock = self.mutation_lock()?;
         let view = self.view(id)?;
-        plan_compaction_request(&view, target, facts, id)
+        plan_preserving_compaction(&view, target, facts, id)
     }
 
     /// Plans again from the conversation as it stands now and commits the
@@ -1336,7 +1367,7 @@ impl Store {
         facts: &ProjectFacts,
     ) -> Result<Option<Compaction>, SessionError> {
         let view = self.view(id)?;
-        match plan_compaction_request(&view, target, facts, id) {
+        match plan_preserving_compaction(&view, target, facts, id) {
             Ok(plan) => self
                 .commit_compaction(plan, None)
                 .map(|commit| Some(commit.compaction)),
@@ -1524,7 +1555,7 @@ pub(crate) fn describe_audition_renders(root: &Path, outbound: &mut [Value]) {
 // ---- compaction ---------------------------------------------------------
 
 /// A row the host delivered for a listening call.
-fn is_audition(message: &Value) -> bool {
+pub(super) fn is_audition(message: &Value) -> bool {
     message_protocol::kind(message).is_some_and(message_protocol::is_audition)
 }
 
@@ -1562,6 +1593,7 @@ fn turn_record(at: &str, mut messages: Vec<Value>) -> Record {
         tokens_before: None,
         tokens_after: None,
         truncated: None,
+        pending_goal: None,
         messages,
     }
 }
@@ -1581,11 +1613,35 @@ fn close_unanswered_round(dir: &Path, view: &mut Vec<Value>, answered: &[&str]) 
     closed
 }
 
+/// Automatic compaction may fold text only if its mechanical fallback keeps
+/// every active delivery and its producing round. Check before requesting a
+/// model summary.
+fn plan_preserving_compaction(
+    view: &[Value],
+    target: u64,
+    facts: &ProjectFacts,
+    id: &str,
+) -> Result<CompactionPlan, String> {
+    let plan = plan_compaction_request(view, target, facts, id)?;
+    if !summary::preserves_round_deliveries(view, &plan.fallback) {
+        return Err(
+            "Automatic compaction would change active media deliveries, their tool rounds or an unresolved outcome."
+                .into(),
+        );
+    }
+    Ok(plan)
+}
+
 /// The conversation a preparation would send, computed without writing:
 /// the saved view plus what the request adds, compacted as the preparation
 /// would compact it. An inline clip is sent from the client's own messages,
 /// as the preparation sends it.
-fn planned_request(pending: &[Value], incoming: &[Value], plan: &PlanInputs<'_>) -> Vec<Value> {
+fn planned_request(
+    pending: &[Value],
+    incoming: &[Value],
+    host_rows: &[Value],
+    plan: &PlanInputs<'_>,
+) -> Vec<Value> {
     let mut view = pending.to_vec();
     let (_, absorbed) = absorb(&mut view, incoming);
     if incoming
@@ -1593,13 +1649,15 @@ fn planned_request(pending: &[Value], incoming: &[Value], plan: &PlanInputs<'_>)
         .any(|message| message.get("input_audio").is_some())
     {
         let mut merged = pending.to_vec();
+        merged.extend_from_slice(host_rows);
         merged.extend_from_slice(&incoming[absorbed.min(incoming.len())..]);
         return merged;
     }
+    view.splice(pending.len()..pending.len(), host_rows.iter().cloned());
     if should_compact(&view, plan.budget) {
         let target = plan.budget.map_or(0, |budget| budget.target());
-        if let Ok(outcome) = plan_compaction(&view, target, plan.facts, plan.id) {
-            return outcome.messages;
+        if let Ok(outcome) = plan_preserving_compaction(&view, target, plan.facts, plan.id) {
+            return outcome.fallback;
         }
     }
     view
@@ -1864,6 +1922,7 @@ mod original_tests {
             tokens_before: None,
             tokens_after: None,
             truncated: None,
+            pending_goal: None,
             messages: vec![
                 json!({"role":"user","content":"first"}),
                 json!({"role":"assistant","content":"answer"}),
@@ -1877,6 +1936,7 @@ mod original_tests {
             tokens_before: Some(10),
             tokens_after: Some(2),
             truncated: None,
+            pending_goal: None,
             messages: vec![json!({"role":"user","content":"summary"})],
         };
         let _ = append_records(&dir, &[turn, compaction]).unwrap();

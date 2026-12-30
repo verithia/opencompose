@@ -1022,8 +1022,8 @@ where
         tools,
         output_limit,
     } = request;
-    // History the model cannot take degrades to a text line; only the turn's own
-    // attachment can refuse the request below.
+    // Historical visual attachments can be described. Previously delivered
+    // audio stays in the request, even after a change of model.
     let lowered = ai::limits::lower_unaccepted_media(&p, &mut messages);
     if lowered > 0 {
         log::info!(

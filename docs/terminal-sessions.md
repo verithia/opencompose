@@ -427,7 +427,7 @@ secrets or project content.
 | `succeeded`, `cancelled`, `failed` | Read `session progress ID` for the saved result. A large result may have expired. |
 | `committed` | Check the receipt for unfinished publication, archive or acknowledgement work. |
 | `reserved` | Only the ID was reserved. Retry the identical request with that ID. |
-| `started`, `inspect` | Inspect progress and the live project before deciding what to do. The operation may already have changed the project. |
+| `started`, `inspect` | Check progress and inspect the live project or requested output. The operation may already have edited the project, written a file, or retained a reference. |
 
 Listing recent calls never executes them. It omits arguments, results and
 audio. A request leaving this list keeps its original ID and receipt.
@@ -439,8 +439,8 @@ with the same ID. A completed request returns its saved reply. A request
 with `retry: "resume"` retries pending completion stages. An interrupted
 request that had only reserved its ID can run on retry. If execution
 started and the server could not save its commit record, the reply is
-`indeterminate` or reports `retry: "inspect"`. Inspect the document before
-choosing another edit. After reopening, the server verifies the expected
+`indeterminate` or reports `retry: "inspect"`. Check the requested result
+before submitting a new request. After reopening, the server verifies the expected
 bytes at the original path and the journal cursor it loaded with them.
 Completion it cannot verify is reported as `unconfirmed`. If another edit
 superseded the pending commit, its remaining work is reported as
@@ -813,6 +813,8 @@ changes after the request finishes. A tool requiring a person returns
 replace a project, save to another path,
 switch conversations, start playback or drive a provider. The catalog shows
 the current policy in `available` and `reason`. A skill gives guidance only.
+The assistant panel keeps its own goal and plan. A terminal agent manages its
+goal and plan in its own client.
 In desktop server mode, external tool calls stream live into the conversation
 as individual unfolded entries. When a batch rolls back, the rows distinguish
 the failing call, rolled-back calls, and skipped calls. The interactive editor

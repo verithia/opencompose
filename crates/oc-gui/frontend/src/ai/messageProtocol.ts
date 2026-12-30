@@ -80,6 +80,7 @@ export interface MessageMeta {
   /** Bounded prose independent of generated summary headers and inventory. */
   summary_text?: string;
   discarded_auditions?: number;
+  covered_rows?: number;
   rollback_notice?: string;
   proposal_notice?: string;
   audio_range?: { start_seconds: number; end_seconds: number; source: boolean };
@@ -358,10 +359,11 @@ export function messageKind(message: MessageLike): MessageKind {
       : meta.kind === "proposal_outcome" ? message.role === "user" || message.role === "tool"
       : message.role === "user";
     const summaryFields = meta.standing_intent !== undefined || meta.summary_text !== undefined || meta.discarded_auditions !== undefined
-      || meta.rollback_notice !== undefined || meta.proposal_notice !== undefined;
+      || meta.covered_rows !== undefined || meta.rollback_notice !== undefined || meta.proposal_notice !== undefined;
     const invalidText = [meta.standing_intent, meta.rollback_notice, meta.proposal_notice]
       .some(value => value !== undefined && (typeof value !== "string" || [...value].length > 4096));
-    const invalidSummary = meta.summary_text !== undefined && (typeof meta.summary_text !== "string"
+    const invalidSummary = (meta.covered_rows !== undefined && (!Number.isSafeInteger(meta.covered_rows) || meta.covered_rows < 1))
+      || meta.summary_text !== undefined && (typeof meta.summary_text !== "string"
       || new TextEncoder().encode(meta.summary_text).length > 32_768);
     const range = meta.audio_range;
     const invalidRange = range !== undefined && (!range || typeof range !== "object"

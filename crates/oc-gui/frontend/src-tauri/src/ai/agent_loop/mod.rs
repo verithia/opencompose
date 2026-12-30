@@ -3,14 +3,15 @@
 //!
 //! The loop holds the wire it sends and is the only writer of the turn's
 //! saved messages. Every message is recorded the moment it exists: the
-//! assistant round before its calls run, each result as its call returns, the
-//! round's deliveries after the last result. A native call is marked as
-//! started just before it is dispatched. So whatever stops a turn (a person,
-//! the round cap, a provider failure or a crash), each completed call keeps
-//! its real result, a call that was running reads "outcome unknown", and one
-//! that never started reads "not run". This holds for text-protocol calls
-//! too: their id travels in the saved messages' metadata. Committed Clip
-//! edits stay through a stop and retain their individual undo entries.
+//! assistant round before its calls run, each result as its call returns, and
+//! the round's listening deliveries after the last result. A plan update
+//! records its state in the same journal entry as the result. Dispatching a
+//! tool that can act outside the transcript first records a start marker.
+//! When a turn stops, completed calls keep their results, a started call
+//! whose result is missing reads "outcome unknown" and an unstarted call
+//! reads "not run". This holds for text-protocol calls too: their id travels
+//! in the saved messages' metadata. Committed Clip edits stay through a
+//! stop and retain their individual undo entries.
 //!
 //! The loop knows nothing about Tauri. A [`Host`] supplies the provider, the
 //! tools, the person (if any) and the store; the desktop and headless hosts
@@ -26,6 +27,7 @@ pub mod steering;
 mod transactions;
 pub mod wire;
 
+use crate::ai::session_state::{SessionState, state_row};
 use crate::ai::sessions::tool_results::{FULL_RESULT, RESULT_SHA};
 use crate::ai::sessions::turns::APPLICATION_RESULT_PREFIX;
 use crate::ai::sessions::{CompactionFailure, MessageKind, SessionPermission, message_meta};
@@ -642,9 +644,8 @@ struct Ran {
     mutates: bool,
     deferred: bool,
     review_conflict: bool,
-    /// Delivery rows the call produced after its result, such as the state
-    /// rows a plan_update records for the round.
-    rows: Vec<Value>,
+    /// State that takes effect only when the result is recorded with it.
+    states: Vec<SessionState>,
 }
 
 struct ReviewRefusal {
@@ -683,7 +684,7 @@ struct Turn<'a, H: Host> {
     ask: Option<usize>,
     /// Leading system rows, which every resend keeps in front of the saved view.
     system_len: usize,
-    /// Successful mid-turn compactions, bounded so a request that cannot
+    /// Mid-turn compaction attempts, bounded so a request that cannot
     /// shrink does not call the model again every round.
     mid_compactions: usize,
     /// The context-share thresholds this turn already reported.
@@ -883,6 +884,7 @@ impl<H: Host> Turn<'_, H> {
             }
             self.previous = keys;
             let mut deliveries = Vec::new();
+            let mut state_changed = false;
             for call in &calls {
                 self.stop_if_cancelled()?;
                 self.last_action = call.name.clone();
@@ -890,7 +892,8 @@ impl<H: Host> Turn<'_, H> {
                     call_id: call.id.clone(),
                     tool: call.name.clone(),
                 });
-                let ran = self.run_call(call).await?;
+                let ran = self.run_call(call, &deliveries).await?;
+                state_changed |= !ran.states.is_empty();
                 self.finish_call(call, native, ran, &mut deliveries, &mut observation)
                     .await?;
                 if self.cancel.is_cancelled() {
@@ -905,6 +908,8 @@ impl<H: Host> Turn<'_, H> {
             deliveries.extend(self.budget_notices(remaining));
             if !deliveries.is_empty() {
                 self.push(deliveries).await?;
+            }
+            if state_changed {
                 self.refresh_state_context();
             }
         }
@@ -1048,6 +1053,7 @@ impl<H: Host> Turn<'_, H> {
         if budget.measure(&self.wire) <= budget.limit() {
             return Ok(());
         }
+        self.mid_compactions += 1;
         let saved = match self.host.compact(&self.cancel).await {
             Ok(saved) if !saved.is_empty() => saved,
             Err(CompactionFailure::Cancelled) => return Err(Ending::Cancelled),
@@ -1058,9 +1064,12 @@ impl<H: Host> Turn<'_, H> {
         self.stop_if_cancelled()?;
         let mut wire = self.wire[..self.system_len].to_vec();
         wire.extend(saved);
+        if !crate::ai::media::preserves_deliveries(&self.wire, &wire) {
+            return Ok(());
+        }
         self.wire = wire;
+        self.refresh_state_context();
         self.ask = wire::turn_ask(&self.wire);
-        self.mid_compactions += 1;
         Ok(())
     }
 
@@ -1073,6 +1082,8 @@ impl<H: Host> Turn<'_, H> {
         let measured = self
             .budget
             .map(|budget| (budget, budget.measure(&self.wire)));
+        crate::ai::media::wire_bytes(&self.wire)
+            .map_err(|error| Ending::Failed(AiError::from(error)))?;
         if limits.fits_shape(&self.wire)
             && measured.is_none_or(|(budget, used)| used <= budget.limit())
         {
@@ -1164,7 +1175,7 @@ impl<H: Host> Turn<'_, H> {
         Ok(())
     }
 
-    async fn run_call(&mut self, call: &Call) -> Result<Ran, Ending> {
+    async fn run_call(&mut self, call: &Call, deliveries: &[Value]) -> Result<Ran, Ending> {
         let name = call.name.as_str();
         let gate = gate::gate(name, self.spec.permission, &self.host.allowed());
         let transaction = TRANSACTION_TOOLS.contains(&name);
@@ -1176,7 +1187,7 @@ impl<H: Host> Turn<'_, H> {
             mutates: gate.modifies,
             deferred: false,
             review_conflict: false,
-            rows: Vec::new(),
+            states: Vec::new(),
         };
         let args = match call.args() {
             Ok(args) => args,
@@ -1321,6 +1332,16 @@ impl<H: Host> Turn<'_, H> {
             ran.result = result;
             return Ok(ran);
         }
+        if let Some(shape) = self.spec.audio
+            && let Some((clips, encoded, seconds, shape)) =
+                proposed_listening_size(name, &shaped, shape)
+            && let Some(refusal) =
+                self.admit_listening_size(deliveries, clips, encoded, seconds, shape)
+        {
+            ran.failed = true;
+            ran.result = refusal;
+            return Ok(ran);
+        }
         self.mark_started(call).await?;
         let mut written = None;
         match self
@@ -1452,10 +1473,7 @@ impl<H: Host> Turn<'_, H> {
             .and_then(|args| args.into_states())
         {
             Ok(states) => {
-                ran.rows = states
-                    .iter()
-                    .map(crate::ai::session_state::state_row)
-                    .collect();
+                ran.states = states;
                 ran.result = json!({ "status": "ok" });
             }
             Err(error) => {
@@ -1698,7 +1716,7 @@ impl<H: Host> Turn<'_, H> {
             mutates,
             deferred,
             review_conflict,
-            rows,
+            states,
         } = ran;
         let transaction = TRANSACTION_TOOLS.contains(&name);
         let mut observed = None;
@@ -1733,7 +1751,9 @@ impl<H: Host> Turn<'_, H> {
                 }
             }
         }
-        self.done += 1;
+        if states.is_empty() {
+            self.done += 1;
+        }
         let edited = mutates && !failed && !transaction && !declined;
         if edited {
             self.edits += 1;
@@ -1775,6 +1795,24 @@ impl<H: Host> Turn<'_, H> {
         }
         let source = name == "audition_clip_source";
         let mut delivery = wire::delivered_audio(&result, source);
+        let mut comparison =
+            if matches!(name, "audio_compare" | "trial_compare") && self.spec.audio.is_some() {
+                wire::delivered_comparison(&result)
+            } else {
+                Vec::new()
+            };
+        if let Some(shape) = self.spec.audio {
+            let proposed = delivery.iter().chain(comparison.iter());
+            if let Some(refusal) = self.admit_listening(deliveries, proposed, shape) {
+                if let Some(path) = result["source_render"].as_str() {
+                    crate::commands::audition_scratch::finish_handoff(std::path::Path::new(path));
+                }
+                result = refusal;
+                failed = true;
+                delivery = None;
+                comparison.clear();
+            }
+        }
         if name == "audition_range"
             && let Some(audio) = &mut delivery
         {
@@ -1829,7 +1867,15 @@ impl<H: Host> Turn<'_, H> {
             // only its hash on the row, so a restart still reads it.
             message[FULL_RESULT] = json!(text);
         }
-        self.push(vec![message]).await?;
+        let mut rows = vec![message];
+        if !failed {
+            // The journal can recover either the entire update or none of it.
+            rows.extend(states.iter().map(state_row));
+        }
+        self.push(rows).await?;
+        if !states.is_empty() {
+            self.done += 1;
+        }
         if let Some(text) = full
             && let Some(sha) = self.wire.last().and_then(|row| row[RESULT_SHA].as_str())
         {
@@ -1862,7 +1908,6 @@ impl<H: Host> Turn<'_, H> {
             (None, _) => {}
         }
         if matches!(name, "audio_compare" | "trial_compare") && self.spec.audio.is_some() {
-            let comparison = wire::delivered_comparison(&result);
             if comparison
                 .iter()
                 .any(|message| wire::live_blind_pair(message).is_some())
@@ -1879,8 +1924,63 @@ impl<H: Host> Turn<'_, H> {
             }
             deliveries.extend(comparison);
         }
-        deliveries.extend(rows);
         Ok(())
+    }
+
+    /// Admit the whole delivery against what the next request must retain.
+    fn admit_listening<'b>(
+        &self,
+        pending: &[Value],
+        proposed: impl Iterator<Item = &'b Value>,
+        shape: AudioShape,
+    ) -> Option<Value> {
+        let mut clips = 0;
+        let mut encoded = 0usize;
+        let mut seconds = 0.0_f64;
+        for row in proposed {
+            clips += 1;
+            encoded =
+                encoded.saturating_add(row["input_audio"]["data"].as_str().map_or(0, str::len));
+            seconds = seconds.max(wire::TokenBudget::delivered_seconds(row).unwrap_or_default());
+        }
+        self.admit_listening_size(pending, clips, encoded, seconds, shape)
+    }
+
+    fn admit_listening_size(
+        &self,
+        pending: &[Value],
+        clips: usize,
+        encoded: usize,
+        seconds: f64,
+        shape: AudioShape,
+    ) -> Option<Value> {
+        if clips == 0 {
+            return None;
+        }
+        let max = crate::ai::media::MAX_REQUEST_INLINE_BYTES;
+        let wire_bytes = crate::ai::media::wire_bytes(&self.wire);
+        let pending_bytes = crate::ai::media::wire_bytes(pending);
+        let used = match wire_bytes
+            .and_then(|wire| pending_bytes.map(|pending| wire.saturating_add(pending)))
+        {
+            Ok(used) => used,
+            Err(error) => {
+                return Some(
+                    json!({"ok": false, "code": "listening.request_budget", "error": error.message}),
+                );
+            }
+        };
+        if used.saturating_add(encoded) > max {
+            return Some(listening_budget_refusal(used, encoded, clips, shape));
+        }
+        let mut budget = self.budget?;
+        budget.audio_rate = self.host.audio_token_rate();
+        let room = budget.listening_room(&self.wire, pending, clips);
+        (seconds > room).then(|| json!({
+            "ok": false, "code":"listening.request_budget", "limit":"context_window",
+            "context_window":budget.window, "max_seconds_per_excerpt":room,
+            "error":format!("The retained audio and tools leave at most {:.3} seconds per excerpt in the {}-token window. Shorten the request or continue without more audio.", (room * 1000.0).floor() / 1000.0, budget.window)
+        }))
     }
 
     /// Answer the round's unstarted calls and settle its open transaction.
@@ -2124,6 +2224,88 @@ fn without_inline_bytes(message: &Value) -> Value {
         audio.remove("data");
     }
     message
+}
+
+/// A conservative size from an explicit PCM listening span. Selectors and
+/// archived replays are checked using their produced bytes instead.
+fn proposed_listening_size(
+    name: &str,
+    args: &Map<String, Value>,
+    shape: AudioShape,
+) -> Option<(usize, usize, f64, AudioShape)> {
+    let (clips, seconds, format) = match name {
+        "audition_range" if args.get("selector").is_none_or(Value::is_null) => (
+            1,
+            args.get("end")?.as_f64()? - args.get("start")?.as_f64()?,
+            args,
+        ),
+        "audio_compare" if args.get("listen") == Some(&json!(true)) => {
+            (2, args.get("duration")?.as_f64()?, args)
+        }
+        "audio_compare" => {
+            let blind = args.get("blind")?.as_object()?;
+            if blind.get("op")?.as_str()? != "prepare" {
+                return None;
+            }
+            (2, blind.get("duration")?.as_f64()?, blind)
+        }
+        _ => return None,
+    };
+    let sample_rate = u32::try_from(format.get("clip_sample_rate")?.as_u64()?).ok()?;
+    let channels = match format
+        .get("channel")?
+        .as_str()?
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "stereo" | "both" => 2,
+        "mono" | "left" | "right" => 1,
+        _ => return None,
+    };
+    if !(8000..=shape.sample_rate).contains(&sample_rate)
+        || !seconds.is_finite()
+        || seconds <= 0.0
+        || (clips == 2 && !(0.4..=crate::commands::render::PAIR_MAX_SECONDS).contains(&seconds))
+    {
+        return None;
+    }
+    let encoded =
+        crate::commands::render::audition_encoded_bytes(seconds, sample_rate, u16::from(channels));
+    Some((
+        clips,
+        encoded * clips,
+        seconds.min(crate::commands::render::AUDITION_MAX_SECONDS),
+        AudioShape {
+            sample_rate,
+            channels,
+        },
+    ))
+}
+
+fn listening_budget_refusal(used: usize, encoded: usize, clips: usize, shape: AudioShape) -> Value {
+    let max = crate::ai::media::MAX_REQUEST_INLINE_BYTES;
+    let available = max.saturating_sub(used);
+    let frames = crate::commands::render::audition_frame_cap(
+        available / clips,
+        shape.sample_rate,
+        u16::from(shape.channels),
+    );
+    let seconds = frames as f64 / f64::from(shape.sample_rate.max(1));
+    let error = if seconds >= 0.001 {
+        format!(
+            "The requested audio needs {encoded} encoded bytes; {available} of {max} remain. Request at most {:.3} seconds per excerpt at {} Hz and {} channels.",
+            (seconds * 1000.0).floor() / 1000.0,
+            shape.sample_rate,
+            shape.channels
+        )
+    } else {
+        format!(
+            "The requested audio needs {encoded} encoded bytes; {available} of {max} remain. Continue without a new audition or explicitly reduce the conversation's listening context."
+        )
+    };
+    json!({"ok": false, "code": "listening.request_budget", "error": error,
+        "used_bytes": used, "requested_bytes": encoded, "max_bytes": max,
+        "max_seconds_per_excerpt": seconds})
 }
 
 /// Shapes a listening call for the model's audio input. Returns the shaped

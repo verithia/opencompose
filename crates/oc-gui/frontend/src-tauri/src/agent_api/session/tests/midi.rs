@@ -20,6 +20,44 @@ const PERF: &str = r#"@ocp "0.1.0"
 "#;
 
 #[test]
+fn interrupted_midi_export_cannot_publish_twice_after_reconnect() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("song.ocp"), PERF).unwrap();
+    let mut rig = Rig::with_project(root.path(), true, None, "song.ocp");
+    rig.as_desktop();
+    let request = json!({"action":"invoke","id":"midi-once","calls":[{
+        "tool":"midi_export_handoff",
+        "args":{"expected_revision":rig.revision(),"options":{"scope":{"Track":1}}}
+    }]});
+    receipt::FAIL_ACK.set(true);
+    assert_eq!(rig.send(request.clone())["code"], "indeterminate");
+    let output = root.path().join("handoff");
+    let published = fs::read(output.join("project.mid")).unwrap();
+    assert!(published.starts_with(b"MThd"));
+    let previous = rig.binding.clone();
+    drop(rig);
+
+    let mut reopened = Rig::with_project(root.path(), true, Some(previous.session), "song.ocp");
+    reopened.as_desktop();
+    assert_ne!(reopened.binding.host, previous.host);
+    let recent = reopened.send(json!({"action":"recent"}));
+    assert_eq!(
+        recent["items"],
+        json!([{
+            "id":"midi-once","tools":["midi_export_handoff"],"state":"started"
+        }])
+    );
+    assert_eq!(
+        reopened.send(json!({"action":"progress","id":"midi-once"}))["code"],
+        "indeterminate"
+    );
+    assert_eq!(reopened.send(request)["code"], "indeterminate");
+    assert_eq!(fs::read_dir(&output).unwrap().count(), 1);
+    assert_eq!(fs::read(output.join("project.mid")).unwrap(), published);
+    assert_eq!(reopened.source(), PERF);
+}
+
+#[test]
 fn clip_midi_handoff_respects_timeline_scope_revision_and_undo() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

@@ -16,7 +16,11 @@
 //! replacing record changes the view's `revision`, and a page asked for under
 //! an older revision is refused as stale.
 
-use super::{MESSAGES_FILE, MessageKind, Record, RecordKind, message_protocol};
+use super::super::session_state::SessionState;
+use super::{
+    MESSAGES_FILE, MessageKind, Record, RecordKind, SessionMeta, journal::PendingGoal,
+    message_protocol,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{BufRead, Read, Seek, SeekFrom};
@@ -56,9 +60,16 @@ pub(super) struct Tail {
     /// Whether any compaction record is in the file.
     pub compacted: bool,
     pub last_kind: Option<RecordKind>,
+    pub pending_goal: Option<PendingGoal>,
     /// Names the newest replacing record; it changes whenever positions in
     /// the view can change.
     pub revision: String,
+}
+
+impl Tail {
+    pub(super) fn queued_goal<'a>(&'a self, meta: &'a SessionMeta) -> Option<&'a SessionState> {
+        PendingGoal::current(self.pending_goal.as_ref(), meta.pending_state.as_ref())
+    }
 }
 
 /// The messages of the view, before media, protocol and pairing repair.
@@ -115,7 +126,12 @@ pub(super) fn read_tail(dir: &Path) -> Result<Tail, String> {
             tail.skipped += 1;
             continue;
         };
-        tail.last_kind = Some(record.kind);
+        if record.kind != RecordKind::Turn || !record.messages.is_empty() {
+            tail.last_kind = Some(record.kind);
+        }
+        if let Some(entry) = record.pending_goal {
+            tail.pending_goal = Some(entry);
+        }
         match record.kind {
             RecordKind::Turn => tail.messages.extend(record.messages),
             RecordKind::Compaction | RecordKind::Trim => {
@@ -323,6 +339,7 @@ mod tests {
             tokens_before: None,
             tokens_after: None,
             truncated: None,
+            pending_goal: None,
             messages,
         }
     }

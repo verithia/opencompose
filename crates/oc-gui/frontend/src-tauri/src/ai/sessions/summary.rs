@@ -2,6 +2,7 @@
 //! allocation, while newer dropped turns take precedence over older output.
 
 use super::*;
+use continuity::{ResultStatus, result_status, result_text};
 
 pub(super) const MAX_SUMMARY_BYTES: usize = 32_768;
 pub(crate) const SUMMARY_OUTPUT_TOKENS: u64 = 4_096;
@@ -123,55 +124,61 @@ pub(super) fn compaction_input(view: &[Value], split: usize) -> String {
 }
 
 fn input_line(view: &[Value], index: usize, message: &Value) -> Option<String> {
-    let line = match message["role"].as_str() {
-        Some("user") => {
-            if let Some(plain) = plain_message(message) {
-                let content = collapse(plain["content"].as_str().unwrap_or_default());
-                if content.is_empty() {
-                    return None;
-                }
-                format!("User: {content}")
-            } else if matches!(
-                super::message_protocol::notice(message),
-                Some(crate::ai::host_notice::HostNotice::ExternalActivity { .. })
-            ) || message["terminal_operation"].is_string()
-            {
-                let content = collapse(message["content"].as_str().unwrap_or_default());
-                if content.is_empty() {
-                    return None;
-                }
-                format!("External: {content}")
-            } else {
-                return None;
-            }
-        }
-        Some("assistant") => {
-            let mut line = String::new();
-            if let Some(content) = message["content"]
-                .as_str()
-                .filter(|content| !content.trim().is_empty())
-            {
-                line.push_str(&format!("Assistant: {}\n", collapse(content)));
-            }
-            for call in message["tool_calls"].as_array().into_iter().flatten() {
-                line.push_str(&format!(
-                    "Assistant called {} with {}\n",
-                    call["function"]["name"].as_str().unwrap_or("tool"),
-                    bounded_text(
-                        &collapse(call["function"]["arguments"].as_str().unwrap_or_default()),
-                        MAX_TURN_BYTES,
-                        KeepEnd::Oldest,
-                    )
-                ));
-            }
-            line
-        }
-        Some("tool") => format!(
+    let line = if turns::answered_call(message).is_some() {
+        format!(
             "Tool {} result: {}",
             tool_name_of(view, index),
-            collapse(message["content"].as_str().unwrap_or_default())
-        ),
-        _ => return None,
+            collapse(result_text(message))
+        )
+    } else {
+        match message["role"].as_str() {
+            Some("user") => {
+                if let Some(plain) = plain_message(message) {
+                    let content = collapse(plain["content"].as_str().unwrap_or_default());
+                    if content.is_empty() {
+                        return None;
+                    }
+                    format!("User: {content}")
+                } else if matches!(
+                    super::message_protocol::notice(message),
+                    Some(crate::ai::host_notice::HostNotice::ExternalActivity { .. })
+                ) || message["terminal_operation"].is_string()
+                {
+                    let content = collapse(message["content"].as_str().unwrap_or_default());
+                    if content.is_empty() {
+                        return None;
+                    }
+                    format!("External: {content}")
+                } else {
+                    return None;
+                }
+            }
+            Some("assistant") => {
+                let mut line = String::new();
+                if let Some(content) = message["content"]
+                    .as_str()
+                    .filter(|content| !content.trim().is_empty())
+                {
+                    line.push_str(&format!("Assistant: {}\n", collapse(content)));
+                }
+                for call in message["tool_calls"].as_array().into_iter().flatten() {
+                    line.push_str(&format!(
+                        "Assistant called {} with {}\n",
+                        call["function"]["name"].as_str().unwrap_or("tool"),
+                        bounded_text(
+                            &collapse(call["function"]["arguments"].as_str().unwrap_or_default()),
+                            MAX_TURN_BYTES,
+                            KeepEnd::Oldest,
+                        )
+                    ));
+                }
+                if let Some(call) = message_protocol::text_call(message) {
+                    line.push_str(&format!("Assistant called {}\n", call.tool));
+                }
+                line
+            }
+            _ => return None,
+        }
     };
     if line.trim().is_empty() {
         return None;
@@ -258,6 +265,9 @@ fn plan_with_parts(
     }
     let before = estimate_tokens(view);
     let blocks = tool_blocks(view);
+    let last_ask = view
+        .iter()
+        .rposition(|message| message["role"] == "user" && plain_message(message).is_some());
     let at = now();
     let mut keep = RETAINED_TOOL_PAIRS.min(blocks.len());
     loop {
@@ -270,45 +280,55 @@ fn plan_with_parts(
             Some((start, _)) => *start,
             None => view.len().saturating_sub(2).max(1),
         };
+        // The last ask stays in the tail at its original position. A checkpoint
+        // cannot include state changes after an ask that remains a rewind point.
+        let split = last_ask.map_or(split, |index| {
+            if index < split
+                && view[index..split]
+                    .iter()
+                    .any(|row| message_protocol::state(row).is_some())
+            {
+                index
+            } else {
+                split
+            }
+        });
         if split == 0 {
             return Err("This session has nothing older to compact.".into());
         }
-        let parts = SummaryParts::new(view, split, retained, facts, before, at.as_str());
+        let mut parts = SummaryParts::new(view, split, retained, facts, before, at.as_str());
         let mut messages = Vec::with_capacity(1 + retained.len() + view.len() - split);
-        let mut summary_row = json!({
+        let summary_row = json!({
             "role": "user",
             "content": parts.mechanical_content(),
             "context": CONTEXT_SUMMARY,
         });
-        // The prose survives without the generated header, digest or inventory,
-        // so a later mechanical summary carries decisions rather than nesting
-        // the whole row.
-        message_protocol::tag(&mut summary_row, parts.meta(parts.prose.carried.clone()));
         messages.push(summary_row);
-        // The bound project stays beside the summary: every later path in the
-        // conversation is relative to it.
-        messages.extend(newest_pinned_rows(view).into_iter().map(|(_, row)| row));
-        // Preserve the latest labeled pair in a retained round. For other
-        // auditions use a single row to keep replay bounded.
-        for (start, end) in retained {
-            if let Some(pair) = retained_comparison_pair(&view[*start..*end]) {
-                messages.extend(pair.iter().map(|row| {
-                    let mut kept = json!({
-                        "role": "user",
-                        "context": CONTEXT_AUDITION,
-                        "content": clip(row["content"].as_str().unwrap_or_default(), 512),
-                        "media": canonical_media(&row["media"]),
-                    });
-                    if let Some(meta) = message_protocol::legacy(row) {
-                        message_protocol::tag(&mut kept, meta);
-                    }
-                    kept
-                }));
-            } else if let Some(row) = retained_media_row(view, *start, *end) {
-                messages.push(row);
+        // Retain the project binding and the state visible at the checkpoint.
+        messages.extend(
+            newest_pinned_rows(&view[..split])
+                .into_iter()
+                .map(|(_, row)| row),
+        );
+        messages.extend(tail_messages(view, split, retained, last_ask));
+        // Collapse rebinding notices only when no visible turn separates them.
+        let mut seen = std::collections::HashSet::new();
+        messages.reverse();
+        messages.retain(|row| {
+            if let Some(notice) = message_protocol::notice(row) {
+                return seen.insert(notice.kind());
             }
-        }
-        messages.extend(tail_messages(view, split, retained));
+            if matches!(
+                message_protocol::kind(row),
+                Some(MessageKind::User | MessageKind::Assistant)
+            ) {
+                seen.clear();
+            }
+            true
+        });
+        messages.reverse();
+        parts.state.covered_rows = Some(messages.len());
+        message_protocol::tag(&mut messages[0], parts.meta(parts.prose.carried.clone()));
         // Keep a bounded set of reference paths when their prose is folded.
         let mut paths: std::collections::HashSet<String> = messages
             .iter()
@@ -410,30 +430,79 @@ pub(super) fn view_digest(view: &[Value]) -> String {
         .collect()
 }
 
-fn tail_messages(view: &[Value], split: usize, retained: &[(usize, usize)]) -> Vec<Value> {
-    let in_block = |index: usize| {
-        retained
-            .iter()
-            .any(|(start, end)| index >= *start && index < *end)
-    };
-    let mut tail: Vec<Value> = (split..view.len())
-        .filter(|index| !in_block(*index))
-        .filter_map(|index| plain_message(&view[index]))
+fn tail_messages(
+    view: &[Value],
+    split: usize,
+    retained: &[(usize, usize)],
+    last_ask: Option<usize>,
+) -> Vec<Value> {
+    let mut messages: Vec<_> = last_ask
+        .filter(|index| *index < split)
+        .and_then(|index| plain_message(&view[index]))
+        .into_iter()
         .collect();
-    let pending = view
-        .iter()
-        .rposition(|message| message["role"] == "user" && plain_message(message).is_some());
-    if let Some(index) = pending {
-        let message = plain_message(&view[index]).expect("checked above");
-        if !retained
-            .iter()
-            .any(|(start, end)| index >= *start && index < *end)
-            && !tail.contains(&message)
+    // Keep auditions at their original round. Moving them before all retained
+    // asks would expose later evidence when branching at an earlier answer.
+    for (index, row) in view.iter().enumerate().skip(split) {
+        if let Some((start, end)) = retained.iter().find(|(start, _)| *start == index) {
+            if let Some(pair) = retained_comparison_pair(&view[*start..*end]) {
+                messages.extend(pair.iter().map(|row| {
+                    let mut kept = json!({
+                        "role": "user",
+                        "context": CONTEXT_AUDITION,
+                        "content": clip(row["content"].as_str().unwrap_or_default(), 512),
+                        "media": canonical_media(&row["media"]),
+                    });
+                    if let Some(meta) = message_protocol::legacy(row) {
+                        message_protocol::tag(&mut kept, meta);
+                    }
+                    kept
+                }));
+            } else if let Some(row) = retained_media_row(view, *start, *end) {
+                messages.push(row);
+            }
+        }
+        if message_protocol::state(row).is_some()
+            || message_protocol::notice(row).is_some_and(|notice| notice.pinned())
         {
-            tail.push(message);
+            messages.push(row.clone());
+        } else if !retained
+            .iter()
+            .any(|(start, end)| (*start..*end).contains(&index))
+            && let Some(plain) = plain_message(row)
+        {
+            messages.push(plain);
         }
     }
-    tail
+    messages
+}
+
+/// A projection of the entire checkpoint includes a project digest, tool
+/// outcomes and local references from the tail. Only its typed prefix and
+/// prefix prose remain valid for a cut inside that checkpoint.
+pub(super) fn scope_summary_to_cut(messages: &mut [Value]) {
+    let through = messages.len();
+    let Some(row) = messages.first_mut() else {
+        return;
+    };
+    let Some(MessageMeta::Summary(mut prefix)) = message_protocol::read(row) else {
+        return;
+    };
+    if prefix.covered_rows.is_none_or(|count| through >= count) {
+        return;
+    }
+    prefix.covered_rows = None;
+    prefix.discarded_auditions = None;
+    let mut content = String::from(
+        "Conversation summary before this branch. Check current project state before acting.\n",
+    );
+    append_prefix(&mut content, &prefix);
+    content.push_str(prefix.summary_text.as_deref().unwrap_or_default());
+    row["content"] = json!(content);
+    if let Some(object) = row.as_object_mut() {
+        object.remove("media");
+    }
+    message_protocol::tag(row, MessageMeta::Summary(prefix));
 }
 
 fn block_media(view: &[Value], start: usize, end: usize) -> Vec<Value> {
@@ -564,7 +633,7 @@ pub(super) fn summary_metadata(
         discarded_auditions: Some(dropped_audition_count(view, retained)),
         ..SummaryMeta::default()
     };
-    (metadata.user_excerpts, metadata.evidence) = continuity::collect(old.iter());
+    (metadata.user_excerpts, metadata.evidence) = continuity::collect_saved(old);
     // The newest outcome wins: a host row itself, or one an earlier summary carried.
     let outcome = |message: &Value, meta: &MessageMeta, kind: MessageKind| {
         if meta.kind() == kind {
@@ -696,9 +765,14 @@ fn summary_intro(state: &SummaryMeta, facts: &ProjectFacts, at: &str) -> String 
             facts.dsl_digest, facts.track_count
         ));
     }
+    append_prefix(&mut text, state);
+    text
+}
+
+fn append_prefix(text: &mut String, state: &SummaryMeta) {
     let intent = state.standing_intent.as_deref().unwrap_or("not recorded");
-    text.push_str(&format!("Standing intent: {intent}\n"));
-    continuity::append_context(&mut text, &state.user_excerpts, &state.evidence);
+    text.push_str(&format!("First request (historical): {intent}\n"));
+    continuity::append_context(text, &state.user_excerpts, &state.evidence);
     for outcome in [&state.rollback_notice, &state.proposal_notice]
         .into_iter()
         .flatten()
@@ -706,7 +780,6 @@ fn summary_intro(state: &SummaryMeta, facts: &ProjectFacts, at: &str) -> String 
         text.push_str(outcome);
         text.push('\n');
     }
-    text
 }
 
 fn summary_decisions(view: &[Value], split: usize) -> String {
@@ -717,42 +790,41 @@ fn summary_decisions(view: &[Value], split: usize) -> String {
     let mut proposals = Vec::new();
     let mut asks = Vec::new();
     for (index, message) in old.iter().enumerate() {
-        match message["role"].as_str() {
-            Some("user") => {
-                // Only real prose counts as an ask: a delivery, a summary or a
-                // media row is host context, and the round nudge is the loop's.
-                if let Some(plain) = plain_message(message)
-                    && let Some(content) = plain["content"].as_str()
+        if turns::answered_call(message).is_some() {
+            let name = tool_name_of(view, index);
+            if name == crate::ai::agent_loop::PLAN_UPDATE {
+                continue;
+            }
+            let (status, summary) = summary_of_result(message);
+            match status {
+                ResultStatus::AwaitingApproval if proposals.len() < 6 => {
+                    proposals.push(format!(
+                        "{name} proposed a replacement for {} (not applied; the user decides)",
+                        proposal_target(view, index)
+                    ));
+                }
+                ResultStatus::Failed | ResultStatus::Unknown if failures.len() < 6 => {
+                    failures.push(format!("{name} \u{2192} {summary}"));
+                }
+                ResultStatus::Recorded
+                    if crate::tool_registry::is_mutation_tool(&name) && decisions.len() < 6 =>
                 {
-                    let content = clip(&collapse(content), MAX_SUMMARY_ITEM_CHARS);
-                    if !content.is_empty() && asks.len() < 5 {
-                        asks.push(content);
-                    }
+                    decisions.push(format!(
+                        "{name} returned {summary}. Check the current project state."
+                    ));
                 }
-                continue;
+                _ => {}
             }
-            Some("tool") => {
-                let name = tool_name_of(view, index);
-                if is_proposal(message) {
-                    if proposals.len() < 6 {
-                        proposals.push(format!(
-                            "{name} proposed a replacement for {} (not applied; the user decides)",
-                            proposal_target(view, index)
-                        ));
-                    }
-                    continue;
-                }
-                let summary = summary_of_result(message);
-                if is_failure(message) {
-                    if failures.len() < 6 {
-                        failures.push(format!("{name} \u{2192} {summary}"));
-                    }
-                } else if crate::tool_registry::is_mutation_tool(&name) && decisions.len() < 6 {
-                    decisions.push(format!("{name} reported success at that time ({summary}); consult current project state"));
-                }
-                continue;
+        } else if message["role"] == "user"
+            && asks.len() < 5
+            && let Some(plain) = plain_message(message)
+            && let Some(content) = plain["content"].as_str()
+        {
+            // Only real prose counts as an ask.
+            let content = clip(&collapse(content), MAX_SUMMARY_ITEM_CHARS);
+            if !content.is_empty() {
+                asks.push(content);
             }
-            _ => {}
         }
     }
     text.push_str("Decisions taken:\n");
@@ -768,9 +840,9 @@ fn summary_decisions(view: &[Value], split: usize) -> String {
             text.push_str(&format!("- {proposal}\n"));
         }
     }
-    text.push_str("What was tried and failed:\n");
+    text.push_str("Failures and uncertain outcomes:\n");
     if failures.is_empty() {
-        text.push_str("- nothing failed\n");
+        text.push_str("- none recorded\n");
     }
     for failure in &failures {
         text.push_str(&format!("- {failure}\n"));
@@ -822,7 +894,7 @@ fn summary_digest(
                 let result = view[*start + 1..*end]
                     .iter()
                     .find(|message| turns::answered_call(message).as_deref() == Some(id.as_str()))
-                    .map(summary_of_result)
+                    .map(|row| summary_of_result(row).1)
                     .unwrap_or_else(|| "no result recorded".into());
                 format!("{name} \u{2192} {arguments} \u{2192} {result}")
             })
@@ -856,29 +928,9 @@ fn summary_digest(
 }
 
 fn tool_name_of(view: &[Value], index: usize) -> String {
-    let call_id = view[index]["tool_call_id"].as_str().unwrap_or_default();
-    for message in view[..index].iter().rev() {
-        if let Some(calls) = message["tool_calls"].as_array() {
-            for call in calls {
-                if call["id"].as_str() == Some(call_id) {
-                    return call["function"]["name"]
-                        .as_str()
-                        .unwrap_or("tool")
-                        .to_owned();
-                }
-            }
-        }
-    }
-    "tool".into()
-}
-
-fn is_proposal(message: &Value) -> bool {
-    let Ok(value) = serde_json::from_str::<Value>(message["content"].as_str().unwrap_or_default())
-    else {
-        return false;
-    };
-    value.get("status").and_then(Value::as_str) == Some("pending_user_confirmation")
-        || value.get("applied") == Some(&Value::Bool(false))
+    turns::answered_call(&view[index])
+        .and_then(|call| continuity::result_tool(&view[..index], &call))
+        .unwrap_or_else(|| "tool".into())
 }
 
 fn proposal_target(view: &[Value], index: usize) -> String {
@@ -910,61 +962,71 @@ fn proposal_target(view: &[Value], index: usize) -> String {
     "a subtree".into()
 }
 
-fn is_failure(message: &Value) -> bool {
-    let content = message["content"].as_str().unwrap_or_default();
-    if content.trim_start().starts_with('{')
-        && let Ok(value) = serde_json::from_str::<Value>(content)
-    {
-        return value.get("error").is_some() || value.get("ok") == Some(&Value::Bool(false));
-    }
-    content.contains("\"error\"") || content.starts_with("failed")
-}
-
-fn summary_of_result(message: &Value) -> String {
-    let content = message["content"].as_str().unwrap_or_default();
-    if let Ok(value) = serde_json::from_str::<Value>(content) {
-        if let Some(error) = value.get("error").and_then(Value::as_str) {
-            return clip(
-                &format!("failed: {}", collapse(error)),
-                MAX_SUMMARY_RESULT_CHARS,
-            );
+fn summary_of_result(message: &Value) -> (ResultStatus, String) {
+    let content = result_text(message);
+    let parsed = serde_json::from_str::<Value>(content).unwrap_or(Value::Null);
+    let status = result_status(&parsed);
+    let text = match status {
+        ResultStatus::Unknown => {
+            "outcome unknown; inspect the project or original receipt before repeating".into()
         }
-        if is_proposal(message) {
-            return "proposed, not applied".into();
-        }
-        if let Some(object) = value.as_object() {
-            let values: serde_json::Map<String, Value> = object
-                .iter()
-                .filter(|(_, value)| {
-                    value.is_number()
-                        || value.is_boolean()
-                        || value.as_str().is_some_and(|text| text.len() <= 80)
-                })
-                .take(6)
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect();
-            if values.is_empty() {
-                return "Structured result; see saved artifact inventory for paths and findings"
-                    .into();
+        ResultStatus::NotRun => "call did not run".into(),
+        ResultStatus::Failed => {
+            match parsed["error"].as_str().or_else(|| parsed["code"].as_str()) {
+                Some(error) => format!("failed: {}", collapse(error)),
+                None => "failed".into(),
             }
-            return clip(
-                &format!("ok: {}", Value::Object(values)),
-                MAX_SUMMARY_RESULT_CHARS,
-            );
         }
-        if value.is_array() {
-            return format!("ok: {} items", value.as_array().map(Vec::len).unwrap_or(0));
+        ResultStatus::AwaitingApproval => "proposed, not applied".into(),
+        ResultStatus::Recorded => {
+            if let Some(object) = parsed.as_object() {
+                let values: serde_json::Map<String, Value> = object
+                    .iter()
+                    .filter(|(_, value)| {
+                        value.is_number()
+                            || value.is_boolean()
+                            || value.as_str().is_some_and(|text| text.len() <= 80)
+                    })
+                    .take(6)
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect();
+                if values.is_empty() {
+                    "a structured result".into()
+                } else {
+                    Value::Object(values).to_string()
+                }
+            } else if let Some(items) = parsed.as_array() {
+                format!("{} result items", items.len())
+            } else if content.trim().is_empty() {
+                "an empty result".into()
+            } else {
+                collapse(content)
+            }
         }
-    }
-    if content.trim().is_empty() {
-        return "ok: empty".into();
-    }
-    clip(&collapse(content), MAX_SUMMARY_RESULT_CHARS)
+    };
+    (status, clip(&text, MAX_SUMMARY_RESULT_CHARS))
 }
 
 pub(super) fn should_compact(view: &[Value], budget: Option<TokenBudget>) -> bool {
     view.len() > MAX_AUTO_COMPACT_MESSAGES
         || budget.is_some_and(|budget| budget.measure(view) > budget.limit())
+}
+
+/// Automatic replacement keeps ordered media, the rounds producing it, and
+/// every unresolved outcome the agent still needs to check.
+pub(super) fn preserves_round_deliveries(before: &[Value], after: &[Value]) -> bool {
+    use super::super::media::{carries_media, preserves_deliveries};
+
+    fn delivery_rounds(view: &[Value]) -> impl Iterator<Item = &[Value]> {
+        tool_blocks(view)
+            .into_iter()
+            .map(|(start, end)| &view[start..end])
+            .filter(|rows| rows.iter().any(carries_media))
+    }
+
+    preserves_deliveries(before, after)
+        && (!before.iter().any(carries_media) || delivery_rounds(before).eq(delivery_rounds(after)))
+        && continuity::preserves_unresolved(before, after)
 }
 
 fn tool_blocks(view: &[Value]) -> Vec<(usize, usize)> {
@@ -991,6 +1053,30 @@ fn tool_blocks(view: &[Value]) -> Vec<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summaries_keep_text_call_failures_distinct_from_execution_reports() {
+        let text_meta = |kind| json!({"version":1,"kind":kind,"text_call":{"tool":"project_set_tempo","id":"call_0"}});
+        let view = [
+            json!({"role":"assistant","content":"Try the new tempo.","message_meta":text_meta("assistant")}),
+            json!({"role":"user","message_meta":text_meta("application_result"),
+                "content":format!("{}{{\"ok\":false,\"code\":\"stale\"}}", turns::APPLICATION_RESULT_PREFIX)}),
+            json!({"role":"assistant","tool_calls":[{"id":"call_0","function":{"name":"project_set_tempo"}}]}),
+            json!({"role":"tool","tool_call_id":"call_0","content":"{\"committed\":false}"}),
+        ];
+        let decisions = summary_decisions(&view, view.len());
+        assert!(
+            decisions.contains("project_set_tempo → failed: stale"),
+            "{decisions}"
+        );
+        assert!(decisions.contains("\"committed\":false"), "{decisions}");
+        assert!(!decisions.contains("success"), "{decisions}");
+        let input = compaction_input(&view, view.len());
+        assert!(
+            input.contains("Tool project_set_tempo result: {\"ok\":false,\"code\":\"stale\"}"),
+            "{input}"
+        );
+    }
 
     #[test]
     fn bounded_input_keeps_the_prior_summary_and_the_newest_correction() {

@@ -75,6 +75,169 @@ fn rounds() -> Vec<Value> {
 }
 
 #[test]
+fn queued_goal_survives_compaction_history_deletion_and_the_size_cap() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::new(root.path());
+    let session = store.create(None, None, None, None).unwrap();
+    let id = &session.id;
+    let mut view = rounds();
+    view.push(user("Continue with the next section"));
+    store.append_turn(id, &view, None).unwrap();
+    store
+        .set_goal(id, Some("Superseded while summarizing"), true)
+        .unwrap();
+    let plan = store.plan_compaction_now(id, 0, &facts()).unwrap();
+    Store::new(store.root()).set_goal(id, None, true).unwrap();
+    store.commit_compaction(plan, None).unwrap();
+    let clear = SessionState::GoalCleared {
+        author: StateAuthor::Person,
+    };
+    assert_eq!(store.open_page(id, 1).unwrap().state, vec![clear.clone()]);
+    store.drop_history(id, 1).unwrap();
+    assert_eq!(read_records(&store.find(id).unwrap().0).unwrap().len(), 1);
+
+    let reopened = Store::new(store.root());
+    assert_eq!(
+        reopened.open_page(id, 1).unwrap().state,
+        vec![clear.clone()]
+    );
+    let (dir, _) = reopened.find(id).unwrap();
+    let length = std::fs::metadata(dir.join(MESSAGES_FILE)).unwrap().len();
+    let capped = reopened.with_session_cap(length + 128);
+    capped
+        .append_turn(id, &[user(&"Next part. ".repeat(80))], None)
+        .unwrap();
+    assert_eq!(
+        read_current(&dir).unwrap().last_kind,
+        Some(RecordKind::Trim)
+    );
+    assert_eq!(
+        Store::new(capped.root()).open_page(id, 1).unwrap().state,
+        vec![clear]
+    );
+}
+
+fn comparison_round() -> Vec<Value> {
+    let audio = |kind, name: &str, sha: &str| {
+        let mut row = json!({
+            "role":"user",
+            "content":name,
+            "context":"audition",
+            "media":[{
+                "kind":"audio", "name":name, "path":format!("/attachments/{name}"),
+                "mime":"audio/wav", "bytes":8192, "duration_secs": 0.25, "sha256": sha.repeat(64),
+            }],
+        });
+        message_protocol::tag(&mut row, MessageMeta::new(kind));
+        row
+    };
+    let mut detail = result("compare");
+    detail["content"] = json!(json!({"detail": "x".repeat(8000)}).to_string());
+    vec![
+        user("Compare the two excerpts"),
+        round(&["compare"]),
+        detail,
+        audio(MessageKind::ComparisonReference, "reference.wav", "a"),
+        audio(MessageKind::ComparisonCandidate, "candidate.wav", "b"),
+    ]
+}
+
+#[test]
+fn automatic_compaction_refuses_to_detach_a_saved_comparison_from_its_round() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::new(root.path());
+    let session = store.create(None, None, None, None).unwrap();
+    let id = &session.id;
+    let (dir, _) = store.find(id).unwrap();
+    let mut rows = rounds();
+    rows.extend(comparison_round());
+    rows.push(user("Keep the comparison in mind"));
+    let _ = append_records(&dir, &[turn_record(&now(), rows)]).unwrap();
+    let bytes = std::fs::read(dir.join(MESSAGES_FILE)).unwrap();
+    let view = store.view(id).unwrap();
+    let plan = plan_compaction_request(&view, 0, &facts(), id).unwrap();
+    assert!(super::super::media::preserves_deliveries(
+        &view,
+        &plan.fallback
+    ));
+    assert!(
+        plan.fallback
+            .iter()
+            .all(|row| row["tool_call_id"].is_null())
+    );
+    assert!(store.plan_compaction_now(id, 0, &facts()).is_err());
+    let error = store.commit_compaction(plan, None).unwrap_err();
+    assert_eq!(error.kind, SessionErrorKind::Conflict);
+    assert_eq!(std::fs::read(dir.join(MESSAGES_FILE)).unwrap(), bytes);
+
+    let explicit = store
+        .compact_requested(id, None, &facts(), &|| Ok(()))
+        .unwrap();
+    assert_eq!(store.view(id).unwrap(), explicit.messages);
+
+    // A branch at the comparison request may see the question but neither
+    // the later audio nor the checkpoint inventory describing that audio.
+    let through = explicit
+        .messages
+        .iter()
+        .position(|row| row["content"] == "Compare the two excerpts")
+        .unwrap()
+        + 1;
+    let branch = store
+        .create(
+            None,
+            None,
+            None,
+            Some(Fork {
+                parent: id,
+                through: Some(through),
+            }),
+        )
+        .unwrap();
+    let cut = store.view(&branch.id).unwrap();
+    assert!(!cut.iter().any(super::super::media::carries_media));
+    assert!(
+        !serde_json::to_string(&cut)
+            .unwrap()
+            .contains("candidate.wav")
+    );
+}
+
+#[test]
+fn session_size_cap_refuses_to_strip_active_audio_or_its_tool_round() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::new(root.path());
+    let session = store.create(None, None, None, None).unwrap();
+    let id = &session.id;
+    let (dir, _) = store.find(id).unwrap();
+    let record = turn_record(&now(), comparison_round());
+    let _ = append_records(&dir, &[record]).unwrap();
+    let journal = dir.join(MESSAGES_FILE);
+    let bytes = std::fs::read(&journal).unwrap();
+    let view = store.view(id).unwrap();
+    let cap = bytes.len() as u64 + 128;
+    for ask_length in [1000, 5500] {
+        let new_row = user(&"x".repeat(ask_length));
+        let mut proposed = view.clone();
+        proposed.push(new_row.clone());
+        let candidate = newest_that_fit(&proposed, cap / 2);
+        assert_eq!(
+            candidate
+                .iter()
+                .filter(|row| super::super::media::carries_media(row))
+                .count(),
+            if ask_length == 1000 { 2 } else { 0 },
+        );
+        assert!(candidate.iter().all(|row| row["tool_call_id"].is_null()));
+        let error =
+            append_records_under(&dir, &[turn_record(&now(), vec![new_row])], cap).unwrap_err();
+        assert!(error.contains("trimming would remove"));
+        assert_eq!(std::fs::read(&journal).unwrap(), bytes);
+        assert_eq!(store.view(id).unwrap(), view);
+    }
+}
+
+#[test]
 fn corrections_and_unresolved_evidence_survive_two_compactions_and_reopen() {
     let (store, project) = fixture("reopen-continuity");
     let session = store
@@ -143,7 +306,7 @@ fn corrections_and_unresolved_evidence_survive_two_compactions_and_reopen() {
         row["content"]
             .as_str()
             .unwrap()
-            .contains("Resolve it before repeating")
+            .contains("original receipt before repeating")
     );
     assert!(row.get("input_audio").is_none());
     std::fs::remove_dir_all(store.root().parent().unwrap()).unwrap();
@@ -353,6 +516,34 @@ fn a_size_trim_keeps_the_latest_compaction_summary() {
 }
 
 #[test]
+fn automatic_compaction_refuses_to_drop_an_older_delivery() {
+    let (store, _) = fixture("auto-compaction-keeps-audio");
+    let session = store.create(None, None, None, None).unwrap();
+    let mut view = rounds();
+    view[0]["media"] = json!([audio()]);
+    // The newest ask is carried by every plan. Make the attachment part
+    // of a completed older turn that a text-only fold would drop.
+    view.push(reply("The first pass is ready."));
+    view.push(user("Continue with the bridge."));
+    store.append_turn(&session.id, &view, None).unwrap();
+    let saved = store.view(&session.id).unwrap();
+
+    // An automatic plan cannot discard the earlier clip, and a lower-level
+    // candidate cannot bypass the guard when it reaches the store.
+    assert!(store.plan_compaction_now(&session.id, 0, &facts()).is_err());
+    let candidate = plan_compaction_request(&saved, 0, &facts(), &session.id).unwrap();
+    assert!(store.commit_compaction(candidate, None).is_err());
+    assert!(
+        store
+            .mechanical_recompaction(&session.id, 0, &facts())
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(store.view(&session.id).unwrap(), saved);
+    std::fs::remove_dir_all(store.root().parent().unwrap()).unwrap();
+}
+
+#[test]
 fn a_failed_auto_compaction_is_reported_and_the_turn_still_prepares() {
     let (store, project) = fixture("compaction-failure");
     let session = store.create(None, None, None, None).unwrap();
@@ -461,20 +652,6 @@ fn a_refused_admission_saves_nothing() {
     std::fs::remove_dir_all(store.root().parent().unwrap()).unwrap();
 }
 
-/// Reads every session's metadata from a fixed copy, so the file on disk can
-/// be made unwritable without hiding the session.
-#[derive(Debug)]
-struct FixedMeta(SessionMeta);
-
-impl lookup::Io for FixedMeta {
-    fn workspaces(&self, root: &Path) -> lookup::Workspaces {
-        lookup::Disk.workspaces(root)
-    }
-    fn metadata(&self, _path: &Path) -> Result<Option<SessionMeta>, lookup::Error> {
-        Ok(Some(self.0.clone()))
-    }
-}
-
 #[test]
 fn a_landed_compaction_succeeds_even_when_its_metadata_cannot_be_written() {
     let (store, project) = fixture("compaction-meta");
@@ -498,13 +675,10 @@ fn a_landed_compaction_succeeds_even_when_its_metadata_cannot_be_written() {
             },
         )
         .unwrap();
-    let (dir, meta) = store.find(&session.id).unwrap();
-    // A directory where the metadata file goes makes its atomic replace fail.
-    std::fs::remove_file(dir.join(META_FILE)).unwrap();
-    std::fs::create_dir(dir.join(META_FILE)).unwrap();
-    let blocked = Store::with_lookup(store.root(), Arc::new(FixedMeta(meta)));
-    let outcome = blocked.compact(&session.id, None, &facts()).unwrap();
-    let (current, _) = read_view(&dir).unwrap();
+    let outcome = test_support::with_blocked_meta(&store, &session.id, |blocked| {
+        blocked.compact(&session.id, None, &facts()).unwrap()
+    });
+    let current = store.view(&session.id).unwrap();
     assert_eq!(current, outcome.messages, "the compaction is the view");
     std::fs::remove_dir_all(store.root().parent().unwrap()).unwrap();
 }
@@ -719,7 +893,15 @@ fn a_compaction_keeps_the_newest_goal_and_plan_rows() {
         .iter()
         .filter(|row| message_protocol::state(row).is_some())
         .collect();
-    assert_eq!(states.len(), 2, "{:?}", compaction.messages);
+    assert_eq!(states.len(), 4, "{:?}", compaction.messages);
+    let (checkpoint_goal, checkpoint_plan) = current_state(
+        &states[..2]
+            .iter()
+            .map(|row| (*row).clone())
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(checkpoint_goal.unwrap().text, "first");
+    assert_eq!(checkpoint_plan.unwrap()[0].text, "first plan");
     assert!(is_compaction_summary(&compaction.messages[0]));
     assert_eq!(turns::check_pairing(&compaction.messages), Ok(()));
     assert!(strips_replay_state(&compaction.messages));
@@ -800,6 +982,57 @@ fn canned_provider(base: &str) -> crate::commands::AiProviderEntry {
         thinking_level: "medium".into(),
         capabilities: Default::default(),
     }
+}
+
+#[test]
+fn admitting_a_tenth_stereo_audition_leaves_saved_history_intact() {
+    let (store, _) = fixture("audio-budget-admission");
+    let session = store.create(None, None, None, None).unwrap();
+    let mut provider = canned_provider("http://localhost/");
+    provider.capabilities.audio_in = true;
+    let delivery = |index: usize| {
+        let mut row = user(&format!("Take {index}"));
+        let mut descriptor = audio();
+        descriptor["bytes"] = json!(1_536_044);
+        descriptor["duration_secs"] = json!(8.0);
+        descriptor["sha256"] = json!(format!("{index:064x}"));
+        row["media"] = json!([descriptor]);
+        row
+    };
+    let deliveries: Vec<_> = (0..9).map(delivery).collect();
+    store.append_turn(&session.id, &deliveries, None).unwrap();
+    let saved = store.view(&session.id).unwrap();
+    assert_eq!(
+        crate::ai::media::check_wire(&provider, &saved).unwrap(),
+        18_432_540
+    );
+
+    let refused = store.prepare_admitted(
+        &session.id,
+        &[delivery(9)],
+        None,
+        PrepareContext {
+            snapshot: None,
+            history: None,
+            budget: None,
+            facts: &facts(),
+            provider: &provider.id,
+            model: &provider.model,
+            outside: None,
+            surface: None,
+        },
+        None,
+        |planned| {
+            assert_eq!(planned.len(), 10);
+            assert_eq!(&planned[..9], saved);
+            crate::ai::media::check_wire(&provider, planned)
+                .map(|_| ())
+                .map_err(|error| error.message)
+        },
+    );
+    assert!(matches!(refused, Err(PrepareFailure::Admitted(_))));
+    assert_eq!(store.view(&session.id).unwrap(), saved);
+    std::fs::remove_dir_all(store.root().parent().unwrap()).unwrap();
 }
 
 #[test]
