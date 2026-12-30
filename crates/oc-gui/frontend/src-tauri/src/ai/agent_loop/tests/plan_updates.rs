@@ -48,6 +48,7 @@ fn assert_applied(view: &[Value]) {
         [PlanItem {
             text: "Mix the bridge".into(),
             status: PlanStatus::InProgress,
+            evidence: None,
         }]
     );
 }
@@ -63,6 +64,212 @@ fn prepare_context(facts: &ProjectFacts) -> PrepareContext<'_> {
         outside: None,
         surface: None,
     }
+}
+
+fn citation_args(reference: Value) -> Value {
+    json!({
+        "goal": "Finish the bridge",
+        "items": [{"text": "Compare the bridge", "status": "done", "evidence": {
+            "references": [reference],
+            "judgment": "The attack sounds less clear.",
+            "rejection_reason": "The alternate balance obscures the beat."
+        }}]
+    })
+}
+
+fn citation_round(id: &str, reference: Value) -> Value {
+    let mut reply = round(&[(id, PLAN_UPDATE)]);
+    set_args_at(&mut reply, 0, citation_args(reference));
+    reply
+}
+
+fn derived_plan(wire: &[Value]) -> &str {
+    wire.iter()
+        .find(|row| row["context"] == crate::ai::session_state::CONTEXT_STATE)
+        .and_then(|row| row["content"].as_str())
+        .unwrap_or_default()
+}
+
+#[test]
+fn plan_evidence_requires_a_prior_request_and_refuses_forged_citations_atomically() {
+    let link = json!({"kind": "tool_result", "call": "observation"});
+    let mut siblings = round(&[
+        ("observation", "project_get"),
+        ("sibling-plan", PLAN_UPDATE),
+    ]);
+    set_args_at(&mut siblings, 1, citation_args(link.clone()));
+    let fake = Fake::new(vec![
+        siblings,
+        citation_round("forged", json!({"kind": "tool_result", "call": "missing"})),
+        citation_round("verified", link.clone()),
+    ]);
+    let outcome = block_on(fake.run(SessionPermission::Write));
+    assert!(!outcome.failed, "{outcome:?}");
+    let results = fake.results();
+    for (_, refusal) in &results[1..3] {
+        assert!(refusal["error"].is_string(), "{refusal}");
+    }
+    assert_eq!(results[3].1, json!({"status":"ok"}));
+    let saved = fake.saved();
+    assert_eq!(check_pairing(&saved), Ok(()));
+    assert_eq!(
+        saved
+            .iter()
+            .filter(|row| turns::is_agent_state(row))
+            .count(),
+        2
+    );
+    let world = fake.world();
+    assert!(
+        world.sent[..3]
+            .iter()
+            .all(|wire| derived_plan(wire).is_empty())
+    );
+    let plan = derived_plan(&world.sent[3]);
+    assert!(plan.contains("Prior tool result"), "{plan}");
+    assert!(plan.contains("Agent judgment"), "{plan}");
+    assert!(
+        plan.contains("Agent's reason for rejecting the trial"),
+        "{plan}"
+    );
+    let saved_plan = serde_json::to_value(current_state(&saved).1.unwrap()).unwrap();
+    let saved_link = &saved_plan[0]["evidence"]["references"][0];
+    assert_eq!(saved_link["call"], link["call"]);
+    assert!(
+        saved_link["result_sha"]
+            .as_str()
+            .is_some_and(crate::project_data::is_sha256)
+    );
+}
+
+#[test]
+fn plan_evidence_reopens_audio_and_keeps_the_rejection_when_the_artifact_expires() {
+    use crate::ai::sessions::native_audio::tests::capture;
+    let workspace = tempfile::tempdir().unwrap();
+    let workspace = workspace.path().canonicalize().unwrap();
+    let (wav, sha) = capture(&workspace, 7, 0);
+    let fake = Fake::new(Vec::new());
+    fake.store
+        .append_turn(
+            &fake.session,
+            &[json!({"role":"user", "content":"Render the revision"})],
+            None,
+        )
+        .unwrap();
+    let retained = fake
+        .store
+        .retain_render_set(&fake.session, &workspace, &wav, &sha, &fake.cancel.flag())
+        .unwrap();
+    let reference = retained["native_reference"].as_str().unwrap();
+    let cited = json!({"kind":"native_audio", "reference":reference});
+    fake.store
+        .append_turn(
+            &fake.session,
+            &[
+                json!({"role":"user", "content":"Check the capture receipt"}),
+                round(&[("capture", "render_range")]),
+                json!({"role":"tool", "tool_call_id":"capture", "content":retained.to_string()}),
+                json!({"role":"assistant", "content":"Render ready."}),
+            ],
+            None,
+        )
+        .unwrap();
+    let history = fake.saved();
+    let mut spec = fake.spec(SessionPermission::Write);
+    spec.wire.splice(1..1, history);
+    fake.world()
+        .replies
+        .push_back(Ok(citation_round("plan", cited.clone())));
+    let outcome = block_on(run_turn(&fake, spec, fake.cancel.clone()));
+    assert!(!outcome.failed, "{outcome:?}");
+    assert!(
+        derived_plan(fake.world().sent.last().unwrap()).contains("Original native audio verified")
+    );
+
+    let reopened = Store::new(fake.store.root());
+    let saved = reopened.view(&fake.session).unwrap();
+    let linked = current_state(&saved).1.unwrap();
+    assert_eq!(
+        serde_json::to_value(&linked).unwrap()[0]["evidence"]["references"][0],
+        cited
+    );
+    reopened
+        .release_native_audio(&fake.session, &[reference.into()])
+        .unwrap();
+    let mut spec = fake.spec(SessionPermission::Write);
+    spec.wire.splice(1..1, saved);
+    block_on(run_turn(&fake, spec, fake.cancel.clone()));
+    let world = fake.world();
+    let plan = derived_plan(world.sent.last().unwrap());
+    assert!(plan.contains("original artifact unavailable"), "{plan}");
+    assert!(plan.contains("obscures the beat"), "{plan}");
+    drop(world);
+
+    let cut = reopened.recall_point(&fake.session, 0).unwrap();
+    reopened.cut_before_user(&fake.session, &cut).unwrap();
+    assert!(
+        current_state(&reopened.view(&fake.session).unwrap())
+            .1
+            .is_none()
+    );
+    fake.world()
+        .replies
+        .push_back(Ok(citation_round("after-rewind", cited)));
+    block_on(fake.run(SessionPermission::Write));
+    assert!(fake.results().last().unwrap().1["error"].is_string());
+}
+
+#[test]
+fn text_protocol_exposes_the_host_call_id_the_model_can_cite() {
+    let fake = Fake::new(vec![
+        json!({"role":"assistant", "content":r#"{"tool":"project_get","args":{}}"#}),
+    ]);
+    fake.world().text_protocol = true;
+    fake.world().scripted_reply = Some(Box::new(|_, wire| {
+        if !derived_plan(wire).is_empty() {
+            return json!({"role":"assistant", "content":"Done."});
+        }
+        let Some(result) = wire
+            .iter()
+            .find(|row| row["message_meta"]["kind"] == "application_result")
+        else {
+            return json!({"role":"assistant", "content":r#"{"tool":"project_get","args":{}}"#});
+        };
+        let result = payload(result);
+        assert!(result["evidence_call"].is_string(), "{result}");
+        let args = citation_args(json!({"kind":"tool_result", "call":result["evidence_call"]}));
+        json!({"role":"assistant", "content":json!({"tool":PLAN_UPDATE, "args":args}).to_string()})
+    }));
+    let outcome = block_on(fake.run(SessionPermission::Write));
+    assert!(!outcome.failed, "{outcome:?}");
+    let result = fake
+        .saved()
+        .into_iter()
+        .rfind(|row| turns::answered_call(row).is_some())
+        .unwrap();
+    assert_eq!(payload(&result), json!({"status":"ok"}));
+    assert!(derived_plan(fake.world().sent.last().unwrap()).contains("Prior tool result"));
+}
+
+#[test]
+fn native_protocol_exposes_a_bounded_citation_for_an_opaque_provider_id() {
+    let id = "opaque-provider-call-".repeat(20);
+    let fake = Fake::new(Vec::new());
+    fake.world().scripted_reply = Some(Box::new(move |_, wire| {
+        if !derived_plan(wire).is_empty() {
+            return json!({"role":"assistant", "content":"Done."});
+        }
+        let Some(result) = wire.iter().find(|row| row["tool_call_id"] == id.as_str()) else {
+            return round(&[(&id, "project_get")]);
+        };
+        let result = payload(result);
+        let label = result["evidence_call"].as_str().unwrap();
+        assert!(label.starts_with("sha256:") && label.len() == 71);
+        citation_round("verified", json!({"kind":"tool_result", "call":label}))
+    }));
+    let outcome = block_on(fake.run(SessionPermission::Write));
+    assert!(!outcome.failed, "{outcome:?}");
+    assert_eq!(fake.results().last().unwrap().1, json!({"status":"ok"}));
 }
 
 #[test]

@@ -61,7 +61,7 @@ agent_api::dispatch  ◄──  POST /call, POST /mcp tools/call, panel calls
 
 要比较一次已提交的编辑，在编辑前后渲染同一输出、同一采样帧区间。将两次的 `clock.capture_id` 按参考、候选的顺序填入 `revision_pair`。宿主会核对所选信号及其输入，包括侧链。`project_clock.dependency_changes` 列出编辑引入和移除的媒体。若原路径的采样内容被覆盖，比较会被拒绝。请把新录音另存为新文件。
 
-AI 助手为服务商缩减较大的报告时，会在有限长度的 `measurement_validity_preview` 中保留部分测量项的状态和评分概要。要查看完整的频段数据与评分分项，请读取原始工具结果，或用 `read_toolcall` 分页读取。
+AI 助手为服务商缩减较大的报告时，会在有限长度的 `measurement_validity_preview` 中保留部分测量项的状态和评分概要。对比报告的 `sample.max_abs_difference` 表示对齐后重叠部分的最大采样差值绝对值。零差值只适用于实际对比的帧、声道和采样率。要查看完整的频段数据与评分分项，请读取原始工具结果，或用 `read_toolcall` 分页读取。
 
 若要同时测量总线输入和第一段效果器输出，在同一次请求中指定 `capture_stages: ["bus(room).tap(source)", "bus(room).tap(fx1)"]`。各测量点共用渲染区间，每个占用一个指定名额。
 
@@ -86,7 +86,7 @@ AI 助手、`/call` 和 MCP 共用同一套编辑回执。提交后可用顶层�
 工具目录中每个 MCP 工具对应一条记录。内置 AI 助手另外增加三个本地工具，它们的处理函数在智能体循环中，不在 `dispatch` 中：
 
 - `edit_subtree` 提议替换一个子树，由你决定是否接受。在没有人可以询问的一轮中，它会在该轮内直接应用替换。
-- `plan_update` 记录对话的目标和计划。
+- `plan_update` 记录对话的目标和计划。展开步骤下的**判断与依据**，可查看此前的工具调用、音频引用、助手的判断和放弃某次尝试的原因。完成标记只表示进度。使用旧结果前，请先核对当前工程。
 - `ask_user` 在需要你做决定时问你一个问题。在无人值守的一轮中，它会立即回答当前没有用户（见 [Agent feedback loop](../agent-loop.html)（英文））。
 
 工具按领域分组：工程与编排、轨道、预设、效果器、设备、总线、走带、渲染、分析、MIDI、插件与插件索引、SoundFont、采样、内容、会话、撤销、事务、技能、音频以及系统能力。

@@ -24,9 +24,17 @@ const PREFIX: &str = "native:";
 const DIRECTORY: &str = "native-references";
 const MAX_GRANTS: usize = 256;
 const MAX_GRANT_BYTES: usize = 1024 * 1024;
+const MAX_PLAN_VERIFY_BYTES: u64 = 1024 * 1024;
 const MAX_PAGE_SAMPLES: usize = 65_536;
 const MAX_PIN_BYTES: usize = 1024;
 const PIN_FILE: &str = "pins.json";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanAudioCheck {
+    Verified,
+    Deferred,
+    Unavailable,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -339,7 +347,7 @@ impl Grant {
     }
 }
 
-pub(super) fn reference_token(reference: &str) -> Option<&str> {
+pub(in crate::ai) fn reference_token(reference: &str) -> Option<&str> {
     reference
         .strip_prefix(PREFIX)
         .filter(|token| is_token(token))
@@ -550,29 +558,69 @@ impl Store {
     ) -> Result<(PathBuf, BoundedRegularFile, Grant), String> {
         let token = reference_token(reference).ok_or("Invalid native audio reference")?;
         let grant = self.load_native_grant(session, token)?;
+        let path = self.native_artifact_path(token)?;
+        let file = Self::open_native_artifact(&path, &grant, cancel)?;
+        Ok((path, file, grant))
+    }
+
+    fn native_artifact_path(&self, token: &str) -> Result<PathBuf, String> {
         let path = audition_archive::render_dir(&self.root).join(format!("{token}.wav"));
         if path.symlink_metadata().is_ok_and(|meta| !meta.is_file()) {
             return Err("Invalid native audio archive file".into());
         }
-        let path = crate::commands::saved_audition_render_path(&self.root, &path)
-            .map_err(|_| "Retained native audio expired")?;
+        crate::commands::saved_audition_render_path(&self.root, &path)
+            .map_err(|_| "Retained native audio expired".to_owned())
+    }
+
+    fn open_native_artifact(
+        path: &Path,
+        grant: &Grant,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<BoundedRegularFile, String> {
         let file = match &grant.provenance {
             Provenance::Capture { artifact } => {
-                if &crate::render_clock::read(&path)? != artifact.as_ref() {
+                if &crate::render_clock::read(path)? != artifact.as_ref() {
                     return Err("Native audio capture clock changed".into());
                 }
-                crate::render_clock::open_verified(&path, artifact, cancel)?
+                crate::render_clock::open_verified(path, artifact, cancel)?
             }
             Provenance::Audition {
                 output_sha256,
                 encoded_bytes,
                 ..
-            } => ArchiveSweep::open_native(&path, *encoded_bytes, output_sha256, cancel)?,
+            } => ArchiveSweep::open_native(path, *encoded_bytes, output_sha256, cancel)?,
         };
         if NativeAudioFormat::read(file.handle())? != grant.format {
             return Err("Retained native WAV format changed".into());
         }
-        Ok((path, file, grant))
+        Ok(file)
+    }
+
+    pub(in crate::ai) fn verify_plan_audio(
+        &self,
+        session: &str,
+        reference: &str,
+        cancel: &AtomicBool,
+    ) -> PlanAudioCheck {
+        let check = || -> Result<PlanAudioCheck, String> {
+            let token = reference_token(reference).ok_or("Invalid native audio reference")?;
+            let grant = self.load_native_grant(session, token)?;
+            let path = self.native_artifact_path(token)?;
+            let bytes = match &grant.provenance {
+                Provenance::Capture { artifact } => artifact.encoded_bytes,
+                Provenance::Audition { encoded_bytes, .. } => *encoded_bytes,
+            };
+            if bytes > MAX_PLAN_VERIFY_BYTES {
+                let metadata = path.symlink_metadata().map_err(|error| error.to_string())?;
+                if !metadata.is_file() || metadata.len() != bytes {
+                    return Ok(PlanAudioCheck::Unavailable);
+                }
+                return Ok(PlanAudioCheck::Deferred);
+            }
+            Self::open_native_artifact(&path, &grant, Some(cancel))?;
+            Ok(PlanAudioCheck::Verified)
+        };
+        check().unwrap_or(PlanAudioCheck::Unavailable)
     }
 
     /// Resolve a native reference for an existing path-based analysis worker.
@@ -787,6 +835,16 @@ pub(crate) mod tests {
     };
 
     pub(crate) fn capture(workspace: &Path, revision: u64, rows: usize) -> (PathBuf, String) {
+        let samples = [0.25, -0.5, 1.125, -0.875, -0.25, 0.375];
+        capture_with_samples(workspace, revision, rows, &samples)
+    }
+
+    fn capture_with_samples(
+        workspace: &Path,
+        revision: u64,
+        rows: usize,
+        samples: &[f32],
+    ) -> (PathBuf, String) {
         let mix = workspace.join(format!("mix-{revision}.wav"));
         let mut artifacts = Vec::new();
         for index in 0..=rows {
@@ -795,8 +853,7 @@ pub(crate) mod tests {
                 || mix.clone(),
                 |row| workspace.join(format!("row-{revision}-{row}.wav")),
             );
-            let samples = [0.25, -0.5, 1.125, -0.875, -0.25, 0.375];
-            oc_engine::wav::write_stereo_f32_wav(&path, &samples, 48_000).unwrap();
+            oc_engine::wav::write_stereo_f32_wav(&path, samples, 48_000).unwrap();
             let (digest, bytes) = render_clock::fingerprint(&path, None).unwrap();
             artifacts.push(ManifestArtifact {
                 file: Some(path.file_name().unwrap().to_string_lossy().into_owned()),
@@ -823,7 +880,7 @@ pub(crate) mod tests {
         }
         let span = FrameSpan {
             start_frame: 480,
-            end_frame_exclusive: 483,
+            end_frame_exclusive: 480 + (samples.len() / 2) as u64,
         };
         let manifest = RenderManifest {
             schema: MANIFEST_SCHEMA.into(),
@@ -853,6 +910,58 @@ pub(crate) mod tests {
         };
         let digest = render_clock::write(&render_clock::manifest_path(&mix), &manifest).unwrap();
         (mix, digest)
+    }
+
+    #[test]
+    fn plan_evidence_defers_large_audio_hashing_until_actual_access() {
+        use std::io::{SeekFrom, Write};
+
+        let folder = tempfile::tempdir().unwrap();
+        let workspace = folder.path().canonicalize().unwrap();
+        let store = Store::new(workspace.join("sessions"));
+        let session = store.create(None, None, None, None).unwrap();
+        let cancel = AtomicBool::new(false);
+        let samples = vec![0.25; MAX_PLAN_VERIFY_BYTES as usize / std::mem::size_of::<f32>() + 2];
+        let (wav, sha) = capture_with_samples(&workspace, 7, 0, &samples);
+        let receipt = store
+            .retain_render_set(&session.id, &workspace, &wav, &sha, &cancel)
+            .unwrap();
+        let reference = receipt["native_reference"].as_str().unwrap();
+        assert_eq!(
+            store.verify_plan_audio(&session.id, reference, &cancel),
+            PlanAudioCheck::Deferred
+        );
+        assert!(
+            store
+                .terminal_native_audio(&session.id, reference, 0, 1, &cancel)
+                .is_ok()
+        );
+
+        let archive = store
+            .native_artifact_path(reference_token(reference).unwrap())
+            .unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&archive)
+            .unwrap();
+        file.seek(SeekFrom::End(-1)).unwrap();
+        file.write_all(&[0]).unwrap();
+        drop(file);
+        assert_eq!(
+            store.verify_plan_audio(&session.id, reference, &cancel),
+            PlanAudioCheck::Deferred
+        );
+        assert!(
+            store
+                .terminal_native_audio(&session.id, reference, 0, 1, &cancel)
+                .is_err()
+        );
+
+        std::fs::remove_file(archive).unwrap();
+        assert_eq!(
+            store.verify_plan_audio(&session.id, reference, &cancel),
+            PlanAudioCheck::Unavailable
+        );
     }
 
     #[test]

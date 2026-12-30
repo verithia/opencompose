@@ -453,6 +453,16 @@ pub(super) fn read(message: &Value) -> Option<MessageMeta> {
     compatible.then_some(meta)
 }
 
+pub(in crate::ai) fn summary_evidence(message: &Value) -> Option<Vec<EvidenceReference>> {
+    if message["message_meta"]["kind"] != "summary" {
+        return None;
+    }
+    match read(message)? {
+        MessageMeta::Summary(summary) => Some(summary.evidence),
+        _ => None,
+    }
+}
+
 /// New messages may use structural markers, but never prose to acquire host authority.
 fn role_kind(message: &Value) -> Option<MessageKind> {
     match message["role"].as_str()? {

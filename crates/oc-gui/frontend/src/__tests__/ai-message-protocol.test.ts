@@ -92,6 +92,26 @@ describe("versioned local message semantics", () => {
     } as WireMessage)).toBe("user");
   });
 
+  it("restores bounded plan citations without accepting arbitrary links or notes", () => {
+    const result = { kind: "tool_result", call: "shelf", result_sha: "a".repeat(64) };
+    const audio = { kind: "native_audio", reference: "native:" + "b".repeat(64) };
+    const evidence = { references: [result, audio], judgment: "Too sharp", rejection_reason: "Fatiguing" };
+    const plan = (detail: unknown, count = 1) => ({
+      kind: "plan_set", items: Array.from({ length: count }, () => ({ text: "Trial", status: "done", evidence: detail })),
+    });
+    expect(sessionStateOf(plan(evidence))).toEqual(plan(evidence));
+    expect(sessionStateOf(plan({ judgment: "Too sharp" }))).toEqual(plan({ references: [], judgment: "Too sharp" }));
+    expect(sessionStateOf(plan({ references: [audio, audio] }))).toBeNull();
+    expect(sessionStateOf(plan({ references: [result, result] }))).toBeNull();
+    expect(sessionStateOf(plan(evidence, 5))).toBeNull();
+    expect(sessionStateOf(plan({ references: [result, audio, result] }))).toBeNull();
+    expect(sessionStateOf(plan({ judgment: "x".repeat(200) }, 5))).toBeNull();
+    for (const ref of [{ ...result, call: "x".repeat(129) }, { ...audio, reference: "file:///private" },
+      { ...result, result_sha: "abc" }, { kind: "link" }]) {
+      expect(sessionStateOf(plan({ references: [ref] }))).toBeNull();
+    }
+  });
+
   it("treats every blank the Rust state owner trims as blank", () => {
     // Rust owns the set: Unicode White_Space plus the byte-order mark.
     for (const blank of ["\uFEFF", "\u00A0", "\u2028", "\u2029", "\u3000", "\u0085", "\uFEFF\u3000\u00A0"]) {

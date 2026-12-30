@@ -11,13 +11,14 @@ use std::ops::Range;
 mod declarations;
 pub(crate) use declarations::arrangement_patches;
 pub(crate) use declarations::{
-    MixOwner, append_definitions, append_placement, appended_placement_patches, bus_mute_patch,
-    copy_control_targets, declaration_range, header_updates, insert_track, isolate,
-    isolation_patches, labels, mix_patch, mix_property, partition, remove_bus, remove_preset,
-    track_metadata,
+    MixOwner, append_copy, append_definitions, append_placement, appended_placement_patches,
+    bus_mute_patch, copy_control_targets, copy_definition, declaration_range, header_updates,
+    insert_track, isolate, isolation_patches, labels, mix_patch, mix_property, partition,
+    remove_bus, remove_preset, track_metadata,
 };
 pub(super) use declarations::{
-    edit_local_placement, grow_placement, move_local_placement, move_placement, trim_placement,
+    edit_local_placement, grow_placement, make_unique, move_local_placement, move_placement,
+    trim_placement,
 };
 
 fn source_limit() -> Issue {

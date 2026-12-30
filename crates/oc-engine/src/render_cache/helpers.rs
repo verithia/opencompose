@@ -355,6 +355,30 @@ pub fn aux_pairs_by_track(project: &Project) -> Vec<Vec<usize>> {
         .collect()
 }
 
+/// A routed send asks for a pair outside the instrument's loaded layout.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "instrument declares {capacity} stereo output pairs; auxiliary output {requested} was requested"
+)]
+pub struct InvalidAuxOutput {
+    capacity: usize,
+    requested: usize,
+}
+
+/// Qualify zero-based sends against the actual restored instrument layout.
+pub fn validate_aux_output_pairs(
+    capacity: usize,
+    requested: impl IntoIterator<Item = usize>,
+) -> Result<(), InvalidAuxOutput> {
+    if let Some(pair) = requested.into_iter().find(|&pair| pair >= capacity) {
+        return Err(InvalidAuxOutput {
+            capacity,
+            requested: pair.saturating_add(1),
+        });
+    }
+    Ok(())
+}
+
 /// Auxiliary outputs are buffers captured from hosted multi-output instruments.
 pub fn validate_aux_sends(project: &Project) -> Result<(), String> {
     for track in &project.tracks {

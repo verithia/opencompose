@@ -680,6 +680,39 @@ fn streaming_captures_a_plugin_aux_pair_and_mixes_its_return() {
 }
 
 #[test]
+fn streaming_refuses_an_aux_pair_outside_the_loaded_layout() {
+    use super::*;
+    oc_host::application_main::ApplicationMainExecutor::ensure_test_executor()
+        .expect("test application executor");
+    let valid = fake_aux_project("test.fake.two_bus_unity", 2, true);
+    let invalid = fake_aux_project("test.fake.two_bus_unity", 3, true);
+    let mut cache = oc_engine::render_cache::RenderCache::new();
+    cache.set_vst3_tail_probe(|_| Ok(0));
+    let Err(offline) = cache.render_export(&invalid, Path::new(""), 48_000) else {
+        panic!("offline render accepted an unavailable auxiliary pair");
+    };
+    let diagnostic = "instrument declares 2 stereo output pairs; auxiliary output 3 was requested";
+    assert!(offline.contains(diagnostic), "{offline}");
+
+    let mut state = RenderState::new(48_000);
+    state.load_project(&valid, PathBuf::new()).unwrap();
+    let reload = state.load_project(&invalid, PathBuf::new()).unwrap_err();
+    assert!(reload.contains(diagnostic), "{reload}");
+    let mixer = state
+        .apply_mixer(&invalid, PathBuf::new())
+        .err()
+        .expect("mixer accepted an unavailable auxiliary pair");
+    assert!(mixer.contains(diagnostic), "{mixer}");
+    assert_eq!(state.source_outputs[0].aux_pairs(), &[1]);
+    let mixed = state.render_chunk(super::CHUNK_FRAMES);
+    assert!(
+        (mixed[0] - 2.0).abs() < 1e-6,
+        "existing return {}",
+        mixed[0]
+    );
+}
+
+#[test]
 fn authored_auxiliary_insert_automation_reaches_the_streaming_graph() {
     let candidate = crate::state::clip_document::Candidate::parse(
         r#"@project "Auxiliary automation"
@@ -1030,12 +1063,14 @@ fn streamed_lane_delays_drain_and_rewind_on_both_schedules() {
 }
 
 #[test]
-fn streaming_keeps_the_main_pair_when_the_plugin_declares_too_few_pairs() {
+fn streaming_requires_removing_an_invalid_send_before_loading_a_main_only_plugin() {
     use super::*;
-    let project = fake_aux_project("test.fake.one_bus", 3, false);
+    let mut project = fake_aux_project("test.fake.one_bus", 3, false);
     let mut state = RenderState::new(48_000);
+    let err = state.load_project(&project, PathBuf::new()).unwrap_err();
+    assert!(err.contains("auxiliary output 3 was requested"), "{err}");
+    project.tracks[0].mix.sends.clear();
     state.load_project(&project, PathBuf::new()).unwrap();
-    // The unsupported send falls back to the previous main-only behaviour.
     assert!(state.source_outputs[0].aux_pairs().is_empty());
     assert!(state.aux_buffers.is_empty());
     let mixed = state.render_chunk(super::CHUNK_FRAMES);

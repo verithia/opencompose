@@ -3176,6 +3176,8 @@ button:disabled {
 
 /* The plan the conversation follows, above its goal. */
 .ai-plan-strip {
+  max-height: min(25vh, 180px);
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -3217,8 +3219,21 @@ button:disabled {
 
 .ai-plan-item.in_progress .ai-plan-status { color: var(--accent); }
 
-.ai-plan-text {
+.ai-plan-content {
   flex: 1;
+  min-width: 0;
+}
+
+.ai-plan-evidence {
+  overflow-wrap: anywhere;
+}
+
+.ai-plan-evidence summary {
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.ai-plan-text {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

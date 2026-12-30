@@ -377,6 +377,19 @@ impl super::RenderState {
         if !deferred.is_pending(lane) {
             return Ok(());
         }
+        let target = self.source_tracks[lane];
+        let project = self.project.clone();
+        let requested = project
+            .as_ref()
+            .map_or_else(Vec::new, oc_engine::render_cache::aux_pairs_by_track);
+        let wanted = match &project {
+            Some(project) => super::lane_aux_pairs(
+                &built.source,
+                &requested[target],
+                &project.tracks[target].name,
+            )?,
+            None => &[],
+        };
         Self::prepare_source_chain(&mut built.chain)?;
         let key = deferred.keys[lane];
         deferred.admit(lane);
@@ -396,9 +409,8 @@ impl super::RenderState {
         self.source_specs[lane] = spec;
         self.extend_instrument_horizon()?;
 
-        let target = self.source_tracks[lane];
         let planned = self.track_latency_plan.get(target).copied().unwrap_or(0);
-        let Some(project) = self.project.clone() else {
+        let Some(project) = project else {
             return Ok(());
         };
         if latency > planned {
@@ -409,7 +421,7 @@ impl super::RenderState {
         } else {
             // The stand-in was silent, so the lane's delay lines start empty.
             self.source_delays[lane] = StereoDelayCompensator::new(planned - latency);
-            self.admit_lane_outputs(&project, lane, planned);
+            self.admit_lane_outputs(&project, lane, planned, wanted);
         }
         if self.dsp_cursor != 0 {
             self.history_gaps[lane] = true;
@@ -424,23 +436,23 @@ impl super::RenderState {
 
     /// Plan the admitted lane's output pairs and their delay lines without
     /// touching any other lane's audio in flight.
-    fn admit_lane_outputs(&mut self, project: &Project, lane: usize, planned: u32) {
+    fn admit_lane_outputs(
+        &mut self,
+        project: &Project,
+        lane: usize,
+        planned: u32,
+        wanted: &[usize],
+    ) {
         let track = self.source_tracks[lane];
-        let requested = oc_engine::render_cache::aux_pairs_by_track(project);
-        let pairs = requested.get(track).map(Vec::as_slice).unwrap_or(&[]);
         let name = project
             .tracks
             .get(track)
             .map_or("", |track| track.name.as_str());
-        let mut warned = std::mem::take(&mut self.warned_aux);
         let mut warned_ports = std::mem::take(&mut self.warned_ports);
         let plan = oc_engine::render_cache::TrackOutputPlan::new(project, track, self.sample_rate);
         let main_pair = self.lane_main_pair(&plan, lane, track, name, &mut warned_ports);
-        let wanted =
-            super::supported_aux_pairs(&self.renderers[lane], pairs, track, name, &mut warned);
-        self.warned_aux = warned;
         self.warned_ports = warned_ports;
-        self.source_outputs[lane] = oc_engine::block_source::SourceOutput::new(main_pair, &wanted);
+        self.source_outputs[lane] = oc_engine::block_source::SourceOutput::new(main_pair, wanted);
         let delay = planned.saturating_sub(self.renderers[lane].latency_samples());
         self.aux_delays[lane] = wanted
             .iter()

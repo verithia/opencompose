@@ -116,7 +116,7 @@ pub fn local_tools() -> Vec<ToolSpec> {
             }),
         },
         arguments::tool::<crate::ai::plan_update::PlanUpdateArgs>(
-            "Record the goal this conversation works toward and the plan it follows. Omit goal or items to leave that part unchanged; pass goal: null or an empty items list to clear it. At most one item may be in progress.",
+            "Record the conversation goal and plan. Omit goal or items to keep it. Pass goal: null or an empty items list to clear it. At most one item may be in progress. Optional step evidence cites the evidence_call or native_reference from a prior result and can record a listening judgment or rejection reason. A done status alone expresses plan progress.",
         ),
         arguments::tool::<crate::agent_tools::question::AskUserArgs>(
             "Ask the person one question when the decision is theirs, such as a creative direction you cannot infer. Offer at most six short options, or omit them for a free-text answer. A session with nobody to ask answers immediately that no user is available.",

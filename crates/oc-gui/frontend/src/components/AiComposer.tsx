@@ -49,7 +49,28 @@ export function AiComposer(props: {
               <li class={`ai-plan-item ${item.status}`}>
                 <span class="ai-plan-index">{index() + 1}.</span>
                 <span class="ai-plan-status">{i18n.t(`ai.plan.status.${item.status}` as I18nKey)}</span>
-                <span class="ai-plan-text selectable">{item.text}</span>
+                <div class="ai-plan-content selectable">
+                  <div class="ai-plan-text">{item.text}</div>
+                  <Show when={item.evidence}>
+                    {evidence => (
+                      <details class="ai-plan-evidence">
+                        <summary>{i18n.t("ai.plan.notes")}</summary>
+                        <Show when={evidence().judgment}>
+                          <div><strong>{i18n.t("ai.plan.judgment")}</strong> {evidence().judgment}</div>
+                        </Show>
+                        <Show when={evidence().rejection_reason}>
+                          <div><strong>{i18n.t("ai.plan.rejected")}</strong> {evidence().rejection_reason}</div>
+                        </Show>
+                        <For each={evidence().references}>
+                          {ref => <div>
+                            {i18n.t(ref.kind === "tool_result" ? "ai.plan.pastCall" : "ai.plan.pastAudio")}{" "}
+                            <bdi>{ref.kind === "tool_result" ? ref.call : ref.reference}</bdi>
+                          </div>}
+                        </For>
+                      </details>
+                    )}
+                  </Show>
+                </div>
               </li>
             )}
           </For>

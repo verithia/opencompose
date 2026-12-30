@@ -36,11 +36,10 @@ Streaming playback reports routing problems when it rebuilds its lanes.
   so that fallback is a debug note, not a warning.
 - A track that asks for a later pair or port the instrument does not declare
   loses that output, so it warns once per track.
-- An auxiliary send to an output the instrument does not expose warns once per
-  (track, pair).
 
-Those rules keep a load quiet while the mix is unchanged and keep `warn` for a
-signal that really disappears.
+When an auxiliary send refers to a pair outside the instrument's loaded
+layout, streaming playback and offline rendering refuse the route. The error
+reports the requested output and the number of available stereo pairs.
 
 ## Delay-compensation diagnostics on lowered stage buses
 
@@ -61,6 +60,6 @@ prints nothing of it.
 - `crates/oc-engine/src/render_warnings.rs` records, counts and drains a pass.
 - `crates/oc-engine/src/interpret/mapping.rs` warns that a drum hit has no pad.
 - `crates/oc-engine/src/render_cache/helpers.rs` resolves a track's output pair
-  and says whether the request reaches beyond the main pair.
+  and checks auxiliary sends against the loaded layout.
 - `crates/oc-gui/frontend/src-tauri/src/render_thread.rs` reports the routing
   fallbacks of streaming playback.

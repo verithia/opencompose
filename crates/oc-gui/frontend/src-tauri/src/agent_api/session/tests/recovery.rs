@@ -40,6 +40,7 @@ fn attached_reconnect_recovers_an_edit_without_importing_panel_state() {
         items: vec![PlanItem {
             text: PLAN_TEXT.to_owned(),
             status: PlanStatus::Done,
+            evidence: None,
         }],
     };
     store

@@ -261,44 +261,14 @@ impl Changes {
         let (clip, block) = local_clip(reader, previous)?;
         let replacement = Source::Definition(0);
         let (updated, _) = selected(new, replacement)?;
-        let mut edits = self.local_edits(reader, (&block, &clip.content), new, replacement)?;
-        let source = reader.text();
-        let start = block.span.start();
-        let margin = margin(source, &block);
-        let subtree = reader.subtree_range(clip.id.0).ok_or_else(target)?;
-        let end = definition_end(source, subtree.end, margin.len());
-        match previous {
-            Source::Definition(_) => edits.push((
-                definition_symbol(source, &block).ok_or_else(target)?,
-                new.source.text[definition_symbol(new.source.text, updated).ok_or_else(target)?]
-                    .to_owned(),
-            )),
-            Source::Placement { .. } => {
-                // The original placement still owns its header comment.
-                let after = block.span.end();
-                let stop = source[after..]
-                    .find(['\r', '\n'])
-                    .map_or(source.len(), |offset| after + offset);
-                edits.push((start..stop, updated.text.to_owned()));
-            }
-        }
-        for (range, _) in &mut edits {
-            if range.start < start || range.end > end {
-                return Err(target());
-            }
-            *range = range.start - start..range.end - start;
-        }
-        let copy = render_splices(&source[start..end], edits)?;
-        if margin.is_empty() {
-            return Ok(copy);
-        }
-        let mut lines = copy.split_inclusive('\n');
-        let mut lifted = String::with_capacity(copy.len());
-        lifted.push_str(lines.next().ok_or_else(target)?);
-        for line in lines {
-            lifted.push_str(line.strip_prefix(margin).unwrap_or(line));
-        }
-        Ok(lifted)
+        let edits = self.local_edits(reader, (&block, &clip.content), new, replacement)?;
+        crate::state::clip_document::splice::copy_definition(
+            reader.text(),
+            &block,
+            new.source.text,
+            updated,
+            edits,
+        )
     }
 
     fn local_edits(
@@ -494,16 +464,6 @@ impl Changes {
     }
 }
 
-fn definition_symbol(source: &str, line: &Line<'_>) -> Option<Range<usize>> {
-    let header = line.header_range()?;
-    let name = source
-        .get(header.clone())?
-        .split_once(char::is_whitespace)?
-        .1
-        .trim_start();
-    Some(header.end - name.len()..header.end)
-}
-
 fn local_clip(
     reader: &OwnedEditSession,
     previous: Source,
@@ -529,27 +489,6 @@ fn local_clip(
     }
     .ok_or_else(target)?;
     Ok((clip, block))
-}
-
-pub(super) fn next_line(source: &str, at: usize) -> usize {
-    source[at..]
-        .find('\n')
-        .map_or(source.len(), |offset| at + offset + 1)
-}
-
-pub(super) fn definition_end(source: &str, last_token: usize, indent: usize) -> usize {
-    let mut end = next_line(source, last_token);
-    let mut cursor = end;
-    for line in source[end..].split_inclusive('\n') {
-        cursor += line.len();
-        let text = line.trim_start();
-        if text.starts_with("//") && line.len() - text.len() > indent {
-            end = cursor;
-        } else if !text.is_empty() {
-            break;
-        }
-    }
-    end
 }
 
 /// Source bytes that hold `key: value` with one separator, or the whole

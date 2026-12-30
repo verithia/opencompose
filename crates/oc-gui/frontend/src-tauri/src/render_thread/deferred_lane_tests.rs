@@ -213,19 +213,45 @@ fn the_render_worker_publishes_the_project_before_its_later_lanes_load() {
     }
 }
 
-/// A later lane that brings an auxiliary return still renders with the rest
-/// of the block on the workers: its return joins the tables the schedule
-/// binds, instead of sending every following block down the staged path.
-#[test]
-fn a_later_lane_with_an_aux_return_keeps_the_block_scheduled() {
-    let project = oc_dsl::parse(
+fn later_aux_project(pair: u32) -> Project {
+    oc_dsl::parse(&format!(
         "@project\n  tempo: 120\n@preset gated\n  source: vst3\n  plugin: \"test.fake.note_gated\"\n\
          @preset split\n  source: vst3\n  plugin: \"test.fake.two_bus\"\n\
          @track lead | preset: gated, instrument: keys/kontakt\n  @phrase a [1:1 - 2:1]\n    C4 w\n\
-         @track host | preset: split, instrument: synth/pad\n  mix: | send(host.out2->drums: 100%)\n\
+         @track host | preset: split, instrument: synth/pad\n  mix: | send(host.out{pair}->drums: 100%)\n\
          \x20 @phrase b [3:1 - 4:1]\n    E4 w\n@bus drums\n  routes: [master]\n",
-    )
-    .unwrap();
+    ))
+    .unwrap()
+}
+
+#[test]
+fn streaming_refuses_an_invalid_aux_pair_when_a_deferred_lane_loads() {
+    let mut state = loaded(&later_aux_project(3), true);
+    assert!(state.deferred.as_ref().unwrap().is_pending(1));
+    render_until(&mut state, u64::from(RATE), &mut Vec::new());
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    state.request_deferred_lane(&tx, None);
+    let Ok(SourceWork::Lane(request)) = rx.try_recv() else {
+        panic!("the state asked for no lane");
+    };
+    let error = state
+        .admit_lane(request.lane, request.build().unwrap())
+        .unwrap_err();
+    assert!(
+        error.contains("auxiliary output 3 was requested"),
+        "{error}"
+    );
+    assert!(state.deferred.as_ref().unwrap().is_pending(1));
+    assert!(state.renderers[1].is_silent());
+    assert!(state.source_outputs[1].aux_pairs().is_empty());
+}
+
+/// A later lane that brings an auxiliary return still renders with the rest
+/// of the block on the workers: its return joins the tables the schedule binds.
+#[test]
+fn a_later_lane_with_an_aux_return_keeps_the_block_scheduled() {
+    let project = later_aux_project(2);
     let mut state = loaded(&project, true);
     state.block_workers =
         Some(oc_engine::block_workers::BlockWorkers::new(4, "ocp-test-block", || {}).unwrap());

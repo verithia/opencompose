@@ -159,6 +159,18 @@ impl PlacementOperation {
                 )?
                 .render(source));
             }
+            if matches!(op, Edit::MakeClipUnique { .. }) {
+                let (row, slot) = ClipSession::placement_slot(session, editor.project(), id)
+                    .ok_or_else(missing_source_owner)?;
+                let old = match session
+                    .and_then(|s| s.readback(source))
+                    .and_then(|r| r.document(source))
+                {
+                    Some(doc) => doc,
+                    None => authored::parse_document(source)?,
+                };
+                return splice::make_unique(&old, canonical, row, slot);
+            }
             // Resolve source ordinals after the typed operation accepts the target.
             let before = index(editor.project())?;
             match op {
@@ -167,9 +179,6 @@ impl PlacementOperation {
                 }
                 Edit::TrimBoundary { .. } => {
                     splice::trim_placement(source, editor.project(), canonical, before)
-                }
-                Edit::MakeClipUnique { .. } => {
-                    splice::isolate(&authored::parse_document(source)?, canonical, before)
                 }
                 _ => Err(unsupported_placement_edit()),
             }
