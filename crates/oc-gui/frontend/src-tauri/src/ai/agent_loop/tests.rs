@@ -183,9 +183,22 @@ impl Fake {
 impl Host for Fake {
     type PreparedEdit = host::PreparedEdit;
 
-    async fn verify_plan_audio(&self, reference: &str, cancel: &Cancel) -> PlanAudioCheck {
-        self.store
-            .verify_plan_audio(&self.session, reference, &cancel.flag())
+    async fn plan_audio_tool(&self, reference: &str) -> Option<ToolId> {
+        self.store.native_audio_tool(&self.session, reference).ok()
+    }
+
+    async fn verify_plan_audio(
+        &self,
+        reference: &str,
+        toolsets: Option<&[String]>,
+        cancel: &Cancel,
+    ) -> PlanAudioCheck {
+        self.store.verify_plan_audio(
+            &self.session,
+            reference,
+            |tool| plan_evidence::allows_audio_origin(tool, toolsets),
+            &cancel.flag(),
+        )
     }
 
     fn checkpoint_steering(&self) -> bool {

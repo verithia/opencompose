@@ -189,7 +189,9 @@ request can support an update, including structured summary evidence. A result
 from a sibling call in the same reply becomes visible in the next request.
 An unrecognized, ambiguous or unauthorized citation refuses the entire update.
 The host binds a saved receipt citation to its result hash. A summary needs
-the originating tool identity to authorize a new citation.
+the originating tool identity to authorize a new receipt citation. A native
+audio citation uses the originating tool recorded by the session's grant,
+including after compaction. The tool must be enabled when adding the citation.
 
 An item can also carry `judgment` and `rejection_reason`. These are agent
 notes, bounded to 200 characters each and 800 characters across the plan.

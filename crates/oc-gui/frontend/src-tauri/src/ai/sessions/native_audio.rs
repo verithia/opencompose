@@ -34,6 +34,7 @@ pub enum PlanAudioCheck {
     Verified,
     Deferred,
     Unavailable,
+    Unauthorized,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -187,6 +188,13 @@ pub(super) struct Grant {
 }
 
 impl Grant {
+    fn tool(&self) -> ToolId {
+        match &self.provenance {
+            Provenance::Capture { .. } => ToolId::RenderRange,
+            Provenance::Audition { .. } => ToolId::AuditionRange,
+        }
+    }
+
     pub(super) fn capture(input: &File, artifact: ArtifactClock) -> Result<Self, String> {
         let context = &artifact.context;
         if context.partial_render
@@ -543,11 +551,7 @@ impl Store {
         reference: &str,
     ) -> Result<ToolId, String> {
         let token = reference_token(reference).ok_or("Invalid native audio reference")?;
-        let grant = self.load_native_grant(session, token)?;
-        Ok(match grant.provenance {
-            Provenance::Capture { .. } => ToolId::RenderRange,
-            Provenance::Audition { .. } => ToolId::AuditionRange,
-        })
+        Ok(self.load_native_grant(session, token)?.tool())
     }
 
     pub(super) fn open_native_grant(
@@ -600,11 +604,15 @@ impl Store {
         &self,
         session: &str,
         reference: &str,
+        allows_origin: impl FnOnce(ToolId) -> bool,
         cancel: &AtomicBool,
     ) -> PlanAudioCheck {
         let check = || -> Result<PlanAudioCheck, String> {
             let token = reference_token(reference).ok_or("Invalid native audio reference")?;
             let grant = self.load_native_grant(session, token)?;
+            if !allows_origin(grant.tool()) {
+                return Ok(PlanAudioCheck::Unauthorized);
+            }
             let path = self.native_artifact_path(token)?;
             let bytes = match &grant.provenance {
                 Provenance::Capture { artifact } => artifact.encoded_bytes,
@@ -927,8 +935,18 @@ pub(crate) mod tests {
             .retain_render_set(&session.id, &workspace, &wav, &sha, &cancel)
             .unwrap();
         let reference = receipt["native_reference"].as_str().unwrap();
+        let render_only = |tool| tool == ToolId::RenderRange;
+        let audition_only = |tool| tool == ToolId::AuditionRange;
         assert_eq!(
-            store.verify_plan_audio(&session.id, reference, &cancel),
+            store.native_audio_tool(&session.id, reference),
+            Ok(ToolId::RenderRange)
+        );
+        assert_eq!(
+            store.verify_plan_audio(&session.id, reference, audition_only, &cancel),
+            PlanAudioCheck::Unauthorized
+        );
+        assert_eq!(
+            store.verify_plan_audio(&session.id, reference, render_only, &cancel),
             PlanAudioCheck::Deferred
         );
         assert!(
@@ -948,7 +966,7 @@ pub(crate) mod tests {
         file.write_all(&[0]).unwrap();
         drop(file);
         assert_eq!(
-            store.verify_plan_audio(&session.id, reference, &cancel),
+            store.verify_plan_audio(&session.id, reference, render_only, &cancel),
             PlanAudioCheck::Deferred
         );
         assert!(
@@ -959,8 +977,12 @@ pub(crate) mod tests {
 
         std::fs::remove_file(archive).unwrap();
         assert_eq!(
-            store.verify_plan_audio(&session.id, reference, &cancel),
+            store.verify_plan_audio(&session.id, reference, render_only, &cancel),
             PlanAudioCheck::Unavailable
+        );
+        assert_eq!(
+            store.verify_plan_audio(&session.id, reference, audition_only, &cancel),
+            PlanAudioCheck::Unauthorized
         );
     }
 

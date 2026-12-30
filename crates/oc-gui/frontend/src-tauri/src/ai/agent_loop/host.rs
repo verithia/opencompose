@@ -29,6 +29,7 @@ use crate::ai_service::{AiError, Requests, TurnChannels, TurnRequest};
 use crate::commands::AiProviderEntry;
 use crate::commands::clip_reply::ScopedClipEdit;
 use crate::state::{AppState, TransactionPublication};
+use crate::tool_registry::ToolId;
 use questions::{PENDING, Waiting, wait_for};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -684,13 +685,35 @@ impl Host for AppHost {
         outcome
     }
 
-    async fn verify_plan_audio(&self, reference: &str, cancel: &Cancel) -> PlanAudioCheck {
+    async fn plan_audio_tool(&self, reference: &str) -> Option<ToolId> {
         let session = self.session_id.clone();
         let reference = reference.to_owned();
-        let cancel = cancel.flag();
-        self.blocking(move |_| Store::config().verify_plan_audio(&session, &reference, &cancel))
+        self.blocking(move |_| Store::config().native_audio_tool(&session, &reference).ok())
             .await
-            .unwrap_or(PlanAudioCheck::Unavailable)
+            .ok()
+            .flatten()
+    }
+
+    async fn verify_plan_audio(
+        &self,
+        reference: &str,
+        toolsets: Option<&[String]>,
+        cancel: &Cancel,
+    ) -> PlanAudioCheck {
+        let session = self.session_id.clone();
+        let reference = reference.to_owned();
+        let toolsets = toolsets.map(<[String]>::to_vec);
+        let cancel = cancel.flag();
+        self.blocking(move |_| {
+            Store::config().verify_plan_audio(
+                &session,
+                &reference,
+                |tool| super::plan_evidence::allows_audio_origin(tool, toolsets.as_deref()),
+                &cancel,
+            )
+        })
+        .await
+        .unwrap_or(PlanAudioCheck::Unavailable)
     }
 
     async fn ask(&self, request: ApprovalRequest) -> Option<Decision> {

@@ -564,10 +564,18 @@ pub trait Host: Sync {
     ) -> impl Future<Output = Result<(), String>> + Send {
         async { Ok(()) }
     }
-    /// Verifies the original native artifact in this conversation's archive.
+    /// Looks up the origin of the conversation's grant without reading audio.
+    fn plan_audio_tool(
+        &self,
+        _reference: &str,
+    ) -> impl Future<Output = Option<crate::tool_registry::ToolId>> + Send {
+        async { None }
+    }
+    /// Checks the grant's origin before verifying the original native artifact.
     fn verify_plan_audio(
         &self,
         _reference: &str,
+        _toolsets: Option<&[String]>,
         _cancel: &Cancel,
     ) -> impl Future<Output = PlanAudioCheck> + Send {
         async { PlanAudioCheck::Unavailable }
@@ -963,13 +971,24 @@ impl<H: Host> Turn<'_, H> {
                         let PlanReference::NativeAudio { reference } = reference else {
                             unreachable!("audio observations belong to native audio references")
                         };
-                        match self.host.verify_plan_audio(reference, &self.cancel).await {
+                        match self
+                            .host
+                            .verify_plan_audio(
+                                reference,
+                                self.spec.toolsets.as_deref(),
+                                &self.cancel,
+                            )
+                            .await
+                        {
                             PlanAudioCheck::Verified => Observation::Audio.label(),
                             PlanAudioCheck::Deferred => {
                                 "Original native audio listed (verify the artifact on access)"
                             }
                             PlanAudioCheck::Unavailable => {
                                 "Historical native audio (original artifact unavailable)"
+                            }
+                            PlanAudioCheck::Unauthorized => {
+                                "Historical reference (unresolved or unauthorized at this cut)"
                             }
                         }
                     }
@@ -1302,7 +1321,7 @@ impl<H: Host> Turn<'_, H> {
             return match local {
                 LocalTool::AskUser => self.ask_user_call(call, &args, ran).await,
                 LocalTool::ReadToolcall => Ok(self.read_toolcall(&args, ran).await),
-                LocalTool::PlanUpdate => Ok(self.plan_update(&args, visible, ran)),
+                LocalTool::PlanUpdate => Ok(self.plan_update(&args, visible, ran).await),
                 LocalTool::EditSubtree => self.edit_subtree(call, &args, gate.need).await.map(
                     |(result, changes, failed, declined)| Ran {
                         result,
@@ -1546,19 +1565,38 @@ impl<H: Host> Turn<'_, H> {
         ran
     }
 
-    fn plan_update(&self, args: &Map<String, Value>, visible: usize, mut ran: Ran) -> Ran {
+    async fn plan_update(&self, args: &Map<String, Value>, visible: usize, mut ran: Ran) -> Ran {
         use crate::tool_registry::arguments::ToolArguments;
-        match crate::ai::plan_update::PlanUpdateArgs::decode(&Value::Object(args.clone()))
-            .map_err(|error| error.to_string())
-            .and_then(|args| args.into_states())
-            .and_then(|mut states| {
-                plan_evidence::validate(
-                    &mut states,
-                    &self.wire[..visible],
-                    self.spec.toolsets.as_deref(),
-                )?;
-                Ok(states)
-            }) {
+        use std::collections::HashSet;
+
+        let selection = self.spec.toolsets.as_deref();
+        let states = async {
+            let mut states = crate::ai::plan_update::PlanUpdateArgs::decode(&Value::Object(args.clone()))
+                .map_err(|error| error.to_string())?
+                .into_states()?;
+            plan_evidence::validate(&mut states, &self.wire[..visible], selection)?;
+            let mut checked = HashSet::new();
+            for reference in states
+                .iter()
+                .filter_map(|state| match state {
+                    SessionState::PlanSet { items } => Some(items.as_slice()),
+                    _ => None,
+                })
+                .flat_map(plan_evidence::references)
+            {
+                if let PlanReference::NativeAudio { reference } = reference
+                    && checked.insert(reference)
+                    && !self.host.plan_audio_tool(reference).await.is_some_and(|tool| {
+                        plan_evidence::allows_audio_origin(tool, selection)
+                    })
+                {
+                    return Err("Plan audio evidence requires an authorized native reference in this conversation.".into());
+                }
+            }
+            Ok::<_, String>(states)
+        }
+        .await;
+        match states {
             Ok(states) => {
                 ran.states = states;
                 ran.result = json!({ "status": "ok" });

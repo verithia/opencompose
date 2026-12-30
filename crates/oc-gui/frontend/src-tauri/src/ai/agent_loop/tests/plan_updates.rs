@@ -333,9 +333,16 @@ fn plan_evidence_reopens_audio_and_keeps_the_rejection_when_the_artifact_expires
     reopened
         .release_native_audio(&fake.session, &[reference.into()])
         .unwrap();
+    fake.world()
+        .replies
+        .push_back(Ok(citation_round("expired-reference", cited.clone())));
     let mut spec = fake.spec(SessionPermission::Write);
     spec.wire.splice(1..1, saved);
     block_on(run_turn(&fake, spec, fake.cancel.clone()));
+    assert_eq!(
+        fake.results().last().unwrap().1["error"],
+        "Plan audio evidence requires an authorized native reference in this conversation."
+    );
     let world = fake.world();
     let plan = derived_plan(world.sent.last().unwrap());
     assert!(plan.contains("original artifact unavailable"), "{plan}");
@@ -354,6 +361,55 @@ fn plan_evidence_reopens_audio_and_keeps_the_rejection_when_the_artifact_expires
         .push_back(Ok(citation_round("after-rewind", cited)));
     block_on(fake.run(SessionPermission::Write));
     assert!(fake.results().last().unwrap().1["error"].is_string());
+}
+
+#[test]
+fn compacted_native_audio_uses_the_current_grant_and_tool_authority() {
+    use crate::ai::sessions::continuity::EvidenceReference;
+    use crate::ai::sessions::message_protocol::{self, MessageMeta, SummaryMeta};
+    use crate::ai::sessions::native_audio::tests::capture;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let workspace = workspace.path().canonicalize().unwrap();
+    let (wav, sha) = capture(&workspace, 7, 0);
+    let fake = Fake::new(Vec::new());
+    let retained = fake
+        .store
+        .retain_render_set(&fake.session, &workspace, &wav, &sha, &fake.cancel.flag())
+        .unwrap();
+    let reference = retained["native_reference"].as_str().unwrap();
+    let cited = json!({"kind": "native_audio", "reference": reference});
+    let summary = message_protocol::typed_row(
+        MessageMeta::Summary(SummaryMeta {
+            evidence: vec![EvidenceReference::NativeAudio {
+                reference: reference.into(),
+            }],
+            ..Default::default()
+        }),
+        format!("Historical capture {reference}"),
+    );
+    for (id, toolsets, expected) in [
+        ("removed-origin", Some(vec!["dsl-edit".into()]), false),
+        (
+            "restored-origin",
+            Some(vec!["dsl-edit".into(), "ears".into()]),
+            true,
+        ),
+    ] {
+        fake.world()
+            .replies
+            .push_back(Ok(citation_round(id, cited.clone())));
+        let mut spec = fake.spec(SessionPermission::Write);
+        spec.toolsets = toolsets;
+        spec.wire.insert(1, summary.clone());
+        let outcome = block_on(run_turn(&fake, spec, fake.cancel.clone()));
+        assert!(!outcome.failed, "{outcome:?}");
+        let (_, result) = fake.results().pop().unwrap();
+        assert_eq!(result["status"] == "ok", expected, "{result}");
+        let world = fake.world();
+        let derived = derived_plan(world.sent.last().unwrap());
+        assert_eq!(derived.contains("Original native audio verified"), expected);
+    }
 }
 
 #[test]
