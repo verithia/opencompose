@@ -603,6 +603,7 @@ export const COMMANDS: readonly Command[] = [
   },
   {
     id: "edit.split",
+    guard: "editable",
     labelKey: "command.edit.split",
     category: "edit",
     defaultBinding: null,

@@ -2221,3 +2221,130 @@ it("commits a marker at a triplet position without rounding it down to a sixteen
     expect(change?.[1].request.action).toMatchObject({kind: "move", name: "Cue", position: {authored: "1/3q"}});
   });
 });
+
+function linkedFixture() {
+  const next = fixture(2);
+  Object.assign(next.authored.project, { placement_groups: [
+    { id: 18, name: "Duo", members: [4, 6], linked_operations: ["Selection", "Move", "Duplicate"] },
+  ] });
+  expect(store.applyExternalSnapshot(next)).toBe(true);
+  panelStore.setActiveRegion("timeline");
+  render(() => <ClipTimeline />);
+}
+
+const selectionCalls = () => invokeMock.mock.calls.filter(([cmd]) => cmd === "clip_edit_selection")
+  .map(([, args]) => args.request);
+
+it("highlights linked placements but sends only the explicit anchor to a remapped duplicate", async () => {
+  linkedFixture();
+  fireEvent.click(placement(6));
+  expect(placement(4)).toHaveAttribute("aria-pressed", "true");
+  expect(placement(6)).toHaveAttribute("aria-description", "Duo");
+  invokeMock.mockResolvedValueOnce({ edit: fixture(3), selected: [4, 6] });
+  try {
+    expect(setBinding("edit.duplicate", parseBinding("Mod+Shift+Y")!).ok).toBe(true);
+    expect(dispatchKeydown(new KeyboardEvent("keydown", { key: "y", ctrlKey: true, shiftKey: true }))).toBe(true);
+    await waitFor(() => expect(selectionCalls()).toMatchObject([{ action: { kind: "duplicate" }, ids: [6], single: false }]));
+    await waitFor(() => expect(store.documentRevision()).toBe(3));
+  } finally { resetBinding("edit.duplicate"); }
+});
+
+it("keeps a single-member override and leaves text and inactive panels alone", async () => {
+  linkedFixture();
+  fireEvent.click(placement(6), { altKey: true });
+  expect(placement(4)).toHaveAttribute("aria-pressed", "false");
+  const copy = () => dispatchKeydown(new KeyboardEvent("keydown", { key: "c", ctrlKey: true }));
+  const input = document.createElement("input");
+  document.body.appendChild(input);
+  input.focus();
+  try { expect(copy()).toBe(false); } finally { input.remove(); }
+  panelStore.setActiveRegion("bottom");
+  expect(copy()).toBe(false);
+  expect(selectionCalls()).toEqual([]);
+  panelStore.setActiveRegion("timeline");
+  invokeMock.mockResolvedValueOnce({ edit: null, selected: [6] });
+  expect(copy()).toBe(true);
+  await waitFor(() => expect(selectionCalls()).toMatchObject([{ action: { kind: "copy" }, ids: [6], single: true }]));
+  expect(store.documentRevision()).toBe(2);
+});
+
+it("toggles explicit picks and groups once through the registered command", async () => {
+  render(() => <ClipTimeline />);
+  panelStore.setActiveRegion("timeline");
+  fireEvent.click(placement(4));
+  fireEvent.click(placement(6), { shiftKey: true });
+  expect(placement(4)).toHaveAttribute("aria-pressed", "true");
+  expect(placement(6)).toHaveAttribute("aria-pressed", "true");
+  invokeMock.mockResolvedValueOnce({ edit: fixture(2), selected: [4, 6] });
+  expect(dispatchKeydown(new KeyboardEvent("keydown", { key: "g", ctrlKey: true }))).toBe(true);
+  await waitFor(() => expect(selectionCalls()).toMatchObject([{ action: { kind: "group" }, ids: [4, 6] }]));
+  await waitFor(() => expect(store.documentRevision()).toBe(2));
+});
+
+it("previews the entire linked move and cancels without a write", () => {
+  linkedFixture();
+  const band = document.querySelector('[data-clip-row="7"] .clip-band');
+  Object.defineProperty(document, "elementFromPoint", { value: () => band, configurable: true });
+  try {
+    pointer(placement(4), "down", 10);
+    pointer(window, "move", 66, 100);
+    expect(band?.querySelectorAll(".clip-drop")).toHaveLength(2);
+    pointer(window, "cancel", 66, 100);
+    expect(document.querySelector(".clip-drop")).toBeNull();
+    expect(selectionCalls()).toEqual([]);
+  } finally { Reflect.deleteProperty(document, "elementFromPoint"); }
+});
+
+it("does not delete or duplicate the previous placement after choosing a section", async () => {
+  withSections();
+  panelStore.setActiveRegion("timeline");
+  fireEvent.click(placement(4));
+  fireEvent.click(screen.getByRole("button", {name: /^Lead 2:1:0/}));
+  await waitFor(() => expect(store.loopRegion()).toEqual({start: 4, end: 10}));
+  expect(placement(4)).toHaveAttribute("aria-pressed", "false");
+  dispatchKeydown(new KeyboardEvent("keydown", { key: "Backspace" }));
+  dispatchKeydown(new KeyboardEvent("keydown", { key: "d", ctrlKey: true }));
+  expect(selectionCalls()).toEqual([]);
+  expect(edits()).toEqual([]);
+  await store.clearLoopRegion();
+});
+
+it("explains why a partial group cannot be cut without changing the selection", async () => {
+  linkedFixture();
+  fireEvent.click(placement(4), { altKey: true });
+  invokeMock.mockRejectedValueOnce({code: "clip.partial_group", message: "refused"});
+  expect(dispatchKeydown(new KeyboardEvent("keydown", {key: "x", ctrlKey: true}))).toBe(true);
+  await waitFor(() => expect(store.error()).toBe(i18n.t("arrangement.partialGroup")));
+  expect(placement(4)).toHaveAttribute("aria-pressed", "true");
+  expect(placement(6)).toHaveAttribute("aria-pressed", "false");
+  expect(store.documentRevision()).toBe(2);
+});
+
+it("box-selects across rows and keeps the last picks when another box is cancelled", async () => {
+  const next = fixture(2);
+  const [upper, lower] = next.authored.project.tracks;
+  lower.placements.push(upper.placements.pop()!);
+  expect(store.applyExternalSnapshot(next)).toBe(true);
+  const { container } = render(() => <ClipTimeline />);
+  const rows = container.querySelectorAll(".clip-row");
+  rows.forEach((row, i) => Object.defineProperties(row, {
+    offsetTop: { value: 60 + i * 54 }, offsetHeight: { value: 54 },
+  }));
+  const band = rows[0].querySelector(".clip-band")!;
+  const begin = () => {
+    const down = new MouseEvent("pointerdown", { bubbles: true, shiftKey: true, clientX: 300, clientY: 75 });
+    Object.defineProperty(down, "pointerId", { value: 5 });
+    band.dispatchEvent(down);
+    pointer(window, "move", 40, 151);
+  };
+  begin();
+  expect(container.querySelector(".clip-selection-box")).not.toBeNull();
+  pointer(window, "up", 40, 151);
+  expect(placement(4)).toHaveAttribute("aria-pressed", "true");
+  expect(placement(6)).toHaveAttribute("aria-pressed", "true");
+  begin();
+  fireEvent.keyDown(window, {key: "Escape"});
+  expect(container.querySelector(".clip-selection-box")).toBeNull();
+  expect(placement(6)).toHaveAttribute("aria-pressed", "true");
+  expect(selectionCalls()).toEqual([]);
+});

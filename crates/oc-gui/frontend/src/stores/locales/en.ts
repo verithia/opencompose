@@ -21,6 +21,7 @@ export const en = {
   "arrangement.renameClip": "Rename clip…",
   "arrangement.nameRequired": "Enter a name.",
   "arrangement.duplicateName": "That name is already in use. Choose another.",
+  "arrangement.partialGroup": "Ungroup the placements before removing a single member.",
   "arrangement.labelError": "Could not apply this timeline edit. Check the name and current selection.",
   "arrangement.overlaps": "Overlapping clips ({n})",
   "status.terminalWriting": "Terminal editing…",

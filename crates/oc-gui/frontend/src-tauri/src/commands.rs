@@ -27,6 +27,8 @@ pub(crate) mod clip_reply;
 mod clip_routes;
 mod clip_samples;
 mod clip_scoped;
+mod clip_selection;
+pub use clip_selection::*;
 mod clip_sections;
 mod clip_tracks;
 mod control_links;

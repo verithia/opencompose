@@ -2,6 +2,7 @@ import { For, Show, createEffect, on, createMemo, createSignal, onCleanup } from
 import { clipEditSections, type ClipSectionAction } from "../stores/api";
 import { gridDivision, snappedQuarterText, snapQuarterToGrid } from "../stores/grid";
 import { isSecondaryClick } from "../stores/gesture";
+import { timelineEditError } from "./PlacementSelection";
 import { i18n } from "../stores/i18n";
 import { store } from "../stores/project";
 import type { BarBeat } from "../types/project";
@@ -29,6 +30,7 @@ export function createClipSections(options: {
   scale: () => number;
   bounds: () => {left: number; right: number};
   blocked: () => boolean;
+  takeFocus: () => void;
   at: (clientX: number) => number;
 }) {
   const { clock, scale, bounds, blocked, at } = options;
@@ -70,7 +72,7 @@ export function createClipSections(options: {
       await store.scopedEdit(revision, base => clipEditSections(base, action));
     } catch (e) {
       if (revision === store.documentRevision())
-        store.setError(e && typeof e === "object" && "message" in e ? String(e.message) : String(e));
+        store.setError(timelineEditError(e));
     }
   }
   function addItems(q: number): ContextMenuItem[] {
@@ -89,6 +91,7 @@ export function createClipSections(options: {
     return items;
   }
   function select(span: Span) {
+    options.takeFocus();
     if (!store.loopPending()) void store.setLoopRegion(span.start, span.end);
   }
   function menu(e: MouseEvent, section: Span) {
@@ -187,7 +190,7 @@ export function createClipSections(options: {
       return items;
     });
     return <Show when={height()}>
-      <div class="clip-form-lane" style={{height: height() + "px"}}>
+      <div class="clip-form-lane" onFocusIn={options.takeFocus} onPointerDown={options.takeFocus} style={{height: height() + "px"}}>
         <div class="clip-gutter">
           <Show when={layout().rows}><span>{t("section.lane")}</span></Show>
           <Show when={keys().length}><small>{t("section.key")}</small></Show>

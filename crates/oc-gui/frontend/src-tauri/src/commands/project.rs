@@ -1130,6 +1130,7 @@ fn replace_project_unchecked_with_lease(
     install_document_with(inner, project, dsl_source, preload);
     super::shared::ScoreAutomationSource::bind_map(inner, score_map);
     inner.document_start = inner.revision;
+    inner.placement_clipboard = None;
     inner.attach_history(lease.as_ref());
     if let Some(notice) = version.notice() {
         log::warn!("project: {notice}");

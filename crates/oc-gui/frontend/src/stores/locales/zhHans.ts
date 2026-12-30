@@ -22,6 +22,7 @@ export const zhHans = {
   "arrangement.renameClip": "重命名乐段…",
   "arrangement.nameRequired": "请输入名称。",
   "arrangement.duplicateName": "该名称已被使用，请更换名称。",
+  "arrangement.partialGroup": "请先取消编组，再单独移除其中一个实例。",
   "arrangement.labelError": "无法应用此编辑。请检查名称和当前选择。",
   "arrangement.overlaps": "重叠乐段（{n}）",
   "status.terminalWriting": "终端正在编辑…",

@@ -1623,6 +1623,10 @@ pub struct AppStateInner {
     pub file_path: Option<PathBuf>,
     /// Installation revision, stable through saves and edits.
     pub(crate) document_start: u64,
+    pub(crate) placement_clipboard: Option<(
+        u64,
+        std::sync::Arc<oc_dsl::authored::ops::PlacementClipboard>,
+    )>,
     /// Successful saves and moves can leave both path and revision unchanged.
     pub(crate) save_epoch: u64,
     /// The exact on-disk content the open document came from, or last
@@ -1978,6 +1982,7 @@ impl AppState {
                     snapshot_clock: Default::default(),
                     file_path: None,
                     document_start: 0,
+                    placement_clipboard: None,
                     save_epoch: 0,
                     project_file: None,
                     project_origin: None,

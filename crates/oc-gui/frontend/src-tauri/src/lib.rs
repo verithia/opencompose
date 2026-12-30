@@ -374,6 +374,7 @@ pub fn run_with_options(path: Option<String>, diag: DiagOptions) {
             commands::clip_set_export_settings,
             commands::clip_edit_markers,
             commands::clip_edit_sections,
+            commands::clip_edit_selection,
             commands::clip_create,
             commands::clip_label,
             commands::clip_track_solo,

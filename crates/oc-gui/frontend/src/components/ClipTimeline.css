@@ -261,3 +261,14 @@
   background: currentColor; opacity: .45;
 }
 .clip-use .clip-trim:hover::after { opacity: 1; }
+
+.clip-selection-box {
+  position: absolute; z-index: 7; pointer-events: none;
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  border: 1px solid var(--accent);
+}
+.clip-use .clip-link {
+  position: absolute; top: 2px; left: 3px; width: 15px; height: 13px;
+  fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; pointer-events: none;
+}
+.clip-use:has(.clip-link) > span { padding-left: 20px; }

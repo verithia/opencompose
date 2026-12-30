@@ -10,7 +10,8 @@ use std::{
 mod definitions;
 mod placement;
 pub use placement::{
-    ArrangementEdit, ArrangementPlan, ArrangementRange, RangeTransfer, TransferKind,
+    ArrangementEdit, ArrangementPlan, ArrangementRange, PlacementClipboard, RangeTransfer,
+    SelectionAction, SelectionPlan, TransferKind,
 };
 pub use placement::{IsolatedPlacement, PlacementIsolation, TakeRegion};
 

@@ -396,3 +396,14 @@ export type ClipBusAction =
 
 export const manageClipBus = (base: ClipBase, action: ClipBusAction) =>
   invoke<EditReply>("clip_manage_bus", { request: { base, action } });
+
+export type PlacementAction =
+  | { kind: "group" | "ungroup" | "delete" | "copy" | "cut" | "duplicate" }
+  | { kind: "move"; anchor: number; track: number; start: string }
+  | { kind: "trim"; anchor: number; edge: "start" | "end"; position: string }
+  | { kind: "paste"; track?: number; start: string }
+  | { kind: "split"; position: string };
+
+export function editPlacementSelection(base: ClipBase, ids: number[], action: PlacementAction, single: boolean) {
+  return invoke<{ edit: EditReply | null; selected: number[] }>("clip_edit_selection", {request: { base, ids, action, single }});
+}

@@ -22,6 +22,7 @@ export const es = {
   "arrangement.renameClip": "Renombrar clip…",
   "arrangement.nameRequired": "Escribe un nombre.",
   "arrangement.duplicateName": "Ese nombre ya se usa. Elige otro.",
+  "arrangement.partialGroup": "Desagrupa las colocaciones antes de quitar una por separado.",
   "arrangement.labelError": "No se pudo aplicar el cambio. Comprueba el nombre y la selección actual.",
   "arrangement.overlaps": "Clips superpuestos ({n})",
   "status.terminalWriting": "Edición en terminal…",
