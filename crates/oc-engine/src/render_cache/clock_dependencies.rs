@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 
 pub const MAX_TAP_MEDIA_FACTS: usize = 128;
-const MAX_OBSERVED_MEDIA: usize = 1024;
+pub(super) const MAX_OBSERVED_MEDIA: usize = 1024;
 const MAX_HASH_BYTES: u64 = 1024 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -21,6 +21,7 @@ pub enum DependencyIssue {
     HostedInsert,
     InstrumentMediaUnverified,
     InstrumentTimingUnverified,
+    InstrumentStateUnverified,
     InsertMediaUnverified,
     ClipMediaUnverified,
     MediaIdentityChanged,
@@ -94,6 +95,7 @@ pub struct RangeDependencies {
     pub master: TapDependencies,
     pub tracks: Vec<TapDependencies>,
     pub buses: Vec<TapDependencies>,
+    pub stages: Vec<TapDependencies>,
 }
 
 #[derive(Default)]
@@ -120,9 +122,12 @@ pub(super) struct CaptureDependencies {
 }
 
 impl CaptureDependencies {
+    pub(super) fn prepare_timing(&mut self, tracks: usize) {
+        self.tracks.resize_with(tracks, TrackObservation::default);
+    }
+
     pub(super) fn prepare_tracks(&mut self, dirty: &[bool]) {
-        self.tracks
-            .resize_with(dirty.len(), TrackObservation::default);
+        self.prepare_timing(dirty.len());
         for (track, &dirty) in self.tracks.iter_mut().zip(dirty) {
             if !dirty {
                 track.issues.insert(DependencyIssue::ReusedSource);
@@ -143,6 +148,7 @@ impl CaptureDependencies {
         track: &Track,
     ) {
         let id = preset.and_then(|preset| preset.plugin.as_deref());
+        let open_synth = id == Some(oc_synth::synth::PLUGIN_ID);
         let observation = &mut self.tracks[target];
         let sample_instrument = matches!(
             id,
@@ -152,16 +158,7 @@ impl CaptureDependencies {
             Some(DependencyIssue::HostedInstrument)
         } else if builtin && sample_instrument {
             observation.pending_sample_sources += 1;
-            if id == Some(oc_synth::drumkit::PLUGIN_ID)
-                && (preset.is_some_and(|preset| instrument_files(&preset.params))
-                    || track.engine_params.as_deref().is_some_and(instrument_files))
-            {
-                // The duration probe has no version receipt, even when the
-                // subsequent kit voice decoder can report its exact files.
-                Some(DependencyIssue::InstrumentTimingUnverified)
-            } else {
-                None
-            }
+            None
         } else if !builtin
             || !matches!(
                 id,
@@ -171,15 +168,45 @@ impl CaptureDependencies {
                 preset.state.is_some()
                     || preset.create_from.is_some()
                     || preset.file.is_some()
-                    || instrument_files(&preset.params)
+                    || instrument_files(&preset.params, open_synth)
             })
-            || track.engine_params.as_deref().is_some_and(instrument_files)
+            || track
+                .engine_params
+                .as_deref()
+                .is_some_and(|params| instrument_files(params, open_synth))
         {
             Some(DependencyIssue::InstrumentMediaUnverified)
         } else {
             None
         };
         observation.issues.extend(issue);
+    }
+
+    pub(super) fn observe_synth_state(
+        &mut self,
+        track: usize,
+        params: &[(String, ParamValue)],
+        pinned_trim: bool,
+        state: Option<&oc_synth::synth::document::LoadedPatchState>,
+    ) {
+        if !oc_synth::synth::project_patch_asset_paths(params)
+            .iter()
+            .any(Option::is_some)
+        {
+            return;
+        }
+        if pinned_trim && let Some(file) = state {
+            self.observe_file(
+                track,
+                file.requested.as_os_str().as_encoded_bytes(),
+                MediaKey::from_stamp(file.canonical.clone(), file.stamp),
+            );
+        } else {
+            // Automatic calibration can perform separate reads of preset assets.
+            self.tracks[track]
+                .issues
+                .insert(DependencyIssue::InstrumentStateUnverified);
+        }
     }
 
     pub(super) fn observe_instrument_samples(
@@ -194,13 +221,42 @@ impl CaptureDependencies {
                 .issues
                 .insert(DependencyIssue::InstrumentMediaUnverified);
         }
-        for file in evidence.files {
-            self.observe_file(
-                index,
-                file.requested.as_os_str().as_encoded_bytes(),
-                MediaKey::from_stamp(file.canonical, file.stamp),
-            );
+        for file in &evidence.files {
+            self.observe_sample_file(index, file);
         }
+        if evidence.budget_exceeded {
+            self.tracks[index]
+                .issues
+                .insert(DependencyIssue::EvidenceBudget);
+        }
+    }
+
+    pub(super) fn observe_kit_timing(
+        &mut self,
+        track: usize,
+        file: Option<&oc_synth::sampler::LoadedSampleVersion>,
+    ) {
+        if let Some(file) = file {
+            self.observe_sample_file(track, file);
+        } else {
+            self.tracks[track]
+                .issues
+                .insert(DependencyIssue::InstrumentTimingUnverified);
+        }
+    }
+
+    pub(super) fn timing_budget_exceeded(&mut self, track: usize) {
+        self.tracks[track]
+            .issues
+            .insert(DependencyIssue::EvidenceBudget);
+    }
+
+    fn observe_sample_file(&mut self, track: usize, file: &oc_synth::sampler::LoadedSampleVersion) {
+        self.observe_file(
+            track,
+            file.requested.as_os_str().as_encoded_bytes(),
+            MediaKey::from_stamp(file.canonical.clone(), file.stamp),
+        );
     }
 
     pub(super) fn observe_clip(&mut self, index: usize, reference: &str, key: Option<MediaKey>) {
@@ -215,10 +271,22 @@ impl CaptureDependencies {
 
     fn observe_file(&mut self, index: usize, reference: &[u8], key: MediaKey) {
         let track = &mut self.tracks[index];
+        if track.issues.contains(&DependencyIssue::EvidenceBudget) {
+            return;
+        }
         let observation = Observation {
             reference_id: digest(reference),
             key,
         };
+        if track.media.len() == MAX_TAP_MEDIA_FACTS
+            && !self
+                .media
+                .get(&observation)
+                .is_some_and(|index| track.media.contains(index))
+        {
+            track.issues.insert(DependencyIssue::EvidenceBudget);
+            return;
+        }
         let next = self.media.len();
         if next >= MAX_OBSERVED_MEDIA && !self.media.contains_key(&observation) {
             track.issues.insert(DependencyIssue::EvidenceBudget);
@@ -263,6 +331,7 @@ impl CaptureDependencies {
         self,
         tracks: usize,
         buses: &[String],
+        stages: &[crate::graph::StageTap],
         cancel: Option<&CancelToken>,
     ) -> Result<RangeDependencies, String> {
         if render_cancel::stopped(cancel) {
@@ -313,8 +382,17 @@ impl CaptureDependencies {
             if !complete || media.len() > MAX_TAP_MEDIA_FACTS {
                 proof.issue(DependencyIssue::EvidenceBudget);
             }
+            let mut references = HashMap::new();
             for index in media.into_iter().take(MAX_TAP_MEDIA_FACTS) {
                 let observed = by_index[index].expect("observed media index");
+                if references
+                    .insert(&observed.reference_id, &observed.key)
+                    .is_some_and(|previous| previous != &observed.key)
+                {
+                    // A timing read and a voice read may both succeed through a
+                    // reference that changes where it points during preparation.
+                    proof.issue(DependencyIssue::MediaIdentityChanged);
+                }
                 let result = hashed
                     .entry(&observed.key)
                     .or_insert_with(|| fingerprint(&observed.key, &mut remaining_bytes, cancel));
@@ -349,10 +427,30 @@ impl CaptureDependencies {
         let tracks = (0..tracks)
             .map(|index| prove(Some(SignalNode::TrackOutput(index))))
             .collect::<Result<_, _>>()?;
+        let stages = stages
+            .iter()
+            .map(|stage| {
+                let node = match stage {
+                    crate::graph::StageTap::TrackPreFader(index) => {
+                        Some(SignalNode::TrackInsert(*index))
+                    }
+                    // The complete bus chain conservatively includes any unverified
+                    // inserts or detector inputs downstream of a requested stage.
+                    // A stage precedes the bus mute and fader.
+                    crate::graph::StageTap::Bus { name, .. } => {
+                        self.signals.as_ref().and_then(|graph| {
+                            graph.buses.get(name).copied().map(SignalNode::BusInsert)
+                        })
+                    }
+                };
+                prove(node)
+            })
+            .collect::<Result<_, _>>()?;
         Ok(RangeDependencies {
             master,
             tracks,
             buses,
+            stages,
         })
     }
 }
@@ -375,14 +473,12 @@ fn insert_issues(effects: &[Effect]) -> BTreeSet<DependencyIssue> {
         .collect()
 }
 
-fn instrument_files(params: &[(String, ParamValue)]) -> bool {
-    oc_synth::synth::project_patch_asset_paths(params)
-        .into_iter()
-        .any(|asset| asset.is_some())
-        || params.iter().any(|(key, value)| {
-            matches!(value, ParamValue::String(path) if !path.is_empty())
-                && oc_dsl::media::instrument_parameter_media(key).is_some()
-        })
+fn instrument_files(params: &[(String, ParamValue)], open_synth: bool) -> bool {
+    params.iter().any(|(key, value)| {
+        matches!(value, ParamValue::String(path) if !path.is_empty())
+            && !(open_synth && oc_synth::synth::PROJECT_ASSET_KEYS.contains(&key.as_str()))
+            && oc_dsl::media::instrument_parameter_media(key).is_some()
+    })
 }
 
 fn digest(value: &[u8]) -> String {

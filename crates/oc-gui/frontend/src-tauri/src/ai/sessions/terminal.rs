@@ -418,16 +418,18 @@ impl Store {
             return Err("Missing unique master capture".into());
         };
         // Stable sorting keeps explicitly requested taps in manifest order.
-        sources_to_retain.sort_by_key(|entry| match entry.source.tap {
-            RenderTap::BusOutput | RenderTap::DetectorInput => (0, 0),
-            _ => (
+        sources_to_retain.sort_by_key(|entry| {
+            if entry.source.is_explicit_tap() {
+                return (0, 0);
+            }
+            (
                 1,
                 entry
                     .source
                     .track_index
                     .and_then(|track| preferred.get(&track).copied())
                     .unwrap_or(usize::MAX),
-            ),
+            )
         });
         let _lock = self.mutation_lock()?;
         let (dir, mut meta) = self.find(session)?;
@@ -477,13 +479,11 @@ impl Store {
                 return Err("Cancelled".into());
             }
             let is_mix = entry.source.tap == RenderTap::MasterOutput;
-            let requested = matches!(
-                entry.source.tap,
-                RenderTap::BusOutput | RenderTap::DetectorInput
-            ) || entry
-                .source
-                .track_index
-                .is_some_and(|track| preferred.contains_key(&track));
+            let requested = entry.source.is_explicit_tap()
+                || entry
+                    .source
+                    .track_index
+                    .is_some_and(|track| preferred.contains_key(&track));
             let validity = if manifest.context.partial_render {
                 RenderValidity::Partial
             } else {
@@ -497,6 +497,9 @@ impl Store {
             }
             if let Some(detector) = &entry.source.detector {
                 row_status["detector"] = json!(detector);
+            }
+            if let Some(stage) = &entry.source.stage {
+                row_status["stage"] = json!(stage);
             }
             let excluded = if validity == RenderValidity::Partial {
                 Some("partial_capture")
@@ -624,6 +627,7 @@ impl Store {
             "full_render_frames":result["full_render_frames"],
             "full_render_format":result["full_render_format"],
             "inline_audio_format":result["inline_audio_format"],
+            "listening_derivation":result["listening_derivation"],
             "source_render_format":source_render_format});
         self.restore_native_receipt(session, &mut artifact, &json!({"native_reference":saved}));
         Ok(artifact)

@@ -313,6 +313,25 @@ impl Host for Fake {
             world.revision += 1;
             world.dsl = format!("@project r{}", world.revision);
         }
+        if tool == "audio_compare" && args.get("blind").is_some() {
+            use crate::ai::session_usage::{Purpose, SessionLease};
+            let id = format!("panel-blind-{}", world.calls.len());
+            drop(world);
+            let lease = SessionLease::admit(
+                Store::new(self.store.root()),
+                &self.session,
+                &id,
+                Purpose::Chat,
+            )
+            .unwrap();
+            return host::dispatch_blind_comparison(
+                &self.store,
+                &self.session,
+                &lease.update().incarnation,
+                args,
+                cancel.flag().as_ref(),
+            );
+        }
         if let Some(result) = host::dispatch_native_analysis(
             &self.store,
             &self.session,
@@ -2047,4 +2066,103 @@ fn listening_profile_limits_only_the_delivered_copy() {
         }),
     );
     assert_eq!(&fresh, args);
+}
+
+#[test]
+fn panel_blind_comparison_delivers_two_live_anonymous_clips_before_reveal() {
+    let fake = Fake::new(vec![]);
+    let workspace = fake._root.path().canonicalize().unwrap();
+    let retain = |name: &str, hz: f32| {
+        let samples: Vec<_> = (0..48_000)
+            .map(|frame| 0.25 * (std::f32::consts::TAU * hz * frame as f32 / 48_000.0).sin())
+            .collect();
+        std::fs::write(
+            fake._root.path().join(name),
+            oc_engine::wav::mono_wav_bytes(&samples, 48_000).unwrap(),
+        )
+        .unwrap();
+        fake.store
+            .attach_reference_audio(&fake.session, &workspace, name)
+            .unwrap()["source_render"]
+            .clone()
+    };
+    let reference = retain("left-source.wav", 330.0);
+    let candidate = retain("right-source.wav", 660.0);
+    let mut round = 0;
+    fake.world().text_protocol = false;
+    fake.world().scripted_reply = Some(Box::new(move |host, wire| {
+        let call = |id: &str, args: &Value| {
+            json!({"role":"assistant", "content":null, "tool_calls":[
+                {"id":id,"type":"function","function":{"name":"audio_compare","arguments":args.to_string()}}
+            ]})
+        };
+        round += 1;
+        match round {
+            1 => call(
+                "prepare-blind",
+                &json!({"blind": {"op":"prepare","reference":reference,
+                "candidate":candidate,"duration":0.75,"channel":"stereo","clip_sample_rate":48000}}),
+            ),
+            2 => {
+                let results = host.results();
+                let prepared = &results.last().unwrap().1["blind"];
+                assert_eq!(prepared["status"], "awaiting_judgment", "{results:?}");
+                assert_eq!(prepared["delivered_format"]["sample_rate"], 16_000);
+                assert_eq!(prepared["delivered_format"]["channels"], 1);
+                let id = prepared["pair_id"].as_str().unwrap();
+                let clips: Vec<_> = wire
+                    .iter()
+                    .filter(|row| super::wire::live_blind_pair(row) == Some(id))
+                    .collect();
+                assert_eq!(clips.len(), 2);
+                assert!(
+                    clips[0]["content"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("Blind excerpt A")
+                );
+                assert!(
+                    clips[1]["content"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("Blind excerpt B")
+                );
+                assert_ne!(
+                    clips[0]["input_audio"]["data"],
+                    clips[1]["input_audio"]["data"]
+                );
+                for row in clips {
+                    assert!(row.get("source_render").is_none() && row.get("media").is_none());
+                    assert!(row["input_audio"].get("source_path").is_none());
+                }
+                call(
+                    "judge-blind",
+                    &json!({"blind":{"op":"judge","pair_id":id,"preference":"b"}}),
+                )
+            }
+            _ => {
+                assert!(
+                    wire.iter()
+                        .all(|row| super::wire::live_blind_pair(row).is_none())
+                );
+                json!({"role":"assistant","content":"B was my preference."})
+            }
+        }
+    }));
+    let mut spec = fake.spec(SessionPermission::RequireApproval);
+    spec.audio = Some(AudioShape {
+        channels: 1,
+        sample_rate: 16_000,
+    });
+    let outcome = block_on(run_turn(&fake, spec, fake.cancel.clone()));
+    assert_eq!(outcome.text, "B was my preference.");
+    let results = fake.results();
+    assert_eq!(results[1].1["blind"]["preference"], "b");
+    assert_eq!(results[1].1["blind"]["status"], "revealed");
+    assert!(
+        fake.saved()
+            .iter()
+            .all(|row| row.get("input_audio").is_none())
+    );
+    assert!(!fake.store.root().join("audition-media").exists());
 }

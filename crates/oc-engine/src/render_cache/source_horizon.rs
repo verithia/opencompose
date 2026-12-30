@@ -1,11 +1,13 @@
 //! Per-source release bounds and native declared-tail preparation.
 
+use super::clock_dependencies::{CaptureDependencies, MAX_OBSERVED_MEDIA};
 use super::*;
 use crate::render_memory::PcmBudget;
 
+use oc_synth::sampler::{DurationCapture, SampleDuration, SamplePool, sample_duration_for_capture};
 use oc_synth::synth::{
-    PROJECT_ASSET_KEYS, SynthPatch, apply_project_patch_params, load_project_patch_assets,
-    project_patch_asset_paths,
+    PROJECT_ASSET_KEYS, SynthPatch, apply_project_patch_params, document::LoadedPatchState,
+    load_project_patch_assets, load_project_patch_assets_with_evidence, project_patch_asset_paths,
 };
 use std::sync::Arc;
 
@@ -15,13 +17,18 @@ type AssetPaths = [Option<String>; PROJECT_ASSET_KEYS.len()];
 /// jobs use the same snapshot; each lane applies its own parameter overrides.
 #[derive(Default)]
 pub(super) struct SynthAssets {
-    bases: HashMap<AssetPaths, Arc<SynthPatch>>,
+    bases: HashMap<AssetPaths, SynthAsset>,
     samples: usize,
 }
 
+pub(super) struct SynthAsset {
+    pub(super) patch: Arc<SynthPatch>,
+    pub(super) state: Option<LoadedPatchState>,
+}
+
 impl SynthAssets {
-    pub(super) fn cached(&self, params: &[(String, ParamValue)]) -> Option<Arc<SynthPatch>> {
-        self.bases.get(&asset_paths(params)?).cloned()
+    pub(super) fn cached(&self, params: &[(String, ParamValue)]) -> Option<&SynthAsset> {
+        self.bases.get(&asset_paths(params)?)
     }
 
     fn timing_patch(
@@ -29,12 +36,18 @@ impl SynthAssets {
         params: &[(String, ParamValue)],
         timing_params: &[(String, ParamValue)],
         resource_root: Option<&Path>,
+        prove_state: bool,
     ) -> Result<SynthPatch, String> {
         let key = asset_paths(params);
         if let Some(base) = key.as_ref().and_then(|key| self.bases.get(key)) {
-            return apply_project_patch_params(base.as_ref().clone(), timing_params);
+            return apply_project_patch_params(base.patch.as_ref().clone(), timing_params);
         }
-        let base = load_project_patch_assets(params, resource_root)?;
+        let mut state = None;
+        let base = if prove_state && self.bases.len() < MAX_OBSERVED_MEDIA {
+            load_project_patch_assets_with_evidence(params, resource_root, &mut state)?
+        } else {
+            load_project_patch_assets(params, resource_root)?
+        };
         if let Some(key) = key {
             let samples = self
                 .samples
@@ -42,7 +55,13 @@ impl SynthAssets {
                 .ok_or("Synth wavetable storage length overflow")?;
             charge_synth_tables(&mut PcmBudget::default(), samples)?;
             self.samples = samples;
-            self.bases.insert(key, Arc::new(base.clone()));
+            self.bases.insert(
+                key,
+                SynthAsset {
+                    patch: Arc::new(base.clone()),
+                    state,
+                },
+            );
         }
         apply_project_patch_params(base, timing_params)
     }
@@ -77,6 +96,7 @@ fn synth_tail(
     preset: &PresetDef,
     sample_rate: u32,
     resource_root: Option<&Path>,
+    prove_state: bool,
 ) -> Result<u32, String> {
     let params = crate::preset::builtin_track_params_untrimmed(project, Some(preset), track);
     let timing_params: Vec<_> = params
@@ -96,7 +116,7 @@ fn synth_tail(
         return Ok(0);
     }
     let patch = assets
-        .timing_patch(&params, &timing_params, resource_root)
+        .timing_patch(&params, &timing_params, resource_root, prove_state)
         .map_err(|error| {
             format!(
                 "Built-in synth preset '{}' on track '{}': {error}",
@@ -114,6 +134,34 @@ pub(super) struct SynthHorizonContext<'a> {
     pub(super) assets: &'a mut SynthAssets,
     pub(super) active_lanes: &'a [bool],
     pub(super) kit_pool: Option<&'a Mutex<oc_synth::sampler::SamplePool>>,
+    pub(super) evidence: Option<SourceTimingEvidence<'a>>,
+}
+
+pub(super) struct SourceTimingEvidence<'a> {
+    pub(super) dependencies: &'a mut CaptureDependencies,
+    pub(super) targets: &'a [usize],
+    pub(super) cancel: Option<&'a crate::render_cancel::CancelToken>,
+}
+
+enum KitDuration {
+    Observed(SampleDuration),
+    OverBudget(Option<f64>),
+}
+
+fn observed_kit_duration(
+    pool: Option<&Mutex<SamplePool>>,
+    path: &Path,
+    reverse: bool,
+    control: DurationCapture<'_>,
+) -> Option<SampleDuration> {
+    if let Some(pool) = pool {
+        let mut pool = pool.lock().unwrap_or_else(|error| error.into_inner());
+        let duration = pool.kit_sample_duration_for_capture(path, reverse, control);
+        super::builtin::finish_sample_preparation(&mut pool);
+        duration
+    } else {
+        sample_duration_for_capture(path, control)
+    }
 }
 
 pub(super) struct InstrumentTailProbes<'a> {
@@ -134,6 +182,8 @@ pub(super) fn instrument_tails_by_lane(
     let mut tails = vec![0; project.tracks.len()];
     let mut shared_tails = HashMap::new();
     let mut kit_durations = oc_synth::drumkit::SampleDurations::default();
+    let mut observed_durations = oc_synth::drumkit::SampleDurations::default();
+    let mut remaining_duration_observations = MAX_OBSERVED_MEDIA;
     let mut presets = HashMap::with_capacity(project.presets.len());
     for preset in &project.presets {
         presets.entry(preset.name.as_str()).or_insert(preset);
@@ -235,6 +285,7 @@ pub(super) fn instrument_tails_by_lane(
                     preset,
                     sample_rate,
                     resource_root,
+                    context.evidence.is_some(),
                 )?,
                 _ => 0,
             },
@@ -242,7 +293,60 @@ pub(super) fn instrument_tails_by_lane(
                 let params =
                     crate::preset::builtin_track_params_untrimmed(project, Some(preset), track);
                 let seconds = if preset.plugin.as_deref() == Some(oc_synth::drumkit::PLUGIN_ID) {
-                    if let Some(pool) = probes.synth.as_ref().and_then(|ctx| ctx.kit_pool) {
+                    let pool = probes.synth.as_ref().and_then(|ctx| ctx.kit_pool);
+                    if let Some(evidence) =
+                        probes.synth.as_mut().and_then(|ctx| ctx.evidence.as_mut())
+                    {
+                        let target = evidence.targets[index];
+                        let cancel = evidence.cancel;
+                        let stopped = || crate::render_cancel::stopped(cancel);
+                        observed_durations.tail_seconds_observed(
+                            &params,
+                            resource_root,
+                            |path, reverse| {
+                                let record_file = if let Some(remaining) =
+                                    remaining_duration_observations.checked_sub(1)
+                                {
+                                    remaining_duration_observations = remaining;
+                                    true
+                                } else {
+                                    false
+                                };
+                                let duration = observed_kit_duration(
+                                    pool,
+                                    path,
+                                    reverse,
+                                    DurationCapture {
+                                        record_file,
+                                        stopped: &stopped,
+                                    },
+                                );
+                                if record_file {
+                                    duration.map(KitDuration::Observed)
+                                } else {
+                                    Some(KitDuration::OverBudget(
+                                        duration.map(|duration| duration.seconds),
+                                    ))
+                                }
+                            },
+                            |duration| match duration {
+                                Some(KitDuration::Observed(duration)) => {
+                                    evidence
+                                        .dependencies
+                                        .observe_kit_timing(target, duration.file.as_ref());
+                                    Some(duration.seconds)
+                                }
+                                Some(KitDuration::OverBudget(seconds)) => {
+                                    evidence.dependencies.timing_budget_exceeded(target);
+                                    *seconds
+                                }
+                                None => {
+                                    evidence.dependencies.observe_kit_timing(target, None);
+                                    None
+                                }
+                            },
+                        )
+                    } else if let Some(pool) = pool {
                         let mut pool = pool.lock().unwrap_or_else(|error| error.into_inner());
                         kit_durations.tail_seconds_with(&params, resource_root, |path, reverse| {
                             let duration = pool.kit_sample_duration(path, reverse);
@@ -265,6 +369,14 @@ pub(super) fn instrument_tails_by_lane(
             }
             _ => 0,
         };
+        if probes
+            .synth
+            .as_ref()
+            .and_then(|ctx| ctx.evidence.as_ref())
+            .is_some_and(|evidence| crate::render_cancel::stopped(evidence.cancel))
+        {
+            return Err(crate::render_cancel::cancelled());
+        }
         let tail = bounded_tail_samples(reported, sample_rate);
         tails[index] = tail;
         if !per_lane {
@@ -340,6 +452,7 @@ mod tests {
             &project.presets[0],
             48_000,
             Some(root.path()),
+            false,
         )
         .unwrap();
         assert_eq!(wet, 57_600 + 3_000 + 240);
@@ -351,6 +464,7 @@ mod tests {
             &project.presets[0],
             48_000,
             Some(root.path()),
+            false,
         )
         .unwrap();
         assert_eq!(dry, 240);

@@ -224,7 +224,7 @@ fn decode_selected_passage(
 ) -> Result<(DecodedPassage, PacketDecode), String> {
     let mut samples = Vec::new();
     let (extent, progress) = visit_selected_passage(
-        path,
+        || PacketReader::open(path),
         start,
         duration,
         lead_frames,
@@ -271,13 +271,22 @@ pub(crate) enum PassageEvent<'a> {
 /// event lets consumers check the selection at the actual decoder rate.
 pub(crate) fn visit_passage(
     path: &Path,
+    file: Option<std::fs::File>,
     start: f64,
     duration: f64,
     checkpoint: impl Fn() -> Result<(), ClipPreparationError>,
     emit: impl FnMut(PassageEvent<'_>) -> Result<(), ClipPreparationError>,
 ) -> Result<PassageExtent, String> {
     visit_selected_passage(
-        path,
+        || match file {
+            Some(mut file) => {
+                use std::io::Seek as _;
+                file.rewind()
+                    .map_err(|error| source_io("rewind", path, error))?;
+                PacketReader::from_format(probe_file(path, file, true)?)
+            }
+            None => PacketReader::open(path),
+        },
         start,
         duration,
         0,
@@ -297,7 +306,7 @@ pub(crate) fn visit_native_passage(
     emit: impl FnMut(PassageEvent<'_>) -> Result<(), ClipPreparationError>,
 ) -> Result<PassageExtent, String> {
     visit_selected_passage(
-        path,
+        || PacketReader::open(path),
         start,
         duration,
         0,
@@ -309,7 +318,7 @@ pub(crate) fn visit_native_passage(
 }
 
 fn visit_selected_passage(
-    path: &Path,
+    open: impl FnOnce() -> Result<PacketReader, ClipPreparationError>,
     start: f64,
     duration: f64,
     lead_frames: usize,
@@ -328,12 +337,8 @@ fn visit_selected_passage(
     let mut selection = None;
     let mut selected_frames = 0;
     checkpoint()?;
-    let progress = decode_reader_in_layout(
-        PacketReader::open(path)?,
-        DecodeLimit::Clip,
-        layout,
-        checkpoint,
-        |packet| {
+    let progress =
+        decode_reader_in_layout(open()?, DecodeLimit::Clip, layout, checkpoint, |packet| {
             let DecodedPacket {
                 samples,
                 rate,
@@ -384,8 +389,7 @@ fn visit_selected_passage(
                 selected_frames += to - from;
             }
             Ok(packet_end <= end)
-        },
-    )?;
+        })?;
     let (_, first_frame, count, lead) = selection.ok_or("No audio frames decoded")?;
     if selected_frames == 0 {
         return Err("Audio passage starts at or beyond the end of the file".into());

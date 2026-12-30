@@ -477,7 +477,7 @@ can verify the activity, the archive stage reports `unconfirmed` and
 
 Use `audio_analyze`, `analyze_notes` or `audio_compare` on retained
 `source_render` files from that conversation. Analysis refuses arbitrary
-paths, external project overrides and extra listening copies. For a reference
+paths and external project overrides. For a reference
 comparison, pass both retained paths, `duration` (up to 30 seconds), and
 `reference_start` and `candidate_start` in each file's own seconds. For
 example, use `reference_start: 136` and `candidate_start: 0` when the retained
@@ -486,6 +486,43 @@ rate for both passages and reports `comparison_sample_rate`. Set
 `allow_mismatch: false` to require equal rates and frame counts. Whole-file
 comparisons are strict by default. Retrieve listening clips separately with
 `artifact` or `audition_clip_source`. Use WAV archive settings for note analysis.
+
+### Blind listening
+
+Use `audio_compare` with a single `blind` object. Choose two authorized
+`native_reference` values or the retained paths from `audio_reference_attach`.
+For example, send the following arguments after replacing the references.
+
+```json
+{
+  "blind": {
+    "op": "prepare",
+    "reference": "native:<first>",
+    "candidate": "native:<second>",
+    "duration": 2,
+    "channel": "stereo",
+    "clip_sample_rate": 48000
+  }
+}
+```
+
+The two excerpts must fit their sources and last from 0.4 to 8 seconds.
+Use `reference_start` and `candidate_start` for different file origins.
+The host matches the delivered levels with static gain, preserves timing
+and refuses silence or an unverifiable match. Listen to `blind.a_audio` and
+`blind.b_audio` in the result. Save `blind.pair_id`. Keep the same session and
+client binding. A second preparation replaces the previous pair.
+
+- Repeat playback with `{"blind":{"op":"replay","pair_id":"<id>"}}`.
+- Submit `{"blind":{"op":"judge","pair_id":"<id>","preference":"a"}}`.
+  The choices are `a`, `b` and `tie`. This consumes the pair and reveals
+  the mapping, source support, measured loudness and gain for each excerpt.
+
+The host holds the raw references for up to five minutes within the archive
+budget. A restart or expiry ends the trial. Use the originals separately to
+measure dynamics.
+
+### Synchronized measurement
 
 For project-clock comparison, request one full-graph window. For example,
 this terminal `render_range` call prioritizes row 17, the processed return
@@ -525,17 +562,34 @@ references. The WAV and clock metadata share the session archive budget.
 The workspace export remains available independently. `signal_stems` maps
 the named taps to their exported files.
 
+To compare stages within a single pass, include
+`capture_stages: ["bus(room).tap(source)", "bus(room).tap(fx1)"]` in the
+render request. The first tap measures the input sum. The second follows
+the first insert. For a single placement output use a selector such as
+`placement(lead).instrument(voice).out(main).tap(source)`. The full mix
+supplies the time range. A stage cannot select its own pass or time range.
+These taps share 16 explicit slots with buses, detectors and priority rows.
+
 By default, compare sources from the same open document revision. To compare
 two committed states of the same signal, use the ordered capture IDs in
 `revision_pair`. The host still checks project identity, tap, owner, native
 frame span, musical clock, alignment and dependencies. A new document
 installation cannot be substituted for either capture. Keep both references
-before reopening. Use separate musical windows if the clock changes.
+before reopening. If the clock changes, add
+`musical_range: "project.range(5:1,7:1)"` to the same ordered request.
+Each capture must cover its own complete passage, at most 30 seconds.
+Read `musical_range.reference` and `musical_range.candidate` for independent
+project spans, file offsets, durations and levels. The host does not
+stretch either take, shift samples, estimate lag or score waveform similarity.
 
 For an explicit pair, the signal includes upstream sends, detector inputs
 and control feeds. Both captures must use the same renderer build when
 comparing dependency evidence. The host fingerprints direct audio clips and files
-loaded by the built-in sampler. It reports added and removed media in `project_clock.dependency_changes`.
+loaded by the built-in sampler. It also checks kit timing and decoded layers.
+A self-contained OpenSynth state file can qualify with an explicit loudness
+trim. Automatic calibration of external state and indirect, unverified media
+cannot establish repeatability. The report lists added and removed media
+in `project_clock.dependency_changes`.
 Keep existing files intact. Overwriting the same reference or location
 produces `project_clock_media_changed`, even if the file size is unchanged.
 Use a new filename to compare an intentional change of sample.

@@ -204,6 +204,11 @@ pub fn without_inline_audio(result: &Value) -> Value {
         rest
     };
     let mut value = result.clone();
+    if let Some(blind) = value.get_mut("blind").and_then(Value::as_object_mut) {
+        blind.remove("a_audio");
+        blind.remove("b_audio");
+        return value;
+    }
     if let Some(listening) = value.get_mut("listening").filter(|pair| pair.is_object()) {
         for side in ["reference_audio", "candidate_audio"] {
             if let Some(audio) = listening.get(side).map(strip) {
@@ -296,6 +301,8 @@ pub fn bounded(result: &Value, failed: bool, call_id: &str) -> (String, bool) {
                 .map(|warning| warning.chars().take(160).collect::<String>())
                 .collect::<Vec<_>>()
         );
+    } else if let Some(windows) = musical_range_preview(result) {
+        summary["musical_range_preview"] = windows;
     } else if let Some(stereo) = stereo_evidence_preview(result) {
         summary["stereo_evidence_preview"] = stereo;
     } else {
@@ -344,6 +351,29 @@ pub fn bounded(result: &Value, failed: bool, call_id: &str) -> (String, bool) {
         }
     }
     (summary.to_string(), true)
+}
+
+/// Keep the two clocks independent even when dependency lists require paging.
+fn musical_range_preview(result: &Value) -> Option<Value> {
+    let report = &result["musical_range"];
+    if report["schema"] != "oc.musical_range_comparison.v1" {
+        return None;
+    }
+    let side = |source: &Value| {
+        json!({
+            "project_span": source["project_span"],
+            "file_start_s": source["file_start_s"],
+            "file_end_s": source["file_end_s"],
+            "duration_s": source["duration_s"],
+            "zero_padded_frames": source["zero_padded_frames"],
+        })
+    };
+    Some(json!({
+        "selector":report["selector"].as_str()?.chars().take(256).collect::<String>(),
+        "reference":side(&report["reference"]),
+        "candidate":side(&report["candidate"]),
+        "applied_shift_samples":result["applied_shift_samples"],
+    }))
 }
 
 fn stereo_evidence_preview(result: &Value) -> Option<Value> {
@@ -542,8 +572,39 @@ pub fn delivered_audio(result: &Value, source: bool) -> Option<Value> {
     }))
 }
 
-/// The two clips of a matched comparison, reference first.
+pub fn live_blind_pair(message: &Value) -> Option<&str> {
+    let audio = message.get("input_audio")?;
+    audio["data"].as_str()?;
+    audio["blind_pair_id"].as_str()
+}
+
+/// The two clips of a matched comparison, in their declared playback order.
 pub fn delivered_comparison(result: &Value) -> Vec<Value> {
+    if let Some(id) = result.pointer("/blind/pair_id").and_then(Value::as_str)
+        && result["blind"]["status"] == "awaiting_judgment"
+    {
+        let pair = &result["blind"];
+        let (Some(a), Some(b)) = (
+            pair["a_audio"]["base64"]
+                .as_str()
+                .filter(|data| !data.is_empty()),
+            pair["b_audio"]["base64"]
+                .as_str()
+                .filter(|data| !data.is_empty()),
+        ) else {
+            return Vec::new();
+        };
+        return [("A", a), ("B", b)]
+            .into_iter()
+            .map(|(side, data)| {
+                json!({
+                    "role": "user", "message_meta": message_meta(MessageKind::Audition),
+                    "context": "audition", "content": format!("Blind excerpt {side} of pair {id}."),
+                    "input_audio": {"data": data, "format": "wav", "blind_pair_id": id},
+                })
+            })
+            .collect();
+    }
     let pair = &result["listening"];
     let (Some(reference), Some(candidate)) = (
         pair["reference_audio"]["base64"]
@@ -952,6 +1013,23 @@ mod tests {
         assert!(text.chars().count() <= MAX_READ_CHARS);
         let (small, keep) = bounded(&json!({"ok": true}), false, "c");
         assert_eq!((small.as_str(), keep), (r#"{"ok":true}"#, false));
+    }
+
+    #[test]
+    fn musical_range_paging_keeps_both_durations_without_inventing_a_lag() {
+        let result = json!({"applied_shift_samples":0, "musical_range":{
+            "schema":"oc.musical_range_comparison.v1", "selector":"project.range(2:1,3:1)",
+            "reference":{"duration_s":2.0}, "candidate":{"duration_s":1.5},
+            "dependency_changes":"x".repeat(MAX_SENT_CHARS)
+        }});
+        let (text, keep) = bounded(&result, false, "comparison");
+        assert!(keep && text.chars().count() < MAX_SENT_CHARS);
+        let summary: Value = serde_json::from_str(&text).unwrap();
+        let preview = &summary["musical_range_preview"];
+        assert_eq!(preview["reference"]["duration_s"], 2.0);
+        assert_eq!(preview["candidate"]["duration_s"], 1.5);
+        assert_eq!(preview["applied_shift_samples"], 0);
+        assert!(preview.get("measured_lag_samples").is_none());
     }
 
     #[test]

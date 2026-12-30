@@ -3,6 +3,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use super::SynthPatch;
+use oc_audio::bounded_file::{BoundedRegularFile, FileStamp, ReadError};
 use serde::{Deserialize, Serialize};
 
 const MAX_BYTES: usize = 32 * 1024 * 1024;
@@ -20,6 +21,13 @@ pub struct PatchDocument {
     pub use_policy: String,
     /// Full state, never overrides against mutable defaults. Wavetable samples are embedded.
     pub patch: SynthPatch,
+}
+
+/// The actual portable state read by the importer, when it is self-contained.
+pub struct LoadedPatchState {
+    pub requested: PathBuf,
+    pub canonical: PathBuf,
+    pub stamp: FileStamp,
 }
 
 fn check_portable_sample_name(path: &Path) -> Result<(), String> {
@@ -386,14 +394,55 @@ impl PatchDocument {
 
     /// Read a portable patch file and resolve its samples beside that file.
     pub fn read_at(document_path: &Path) -> Result<SynthPatch, String> {
-        let bytes = oc_audio::bounded_file::read_regular_state_file(document_path, MAX_BYTES)
-            .map_err(|error| {
-                format!(
-                    "could not read patch '{}': {error}",
-                    document_path.display()
-                )
-            })?;
-        Self::decode_json(&bytes)?.into_patch_at(document_path)
+        Self::read_at_impl(document_path, None)
+    }
+
+    /// Return file identity only when the bytes come from a stable handle and
+    /// the document requires no separate sample reads.
+    pub fn read_at_with_evidence(
+        document_path: &Path,
+        observed: &mut Option<LoadedPatchState>,
+    ) -> Result<SynthPatch, String> {
+        Self::read_at_impl(document_path, Some(observed))
+    }
+
+    fn read_at_impl(
+        document_path: &Path,
+        observed: Option<&mut Option<LoadedPatchState>>,
+    ) -> Result<SynthPatch, String> {
+        let read_error = |error: String| {
+            format!(
+                "could not read patch '{}': {error}",
+                document_path.display()
+            )
+        };
+        let input = BoundedRegularFile::open(document_path, MAX_BYTES).map_err(read_error)?;
+        let possible_state = observed.as_ref().and_then(|_| {
+            Some((
+                document_path.canonicalize().ok()?,
+                FileStamp::read(input.handle()).ok()?,
+            ))
+        });
+        let (bytes, file) = input.read_with_handle().map_err(|error| {
+            let (ReadError::Io(_, message) | ReadError::Invalid(message)) = error;
+            read_error(message)
+        })?;
+        let document = Self::decode_json(&bytes)?;
+        let observed_state = possible_state
+            .filter(|(_, stamp)| {
+                FileStamp::read(&file).ok().as_ref() == Some(stamp)
+                    && document.sample_paths().next().is_none()
+            })
+            .map(|(canonical, stamp)| LoadedPatchState {
+                requested: document_path.to_owned(),
+                canonical,
+                stamp,
+            });
+        let patch = document.into_patch_at(document_path)?;
+        if let Some(observed) = observed {
+            *observed = observed_state;
+        }
+        Ok(patch)
     }
 
     /// Validate the document and resolve file-relative sample names into runtime paths.

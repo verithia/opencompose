@@ -1003,6 +1003,237 @@ mod tests {
     }
 
     #[test]
+    fn synchronized_stages_compare_retained_musical_intervals_after_clock_edits() {
+        use crate::agent_tools::audio_analysis::dispatch_retained;
+        use crate::render_clock::{self, RenderTap};
+        use crate::state::{UndoEdit, UndoScope};
+        use crate::tool_registry::ToolId;
+        use serde_json::{Value, json};
+        use std::sync::atomic::AtomicBool;
+
+        let source = r#"@project "Stage clocks"
+  tempo: 120
+  time_signature: 4/4
+@preset tone | source: builtin, plugin: "builtin.test_tone"
+  params: {frequency: 220, amplitude: 0.22}
+@bus key | routes: [bus(room).fx(duck).sidechain1: 50%]
+@bus room | vol: -3dB
+  effects:
+    - limit | limiter: lookahead=10ms
+    - duck | compression: threshold=-40dB, ratio=10:1, attack=0.1ms, release=50ms, knee=0dB, makeup=0dB, mix=100%
+@clip line
+  - voice | preset: tone, routes: [room]
+    @0 A4 w
+@clip pulse
+  - voice | preset: tone, routes: [key]
+    @0 C4 w
+@track first
+  clip: line [0 - 4q], name: lead
+@track second
+  clip: line [0 - 4q], name: double
+@track sidechain
+  clip: pulse [0 - 4q]
+"#;
+        let state = clip_state_from(source);
+        state.lock_inner().audio.sample_rate = 8_000;
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().canonicalize().unwrap();
+        let store = crate::ai::sessions::Store::new(workspace.join("sessions"));
+        let session = store.create(None, None, Some("Stages"), None).unwrap().id;
+        let cancel = AtomicBool::new(false);
+        let source_tap = "placement(lead).instrument(voice).out(main).tap(source)";
+        let prefix = "bus(room).tap(fx1)";
+        let detector = "bus(room).fx(duck).sidechain1";
+        let request = RangeRequest {
+            start_s: Some(0.125),
+            end_s: Some(2.25),
+            stems: true,
+            float_wav: true,
+            capture_buses: vec!["room".into(), "key".into()],
+            capture_detectors: vec![detector.into()],
+            capture_stages: vec![
+                source_tap.into(),
+                "bus(room).tap(source)".into(),
+                prefix.into(),
+            ],
+            ..Default::default()
+        };
+        let render = |name: &str, request: RangeRequest| {
+            let path = workspace.join(name);
+            stage_window(
+                Some(path.display().to_string()),
+                request,
+                None,
+                &state,
+                None,
+            )
+            .unwrap()
+            .publish(false)
+            .unwrap()
+            .rendered
+        };
+        let read = |path: &str| {
+            hound::WavReader::open(path)
+                .unwrap()
+                .into_samples::<f32>()
+                .map(Result::unwrap)
+                .collect::<Vec<_>>()
+        };
+        let first = render("first.wav", request.clone());
+        let baseline = render(
+            "baseline.wav",
+            RangeRequest {
+                capture_stages: Vec::new(),
+                ..request.clone()
+            },
+        );
+        assert_eq!(read(&first.path), read(&baseline.path));
+        let [room, key, key_sum, voice, room_input, after_limiter] = first.signal_stems.as_slice()
+        else {
+            panic!("missing requested taps");
+        };
+        for (actual, expected) in [room, key, key_sum].into_iter().zip(&baseline.signal_stems) {
+            assert_eq!(read(&actual.path), read(&expected.path));
+        }
+        assert_eq!(after_limiter.tap, RenderTap::InsertStage);
+        assert_eq!(after_limiter.target, prefix);
+        let voice_pcm = read(&voice.path);
+        let raw_room = read(&room_input.path);
+        let processed_room = read(&room.path);
+        let key_pcm = read(&key.path);
+        let detector_pcm = read(&key_sum.path);
+        assert!(voice_pcm.iter().any(|sample| sample.abs() > 0.05));
+        assert!(
+            processed_room
+                .iter()
+                .zip(&raw_room)
+                .any(|(a, b)| (a - b).abs() > 0.1)
+        );
+        for (one, sum) in voice_pcm.iter().zip(&raw_room) {
+            let expected = one * 2.0 * std::f32::consts::FRAC_1_SQRT_2;
+            assert!((expected - sum).abs() < 1e-6, "{expected} != {sum}");
+        }
+        for (key, sum) in key_pcm.iter().zip(detector_pcm) {
+            assert!((key * 0.5 - sum).abs() < 1e-6);
+        }
+        let stage_clock = render_clock::read(Path::new(&after_limiter.path)).unwrap();
+        assert!(stage_clock.source.stage.unwrap().tap_trim_frames.unwrap() >= 80);
+
+        let keep = |result: &super::super::RangeRenderResult| {
+            let path = Path::new(&result.path);
+            let retained = store
+                .retain_render_set(
+                    &session,
+                    &workspace,
+                    path,
+                    result.manifest_sha256.as_deref().unwrap(),
+                    &cancel,
+                )
+                .unwrap();
+            let id = render_clock::read(path).unwrap().context.capture_id;
+            (id, retained)
+        };
+        let item = |retained: &Value| {
+            let stage = retained["retained_sources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|source| source["stage"]["selector"] == prefix)
+                .unwrap();
+            store
+                .terminal_render(&session, stage["native_reference"].as_str().unwrap())
+                .unwrap()
+        };
+        let compare = |before: &(String, Value), after: &(String, Value), musical: Option<&str>| {
+            let mut args = json!({
+                "reference": item(&before.1), "candidate": item(&after.1),
+                "alignment": "project_clock", "revision_pair": [&before.0, &after.0],
+            });
+            if let Some(musical) = musical {
+                args["musical_range"] = json!(musical);
+            }
+            dispatch_retained(ToolId::AudioCompare, &args, &cancel)
+        };
+        let publish = |source: &str| {
+            let mut inner = state.lock_inner();
+            let next =
+                Candidate::parse_edit(source.to_owned(), &inner.authored.as_ref().unwrap().project)
+                    .unwrap();
+            let revision = inner.revision;
+            inner
+                .commit_clip(
+                    next,
+                    UndoEdit::new("Stage edit", UndoScope::Project),
+                    revision,
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+        };
+        let first = keep(&first);
+        let latency = source.replace("lookahead=10ms", "lookahead=18ms");
+        publish(&latency);
+        let second = keep(&render("latency.wav", request.clone()));
+        assert_eq!(
+            compare(&first, &second, None).unwrap_err().kind(),
+            Some("project_clock_context_mismatch")
+        );
+        let changed_meter = latency
+            .replace("tempo: 120", "tempo: 150")
+            .replace("4/4", "3/4");
+        publish(&changed_meter);
+        let third = keep(&render("musical.wav", request));
+        assert_eq!(
+            compare(&first, &third, None).unwrap_err().kind(),
+            Some("project_clock_grid_mismatch")
+        );
+        let report = compare(&first, &third, Some("project.range(1:2,2:1)")).unwrap();
+        assert_eq!(report["comparison_mode"], "musical_range");
+        assert_eq!(report["applied_shift_samples"], 0);
+        assert!(report.get("alignment").is_none());
+        assert!(report.get("score").is_none());
+        let left = &report["musical_range"]["reference"];
+        let right = &report["musical_range"]["candidate"];
+        assert_eq!(
+            left["project_span"],
+            json!({"start_frame":4000,"end_frame_exclusive":16000})
+        );
+        assert_eq!(
+            right["project_span"],
+            json!({"start_frame":3200,"end_frame_exclusive":9600})
+        );
+        assert_eq!(
+            left["file_span"],
+            json!({"start_frame":3000,"end_frame_exclusive":15000})
+        );
+        assert_eq!(
+            right["file_span"],
+            json!({"start_frame":2200,"end_frame_exclusive":8600})
+        );
+        for receipt in [&first.1["clock"], &left["context"], &right["context"]] {
+            assert!(receipt["musical_clock_sha256"].is_string());
+            assert!(receipt.get("musical_grid").is_none());
+        }
+        assert_eq!(left["duration_s"], 1.5);
+        assert_eq!(right["duration_s"], 0.8);
+        assert_ne!(
+            left["source"]["stage"]["tap_trim_frames"],
+            right["source"]["stage"]["tap_trim_frames"]
+        );
+        assert!(left["level"]["integrated_lufs"].is_number());
+        assert!(right["level"]["integrated_lufs"].is_number());
+        for (selector, kind) in [
+            ("project.range(1:1,2:1)", "project_clock_musical_coverage"),
+            ("project.range(0s,1s)", "project_clock_musical_range"),
+        ] {
+            assert_eq!(
+                compare(&first, &third, Some(selector)).unwrap_err().kind(),
+                Some(kind)
+            );
+        }
+    }
+
+    #[test]
     fn synchronized_bus_and_single_return_resolve_the_same_authored_fader() {
         use crate::render_clock::{self, RenderTap};
         let state = clip_state_from(

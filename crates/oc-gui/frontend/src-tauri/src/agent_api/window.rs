@@ -33,7 +33,8 @@ pub(super) fn resolve(
         && (filter.dry
             || range.stems
             || !range.capture_buses.is_empty()
-            || !range.capture_detectors.is_empty())
+            || !range.capture_detectors.is_empty()
+            || !range.capture_stages.is_empty())
     {
         return Err(
             "A signal tap is a single output. Omit dry, stems and additional captures.".into(),

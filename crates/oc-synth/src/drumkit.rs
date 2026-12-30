@@ -446,10 +446,15 @@ pub fn params_tail_seconds(params: &[(String, ParamValue)], root: Option<&Path>)
 /// Per-preparation metadata shared across kit lanes. Never retain PCM or
 /// durations beyond the render pass. Sample paths identify lengths only,
 /// since each kit can apply a different release and fallback voice.
-#[derive(Default)]
-pub struct SampleDurations(HashMap<PathBuf, Option<f64>>);
+pub struct SampleDurations<T = f64>(HashMap<PathBuf, Option<T>>);
 
-impl SampleDurations {
+impl<T> Default for SampleDurations<T> {
+    fn default() -> Self {
+        Self(HashMap::new())
+    }
+}
+
+impl SampleDurations<f64> {
     pub fn tail_seconds(
         &mut self,
         params: &[(String, ParamValue)],
@@ -463,7 +468,20 @@ impl SampleDurations {
         &mut self,
         params: &[(String, ParamValue)],
         root: Option<&Path>,
-        mut duration: impl FnMut(&Path, bool) -> Option<f64>,
+        duration: impl FnMut(&Path, bool) -> Option<f64>,
+    ) -> Option<f64> {
+        self.tail_seconds_observed(params, root, duration, |seconds| seconds.copied())
+    }
+}
+
+impl<T> SampleDurations<T> {
+    /// Observe the cached duration for every lane that uses it, including shared media.
+    pub fn tail_seconds_observed(
+        &mut self,
+        params: &[(String, ParamValue)],
+        root: Option<&Path>,
+        mut duration: impl FnMut(&Path, bool) -> Option<T>,
+        mut observe: impl FnMut(Option<&T>) -> Option<f64>,
     ) -> Option<f64> {
         let kit = kit_from_params(params, root).ok()?;
         let mut longest: f64 = 0.0;
@@ -477,7 +495,7 @@ impl SampleDurations {
                     .0
                     .entry(layer.sample.clone())
                     .or_insert_with(|| duration(&layer.sample, pad.reverse));
-                if let Some(seconds) = *seconds {
+                if let Some(seconds) = observe(seconds.as_ref()) {
                     sample_tail = sample_tail.max(seconds / pad.tune_ratio() + pad.release);
                 }
             }

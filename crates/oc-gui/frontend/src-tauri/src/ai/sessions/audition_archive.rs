@@ -259,6 +259,9 @@ fn session_inventory(root: &Path, versions: bool) -> (SessionInventory, Vec<Path
     #[cfg(test)]
     tests::INVENTORIES.set(tests::INVENTORIES.get() + 1);
     let mut inventory = SessionInventory::default();
+    inventory
+        .pinned
+        .extend(super::blind_listening::pinned_tokens(root, None));
     let mut version_dirs = Vec::new();
     for workspace in read_dirs(root) {
         for session in read_dirs(&workspace) {
@@ -272,6 +275,14 @@ fn session_inventory(root: &Path, versions: bool) -> (SessionInventory, Vec<Path
         }
     }
     (inventory, version_dirs)
+}
+
+pub(super) fn pinned_bytes(paths: &HashSet<PathBuf>) -> u64 {
+    paths.iter().fold(0u64, |bytes, path| {
+        bytes
+            .saturating_add(regular_len(path))
+            .saturating_add(regular_len(&crate::render_clock::sidecar_path(path)))
+    })
 }
 
 fn conversation_tokens(path: &Path, referenced: &mut HashSet<String>) {
@@ -426,7 +437,17 @@ impl<'a> ArchiveSweep<'a> {
         let path = clip_dir(self.root).join(&name);
         self.protected.insert(hash.clone());
         if path.is_file() {
-            return attach(&path.to_string_lossy());
+            if !path
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.len() == raw.len() as u64)
+            {
+                return Err("The saved listening copy has changed".into());
+            }
+            let clip = attach(&path.to_string_lossy())?;
+            if clip.media.sha256 != hash {
+                return Err("The saved listening copy has changed".into());
+            }
+            return Ok(clip);
         }
         self.room(raw.len() as u64)?;
         private_fs::write_atomic(&path, raw)

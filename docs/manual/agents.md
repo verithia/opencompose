@@ -106,6 +106,8 @@ To pick files from another folder yourself, use
 undefined), true peak, ten octave bands, spectral peaks, stereo correlation and
 mid/side ratio, silent regions and sounding sections.
 
+To check a bass note, request `band_window: {start: 1, duration: 2, low_hz: 30, high_hz: 60}` from `audio_analyze`. Read `channel_mean_dbfs` for the mean power across channels. If the reading is unavailable, check its reason and try a longer window or the original recording.
+
 For time-local stereo measurements, pass `stereo_evidence: {start: 0, duration: 1}`
 and use the full-rate source file. The signed level difference is positive when
 the left channel dominates. Check coverage, channel provenance and reading

@@ -683,7 +683,7 @@ after averaging left and right, without any gain matching. Each band reports
 both levels and the loss in dB. A mono reading at the reported floor makes the
 loss a lower bound. A stereo reading at the floor makes loss undefined.
 The passage must fit in the file and span 0.5–30 seconds. Use only one of
-`mono_fold`, `level_window`, `beat_grid`, `transients` and `stereo_evidence` per call.
+`mono_fold`, `level_window`, `band_window`, `beat_grid`, `transients` and `stereo_evidence` per call.
 
 Use `measurement_validity.metrics.mono_fold.bands` for coverage across all
 requested bands, including those outside the full-band table below. Its
@@ -700,6 +700,17 @@ The mono-fold payload contains:
 | `bands[].stereo_dbfs`, `bands[].mono_dbfs` | Stereo and mono-fold band power |
 | `bands[].loss_db` | Stereo minus mono power, or null when stereo is at the floor |
 | `bands[].mono_at_floor` | True when the mono reading is at the floor, so the loss is a lower bound |
+
+For a single band, use `audio_analyze({path, band_window: {start: 1, duration: 2, low_hz: 30, high_hz: 60}})`.
+The request selects a half-open band in a passage of up to 30 seconds.
+The engine averages channel power over full, unpadded Hann windows at the
+source rate. The final window ends at the end of the passage. When it falls
+off the regular grid, `extra_window_start_frame` gives its absolute position.
+Check `window.resolution_hz`, `band.coverage` and each reading's `valid` flag.
+A missing channel prevents stereo readings but still permits mono power.
+A silent band, incomplete coverage or insufficient resolution has a reason
+instead of a numeric zero. Delivery of a listening copy never schedules a
+band measurement.
 
 For signed stereo measurements, call
 `audio_analyze({path, stereo_evidence: {start: 0.1, duration: 1}})`.
@@ -824,6 +835,8 @@ committing a pitch: the lower octave can be a harmonic, not the sung note.
 
 | Argument | Type | Meaning |
 |---|---|---|
+| `revision_pair` | array | Ordered capture IDs for two retained revisions of one project. |
+| `musical_range` | string | With `revision_pair` and `alignment: "project_clock"`, resolve a selector such as `project.range(5:1,7:1)` on each revision. |
 | `reference` / `candidate` | string | WAV or supported compressed media paths (required) |
 | `alignment` | string | `reference` for waveform alignment (default) or `project_clock` for a verified native render span. |
 | `duration` | number | Passage length in seconds, greater than zero and at most 30. Omit to request both full files. |
@@ -832,6 +845,13 @@ committing a pitch: the lower octave can be a harmonic, not the sung note.
 | `stems` | boolean | Narrow the alignment search to ±300 ms instead of ±1500 ms |
 | `allow_mismatch` | boolean | Allow resampling to the reference rate and analysis of the overlap. Defaults to true for passages and false for whole files. |
 | `listening_only` | boolean | With `listen: true`, prepare the matched listening pair without alignment or similarity metrics |
+
+For a [blind listening trial](terminal-sessions.md#blind-listening), send
+only `blind` in a permission-scoped conversation. The panel and terminal
+share one comparison operation. The panel delivers A and B as audio messages
+before accepting a judgment. The order stays in process memory. Replay uses
+the original waveforms. A judgment consumes the pair and reveals the mapping.
+The raw references remain subject to the session's archive policy.
 
 For a long mix, compare the same phrase in each file. For example, set
 `reference_start` to 42, `candidate_start` to 36 and `duration` to 8.
@@ -844,6 +864,11 @@ sources. In `audio_compare`, pass the two original WAV paths and
 `alignment: "project_clock"`. Terminal sessions use the retained synchronized
 WAV references. Select passage boundaries in `render_range` and omit
 comparison offsets, conversion, and listening options.
+
+Choose `musical_range` to compare the same bars across a tempo or meter edit.
+Each file must cover the whole interval on its own saved clock. Read each
+side's duration, level and measurement validity independently. No time
+stretch, alignment search or similarity score applies in this mode.
 
 The `project_clock` result gives each source's `file_span`, requested and
 realized project frame ranges, frame origin, native rate, capture identity,

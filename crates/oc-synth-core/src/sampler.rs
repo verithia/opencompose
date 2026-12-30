@@ -387,14 +387,77 @@ fn validate_decode_channels(channels: usize, policy: DecodeChannelPolicy) -> Res
 /// Use a bounded geometry check for WAV. Compressed data and unrecognized
 /// files still take the ordinary validating decoder.
 pub fn sample_duration_seconds(path: &Path) -> Option<f64> {
-    if path
-        .extension()
+    probe_sample_duration(path, None).map(|duration| duration.seconds)
+}
+
+/// Measure the normal sample horizon and identify the exact file read by the probe.
+pub fn sample_duration_for_capture(
+    path: &Path,
+    control: DurationCapture<'_>,
+) -> Option<SampleDuration> {
+    probe_sample_duration(path, Some(control))
+}
+
+#[derive(Clone, Copy)]
+pub struct DurationCapture<'a> {
+    pub record_file: bool,
+    pub stopped: &'a dyn Fn() -> bool,
+}
+
+fn uses_wav_geometry(path: &Path) -> bool {
+    path.extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
-    {
-        return packed_pcm::duration(path);
+}
+
+fn probe_sample_duration(
+    path: &Path,
+    control: Option<DurationCapture<'_>>,
+) -> Option<SampleDuration> {
+    let stopped = control.map(|control| control.stopped).unwrap_or(&|| false);
+    if stopped() {
+        return None;
     }
-    let sample = decode_sample(path).ok()?;
-    Some(sample.frame_count() as f64 / f64::from(sample.rate()))
+    let (input, held) = if let Some(control) = control {
+        let canonical = path.canonicalize().ok()?;
+        let file = open_regular_no_follow(&canonical).ok()?;
+        if control.record_file {
+            let stamp = FileStamp::read(&file).ok();
+            (file.try_clone().ok()?, Some((canonical, file, stamp)))
+        } else {
+            (file, None)
+        }
+    } else {
+        (File::open(path).ok()?, None)
+    };
+    let seconds = if uses_wav_geometry(path) {
+        packed_pcm::duration_reader(oc_audio::wav::open_file_reader(input).ok()?)?
+    } else {
+        let sample = decode_file(
+            input,
+            path,
+            DecodeChannelPolicy::LegacyStereo,
+            &mut DecodeBudget::new(MAX_DECODED_SAMPLES * size_of::<f32>(), stopped),
+        )
+        .ok()?;
+        sample.frame_count() as f64 / f64::from(sample.rate())
+    };
+    Some(SampleDuration {
+        seconds,
+        file: held.and_then(|(canonical, file, stamp)| {
+            let stamp =
+                stamp.filter(|stamp| FileStamp::read(&file).ok().as_ref() == Some(stamp))?;
+            Some(LoadedSampleVersion {
+                requested: path.to_owned(),
+                canonical,
+                stamp,
+            })
+        }),
+    })
+}
+
+pub struct SampleDuration {
+    pub seconds: f64,
+    pub file: Option<LoadedSampleVersion>,
 }
 
 /// Decode a sample file, choosing the decoder by extension.
@@ -1741,6 +1804,7 @@ pub struct LoadedSampleVersion {
 pub struct LoadedSampleEvidence {
     pub files: Vec<LoadedSampleVersion>,
     pub incomplete: bool,
+    pub budget_exceeded: bool,
     seen: HashSet<(PathBuf, FileStamp)>,
 }
 
@@ -1784,7 +1848,7 @@ impl SamplePool {
             return;
         }
         if evidence.files.len() == 128 {
-            evidence.incomplete = true;
+            evidence.budget_exceeded = true;
             return;
         }
         evidence.seen.insert(key);
@@ -1798,7 +1862,16 @@ impl SamplePool {
     /// Kit layers share immutable audio only. A reversed pad must never
     /// mutate PCM referenced by another pad or a sampler region.
     pub fn kit_layer(&mut self, path: &Path, reverse: bool) -> Result<Arc<DecodedSample>, String> {
-        let result = self.load_kit_layer(path, reverse);
+        self.kit_layer_cancellable(path, reverse, &|| false)
+    }
+
+    fn kit_layer_cancellable(
+        &mut self,
+        path: &Path,
+        reverse: bool,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Arc<DecodedSample>, String> {
+        let result = self.load_kit_layer(path, reverse, stopped);
         if result.is_err()
             && let Some(evidence) = self.loaded.as_mut()
         {
@@ -1810,7 +1883,12 @@ impl SamplePool {
         result
     }
 
-    fn load_kit_layer(&mut self, path: &Path, reverse: bool) -> Result<Arc<DecodedSample>, String> {
+    fn load_kit_layer(
+        &mut self,
+        path: &Path,
+        reverse: bool,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Arc<DecodedSample>, String> {
         let map = if reverse {
             &mut self.reversed
         } else {
@@ -1828,7 +1906,7 @@ impl SamplePool {
             file,
             Some(canonical),
             path,
-            &mut DecodeBudget::new(usize::MAX, &|| false),
+            &mut DecodeBudget::new(MAX_DECODED_SAMPLES * size_of::<f32>(), stopped),
         )?;
         if reverse {
             sample.reverse_in_place();
@@ -1906,15 +1984,46 @@ impl SamplePool {
     /// Use shared decoded frames for compressed kit tails. WAV geometry is
     /// sufficient in a foreground pass and does not require an early decode.
     pub fn kit_sample_duration(&mut self, path: &Path, reverse: bool) -> Option<f64> {
-        if !self.ready_only
-            && path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
-        {
-            return packed_pcm::duration(path);
+        self.kit_sample_duration_impl(path, reverse, None)
+            .map(|duration| duration.seconds)
+    }
+
+    /// Bind a shared duration to the same file version as the decoded layer.
+    pub fn kit_sample_duration_for_capture(
+        &mut self,
+        path: &Path,
+        reverse: bool,
+        control: DurationCapture<'_>,
+    ) -> Option<SampleDuration> {
+        self.kit_sample_duration_impl(path, reverse, Some(control))
+    }
+
+    fn kit_sample_duration_impl(
+        &mut self,
+        path: &Path,
+        reverse: bool,
+        control: Option<DurationCapture<'_>>,
+    ) -> Option<SampleDuration> {
+        if !self.ready_only && uses_wav_geometry(path) {
+            return probe_sample_duration(path, control);
         }
-        let sample = self.kit_layer(path, reverse).ok()?;
-        Some(sample.frame_count() as f64 / f64::from(sample.rate()))
+        let stopped = control.map(|control| control.stopped).unwrap_or(&|| false);
+        if stopped() {
+            return None;
+        }
+        let sample = self.kit_layer_cancellable(path, reverse, stopped).ok()?;
+        let seconds = sample.frame_count() as f64 / f64::from(sample.rate());
+        let file = control.filter(|control| control.record_file).and_then(|_| {
+            self.kit_stamps
+                .get(&(path.to_owned(), reverse))
+                .or_else(|| (!reverse).then(|| self.sampler_stamps.get(path)).flatten())
+                .map(|(canonical, stamp)| LoadedSampleVersion {
+                    requested: path.to_owned(),
+                    canonical: canonical.clone(),
+                    stamp: *stamp,
+                })
+        });
+        Some(SampleDuration { seconds, file })
     }
 }
 

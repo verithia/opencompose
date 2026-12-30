@@ -54,6 +54,8 @@
 
 `audio_analyze` 返回采样峰值、RMS、峰值因数、综合 LUFS（无定义时为 null）、真峰值、十个倍频程频段、频谱峰、立体声相关性、中/侧比、静音区域及发声段落。
 
+要检查低音，调用 `audio_analyze` 时传入 `band_window: {start: 1, duration: 2, low_hz: 30, high_hz: 60}`，从 `channel_mean_dbfs` 读取声道平均功率。读数不可用时，先查看原因，再尝试延长分析时段或改用原始录音。
+
 要查看随时间变化的立体声测量，请在调用时传入 `stereo_evidence: {start: 0, duration: 1}`，并使用原始采样率的源文件。左右电平差为正时，表示左声道占优。解读相位、相干度或单声道折叠损失前，请检查频段覆盖率、声道来源和测量有效性。[离线音频测量](../agent-surface.md#offline-audio-measurements)
 
 `audio_compare` 返回电平和各倍频程差值、三分之一倍频程、MFCC 与 LSD 形态项、最大采样差、相关性与对齐延迟、带状 DTW 摘要、音高诊断以及起音强度/事件率指标。整文件比较默认要求采样率和帧数相同。传入 `allow_mismatch: true` 可转换采样率并比较对齐后的重叠部分。

@@ -990,12 +990,31 @@ impl<H: Host> Turn<'_, H> {
     /// Records messages, then extends the wire with their saved form. A
     /// message the store refused is not sent either, so the request and the
     /// saved conversation never diverge.
-    async fn push(&mut self, messages: Vec<Value>) -> Result<(), Ending> {
-        let saved = self
+    async fn push(&mut self, mut messages: Vec<Value>) -> Result<(), Ending> {
+        // Persist anonymous delivery labels without publishing or indexing
+        // the corresponding bytes as ordinary conversation attachments.
+        let mut live = Vec::new();
+        for (index, message) in messages.iter_mut().enumerate() {
+            if wire::live_blind_pair(message).is_some()
+                && let Some(audio) = message
+                    .as_object_mut()
+                    .and_then(|row| row.remove("input_audio"))
+            {
+                live.push((index, audio));
+            }
+        }
+        let mut saved = self
             .host
             .record(&messages)
             .await
             .map_err(|error| Ending::Failed(AiError::new("session_save", error)))?;
+        if saved.len() == messages.len() {
+            for (index, audio) in live {
+                if saved[index]["content"] == messages[index]["content"] {
+                    saved[index]["input_audio"] = audio;
+                }
+            }
+        }
         self.extend_saved(saved);
         Ok(())
     }
@@ -1016,6 +1035,13 @@ impl<H: Host> Turn<'_, H> {
         let Some(budget) = self.budget else {
             return Ok(());
         };
+        if self
+            .wire
+            .iter()
+            .any(|message| wire::live_blind_pair(message).is_some())
+        {
+            return Ok(());
+        }
         if self.mid_compactions >= MAX_MID_TURN_COMPACTIONS {
             return Ok(());
         }
@@ -1273,8 +1299,25 @@ impl<H: Host> Turn<'_, H> {
         ) {
             self.spec.audio = self.host.listening_shape(self.spec.audio);
         }
+        if name == "audio_compare"
+            && let Some(blind) = args.get("blind")
+            && blind["op"] == "judge"
+            && let Some(id) = blind["pair_id"].as_str()
+            && self
+                .wire
+                .iter()
+                .filter(|message| wire::live_blind_pair(message) == Some(id))
+                .count()
+                != 2
+        {
+            ran.failed = true;
+            ran.result = json!({"ok": false, "code": "blind_listening.playback_required",
+                "error": "Listen to both anonymous excerpts in a completed round before judging. Replay the pair if it is still active."});
+            return Ok(ran);
+        }
         let (shaped, answered) = shape_audio(name, &args, self.spec.audio);
         if let Some(result) = answered {
+            ran.failed = result["ok"] == false;
             ran.result = result;
             return Ok(ran);
         }
@@ -1294,6 +1337,17 @@ impl<H: Host> Turn<'_, H> {
                 let paired = name == "audio_compare" && args.get("listen") == Some(&json!(true));
                 if paired && self.spec.audio.is_none() {
                     value["listening"] = json!({ "status": "unsupported" });
+                }
+                if name == "audio_compare"
+                    && value["blind"]["status"] == "awaiting_judgment"
+                    && let Some(shape) = self.spec.audio
+                    && (value["blind"]["delivered_format"]["channels"].as_u64()
+                        > Some(u64::from(shape.channels))
+                        || value["blind"]["delivered_format"]["sample_rate"].as_u64()
+                            > Some(u64::from(shape.sample_rate)))
+                {
+                    value = json!({"ok": false, "code": "blind_listening.unsupported_format",
+                        "error": "Prepare a new pair for the current model's audio input format."});
                 }
                 ran.failed = value.get("ok").and_then(Value::as_bool) == Some(false);
                 ran.result = value;
@@ -1808,7 +1862,22 @@ impl<H: Host> Turn<'_, H> {
             (None, _) => {}
         }
         if matches!(name, "audio_compare" | "trial_compare") && self.spec.audio.is_some() {
-            deliveries.extend(wire::delivered_comparison(&result));
+            let comparison = wire::delivered_comparison(&result);
+            if comparison
+                .iter()
+                .any(|message| wire::live_blind_pair(message).is_some())
+                || result["blind"]["status"] == "revealed"
+            {
+                for message in &mut self.wire {
+                    if wire::live_blind_pair(message).is_some()
+                        && let Some(row) = message.as_object_mut()
+                    {
+                        row.remove("input_audio");
+                    }
+                }
+                deliveries.retain(|message| wire::live_blind_pair(message).is_none());
+            }
+            deliveries.extend(comparison);
         }
         deliveries.extend(rows);
         Ok(())
@@ -2066,6 +2135,25 @@ fn shape_audio(
 ) -> (Map<String, Value>, Option<Value>) {
     let paired = name == "audio_compare" && args.get("listen") == Some(&json!(true));
     let mut shaped = args.clone();
+    if name == "audio_compare"
+        && let Some(blind) = shaped.get_mut("blind").and_then(Value::as_object_mut)
+        && matches!(
+            blind.get("op").and_then(Value::as_str),
+            Some("prepare" | "replay")
+        )
+    {
+        let Some(shape) = audio else {
+            return (
+                shaped,
+                Some(json!({"ok": false, "code": "blind_listening.unsupported",
+                "error": "This model does not accept audio for blind listening."})),
+            );
+        };
+        if blind["op"] == "prepare" {
+            shape_listening_format(blind, shape, false);
+        }
+        return (shaped, None);
+    }
     match audio {
         None if paired && args.get("listening_only") == Some(&json!(true)) => {
             return (
@@ -2083,43 +2171,44 @@ fn shape_audio(
                     "audition_range" | "audition_clip_source" | "trial_compare"
                 ) =>
         {
-            let default = if shape.channels == 2 {
-                "stereo"
-            } else {
-                "mono"
-            };
-            let requested = args
-                .get("channel")
-                .and_then(Value::as_str)
-                .unwrap_or(default)
-                .trim()
-                .to_lowercase();
-            let fold = shape.channels == 1 && matches!(requested.as_str(), "stereo" | "both");
-            let channel = if fold {
-                json!("mono")
-            } else {
-                args.get("channel")
-                    .cloned()
-                    .unwrap_or_else(|| json!(default))
-            };
-            shaped.insert("channel".into(), channel);
-            let rate = if paired
-                || args
-                    .get("clip_sample_rate")
-                    .and_then(Value::as_u64)
-                    .is_some_and(|rate| rate > u64::from(shape.sample_rate))
-            {
-                json!(shape.sample_rate)
-            } else {
-                args.get("clip_sample_rate")
-                    .cloned()
-                    .unwrap_or_else(|| json!(shape.sample_rate))
-            };
-            shaped.insert("clip_sample_rate".into(), rate);
+            shape_listening_format(&mut shaped, shape, paired);
         }
         _ => {}
     }
     (shaped, None)
+}
+
+fn shape_listening_format(
+    args: &mut Map<String, Value>,
+    shape: AudioShape,
+    use_profile_rate: bool,
+) {
+    let default = if shape.channels == 2 {
+        "stereo"
+    } else {
+        "mono"
+    };
+    let requested = args
+        .get("channel")
+        .and_then(Value::as_str)
+        .unwrap_or(default)
+        .trim()
+        .to_lowercase();
+    let fold = shape.channels == 1 && matches!(requested.as_str(), "stereo" | "both");
+    let channel = args.entry("channel").or_insert_with(|| json!(default));
+    if fold {
+        *channel = json!("mono");
+    }
+    let rate = args
+        .entry("clip_sample_rate")
+        .or_insert_with(|| json!(shape.sample_rate));
+    if use_profile_rate
+        || rate
+            .as_u64()
+            .is_some_and(|rate| rate > u64::from(shape.sample_rate))
+    {
+        *rate = json!(shape.sample_rate);
+    }
 }
 
 #[cfg(test)]

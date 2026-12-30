@@ -107,6 +107,12 @@ pub struct RenderRangeArgs {
         length(min = 1, max = 16)
     )]
     pub capture_detectors: Option<Vec<String>>,
+    #[schemars(
+        description = "Capture source and insert stages on the full graph, for example bus(room).tap(source), bus(room).tap(fx1) or placement(lead).instrument(voice).out(main).tap(post_fx). Requires stems and float_wav. Shares 16 slots with requested buses and detectors.",
+        length(min = 1, max = 16)
+    )]
+    pub capture_stages: Option<Vec<String>>,
+
     #[serde(rename = "preRoll")]
     #[schemars(
         description = "Wall-clock warm-up per plugin instance before rendering (0..600 s, default 0)"
@@ -141,6 +147,7 @@ impl ToolArguments for RenderRangeArgs {
         "stems",
         "capture_buses",
         "capture_detectors",
+        "capture_stages",
         "preRoll",
         "pre_roll",
     ];

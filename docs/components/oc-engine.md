@@ -362,6 +362,36 @@ Key and control dependencies follow the graph's track order. Direct static
 clip seeks validate earlier media, share transformed blocks within a pass and
 prove the full track's pan law before mixing an ambiguous mono passage.
 
+### Synchronized source and insert taps
+
+The document resolves an authored output or bus to one physical track or
+bus stage. The offline graph observes a track before its fader and pan, or
+a bus after a specified count of inserts. Zero selects the input sum.
+The capture reads the live processing buffer at that boundary so shared
+returns, detectors and control signals all use the same pass. The stored
+window starts after the upstream latency and the selected prefix's delay.
+The other taps keep their own compensation. Bus-stage requests use the
+serial offline mixer. Dependency checks conservatively include the complete
+bus chain. A muted source that did not
+run cannot provide stage evidence.
+
+### Synchronized dependency evidence
+
+Each tap follows the prepared graph to its source tracks and upstream
+detector and control feeds. The capture fingerprints the file versions read by
+clip playback, direct samplers and drum kits. The kit's duration probe records
+its version independently of the voice decoder. A shared sample's cached
+duration contributes its identity to every lane that uses it. The comparison
+also supports a self-contained portable OpenSynth patch with an explicit
+loudness trim. Its timing and voice preparation share one decoded patch.
+
+A dependency proof admits up to 128 file facts for one tap, 1,024 observed
+files per capture and a total of 1 GiB of encoded-file hashing. If a file is
+missing, its observed version changes or a proof budget runs out, the capture
+keeps its available audio and records the reason. Opaque hosted devices,
+unverified imports and separately calibrated external patch state leave their
+dependent taps unverified. The proof work runs in the offline capture.
+
 ## Detector timing and compensation
 
 A parameter change may split a device block. Each slice borrows the matching
@@ -584,6 +614,12 @@ hop. MFCC needs at least two windows and a supported cosine denominator.
 Loudness uses 400 ms and 3 s windows on the 48 kHz meter clock. The 100 ms hop
 counts complete windows independently of loudness gating. Body peak uses the
 exact-length overlap FFT, and body RMS uses the 16,384-frame windows.
+
+A single requested frequency interval uses the same channel and spectrum
+readers as stereo evidence. It averages power in full Hann windows with a
+half-window hop. An off-grid tail adds one full window ending at the last
+frame. Its starting frame is reported separately. A mono recording supports
+a power reading while stereo-only readings report missing channel support.
 
 Band coverage records nominal and observed Hz edges and the supported fraction
 of the nominal width. A band that selects zero FFT bins has zero coverage.

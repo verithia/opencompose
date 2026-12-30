@@ -35,7 +35,7 @@ pub(super) enum Signal<'a> {
 
 pub(super) struct ClockWriter {
     manifest: RenderManifest,
-    buses: std::vec::IntoIter<TapDependencies>,
+    explicit: std::vec::IntoIter<TapDependencies>,
     remaining_media: usize,
 }
 
@@ -45,7 +45,7 @@ impl ClockWriter {
         rows: Vec<RenderSource>,
         master_dependencies: TapDependencies,
         row_dependencies: Vec<TapDependencies>,
-        buses: Vec<TapDependencies>,
+        explicit: Vec<TapDependencies>,
     ) -> Self {
         let mix = RenderSource {
             tap: RenderTap::MasterOutput,
@@ -53,6 +53,7 @@ impl ClockWriter {
             track_index: None,
             bus: None,
             detector: None,
+            stage: None,
             owner_id: None,
             outputs: Vec::new(),
             attribution_limits: Vec::new(),
@@ -74,7 +75,7 @@ impl ClockWriter {
                 context,
                 artifacts,
             },
-            buses: buses.into_iter(),
+            explicit: explicit.into_iter(),
             // Facts also appear in the individual sidecars. Bound the
             // aggregate carried in the manifest independently of the PCM.
             remaining_media: 1600,
@@ -102,6 +103,7 @@ impl ClockWriter {
                         bus: (tap.kind == RenderTap::BusOutput).then(|| tap.target.clone()),
                         detector: (tap.kind == RenderTap::DetectorInput)
                             .then(|| tap.target.clone()),
+                        stage: tap.stage.as_ref().map(|stage| stage.provenance.clone()),
                         owner_id: Some(tap.owner),
                         track_index: None,
                         validity: if tap.muted {
@@ -115,7 +117,7 @@ impl ClockWriter {
                     },
                     output_sha256: None,
                     encoded_bytes: None,
-                    dependencies: Some(self.buses.next().ok_or("Missing tap dependencies")?),
+                    dependencies: Some(self.explicit.next().ok_or("Missing tap dependencies")?),
                 });
                 slot
             }

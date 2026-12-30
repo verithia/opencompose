@@ -18,6 +18,7 @@ mod preset_state;
 mod range;
 mod solo;
 mod source_lanes;
+mod stage_taps;
 mod sustain;
 
 use super::*;

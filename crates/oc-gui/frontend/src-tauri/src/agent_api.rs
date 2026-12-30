@@ -1600,7 +1600,7 @@ pub struct ToolError {
 }
 
 impl ToolError {
-    fn new(kind: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(kind: &'static str, message: impl Into<String>) -> Self {
         Self {
             kind: Some(kind),
             message: message.into(),
@@ -1995,6 +1995,27 @@ pub(crate) fn audio_analyze_request(
     let beat_grid = args.beat_grid;
     let transients = args.transients;
     let level_window = args.level_window;
+    if let Some(window) = args.band_window {
+        use oc_engine::analysis::stereo_evidence::{StereoPassage, analyze_band};
+        if args.stereo_evidence.is_some()
+            || args.mono_fold.is_some()
+            || level_window.is_some()
+            || beat_grid.is_some()
+            || transients.is_some()
+        {
+            return Err("Choose only one audio analysis window when using band_window".into());
+        }
+        let evidence = analyze_band(
+            std::path::Path::new(&path),
+            StereoPassage {
+                start_s: window.start.unwrap_or_default(),
+                duration_s: window.duration,
+            },
+            [window.low_hz, window.high_hz],
+            &|| flag.is_some_and(|flag| flag.load(Ordering::Acquire)),
+        )?;
+        return Ok(json!({ "path": path, "band_window": evidence }));
+    }
     if let Some(window) = args.stereo_evidence {
         use oc_engine::analysis::stereo_evidence::{StereoPassage, analyze_file};
         if args.mono_fold.is_some()
@@ -2213,10 +2234,10 @@ pub(crate) fn audio_compare_cancellable_request(
     if args.alignment == Some(ComparisonAlignment::ProjectClock) {
         return project_clock_comparison::compare(args, flag, cancel, retained);
     }
-    if args.revision_pair.is_some() {
+    if args.revision_pair.is_some() || args.musical_range.is_some() {
         return Err(ToolError::new(
             "project_clock_arguments",
-            "revision_pair requires alignment=project_clock.",
+            "revision_pair and musical_range require alignment=project_clock.",
         ));
     }
     let reference = args.reference;
@@ -3474,6 +3495,7 @@ pub(crate) fn dispatch_audition(
         stems: false,
         capture_buses: Vec::new(),
         capture_detectors: Vec::new(),
+        capture_stages: Vec::new(),
         pre_roll: request.pre_roll,
         float_wav: request.path.is_none() || request.float_wav.unwrap_or(false),
     };
@@ -3649,6 +3671,7 @@ pub(crate) fn dispatch_render_range(
         stems: request.stems.unwrap_or(false),
         capture_buses: request.capture_buses.unwrap_or_default(),
         capture_detectors: request.capture_detectors.unwrap_or_default(),
+        capture_stages: request.capture_stages.unwrap_or_default(),
         pre_roll: request.pre_roll.or(request.pre_roll_alias),
         float_wav: request.float_wav.unwrap_or(false),
     };
@@ -5869,6 +5892,33 @@ providers:
         // The ghost hit sits halfway to the first anchor. The repeat still
         // contributes one downbeat at the fixed 1.125 s loop boundary.
         check_attacks("after.wav", [2.25, 2.5, 3.0, 3.125]);
+    }
+
+    #[test]
+    fn band_query_keeps_short_side_transients_and_rejects_conflicting_windows() {
+        let path = oc_audio::private_fs::test_root().join("side-transient.wav");
+        let mut samples = vec![0.0; 48_000 * 2];
+        for (index, frame) in samples[24_000..27_840].chunks_exact_mut(2).enumerate() {
+            let value = 0.5 * (index as f32 * std::f32::consts::TAU / 3.0).sin();
+            frame.copy_from_slice(&[value, -value]);
+        }
+        oc_engine::wav::write_stereo_f32_wav(&path, &samples, 48_000).unwrap();
+        let mut args = json!({"path": path, "band_window": {"start":0.25, "duration":0.04, "low_hz":14000, "high_hz":18000}});
+        let report = audio_analyze_tool(&args).unwrap();
+        let band = &report["band_window"];
+        assert_eq!(band["passage"]["start_frame"], 12_000);
+        assert_eq!(band["passage"]["end_frame_exclusive"], 13_920);
+        assert_eq!(band["source"]["sample_rate_hz"], 48_000);
+        assert_eq!(band["stereo"]["mid_dbfs"]["reason"], "below_floor");
+        assert!((band["stereo"]["side_dbfs"]["value"].as_f64().unwrap() + 9.031).abs() < 0.01);
+        args["band_window"]["start"] = json!(0.5);
+        assert_eq!(
+            audio_analyze_tool(&args).unwrap()["band_window"]["channel_mean_dbfs"]["reason"],
+            "below_floor"
+        );
+        args["level_window"] = json!({"duration":0.04});
+        assert!(audio_analyze_tool(&args).unwrap_err().contains("only one"));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -9768,6 +9818,7 @@ providers:
                 stereo_evidence: None,
                 mono_fold: None,
                 level_window: None,
+                band_window: None,
                 transients: None,
                 beat_grid: Some(BeatGridWindow {
                     start: Some(0.0),
@@ -9813,6 +9864,7 @@ providers:
                     duration: 1.0,
                 }),
                 level_window: None,
+                band_window: None,
                 transients: None,
                 beat_grid: None,
             },
@@ -9859,6 +9911,7 @@ providers:
                 stereo_evidence: None,
                 mono_fold: None,
                 level_window: None,
+                band_window: None,
                 transients: Some(TransientWindow {
                     start: Some(0.0),
                     duration: 2.0,
@@ -9906,6 +9959,7 @@ providers:
             candidate: candidate.to_string_lossy().into_owned(),
             alignment: None,
             revision_pair: None,
+            musical_range: None,
             reference_start: None,
             candidate_start: None,
             duration: Some(1.0),

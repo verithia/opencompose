@@ -91,6 +91,10 @@ and `retain_audio` enabled. These taps share 16 slots with priority rows in
 `retain_tracks`. Inspect `retention_manifest` before comparing the returned
 `native_reference` values.
 
+For simultaneous source and insert measurements, add `capture_stages` with
+complete tap selectors such as `bus(room).tap(source)` and `bus(room).tap(fx1)`.
+Use the common render window for every tap. Each stage uses one explicit slot.
+
 A listening window starts on the project timeline. A whole exported file
 can have extra leading frames to align the paths before the master inserts.
 For a sample comparison use synchronized capture rather than slicing the
@@ -129,10 +133,23 @@ inputs, including sidechains. `project_clock.dependency_changes` lists media
 added or removed by the edit. Replacing bytes behind an existing sample
 reference invalidates the comparison. Save a new take under a new name.
 
+When tempo or meter changes, include `musical_range: "project.range(5:1,7:1)"`
+with the ordered revision pair. The host measures each interval at its own
+clock and reports both durations. It omits waveform similarity and lag.
+For an anonymous, level-matched judgment, use the
+[blind listening procedure](terminal-sessions.md#blind-listening) in a session.
+
 When the panel abbreviates a large report for the provider, the bounded
 `measurement_validity_preview` carries selected measurement statuses and
 the score summary. To inspect the full band rows and score components,
 read the raw tool result or page it with `read_toolcall`.
+
+For one frequency interval, pass `band_window: {start: 0.1, duration: 0.5,
+low_hz: 14000, high_hz: 18000}` to `audio_analyze`. Set `path` to the retained
+`native_reference` when available. A 16 kHz listening copy can only carry
+frequencies up to 8 kHz. Check `listening_derivation` for its channel selection,
+resampling and bandwidth ceiling. These limits describe the file format.
+Recorded source bandwidth can be lower.
 
 Call `audio_analyze` with `stereo_evidence: {start: 0, duration: 1}` for signed
 stereo measurements on a passage up to four seconds. Read the

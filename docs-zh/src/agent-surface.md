@@ -63,6 +63,12 @@ agent_api::dispatch  ◄──  POST /call, POST /mcp tools/call, panel calls
 
 AI 助手为服务商缩减较大的报告时，会在有限长度的 `measurement_validity_preview` 中保留部分测量项的状态和评分概要。要查看完整的频段数据与评分分项，请读取原始工具结果，或用 `read_toolcall` 分页读取。
 
+若要同时测量总线输入和第一段效果器输出，在同一次请求中指定 `capture_stages: ["bus(room).tap(source)", "bus(room).tap(fx1)"]`。各测量点共用渲染区间，每个占用一个指定名额。
+
+速度或拍号改变时，可以在按顺序指定两次录制的同时提供 `musical_range: "project.range(5:1,7:1)"`。宿主按各自的时钟测量，分别报告时长和电平，省略波形相似度与延迟估计。要盲听，在会话中用 `audio_compare` 的 `blind` 参数，先用 `op: "prepare"` 取得响度匹配的 A、B 两段试听，再用同一 `pair_id` 及 `op: "judge"` 提交偏好。提交后才能看到来源、测量时段和增益。
+
+要测量特定频段，调用 `audio_analyze`，传入 `band_window: {start: 0.1, duration: 0.5, low_hz: 14000, high_hz: 18000}`。优先用保留的原始音频引用 `native_reference` 作为 `path`。16 kHz 试听副本最多只能保留 8 kHz 以内的频率。`listening_derivation` 记录了声道选择、重采样及带宽上限，录音本身的有效带宽可能更窄。
+
 调用 `audio_analyze` 并传入 `stereo_evidence: {start: 0, duration: 1}`，即可测量最长四秒的片段。读取 `stereo_evidence` 中采用 `oc.audio_stereo_evidence.v1` schema 的报告。报告提供源声道信息、源文件帧范围、频段覆盖率，以及各时间窗的左右声道电平差、相位、相干度、中侧功率和折叠为单声道的损失。若报告需要分页，AI 助手的 `stereo_evidence_preview` 会保留频段覆盖率及一帧示例。
 
 ## 编辑回执 {#edit-receipts}

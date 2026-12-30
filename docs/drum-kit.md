@@ -86,6 +86,11 @@ not branch on it.
   the pad's tuned playback rate and the pad's release. Pads without samples
   use their synthesised voice's tail. The reported tail is capped at 30 seconds.
 
+For a synchronized comparison across edits, the capture verifies the file
+versions used to measure kit tails and prepare kit voices. A missing sample
+or a file that changes during preparation leaves that tap unverified. You
+can still listen to the render and compare simultaneous taps from one capture.
+
 ## The Drum Kit panel
 
 The **Drum Kit** bottom panel (`K`) shows the kit of the selected track. Without

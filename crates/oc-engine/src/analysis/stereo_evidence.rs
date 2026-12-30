@@ -17,6 +17,9 @@ use super::{
 use crate::audio_clip::{self, PassageEvent};
 use crate::encode::MAX_SAMPLE_RATE;
 
+mod focused;
+pub use focused::{BandEvidence, analyze_band};
+
 pub const SCHEMA: &str = "oc.audio_stereo_evidence.v1";
 const MAX_SECONDS: f64 = 4.0;
 const AVERAGING_WINDOWS: usize = 3;
@@ -135,14 +138,31 @@ pub fn analyze_file(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<StereoEvidence, String> {
     let cancel = ComparisonCancellation::with_message(cancelled, CANCELLED);
+    let (buffer, first_frame, channel_origin) = read_file(path, passage, MAX_SECONDS, cancel)?;
+    measure(
+        StereoInput {
+            buffer: &buffer,
+            first_frame,
+            channel_origin,
+        },
+        cancel,
+    )
+}
+
+fn read_file(
+    path: &Path,
+    passage: StereoPassage,
+    max_seconds: f64,
+    cancel: ComparisonCancellation<'_>,
+) -> Result<(AudioBuffer, usize, ChannelOrigin), String> {
     cancel.check()?;
     let StereoPassage {
         start_s,
         duration_s,
     } = passage;
-    if !start_s.is_finite() || start_s < 0.0 || !(0.0 < duration_s && duration_s <= MAX_SECONDS) {
+    if !start_s.is_finite() || start_s < 0.0 || !(0.0 < duration_s && duration_s <= max_seconds) {
         return Err(format!(
-            "Stereo evidence needs a finite nonnegative start and a duration greater than 0 and at most {MAX_SECONDS} seconds"
+            "Stereo evidence needs a finite nonnegative start and a duration greater than 0 and at most {max_seconds} seconds"
         ));
     }
     let (buffer, first_frame, channel_origin) = if path
@@ -165,14 +185,7 @@ pub fn analyze_file(
         let (buffer, first_frame) = read_native_passage(path, passage, cancel)?;
         (buffer, first_frame, ChannelOrigin::DecodedNative)
     };
-    measure(
-        StereoInput {
-            buffer: &buffer,
-            first_frame,
-            channel_origin,
-        },
-        cancel,
-    )
+    Ok((buffer, first_frame, channel_origin))
 }
 
 fn read_native_passage(
@@ -242,10 +255,10 @@ pub fn analyze_pcm(input: StereoInput<'_>) -> Result<StereoEvidence, String> {
     measure(input, ComparisonCancellation::default())
 }
 
-fn measure(
+fn describe(
     input: StereoInput<'_>,
-    cancel: ComparisonCancellation<'_>,
-) -> Result<StereoEvidence, String> {
+    max_seconds: f64,
+) -> Result<(StereoSource, FrameSpan, Option<Reason>), String> {
     let StereoInput {
         buffer,
         first_frame,
@@ -255,7 +268,7 @@ fn measure(
     let pcm_frames = buffer.frames();
     let pcm_channels = buffer.channel_count();
     validate_format(rate, pcm_channels)?;
-    if pcm_frames == 0 || pcm_frames > MAX_SECONDS as usize * rate as usize {
+    if pcm_frames == 0 || pcm_frames > max_seconds as usize * rate as usize {
         return Err("Stereo evidence PCM is empty or exceeds the passage budget".into());
     }
     let passage = FrameSpan {
@@ -303,6 +316,31 @@ fn measure(
         ),
     };
     let nyquist = f64::from(rate) * 0.5;
+    Ok((
+        StereoSource {
+            sample_rate_hz: rate,
+            pcm_channels,
+            source_channels,
+            channel_origin,
+            channel_content,
+            nyquist_ceiling_hz: nyquist,
+            source_bandwidth_hz: None,
+        },
+        passage,
+        channel_reason,
+    ))
+}
+
+fn measure(
+    input: StereoInput<'_>,
+    cancel: ComparisonCancellation<'_>,
+) -> Result<StereoEvidence, String> {
+    let (source, passage, channel_reason) = describe(input, MAX_SECONDS)?;
+    let buffer = input.buffer;
+    let rate = buffer.sample_rate;
+    let first_frame = input.first_frame;
+    let pcm_frames = buffer.frames();
+    let nyquist = source.nyquist_ceiling_hz;
     // Choose a power-of-two transform with bins at most 3 Hz apart so the
     // shared low band stays resolved while duration stays bounded across rates.
     let n_fft = (rate as usize).div_ceil(3).next_power_of_two().max(4);
@@ -316,7 +354,7 @@ fn measure(
         band_edges(16_000.0, std::f64::consts::SQRT_2),
     ];
     let coverage = nominal.map(|edges| BandCoverage::new(edges, window, nyquist));
-    let ranges = std::array::from_fn(|band| match band {
+    let ranges: [_; 4] = std::array::from_fn(|band| match band {
         0 => 0..bin_count, // Broadband includes both real-only endpoints.
         _ if coverage[band].reason().is_some() => 0..0,
         _ => band_bins(nominal[band], f64::from(rate) / n_fft as f64, bin_count),
@@ -368,15 +406,7 @@ fn measure(
     }
     Ok(StereoEvidence {
         schema: SCHEMA,
-        source: StereoSource {
-            sample_rate_hz: rate,
-            pcm_channels,
-            source_channels,
-            channel_origin,
-            channel_content,
-            nyquist_ceiling_hz: nyquist,
-            source_bandwidth_hz: None,
-        },
+        source,
         passage,
         window,
         taper: "symmetric_hann",
@@ -410,18 +440,23 @@ impl PairSpectrum {
         &mut self,
         channels: &[Vec<f64>],
         samples: Range<usize>,
-        ranges: &[Range<usize>; 4],
-        totals: &mut [CrossPower; 4],
+        ranges: &[Range<usize>],
+        totals: &mut [CrossPower],
     ) {
         self.spectrum
             .transform(&channels[0][samples.clone()], &mut self.left);
-        self.spectrum
-            .transform(&channels[1][samples], &mut self.right);
+        if let Some(channel) = channels.get(1) {
+            self.spectrum.transform(&channel[samples], &mut self.right);
+        }
         let scale = self.spectrum.normalization(1);
         for (range, totals) in ranges.iter().zip(totals) {
             for bin in range.clone() {
                 let left = self.left[bin];
-                let right = self.right[bin];
+                let right = if channels.len() == 1 {
+                    left
+                } else {
+                    self.right[bin]
+                };
                 let weight = scale * self.spectrum.one_sided_weight(bin);
                 totals.left += left.norm_sqr() * weight;
                 totals.right += right.norm_sqr() * weight;

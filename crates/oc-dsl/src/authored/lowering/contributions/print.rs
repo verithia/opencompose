@@ -110,7 +110,8 @@ impl ExportScore {
                 stereo_balance: track.mix.stereo_balance,
                 ..Default::default()
             };
-            let insert = if let Some(&(slot, count)) = map.inserts.get(&MixOwner::Main(index)) {
+            let insert = if let Some(boundary) = map.inserts.get(&MixOwner::Main(index)) {
+                let (slot, count) = (boundary.slot, boundary.effects.len());
                 // At Source the media still carries the independent dry path.
                 let input = match map.stages.get(slot) {
                     Some(Stage::Inserts { input }) if point == TapPoint::Source => *input,
