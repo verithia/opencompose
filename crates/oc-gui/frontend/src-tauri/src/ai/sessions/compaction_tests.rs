@@ -149,7 +149,8 @@ fn automatic_compaction_refuses_to_detach_a_saved_comparison_from_its_round() {
     let session = store.create(None, None, None, None).unwrap();
     let id = &session.id;
     let (dir, _) = store.find(id).unwrap();
-    let mut rows = comparison_round();
+    let mut rows = rounds();
+    rows.extend(comparison_round());
     rows.push(user("Keep the comparison in mind"));
     let _ = append_records(&dir, &[turn_record(&now(), rows)]).unwrap();
     let bytes = std::fs::read(dir.join(MESSAGES_FILE)).unwrap();
@@ -173,6 +174,33 @@ fn automatic_compaction_refuses_to_detach_a_saved_comparison_from_its_round() {
         .compact_requested(id, None, &facts(), &|| Ok(()))
         .unwrap();
     assert_eq!(store.view(id).unwrap(), explicit.messages);
+
+    // A branch at the comparison request may see the question but neither
+    // the later audio nor the checkpoint inventory describing that audio.
+    let through = explicit
+        .messages
+        .iter()
+        .position(|row| row["content"] == "Compare the two excerpts")
+        .unwrap()
+        + 1;
+    let branch = store
+        .create(
+            None,
+            None,
+            None,
+            Some(Fork {
+                parent: id,
+                through: Some(through),
+            }),
+        )
+        .unwrap();
+    let cut = store.view(&branch.id).unwrap();
+    assert!(!cut.iter().any(super::super::media::carries_media));
+    assert!(
+        !serde_json::to_string(&cut)
+            .unwrap()
+            .contains("candidate.wav")
+    );
 }
 
 #[test]

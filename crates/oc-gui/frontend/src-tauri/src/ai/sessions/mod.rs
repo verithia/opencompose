@@ -1235,7 +1235,7 @@ impl Store {
         if !summary::preserves_round_deliveries(&current.messages, &messages) {
             return Err(SessionError::new(
                 SessionErrorKind::Conflict,
-                "Automatic compaction would change active media deliveries or their tool rounds.",
+                "Automatic compaction would change active media deliveries, their tool rounds or an unresolved outcome.",
             ));
         }
         if !strips_replay_state(&messages) {
@@ -1625,7 +1625,7 @@ fn plan_preserving_compaction(
     let plan = plan_compaction_request(view, target, facts, id)?;
     if !summary::preserves_round_deliveries(view, &plan.fallback) {
         return Err(
-            "Automatic compaction would change active media deliveries or their tool rounds."
+            "Automatic compaction would change active media deliveries, their tool rounds or an unresolved outcome."
                 .into(),
         );
     }

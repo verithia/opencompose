@@ -33,7 +33,7 @@ pub(super) fn result_status(value: &Value) -> ResultStatus {
         ResultStatus::Unknown
     } else if value["not_run"] == true {
         ResultStatus::NotRun
-    } else if value["ok"] == false || value.get("error").is_some() {
+    } else if value["ok"] == false || !value["error"].is_null() {
         ResultStatus::Failed
     } else if value["status"] == "pending_user_confirmation" {
         ResultStatus::AwaitingApproval
@@ -412,7 +412,11 @@ mod tests {
 
     #[test]
     fn plans_failed_calls_and_unstarted_calls_do_not_displace_recorded_evidence() {
-        let mut view = Vec::from(answer("edit", "project_edit", json!({"applied":true})));
+        let mut view = Vec::from(answer(
+            "edit",
+            "project_edit",
+            json!({"applied":true, "error":null}),
+        ));
         for index in 0..4 {
             view.extend(answer(
                 &format!("plan-{index}"),

@@ -390,7 +390,7 @@ pub(super) fn append_records_under(
     let kept = newest_that_fit(&view, cap / 2);
     if !super::summary::preserves_round_deliveries(&view, &kept) {
         return Err(format!(
-            "This write would exceed the {cap}-byte session limit and trimming would remove +             media or its tool results. Compact the conversation explicitly or start a new session."
+            "This write would exceed the {cap}-byte session limit and trimming would remove media, a related tool result or an unresolved outcome. Check outstanding writes before compacting the conversation or starting a new session."
         ));
     }
     if kept.is_empty() {
