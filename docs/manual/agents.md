@@ -182,6 +182,13 @@ operations that reach outside the project.
 - Type `/goal <text>` to set the conversation goal, and use the clear button on
   the goal chip to remove it. The goal and plan are saved with the conversation,
   restored when rewinding, and copied when branching.
+  The built-in agent can update the goal. Follow-up messages do not
+  automatically change it. An external agent manages its own goal.
+- Automatic summaries preserve earlier listening examples. If a new excerpt
+  would exceed the request limit, try a shorter one. For a comparison, both
+  excerpts must fit. If a file the model heard has changed or is missing,
+  restore it before retrying. You can also start a new conversation or
+  explicitly compact the current one, which can remove older examples.
 - `ask_user` asks a focused question (up to six short options or optional free
   text up to 4,000 characters) when a decision is yours.
 - Before guessing a name, the agent searches the project with `project_search`

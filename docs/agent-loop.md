@@ -172,8 +172,9 @@ and answers `{"status": "ok"}`. The newest goal row and the newest plan row are
 the current state, so a rewind drops their effect and a fork copies it. Every
 request carries one short derived row after its system rows naming the current
 goal and plan; the loop rebuilds it after a `plan_update` call and never saves
-it. A fold keeps the newest goal and plan rows, and a compaction or a size trim
-re-inserts them after its summary.
+it. A fold keeps the newest goal and plan rows. A saved summary preserves
+state at the prefix boundary and keeps later changes in chronological order.
+An external client owns its own goal, including when bound to the same project.
 
 `POST /ai/turn` runs one whole agent turn on the same backend loop the panel
 uses. Its body carries `provider` (required, non-empty, at most 100
@@ -1316,8 +1317,10 @@ the panel's provider layer decides that and the error carries `retryable`.
   held, and the commit appends one compaction record when the view still
   matches. The loop rebuilds its wire from the leading system rows, the new
   saved view and everything already saved for the open round, so the open round
-  is never lost. If that compaction fails, the oldest part of the wire is
-  folded into one summary row as a last resort, aiming for half the window: the
+  is never lost. Automatic summaries and request folds must preserve active
+  [listening deliveries](ai-sessions.md#listening-context). A fold keeps the
+  complete delivery round together and counts repeated excerpts separately.
+  If saved compaction fails, the loop tries to fold older text. The
   turn's ask, the steering delivered after it, the latest compaction summary
   and the newest six call/result pairs stay whole. A cut lands only where the
   pairing rules allow a new message, never on a tool or text-protocol result

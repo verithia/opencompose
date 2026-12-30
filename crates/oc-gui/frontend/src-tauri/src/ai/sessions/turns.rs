@@ -631,6 +631,7 @@ impl Store {
         // marker or the metadata cannot follow it, and both are derived state
         // a reload rebuilds from the record.
         spend_started(&dir, &HashSet::new());
+        meta.pending_state = None;
         meta.tokens = appended.kept_tokens(&kept);
         meta.updated = self.recency_stamp();
         if let Err(error) = write_meta(&dir, &meta) {

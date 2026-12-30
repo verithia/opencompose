@@ -701,6 +701,9 @@ pub fn gate_input(entry: &AiProviderEntry, messages: &Value) -> Result<(), super
             for attachment in attachments {
                 // A reference whose file is gone is skipped when the request is
                 // built, so it must not refuse the turn here either.
+                if attachment["local_reference"] == true && attachment["kind"] == "audio" {
+                    continue;
+                }
                 if attachment.get("missing").and_then(Value::as_bool) == Some(true) {
                     continue;
                 }
@@ -745,7 +748,7 @@ fn attachment_modality(attachment: &Value) -> Option<InputModality> {
     }
 }
 
-/// Lowers every historical attachment the merged model cannot take to one text
+/// Lowers historical visual attachments the merged model cannot take to a text
 /// line naming the file, so a conversation that switched to a text-only model
 /// keeps running instead of refusing every later turn. The turn's own user
 /// message is left alone: the composer owns that attachment, its chip says why
@@ -770,6 +773,8 @@ pub fn lower_unaccepted_media(entry: &AiProviderEntry, messages: &mut Value) -> 
         let mut lines = Vec::new();
         for attachment in &attachments {
             match attachment_modality(attachment) {
+                // A receipt or description cannot replace listening evidence.
+                Some(InputModality::Audio) => kept.push(attachment.clone()),
                 Some(modality) if !modality_allowed(entry, modality) => {
                     lowered += 1;
                     lines.push(format!(
@@ -1482,6 +1487,16 @@ mod tests {
         assert_eq!(lower_unaccepted_media(&entry, &mut untouched), 0);
         assert_eq!(untouched, current);
         assert!(gate_input(&entry, &current).is_err());
+
+        let mut history = serde_json::json!([
+            {"role":"user","media":[{"kind":"audio","name":"take.wav","path":existing_media("take.wav")}]},
+            {"role":"assistant","content":"Heard it."},
+            {"role":"user","content":"Continue."}
+        ]);
+        assert_eq!(lower_unaccepted_media(&entry, &mut history), 0);
+        assert!(gate_input(&entry, &history).is_err());
+        history[0]["media"][0]["local_reference"] = Value::Bool(true);
+        assert!(gate_input(&entry, &history).is_ok());
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! Files outlive individual sessions so a fork retains valid references, and a
 //! full archive evicts its oldest unreferenced file first.
 
-use super::{CONTEXT_AUDITION, MESSAGES_FILE, Store, clip, message_protocol, native_audio};
+use super::{CONTEXT_AUDITION, MESSAGES_FILE, Store, message_protocol, native_audio};
 use crate::private_fs;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -1191,89 +1191,6 @@ pub(super) fn mp3_bitrate(rate: u32, wanted: u32) -> u32 {
         .copied()
         .find(|&bitrate| bitrate <= wanted)
         .unwrap_or(table[0])
-}
-
-/// Bound replay only, never the stored conversation. The newest explicit user
-/// attachments win; older saved clips stay on disk and are named as omitted.
-pub fn bound_media_replay(outbound: &mut [Value], incoming: &[Value]) {
-    let newest = incoming
-        .iter()
-        .rev()
-        .find(|message| message["role"] == "user");
-    let mut required = std::collections::HashSet::new();
-    if let Some(message) = incoming.iter().rev().find(|message| {
-        message["role"] == "user"
-            && message["media"]
-                .as_array()
-                .is_some_and(|media| !media.is_empty())
-    }) && let Some(media) = message["media"].as_array()
-    {
-        for item in media {
-            required.insert(item["sha256"].as_str().unwrap_or_default().to_owned());
-        }
-    }
-    if let Some(message) = newest
-        && let Some(data) = message["input_audio"]["data"].as_str()
-    {
-        use base64::Engine as _;
-        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) {
-            required.insert(format!("{:x}", Sha256::digest(bytes)));
-        }
-    }
-    let cost = |entry: &Value| {
-        if entry["local_reference"].as_bool() == Some(true) {
-            return 0;
-        }
-        entry["bytes"].as_u64().unwrap_or(0).saturating_add(2) / 3 * 4
-    };
-    let mut used = outbound
-        .iter()
-        .filter_map(|m| m["media"].as_array())
-        .flatten()
-        .filter(|entry| required.contains(entry["sha256"].as_str().unwrap_or_default()))
-        .map(cost)
-        .sum::<u64>();
-    let mut omitted = Vec::new();
-    let mut omitted_count = 0;
-    for message in outbound.iter_mut().rev() {
-        let Some(media) = message.get_mut("media").and_then(Value::as_array_mut) else {
-            continue;
-        };
-        media.retain(|entry| {
-            if entry["local_reference"].as_bool() == Some(true)
-                || required.contains(entry["sha256"].as_str().unwrap_or_default())
-            {
-                return true;
-            }
-            let size = cost(entry);
-            if used.saturating_add(size) <= super::super::media::MAX_REQUEST_INLINE_BYTES as u64 {
-                used += size;
-                true
-            } else {
-                omitted_count += 1;
-                if omitted.len() < 8 {
-                    omitted.push(format!(
-                        "{} at {}",
-                        clip(entry["name"].as_str().unwrap_or("audio"), 100),
-                        clip(entry["path"].as_str().unwrap_or(""), 300)
-                    ));
-                }
-                false
-            }
-        });
-    }
-    if omitted_count > 0
-        && let Some(message) = outbound
-            .iter_mut()
-            .rev()
-            .find(|message| message["role"] == "user")
-    {
-        let content = message["content"].as_str().unwrap_or_default();
-        message["content"] = json!(format!(
-            "{content}\n[Audio replay budget: {omitted_count} older attachment(s) are saved on disk but NOT included in this request. Do not claim to have heard them. Request reattachment of a listed file when needed. Up to 8 omitted files: {}]",
-            omitted.join("; ")
-        ));
-    }
 }
 
 #[cfg(test)]

@@ -7,7 +7,7 @@
 
 /// System prompt for one compaction summary request.
 pub const COMPACTION_PROMPT: &str = "Summarize the conversation below so another model can continue the work. Write plain text for that model, not for the person. Keep this order:
-1. The person's goals, explicit requests and constraints.
+1. The person's historical requests and constraints, attributed to the turns that expressed them. The active Goal and plan come from typed conversation state. Do not present a historical request or past goal as the current Goal.
 2. Decisions taken and options rejected.
 3. Current project state by path, for example track:<name> or preset:<name>.
 4. Open problems, errors and unanswered questions.

@@ -143,39 +143,9 @@ fn repeated_compaction_preserves_standing_goal_and_artifact_values() {
         json!({"role":"user","content":"Continue"}),
     ];
     let second = summary_text(&next, next.len(), &[], &facts(&project), 500, "again");
-    assert!(second.contains(&format!("Standing intent: {goal}")));
+    assert!(second.contains(&format!("First request (historical): {goal}")));
     assert!(second.contains("/complete/unique/vocals.wav"));
     assert!(second.contains("/source.wav"));
-}
-
-#[test]
-fn bounded_audio_replay_preserves_archive_and_prioritizes_explicit_attachment() {
-    let clip = |name: &str| json!({"role":"user", "content":name, "media":[{"kind":"audio","name":name,"path":format!("/archive/{name}.wav"),"sha256":name,"bytes":9_000_000}]});
-    let archive = vec![clip("old"), clip("recent"), clip("explicit")];
-    let mut outbound = archive.clone();
-    bound_media_replay(&mut outbound, &[clip("explicit")]);
-    assert_eq!(
-        archive
-            .iter()
-            .filter(|m| m["media"].as_array().unwrap().len() == 1)
-            .count(),
-        3
-    );
-    assert_eq!(outbound[2]["media"].as_array().unwrap().len(), 1);
-    assert!(outbound[0]["media"].as_array().unwrap().is_empty());
-    assert!(outbound[1]["media"].as_array().unwrap().is_empty());
-    assert!(
-        outbound[2]["content"]
-            .as_str()
-            .unwrap()
-            .contains("2 older attachment(s)")
-    );
-    assert!(
-        outbound[2]["content"]
-            .as_str()
-            .unwrap()
-            .contains("/archive/old.wav")
-    );
 }
 
 #[test]
@@ -670,7 +640,7 @@ fn compaction_leaves_no_tool_call_state_or_signature_to_replay() {
     assert!(text.contains("tracks_mix → "), "{text}");
     assert!(text.contains("What was tried and failed"), "{text}");
     assert!(text.contains("track 'pad' not found"), "{text}");
-    assert!(text.contains("Standing intent"), "{text}");
+    assert!(text.contains("First request (historical)"), "{text}");
     assert!(
         text.contains(&dsl_digest("@project\n  tempo: 128\n")),
         "{text}"
@@ -748,9 +718,6 @@ fn compaction_keeps_a_local_audio_reference_from_folded_history() {
     ];
     let outcome = plan_compaction(&view, 0, &ProjectFacts::default(), "fixture").unwrap();
     assert_eq!(outcome.messages[0]["media"][0], reference);
-    let mut replay = outcome.messages;
-    bound_media_replay(&mut replay, &[]);
-    assert_eq!(replay[0]["media"][0], reference);
 }
 
 #[test]

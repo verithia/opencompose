@@ -3366,15 +3366,28 @@ fn audition_clip(
     } else {
         resampled
     };
-    // 16-bit samples are two bytes each; the header is 44 bytes.
-    let bytes_per_frame = 2 * usize::from(channels);
-    let by_bytes = (AUDITION_MAX_BASE64_BYTES / 4 * 3).saturating_sub(44) / bytes_per_frame;
-    let cap = ((AUDITION_MAX_SECONDS * f64::from(target_rate)) as usize).min(by_bytes);
+    let cap = audition_frame_cap(AUDITION_MAX_BASE64_BYTES, target_rate, channels);
     clip.truncate(cap * usize::from(channels));
     let expected =
         (frames as f64 * f64::from(target_rate) / f64::from(sample_rate)).round() as usize;
     let truncated = clip.len() / usize::from(channels) < expected;
     Ok((clip, channels, truncated))
+}
+
+/// One 44-byte PCM header plus interleaved 16-bit frames, encoded as base64.
+pub(crate) fn audition_frame_cap(available: usize, rate: u32, channels: u16) -> usize {
+    let raw = available.min(AUDITION_MAX_BASE64_BYTES) / 4 * 3;
+    let frames = raw.saturating_sub(44) / (2 * usize::from(channels.max(1)));
+    frames.min((AUDITION_MAX_SECONDS * f64::from(rate)) as usize)
+}
+
+pub(crate) fn audition_encoded_bytes(seconds: f64, rate: u32, channels: u16) -> usize {
+    let frames = ((seconds * f64::from(rate)).round() as usize).min(audition_frame_cap(
+        AUDITION_MAX_BASE64_BYTES,
+        rate,
+        channels,
+    ));
+    (44 + frames * 2 * usize::from(channels)).div_ceil(3) * 4
 }
 
 /// Eight seconds fits each encoded delivery at every supported audio rate.

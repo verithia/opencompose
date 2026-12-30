@@ -8,12 +8,12 @@ use super::super::session_state::{self, SessionState};
 use super::super::session_usage;
 use super::journal::{read_view, write_meta};
 use super::row::saved_message;
-use super::summary::{PlanInputs, plan_compaction_request, should_compact};
+use super::summary::{PlanInputs, should_compact};
 use super::{
     BindingMismatch, BoundProject, CompactionFailure, CompactionPlan, HistoryAt, PrepareContext,
     PrepareFailure, Prepared, SavedHistoryMark, SessionMeta, Store, absorb,
     audition_archive::persist_auditions, close_unanswered_round, estimate_tokens, is_audition, now,
-    planned_request, turn_record, turns, versions,
+    plan_preserving_compaction, planned_request, turn_record, turns, versions,
 };
 use serde_json::Value;
 use std::path::Path;
@@ -69,7 +69,10 @@ impl Store {
             closed,
         } = join(&dir, &mut pending, incoming)?;
         let plan = PlanInputs { budget, facts, id };
-        admit(&planned_request(&pending, &filtered, &plan)).map_err(PrepareFailure::Admitted)?;
+        let (host_rows, surface_changed) = host_rows(&mut meta, claimed, outside, surface);
+        meta_changed |= surface_changed;
+        admit(&planned_request(&pending, &filtered, &host_rows, &plan))
+            .map_err(PrepareFailure::Admitted)?;
 
         let audio_settings = crate::gui_settings::load().session_audio;
         let evicted_auditions = persist_auditions(&self.root, &mut filtered, &audio_settings)?;
@@ -77,8 +80,7 @@ impl Store {
         let (appended, absorbed) = absorb(&mut pending, &filtered);
         // The notices the model reads stand before the turn's new message, in
         // the same record, so a reload never shows the text without its cause.
-        let (host_rows, surface_changed) = host_rows(&mut meta, claimed, outside, surface);
-        meta_changed |= surface_changed;
+        let host_count = host_rows.len();
         let notice_added = !host_rows.is_empty();
         for (offset, row) in host_rows.into_iter().enumerate() {
             pending.insert(start + offset, row);
@@ -118,7 +120,7 @@ impl Store {
             // `absorbed` indexes the client's current-turn history; `start`
             // indexes the saved conversation. A restored session can be much
             // longer than the client tail, so these indices are not interchangeable.
-            let mut merged = pending[..start].to_vec();
+            let mut merged = pending[..start + host_count].to_vec();
             merged.extend(filtered.drain(absorbed..));
             merged
         });
@@ -301,7 +303,7 @@ fn plan_auto_compaction(
         return (None, None);
     }
     let target = plan.budget.map_or(0, |budget| budget.target());
-    match plan_compaction_request(view, target, plan.facts, plan.id) {
+    match plan_preserving_compaction(view, target, plan.facts, plan.id) {
         Ok(compaction) => (Some(compaction), None),
         Err(error) => {
             log::warn!("[ai] session {} auto-compaction failed: {error}", plan.id);

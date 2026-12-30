@@ -621,6 +621,7 @@ pub enum PrepareTurnError {
     },
     /// No cut brings the saved conversation under the request's row bound.
     Unreplayable,
+    Media(String),
     /// The conversation is bound to another project than the open one.
     Binding(BindingMismatch),
     /// The desktop's source or conversation changed before admission.
@@ -634,6 +635,7 @@ impl PrepareTurnError {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Cancelled => "cancelled",
+            Self::Media(_) => "config",
             Self::ContextOverflow { .. } => "context_overflow",
             Self::Binding(_) => "session_binding",
             Self::StaleDocument => "stale_document",
@@ -646,6 +648,7 @@ impl std::fmt::Display for PrepareTurnError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Cancelled => formatter.write_str("Request cancelled"),
+            Self::Media(message) => formatter.write_str(message),
             Self::ContextOverflow { tokens, window } => write!(
                 formatter,
                 "This message makes the request about {tokens} tokens, more than the model's \
@@ -790,7 +793,8 @@ fn fitted_request(
             );
         }
     }
-    if outbound.len() > PREPARED_WIRE_ROWS {
+    let (rows, bytes) = wire::wire_budget(&outbound);
+    if rows > limits.rows || bytes > limits.bytes {
         return Err(PrepareTurnError::Unreplayable);
     }
     if let Some(tokens) = tokens {
@@ -936,6 +940,7 @@ where
     let (store_outside, store_surface) = (outside, binding.surface.clone());
     let store_incarnation = binding.incarnation.to_owned();
     let admit_system = system.clone();
+    let admit_provider = provider.clone();
     let mut prepared = tauri::async_runtime::spawn_blocking(move || {
         Store::config()
             .prepare_admitted(
@@ -953,7 +958,12 @@ where
                     surface: store_surface,
                 },
                 Some(&store_incarnation),
-                |planned| fitted_request(&admit_system, planned, tokens).map(|_| ()),
+                |planned| {
+                    let outbound = fitted_request(&admit_system, planned, tokens)?;
+                    crate::ai::media::check_wire(&admit_provider, &outbound)
+                        .map_err(|error| PrepareTurnError::Media(error.message))?;
+                    Ok(())
+                },
             )
             .map_err(|failure| match failure {
                 PrepareFailure::Binding(mismatch) => PrepareTurnError::Binding(mismatch),
@@ -1005,27 +1015,10 @@ where
         Some(live) => live,
         None => prepared.messages,
     };
-    // Admission measured this same conversation before it was saved; what
-    // was saved differs only by archive references, so a refusal here would
-    // contradict it. The turn is sent as fitted, or unfitted if that fails.
-    let mut outbound = fitted_request(&system, &saved, tokens).unwrap_or_else(|error| {
-        log::warn!("[ai] session {session_id} was saved but does not fit: {error}");
-        request_with_state(&system, &saved)
-    });
-    if crate::ai::media::audio_supported(provider) {
-        sessions::describe_audition_renders(store.root(), &mut outbound);
-    } else {
-        for entry in outbound
-            .iter_mut()
-            .filter_map(|message| message["media"].as_array_mut())
-            .flatten()
-        {
-            if entry["kind"] == "audio" {
-                entry["local_reference"] = json!(true);
-            }
-        }
-    }
-    sessions::bound_media_replay(&mut outbound, incoming);
+    let mut outbound = fitted_request(&system, &saved, tokens)?;
+    sessions::describe_audition_renders(store.root(), &mut outbound);
+    crate::ai::media::check_wire(provider, &outbound)
+        .map_err(|error| PrepareTurnError::Media(error.message))?;
     let turn = PreparedTurn {
         session_id,
         messages: Value::Array(outbound),

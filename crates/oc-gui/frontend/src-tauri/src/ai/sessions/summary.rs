@@ -258,6 +258,9 @@ fn plan_with_parts(
     }
     let before = estimate_tokens(view);
     let blocks = tool_blocks(view);
+    let last_ask = view
+        .iter()
+        .rposition(|message| message["role"] == "user" && plain_message(message).is_some());
     let at = now();
     let mut keep = RETAINED_TOOL_PAIRS.min(blocks.len());
     loop {
@@ -270,6 +273,19 @@ fn plan_with_parts(
             Some((start, _)) => *start,
             None => view.len().saturating_sub(2).max(1),
         };
+        // The last ask stays in the tail at its original position. A checkpoint
+        // cannot include state changes after an ask that remains a rewind point.
+        let split = last_ask.map_or(split, |index| {
+            if index < split
+                && view[index..split]
+                    .iter()
+                    .any(|row| message_protocol::state(row).is_some())
+            {
+                index
+            } else {
+                split
+            }
+        });
         if split == 0 {
             return Err("This session has nothing older to compact.".into());
         }
@@ -287,7 +303,16 @@ fn plan_with_parts(
         messages.push(summary_row);
         // The bound project stays beside the summary: every later path in the
         // conversation is relative to it.
-        messages.extend(newest_pinned_rows(view).into_iter().map(|(_, row)| row));
+        messages.extend(
+            newest_pinned_rows(view)
+                .into_iter()
+                .filter_map(|(_, row)| message_protocol::state(&row).is_none().then_some(row)),
+        );
+        messages.extend(
+            session_state::latest_state_rows(&view[..split])
+                .into_iter()
+                .map(|(index, _)| view[index].clone()),
+        );
         // Preserve the latest labeled pair in a retained round. For other
         // auditions use a single row to keep replay bounded.
         for (start, end) in retained {
@@ -308,7 +333,7 @@ fn plan_with_parts(
                 messages.push(row);
             }
         }
-        messages.extend(tail_messages(view, split, retained));
+        messages.extend(tail_messages(view, split, retained, last_ask));
         // Keep a bounded set of reference paths when their prose is folded.
         let mut paths: std::collections::HashSet<String> = messages
             .iter()
@@ -410,30 +435,32 @@ pub(super) fn view_digest(view: &[Value]) -> String {
         .collect()
 }
 
-fn tail_messages(view: &[Value], split: usize, retained: &[(usize, usize)]) -> Vec<Value> {
+fn tail_messages(
+    view: &[Value],
+    split: usize,
+    retained: &[(usize, usize)],
+    last_ask: Option<usize>,
+) -> Vec<Value> {
     let in_block = |index: usize| {
         retained
             .iter()
             .any(|(start, end)| index >= *start && index < *end)
     };
-    let mut tail: Vec<Value> = (split..view.len())
-        .filter(|index| !in_block(*index))
-        .filter_map(|index| plain_message(&view[index]))
-        .collect();
-    let pending = view
-        .iter()
-        .rposition(|message| message["role"] == "user" && plain_message(message).is_some());
-    if let Some(index) = pending {
-        let message = plain_message(&view[index]).expect("checked above");
-        if !retained
-            .iter()
-            .any(|(start, end)| index >= *start && index < *end)
-            && !tail.contains(&message)
-        {
-            tail.push(message);
-        }
-    }
-    tail
+    last_ask
+        .filter(|index| *index < split)
+        .and_then(|index| plain_message(&view[index]))
+        .into_iter()
+        .chain((split..view.len()).filter_map(|index| {
+            let row = &view[index];
+            if message_protocol::state(row).is_some() {
+                Some(row.clone())
+            } else if !in_block(index) {
+                plain_message(row)
+            } else {
+                None
+            }
+        }))
+        .collect()
 }
 
 fn block_media(view: &[Value], start: usize, end: usize) -> Vec<Value> {
@@ -697,7 +724,7 @@ fn summary_intro(state: &SummaryMeta, facts: &ProjectFacts, at: &str) -> String 
         ));
     }
     let intent = state.standing_intent.as_deref().unwrap_or("not recorded");
-    text.push_str(&format!("Standing intent: {intent}\n"));
+    text.push_str(&format!("First request (historical): {intent}\n"));
     continuity::append_context(&mut text, &state.user_excerpts, &state.evidence);
     for outcome in [&state.rollback_notice, &state.proposal_notice]
         .into_iter()

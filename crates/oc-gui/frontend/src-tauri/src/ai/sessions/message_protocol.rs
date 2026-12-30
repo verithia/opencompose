@@ -554,7 +554,10 @@ pub(super) fn legacy(message: &Value) -> Option<MessageMeta> {
 fn legacy_summary(text: &str) -> SummaryMeta {
     let mut summary = SummaryMeta::default();
     for line in text.lines() {
-        if let Some(intent) = line.strip_prefix("Standing intent: ") {
+        if let Some(intent) = line
+            .strip_prefix("First request (historical): ")
+            .or_else(|| line.strip_prefix("Standing intent: "))
+        {
             summary.standing_intent = Some(intent.chars().take(600).collect());
         } else if let Some(rest) = line.strip_prefix("Discarded audition deliveries: ") {
             summary.discarded_auditions =

@@ -79,7 +79,7 @@ use super::session_state::{self, SessionState, StateAuthor};
 use crate::edit_history::HistoryMark;
 use crate::private_fs;
 pub use audition_archive::{
-    AUDITION_ARCHIVE_BUDGET, AuditionArchive, EvictedAudition, audition_archive, bound_media_replay,
+    AUDITION_ARCHIVE_BUDGET, AuditionArchive, EvictedAudition, audition_archive,
 };
 use audition_archive::{
     AUDITION_RENDER_STAGE, clip_dir, persist_auditions, render_dir, session_references, sweep,
@@ -670,6 +670,9 @@ impl Store {
                     // A child has no dispatcher for its inherited open round.
                     // Capture recovery facts while the parent markers are current.
                     close_unanswered_round(&parent_dir, &mut messages, &[]);
+                    if let Some(state) = &parent_meta.pending_state {
+                        messages.push(session_state::state_row(state));
+                    }
                 } else {
                     // A historical cut cannot consult today's dispatch markers.
                     trim_unanswered_call(&mut messages);
@@ -895,7 +898,10 @@ impl Store {
         let (view, _) = read_view(&dir)?;
         let open_round = turn_running || !turns::open_calls(&view).is_empty();
         meta.updated = self.recency_stamp();
-        if open_round {
+        // Once a human edit is queued, keep the latest value in that same
+        // slot until preparation materializes it. A later idle edit cannot
+        // leave an older queued value to override it on restart.
+        if open_round || meta.pending_state.is_some() {
             meta.pending_state = Some(state);
             write_meta(&dir, &meta)?;
             return Ok(meta);
@@ -1209,6 +1215,12 @@ impl Store {
         }
         let planned = planned_messages(&plan, summary);
         let messages = planned.messages;
+        if !super::media::preserves_deliveries(&view, &messages) {
+            return Err(SessionError::new(
+                SessionErrorKind::Conflict,
+                "Automatic compaction would change active media deliveries.",
+            ));
+        }
         if !strips_replay_state(&messages) {
             return Err(SessionError::new(
                 SessionErrorKind::SessionStore,
@@ -1323,7 +1335,7 @@ impl Store {
     ) -> Result<CompactionPlan, String> {
         let _lock = self.mutation_lock()?;
         let view = self.view(id)?;
-        plan_compaction_request(&view, target, facts, id)
+        plan_preserving_compaction(&view, target, facts, id)
     }
 
     /// Plans again from the conversation as it stands now and commits the
@@ -1336,7 +1348,7 @@ impl Store {
         facts: &ProjectFacts,
     ) -> Result<Option<Compaction>, SessionError> {
         let view = self.view(id)?;
-        match plan_compaction_request(&view, target, facts, id) {
+        match plan_preserving_compaction(&view, target, facts, id) {
             Ok(plan) => self
                 .commit_compaction(plan, None)
                 .map(|commit| Some(commit.compaction)),
@@ -1524,7 +1536,7 @@ pub(crate) fn describe_audition_renders(root: &Path, outbound: &mut [Value]) {
 // ---- compaction ---------------------------------------------------------
 
 /// A row the host delivered for a listening call.
-fn is_audition(message: &Value) -> bool {
+pub(super) fn is_audition(message: &Value) -> bool {
     message_protocol::kind(message).is_some_and(message_protocol::is_audition)
 }
 
@@ -1581,11 +1593,31 @@ fn close_unanswered_round(dir: &Path, view: &mut Vec<Value>, answered: &[&str]) 
     closed
 }
 
+/// Automatic compaction may fold text only if its mechanical fallback keeps
+/// every active delivery. Check before paying for a summary.
+fn plan_preserving_compaction(
+    view: &[Value],
+    target: u64,
+    facts: &ProjectFacts,
+    id: &str,
+) -> Result<CompactionPlan, String> {
+    let plan = plan_compaction_request(view, target, facts, id)?;
+    if !super::media::preserves_deliveries(view, &plan.fallback) {
+        return Err("Automatic compaction would change active media deliveries.".into());
+    }
+    Ok(plan)
+}
+
 /// The conversation a preparation would send, computed without writing:
 /// the saved view plus what the request adds, compacted as the preparation
 /// would compact it. An inline clip is sent from the client's own messages,
 /// as the preparation sends it.
-fn planned_request(pending: &[Value], incoming: &[Value], plan: &PlanInputs<'_>) -> Vec<Value> {
+fn planned_request(
+    pending: &[Value],
+    incoming: &[Value],
+    host_rows: &[Value],
+    plan: &PlanInputs<'_>,
+) -> Vec<Value> {
     let mut view = pending.to_vec();
     let (_, absorbed) = absorb(&mut view, incoming);
     if incoming
@@ -1593,13 +1625,15 @@ fn planned_request(pending: &[Value], incoming: &[Value], plan: &PlanInputs<'_>)
         .any(|message| message.get("input_audio").is_some())
     {
         let mut merged = pending.to_vec();
+        merged.extend_from_slice(host_rows);
         merged.extend_from_slice(&incoming[absorbed.min(incoming.len())..]);
         return merged;
     }
+    view.splice(pending.len()..pending.len(), host_rows.iter().cloned());
     if should_compact(&view, plan.budget) {
         let target = plan.budget.map_or(0, |budget| budget.target());
-        if let Ok(outcome) = plan_compaction(&view, target, plan.facts, plan.id) {
-            return outcome.messages;
+        if let Ok(outcome) = plan_preserving_compaction(&view, target, plan.facts, plan.id) {
+            return outcome.fallback;
         }
     }
     view

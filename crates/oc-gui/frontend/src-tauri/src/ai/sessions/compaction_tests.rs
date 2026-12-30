@@ -353,6 +353,34 @@ fn a_size_trim_keeps_the_latest_compaction_summary() {
 }
 
 #[test]
+fn automatic_compaction_refuses_to_drop_an_older_delivery() {
+    let (store, _) = fixture("auto-compaction-keeps-audio");
+    let session = store.create(None, None, None, None).unwrap();
+    let mut view = rounds();
+    view[0]["media"] = json!([audio()]);
+    // The newest ask is carried by every plan. Make the attachment part
+    // of a completed older turn that a text-only fold would drop.
+    view.push(reply("The first pass is ready."));
+    view.push(user("Continue with the bridge."));
+    store.append_turn(&session.id, &view, None).unwrap();
+    let saved = store.view(&session.id).unwrap();
+
+    // An automatic plan cannot discard the earlier clip, and a lower-level
+    // candidate cannot bypass the guard when it reaches the store.
+    assert!(store.plan_compaction_now(&session.id, 0, &facts()).is_err());
+    let candidate = plan_compaction_request(&saved, 0, &facts(), &session.id).unwrap();
+    assert!(store.commit_compaction(candidate, None).is_err());
+    assert!(
+        store
+            .mechanical_recompaction(&session.id, 0, &facts())
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(store.view(&session.id).unwrap(), saved);
+    std::fs::remove_dir_all(store.root().parent().unwrap()).unwrap();
+}
+
+#[test]
 fn a_failed_auto_compaction_is_reported_and_the_turn_still_prepares() {
     let (store, project) = fixture("compaction-failure");
     let session = store.create(None, None, None, None).unwrap();
@@ -719,7 +747,15 @@ fn a_compaction_keeps_the_newest_goal_and_plan_rows() {
         .iter()
         .filter(|row| message_protocol::state(row).is_some())
         .collect();
-    assert_eq!(states.len(), 2, "{:?}", compaction.messages);
+    assert_eq!(states.len(), 4, "{:?}", compaction.messages);
+    let (checkpoint_goal, checkpoint_plan) = current_state(
+        &states[..2]
+            .iter()
+            .map(|row| (*row).clone())
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(checkpoint_goal.unwrap().text, "first");
+    assert_eq!(checkpoint_plan.unwrap()[0].text, "first plan");
     assert!(is_compaction_summary(&compaction.messages[0]));
     assert_eq!(turns::check_pairing(&compaction.messages), Ok(()));
     assert!(strips_replay_state(&compaction.messages));
@@ -800,6 +836,57 @@ fn canned_provider(base: &str) -> crate::commands::AiProviderEntry {
         thinking_level: "medium".into(),
         capabilities: Default::default(),
     }
+}
+
+#[test]
+fn admitting_a_tenth_stereo_audition_leaves_saved_history_intact() {
+    let (store, _) = fixture("audio-budget-admission");
+    let session = store.create(None, None, None, None).unwrap();
+    let mut provider = canned_provider("http://localhost/");
+    provider.capabilities.audio_in = true;
+    let delivery = |index: usize| {
+        let mut row = user(&format!("Take {index}"));
+        let mut descriptor = audio();
+        descriptor["bytes"] = json!(1_536_044);
+        descriptor["duration_secs"] = json!(8.0);
+        descriptor["sha256"] = json!(format!("{index:064x}"));
+        row["media"] = json!([descriptor]);
+        row
+    };
+    let deliveries: Vec<_> = (0..9).map(delivery).collect();
+    store.append_turn(&session.id, &deliveries, None).unwrap();
+    let saved = store.view(&session.id).unwrap();
+    assert_eq!(
+        crate::ai::media::check_wire(&provider, &saved).unwrap(),
+        18_432_540
+    );
+
+    let refused = store.prepare_admitted(
+        &session.id,
+        &[delivery(9)],
+        None,
+        PrepareContext {
+            snapshot: None,
+            history: None,
+            budget: None,
+            facts: &facts(),
+            provider: &provider.id,
+            model: &provider.model,
+            outside: None,
+            surface: None,
+        },
+        None,
+        |planned| {
+            assert_eq!(planned.len(), 10);
+            assert_eq!(&planned[..9], saved);
+            crate::ai::media::check_wire(&provider, planned)
+                .map(|_| ())
+                .map_err(|error| error.message)
+        },
+    );
+    assert!(matches!(refused, Err(PrepareFailure::Admitted(_))));
+    assert_eq!(store.view(&session.id).unwrap(), saved);
+    std::fs::remove_dir_all(store.root().parent().unwrap()).unwrap();
 }
 
 #[test]

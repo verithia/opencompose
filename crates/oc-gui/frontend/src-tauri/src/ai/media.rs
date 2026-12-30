@@ -1,6 +1,12 @@
 //! Attached media: validated file references that become inline base64 only
 //! while a request body is built. The saved conversation keeps a path and a
 //! content hash, so a session or `.ocp` never carries audio or image bytes.
+mod admission;
+use admission::InlineBudget;
+pub(crate) use admission::{
+    carries_media, check_wire, preserves_deliveries, verify_replay, wire_bytes,
+};
+
 use super::{Block, ProviderError, ProviderRequest, Turn, catalog, limits};
 use crate::commands::{AiProviderEntry, Wire};
 use base64::Engine as _;
@@ -229,8 +235,7 @@ fn attachment_size_error(name: &str, bytes: u64, limit: u64) -> String {
 /// size and the per-request inline budget. A file that is already gone is not
 /// refused here: `resolve` skips it so the rest of the message still sends.
 pub fn validate(entry: &AiProviderEntry, turns: &[Turn]) -> Result<(), ProviderError> {
-    let wire = entry.wire();
-    let mut inline_total = 0usize;
+    let mut budget = InlineBudget::default();
     for turn in turns {
         for block in &turn.blocks {
             let Block::Media { kind, data, .. } = block else {
@@ -243,42 +248,7 @@ pub fn validate(entry: &AiProviderEntry, turns: &[Turn]) -> Result<(), ProviderE
             if media.local_reference {
                 continue;
             }
-            let audio = *kind == MediaKind::Audio;
-            if audio {
-                if !audio_supported(entry) {
-                    return Err(ProviderError::config(format!(
-                        "{} cannot accept audio input: its catalog entry has audio_in = false. \
-                         Remove the attachment or choose a model that accepts audio.",
-                        model_label(entry)
-                    )));
-                }
-                if wire == Wire::AnthropicMessages {
-                    return Err(ProviderError::config(format!(
-                        "{} cannot accept audio input: the Anthropic Messages wire has no audio \
-                         content block. Remove the attachment or choose a Gemini or OpenAI model.",
-                        model_label(entry)
-                    )));
-                }
-                if !wire_accepts(wire, &media.name) {
-                    return Err(ProviderError::config(format!(
-                        "{} cannot be sent over this wire: {} accepts {}. Convert the file or \
-                         choose another model.",
-                        media.name,
-                        wire_label(wire),
-                        wire_extensions(wire)
-                    )));
-                }
-            }
-            if *kind == MediaKind::Image
-                && !limits::modality_allowed(entry, limits::InputModality::Image)
-            {
-                return Err(ProviderError::config(format!(
-                    "{} cannot accept image input: its model limits declare {}. Remove the image \
-                     or choose a model that accepts images.",
-                    model_label(entry),
-                    limits::input_modalities(entry).label()
-                )));
-            }
+            check_format(entry, *kind, &media.name)?;
             if media.bytes > MAX_FILE_BYTES {
                 return Err(ProviderError::config(format!(
                     "{} is {}; the inline limit is {} per file.",
@@ -287,15 +257,47 @@ pub fn validate(entry: &AiProviderEntry, turns: &[Turn]) -> Result<(), ProviderE
                     megabytes(MAX_FILE_BYTES)
                 )));
             }
-            inline_total += base64_len(media.bytes);
-            if inline_total > MAX_REQUEST_INLINE_BYTES {
-                return Err(ProviderError::config(format!(
-                    "Attachments exceed the {} inline request limit (base64). Remove one or send a \
-                     shorter clip.",
-                    megabytes(MAX_REQUEST_INLINE_BYTES as u64)
-                )));
-            }
+            budget.charge(base64_len(media.bytes))?;
         }
+    }
+    Ok(())
+}
+
+fn check_format(entry: &AiProviderEntry, kind: MediaKind, name: &str) -> Result<(), ProviderError> {
+    let wire = entry.wire();
+    let audio = kind == MediaKind::Audio;
+    if audio {
+        if !audio_supported(entry) {
+            return Err(ProviderError::config(format!(
+                "{} cannot accept audio input: its catalog entry has audio_in = false. \
+                         Remove the attachment or choose a model that accepts audio.",
+                model_label(entry)
+            )));
+        }
+        if wire == Wire::AnthropicMessages {
+            return Err(ProviderError::config(format!(
+                "{} cannot accept audio input: the Anthropic Messages wire has no audio \
+                         content block. Remove the attachment or choose a Gemini or OpenAI model.",
+                model_label(entry)
+            )));
+        }
+        if !wire_accepts(wire, name) {
+            return Err(ProviderError::config(format!(
+                "{} cannot be sent over this wire: {} accepts {}. Convert the file or \
+                         choose another model.",
+                name,
+                wire_label(wire),
+                wire_extensions(wire)
+            )));
+        }
+    }
+    if kind == MediaKind::Image && !limits::modality_allowed(entry, limits::InputModality::Image) {
+        return Err(ProviderError::config(format!(
+            "{} cannot accept image input: its model limits declare {}. Remove the image \
+                     or choose a model that accepts images.",
+            model_label(entry),
+            limits::input_modalities(entry).label()
+        )));
     }
     Ok(())
 }
@@ -313,7 +315,7 @@ pub fn audio_supported(entry: &AiProviderEntry) -> bool {
 /// each media block, so every wire that lowers blocks carries it.
 pub fn resolve(request: &mut ProviderRequest) -> Result<Vec<MediaNotice>, ProviderError> {
     let mut notices = Vec::new();
-    let mut inline_total = 0usize;
+    let mut budget = InlineBudget::default();
     for turn in &mut request.turns {
         let mut index = 0;
         while index < turn.blocks.len() {
@@ -323,6 +325,13 @@ pub fn resolve(request: &mut ProviderRequest) -> Result<Vec<MediaNotice>, Provid
                     data: MediaData::File(reference),
                     ..
                 } => Some((*kind, reference.clone())),
+                Block::Media {
+                    data: MediaData::Inline { base64, .. },
+                    ..
+                } => {
+                    budget.charge(base64.len())?;
+                    None
+                }
                 _ => None,
             };
             let Some((kind, reference)) = found else {
@@ -386,15 +395,8 @@ pub fn resolve(request: &mut ProviderRequest) -> Result<Vec<MediaNotice>, Provid
             }
             let sha256 = digest(&bytes);
             let changed = !reference.sha256.eq_ignore_ascii_case(&sha256);
+            budget.charge(base64_len(bytes.len() as u64))?;
             let base64 = STANDARD.encode(&bytes);
-            inline_total += base64.len();
-            if inline_total > MAX_REQUEST_INLINE_BYTES {
-                return Err(ProviderError::config(format!(
-                    "Attachments exceed the {} inline request limit (base64). Remove one or send a \
-                     shorter clip.",
-                    megabytes(MAX_REQUEST_INLINE_BYTES as u64)
-                )));
-            }
             let source = MediaRef {
                 sha256: sha256.clone(),
                 bytes: bytes.len() as u64,
@@ -496,11 +498,7 @@ pub fn inline_media(block: &Block) -> Result<(MediaKind, &str, &str), ProviderEr
     }
 }
 
-/// Validate the encoded part once, retaining the original spelling for delivery
-/// and the exact decoded bytes for the session archive.
-pub(super) fn decode_inline_audio(
-    value: &serde_json::Value,
-) -> Result<(&str, Vec<u8>), ProviderError> {
+fn inline_data(value: &serde_json::Value) -> Result<&str, ProviderError> {
     let invalid = || ProviderError::config("Invalid inline audio part");
     let data = value["data"]
         .as_str()
@@ -509,6 +507,21 @@ pub(super) fn decode_inline_audio(
     if value["format"].as_str() != Some("wav") {
         return Err(ProviderError::config("Inline audio must be wav"));
     }
+    if data.len() > base64_len(MAX_FILE_BYTES) {
+        return Err(ProviderError::config(
+            "Inline audio exceeds the per-file size limit.",
+        ));
+    }
+    Ok(data)
+}
+
+/// Validate the encoded part once, retaining the original spelling for delivery
+/// and the exact decoded bytes for the session archive.
+pub(super) fn decode_inline_audio(
+    value: &serde_json::Value,
+) -> Result<(&str, Vec<u8>), ProviderError> {
+    let data = inline_data(value)?;
+    let invalid = || ProviderError::config("Invalid inline audio part");
     let bytes = STANDARD.decode(data).map_err(|_| invalid())?;
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(ProviderError::config(format!(
@@ -1274,6 +1287,69 @@ mod tests {
         assert!(!resolved.contains(&base64[..64]));
         assert!(resolved.contains(&media.sha256));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn earlier_audio_cannot_silently_change_or_disappear_on_replay() {
+        let dir = fixture("replay");
+        let path = dir.join("take.wav");
+        wav(&path, 0.5);
+        let mut rows = messages(&path);
+        let provider = entry(Wire::GeminiGenerate, "gemini-4-argon");
+        let request = |rows: &serde_json::Value| {
+            crate::ai::request_from_wire(&provider, rows.clone(), false, None)
+        };
+        rows.as_array_mut()
+            .unwrap()
+            .push(json!({"role":"assistant","content":"I heard the reference."}));
+        assert!(request(&rows).is_ok());
+        wav(&path, 1.0);
+        assert!(
+            request(&rows)
+                .err()
+                .unwrap()
+                .message
+                .contains("has changed")
+        );
+        rows.as_array_mut()
+            .unwrap()
+            .push(json!({"role":"user","content":"compare again"}));
+        assert!(
+            request(&rows)
+                .err()
+                .unwrap()
+                .message
+                .contains("has changed")
+        );
+        std::fs::remove_file(path).unwrap();
+        assert!(
+            request(&rows)
+                .err()
+                .unwrap()
+                .message
+                .contains("unavailable")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn delivery_budget_combines_files_and_inline_without_decoding_or_counting_local_refs() {
+        let clip = json!({"kind":"audio","name":"take.wav","mime":"audio/wav",
+            "path":"unused.wav","sha256":"0".repeat(64),"bytes":7_499_997});
+        let mut local = clip.clone();
+        local["local_reference"] = json!(true);
+        let inline = json!({"role":"user","input_audio":{"format":"wav","data":"AAAA"}});
+        let mut rows = vec![
+            json!({"role":"user","media":[clip,local]}),
+            inline.clone(),
+            inline.clone(),
+        ];
+        assert_eq!(wire_bytes(&rows).unwrap(), 10_000_004);
+        assert!(!preserves_deliveries(&rows, &rows[..2]));
+        rows.push(json!({"role":"user","media":[clip]}));
+        assert_eq!(wire_bytes(&rows).unwrap(), MAX_REQUEST_INLINE_BYTES);
+        rows.push(inline);
+        assert!(wire_bytes(&rows).is_err());
     }
 
     #[test]

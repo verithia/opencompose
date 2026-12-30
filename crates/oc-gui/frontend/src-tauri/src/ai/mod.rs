@@ -710,6 +710,12 @@ pub(crate) fn request_with_tools(
         stream: entry.capabilities.streaming,
     };
     let notices = media::resolve(&mut request)?;
+    if !notices.is_empty() {
+        media::verify_replay(
+            messages.as_array().map(Vec::as_slice).unwrap_or_default(),
+            &notices,
+        )?;
+    }
     Ok((request, notices))
 }
 

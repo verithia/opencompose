@@ -345,29 +345,18 @@ The descriptor is what the panel picked, never the bytes:
 | `duration_secs` | audio duration; `null` for an image or an unreadable container |
 | `sha256` | content hash when it was attached |
 
-The shape is canonicalised on write: an entry that does not parse is dropped
-rather than failing the turn. A saved file is re-read and re-hashed when the
-request is built, so a file edited on disk is sent as it is now and reported as
-changed. A record written before this field existed has no `media` and loads
-unchanged.
+The store canonicalizes descriptors on write and read. It infers a missing
+`kind` from the MIME type of older records and skips malformed descriptors.
+The panel marks a missing file with `"missing":true`. When building a request
+the provider adapter re-reads and hashes files. A fresh composer attachment
+can report a change before its first send. If previously delivered audio has
+changed or disappeared, the request stops before network dispatch. Restore
+the file, explicitly compact the conversation or start a new one.
 
-The shape is canonicalised on **read** as well. An entry an older build wrote
-without `kind` gets it back from the `mime` type (`audio/…` or `image/…`), so a
-conversation saved before that field existed still replays its attachment
-instead of failing every turn; an entry that cannot be a descriptor is dropped.
-
-On load, an attachment whose `path` no longer names a file is marked
-`"missing":true` in the returned messages. The panel paints it as **file is
-missing**. The next request skips that block and inserts one text line naming
-the path, so the rest of the message still goes out; nothing about the turn
-fails because a reference file was moved or deleted.
-
-A saved descriptor outlives the model that accepted it. When the conversation
-switches to a model whose limits omit that input modality, every historical
-attachment becomes one text line naming the file instead of a media block, so
-the request still builds and the turn runs; the saved descriptor stays, and the
-transcript keeps painting its chip. Only the turn's own composer attachment can
-refuse the request, which keeps the reason next to the chip that removes it.
+Switching to a model that cannot accept earlier audio stops the request.
+Local-only references still carry metadata and consume no inline allowance.
+The default tool set stays the same. The external client manages its own
+conversation, goal and context.
 
 Limits, all enforced in the store:
 
@@ -475,15 +464,28 @@ recall repaint shows the goal or plan the next turn will write.
 On every request the backend adds one short derived row after the system rows,
 naming the current goal and plan. It is not saved, and the loop rebuilds it after
 a `plan_update` call, so every round carries the same state. Admission counts
-the row before it decides whether the request fits. A fold keeps the
-newest goal and plan rows, and a compaction or a size trim re-inserts them after
-its summary, so the model never follows a plan the conversation has replaced.
+the row before it decides whether the request fits. A fold preserves the latest typed
+state. A saved summary records the goal and plan at the end of the summarized
+prefix. Updates and clears in the retained tail stay in order, so a fork or
+rewind sees the state at its cut. A fork at the current head includes a queued
+human goal edit. The first request in a summary is historical. Ordinary
+follow-up messages do not automatically become new goals.
 
-Inline audio clips are not saved. A turn that carries one goes out as the stored
-conversation plus the client's own messages, so the model still hears the clip,
-and the saved copy says the clip was omitted. Files the user attached from the
-composer are different: their descriptors are part of the saved user message,
-so a restored conversation replays the same attachment on every later turn.
+### Listening context
+
+The built-in agent counts file descriptors and inline deliveries against one
+20,000,000-byte base64 budget per request. Every delivery counts, even if
+two messages share a file on disk. Nine eight-second stereo PCM16 excerpts
+at 48 kHz use 18,432,540 encoded bytes including WAV headers. A tenth would
+exceed the budget. An open comparison needs room for both sides. The agent
+can request a shorter excerpt or proceed without new audio.
+
+Automatic compaction and temporary request folding preserve the ordered
+deliveries in the active conversation. When a safe fold cannot make the
+request fit, preparation stops and keeps the earlier audio. Ordinary audition
+rows archive their clips by reference. Anonymous blind comparisons remain
+temporary and cannot be replayed after their grants expire. Disk retention,
+the model's context window and the inline byte limit are independent.
 
 A retried or continued turn is prepared from the saved conversation, so the
 request is the conversation the store already holds plus its system prompt:
@@ -791,7 +793,7 @@ instruction.
 
 Project: /Users/…/songs/song.ocp
 Project DSL: sha256 9c1f0a2b3d4e5f60 (18 tracks)
-Standing intent: make the kick punchier and add a pad
+First request (historical): make the kick punchier and add a pad
 Decisions taken:
 - tracks_mix applied (ok: notes, ok, step)
 What was tried and failed:
@@ -812,17 +814,13 @@ A message the host wrote is marked and never counted as something the user said.
 A listening delivery carries `context: "audition"`, a compaction checkpoint
 carries `context: "summary"`; the transcript renders both as captions and a
 checkpoint, they never fill the summary's *Earlier user asks* list, and
-`Standing intent` reads only real user prose. A checkpoint starts collapsed, so
+`First request (historical)` reads only real user prose. A checkpoint starts collapsed, so
 a restored conversation opens on its latest answer; expanding it shows the full
 summary the compaction wrote.
 
-Audio survives compaction as a bounded set of references, not as a replay of
-every clip: each retained tool round contributes at most one, so a long session
-with dozens of auditions cannot turn its transcript into a wall of audio rows.
-The summary states both numbers, for example `Audio kept on disk: 4 clip(s),
-newest <name>` and `Discarded audition deliveries: 15 clips`. Older conversations
-that already carry one row per audition still open; their rows render as
-captions, and the next successful compaction bounds them.
+An explicit compaction can replace older audition rows with a summary.
+Automatic compaction refuses a candidate that would change the deliveries.
+The original transcript and archive have separate retention limits.
 ```
 
 A compaction asks the same provider and model for the summary. The request
@@ -891,7 +889,7 @@ text-protocol calls alike.
 
 `retained_pairs` states how many tool calls the summary carries as text. If the
 result is still above `target_tokens`, the transcript drops pairs from the
-oldest end first; the standing intent, the failure list and the latest user
+oldest end first; the historical first request, the failure list and the latest user
 message always survive. When even the smallest summary would not reduce the
 estimate, the store refuses rather than writing a longer conversation.
 
@@ -1035,7 +1033,7 @@ conversation. No command here writes to the project.
 
 ## What a summary loses
 
-- The exact text of the older turns. Decisions, failures, the standing intent,
+- The exact text of the older turns. Decisions, failures, the historical first request,
   the last answer and the earlier user questions are condensed, not quoted.
   The newest typed project-binding and tool-surface notices survive beside the
   summary, because every later path in the conversation is relative to that
@@ -1044,8 +1042,7 @@ conversation. No command here writes to the project.
   short summary of it.
 - `provider_state`, thought signatures and reasoning items. A conversation that
   needs them to continue on the same provider continues as a fresh context.
-- Attachments of the folded turns and inline audio clips, which compaction
-  drops rather than carrying into the summary. The person's messages it keeps
-  keep their attachments.
+- An explicit compaction can omit attachments and audio from the active
+  request. Automatic compaction cannot discard those deliveries.
 - The message range itself: the summary states the range and the token counts,
   not the messages.
