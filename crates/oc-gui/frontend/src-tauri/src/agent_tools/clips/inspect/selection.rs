@@ -178,6 +178,7 @@ pub(in crate::agent_tools::clips) fn read(
             let groups = selected.events()?;
             event_base = crate::state::clip_document::selector::event_base(
                 &input.document,
+                &input.source,
                 &args.selector,
                 (
                     input.stamp.document_start,

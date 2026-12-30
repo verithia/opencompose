@@ -263,14 +263,15 @@ fn stored(entry: &UndoEntry, redo_side: bool) -> StoredEntry<&[u8]> {
     }
 }
 
-fn from_stored(mut entry: StoredEntry, redo_side: bool) -> UndoEntry {
+fn from_stored(mut entry: StoredEntry, redo_side: bool) -> std::io::Result<UndoEntry> {
+    super::clip_document::check_row_framing(&entry.forward, &entry.inverse)?;
     entry.forward = super::clip_document::window_patch(entry.forward);
     let (forward, inverse) = if redo_side {
         (entry.inverse, entry.forward)
     } else {
         (entry.forward, entry.inverse)
     };
-    UndoEntry {
+    Ok(UndoEntry {
         id: entry.id,
         author: entry.author,
         turn: entry.turn,
@@ -283,7 +284,7 @@ fn from_stored(mut entry: StoredEntry, redo_side: bool) -> UndoEntry {
         tag: "history entry".into(),
         scopes: entry.scopes,
         timestamp: UNIX_EPOCH + Duration::from_millis(entry.at_ms),
-    }
+    })
 }
 
 /// The live clip window retains reversible patches. Checkpoint sidecars are
@@ -503,12 +504,13 @@ impl UndoStack {
         let mut inverse = Vec::with_capacity(positions.len());
         for (position, id) in positions {
             let patch = if position >= self.below {
-                let patch = &self.undo[position - self.below].inverse;
+                let entry = &self.undo[position - self.below];
+                let patch = super::clip_document::reverse_patch(&entry.forward, &entry.inverse);
                 bytes = bytes
                     .checked_add(patch.len())
                     .filter(|&size| size <= MAX_BYTES)
                     .ok_or_else(limit)?;
-                patch.clone()
+                patch.to_vec()
             } else {
                 let journal = self
                     .journal
@@ -518,11 +520,12 @@ impl UndoStack {
                     .read_range(position..position + 1)
                     .map_err(|error| error.to_string())?;
                 let entry = entries.pop().ok_or("The history entry is missing")?;
+                let patch = super::clip_document::reverse_patch(&entry.forward, &entry.inverse);
                 bytes = bytes
-                    .checked_add(entry.inverse.len())
+                    .checked_add(patch.len())
                     .filter(|&size| size <= MAX_BYTES)
                     .ok_or_else(limit)?;
-                entry.inverse
+                patch.to_vec()
             };
             inverse.push((id, patch));
         }
@@ -971,13 +974,13 @@ impl UndoStack {
         let newer = journal.capture_range(applied..high).map_err(io_text)?;
         let undo = older
             .entries()
-            .map(|entry| entry.map(|entry| from_stored(entry, false)))
+            .map(|entry| entry.and_then(|entry| from_stored(entry, false)))
             .collect::<std::io::Result<Vec<_>>>()
             .map_err(io_text)?;
         let redo = newer
             .entries()
             .rev()
-            .map(|entry| entry.map(|entry| from_stored(entry, true)))
+            .map(|entry| entry.and_then(|entry| from_stored(entry, true)))
             .collect::<std::io::Result<Vec<_>>>()
             .map_err(io_text)?;
         self.undo = undo;

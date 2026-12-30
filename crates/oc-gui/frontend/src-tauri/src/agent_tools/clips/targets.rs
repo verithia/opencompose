@@ -1177,10 +1177,14 @@ fn scoped_replacement_preserves_final_comment_multiplicity_and_crlf() {
 
         let changes = [
             DeclarationChange::Replace {
+                make_unique: false,
+                event_base: None,
                 selector: "track(Keys)".into(),
                 dsl: dsl.into(),
             },
             DeclarationChange::Replace {
+                make_unique: false,
+                event_base: None,
                 selector: "track(Anchor)".into(),
                 dsl: "@track Anchor\r\n  clip: c [3q - 4q]".into(),
             },

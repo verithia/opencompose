@@ -828,7 +828,7 @@ impl Proof {
         (added == added_placements).then_some(())
     }
 
-    pub(super) fn reader(&self) -> Option<&OwnedEditSession> {
+    pub(in crate::state::clip_document) fn reader(&self) -> Option<&OwnedEditSession> {
         self.reader.as_ref()
     }
 

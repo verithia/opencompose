@@ -4,6 +4,7 @@ use super::*;
 use crate::source_map::Sections;
 use splice::shifted;
 use std::sync::Weak;
+mod history;
 mod isolation;
 mod movement;
 mod slots;
@@ -551,6 +552,42 @@ impl OwnedEditSession {
         snapshot.refresh_at(text.into(), before, None)
     }
 
+    /// Locate the declaration that owns this byte, including its trailing trivia.
+    pub fn declaration_range_at(&self, byte: usize) -> Option<Range<usize>> {
+        let index = declaration_at(&self.0.blocks, byte, |block| block.start)?;
+        let range = self.0.block_range(index);
+        (byte <= range.end).then_some(range)
+    }
+
+    /// Refresh disjoint splices in source order, one per declaration. The
+    /// anchors address the original snapshot. Retained bytes are copied once
+    /// into a private buffer which can hold all intermediate lengths.
+    pub fn refresh_declarations(&self, changes: &[(Range<usize>, String)]) -> Option<Self> {
+        let mut remaining = self.text().len();
+        let mut largest = remaining;
+        let mut previous = remaining;
+        for (range, replacement) in changes.iter().rev() {
+            if range.end > previous || self.text().get(range.clone())? == replacement {
+                return None;
+            }
+            remaining = remaining
+                .checked_sub(range.len())?
+                .checked_add(replacement.len())?;
+            largest = largest.max(remaining);
+            previous = range.start;
+        }
+        if largest > self.0.limits.max_source_bytes() {
+            return None;
+        }
+        let mut changes = changes.iter().rev();
+        let (range, replacement) = changes.next()?;
+        let mut next = self.refresh_part(range.clone(), replacement, None, largest)?;
+        for (range, replacement) in changes {
+            next = next.refresh_in_place(range.clone(), replacement, None)?;
+        }
+        Some(next)
+    }
+
     /// Apply a known byte splice to this snapshot and refresh one declaration.
     /// Returns None if the edit needs a full parse or leaves the text unchanged.
     pub fn refresh_splice(&self, replaced: Range<usize>, replacement: &str) -> Option<Self> {
@@ -591,7 +628,7 @@ impl OwnedEditSession {
         self,
         replaced: Range<usize>,
         replacement: &str,
-        plan: movement::Part,
+        plan: Option<movement::Part>,
     ) -> Option<Self> {
         let mut snapshot = Arc::into_inner(self.0)?;
         let old = &snapshot.text;
@@ -602,13 +639,17 @@ impl OwnedEditSession {
         if len > snapshot.limits.max_source_bytes() || old.get(replaced.clone())? == replacement {
             return None;
         }
-        let before = snapshot.prepare_splice(plan.block, replaced)?.into_owned();
+        let block = match &plan {
+            Some(part) => part.block,
+            None => declaration_at(&snapshot.blocks, replaced.start, |block| block.start)?,
+        };
+        let before = snapshot.prepare_splice(block, replaced)?.into_owned();
         let mut text = std::mem::take(&mut snapshot.text).into_inner();
         debug_assert!(text.capacity() >= len);
         let buffer = text.as_ptr();
         text.replace_range(before.replaced.clone(), replacement);
         debug_assert_eq!(text.as_ptr(), buffer);
-        snapshot.refresh_at(text, before, Some(plan))
+        snapshot.refresh_at(text, before, plan)
     }
 }
 

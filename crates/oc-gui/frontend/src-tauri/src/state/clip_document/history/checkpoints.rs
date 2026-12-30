@@ -112,7 +112,11 @@ impl<'a> Checkpoints<'a> {
         let (at, replay) = self.scratch.as_mut().expect("initialized above");
         while *at > local {
             *at -= 1;
-            replay.apply(&self.undo[*at].inverse)?;
+            let entry = &self.undo[*at];
+            replay.apply(
+                reverse_patch(&entry.forward, &entry.inverse),
+                Direction::Reverse,
+            )?;
         }
         let mut owner = None;
         while *at < local {
@@ -122,7 +126,9 @@ impl<'a> Checkpoints<'a> {
                 // In-memory redo entries have swapped directions.
                 &self.redo[self.redo.len() - 1 - (*at - cursor)].inverse
             };
-            owner = replay.apply(bytes)?.map(|hint| hint.owner);
+            owner = replay
+                .apply(bytes, Direction::Forward)?
+                .map(|hint| hint.owner);
             *at += 1;
         }
         Ok((&replay.project, &replay.source, owner))
@@ -158,7 +164,7 @@ impl<'a> Checkpoints<'a> {
                 && let Some(from) = &replay.proof
                 && let Some(to) = self.doc.integrity()
                 && delta::verifies_local_reversal(
-                    inverse,
+                    reverse_patch(patch, inverse),
                     owner,
                     (&replay.project, &replay.source, from),
                     (&self.doc.project, to),

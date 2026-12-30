@@ -337,11 +337,27 @@ Refresh the query on conflict. Without this field the revision must match.
 Use `edit` with `op: "batch"` and `selector: "project"` to group
 declaration edits and event transforms in one change. Pass the current
 `document_start`, `expected_revision` and `expected_content_epoch` on the
-outer request. Give each `replace` or `remove` a whole owner selector such
+outer request. To change a whole declaration, give `replace` or `remove` a selector such
 as `preset(keys)`, `clip(line).instrument(voice)`, `track(Keys)`,
 `placement(first)` or `bus(room)`. Give `replace` and `insert` the complete
 `dsl`. An insert appends top-level declarations. A later insertion can supply
 a name referenced by an earlier operation.
+
+To rewrite just the attacks in one instrument, put a local `replace` entry
+in `changes`. For example, this replaces the events starting in the first
+quarter of the clip and leaves notes sustained from outside the window alone.
+
+```json
+{"op":"replace","selector":"clip(line).instrument(voice).range(0q,1q)","dsl":"@0q C4 8th v=80\n@1/2q E4 8th v=72"}
+```
+
+Select an existing set of attacks using the default `onset` mode. To edit
+one repeat, use a selector such as
+`placement(a).pass(2).instrument(voice).range(5:1,5:2)` and include
+`make_unique: true` on the entry if isolation is needed. The selector uses
+project time for a pass. Each new row still needs an explicit clip-local
+position that falls inside the selected window. Use `transform_points`
+to change automation keys.
 
 Before changing an instrument, ask `query` for
 `{"op":"preset_check","selector":"clip(line).instrument(voice)","preset":"preset(keys)"}`.
@@ -487,8 +503,12 @@ the same rate. A device-rate preview may synthesize at a different rate.
 Give a `transform_notes` or `transform_points` entry its own `selector`
 and nested `changes`, using the same syntax as a standalone transform.
 When a transform needs to isolate a placement or repeat, pass
-`make_unique: true` on that entry. Omit the outer `make_unique` and omit
-`event_base` throughout the batch.
+`make_unique: true` on that entry. Keep both `make_unique` and `event_base`
+off the outer request. A batch of local event replacements, note transforms
+and point transforms can survive an unrelated edit. Query each selector at
+the same revision and pass the matching `event_base` on **every** entry.
+If any target has changed, the entire batch is refused. For other batches
+omit all witnesses and use the current revision.
 
 The host resolves all selectors against the original document. Use one
 entry for a set of changes to the same owner. If a declaration edit and a

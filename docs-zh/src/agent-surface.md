@@ -153,7 +153,15 @@ AI 助手排除以下工具：
 
 分页时保持选择器和返回内容设置一致。把 `next_offset` 作为下一页的 `offset`，并将首条回执中的 `document_start`、`revision` 和 `content_epoch` 分别用作 `document_start`、`expected_revision` 和 `expected_content_epoch`。每次调用 `edit` 也要传入这三个字段。版本过期时重新查询。编辑会匹配完整的选择范围，包括尚未返回的分页条目。
 
-用 `edit` 将声明编辑和事件变换合成一次改动，设置 `op: "batch"` 和 `selector: "project"`，并在外层请求中传入当前的 `document_start`、`expected_revision` 和 `expected_content_epoch`。每项 `replace` 或 `remove` 用独立的选择器指定完整对象，例如 `preset(keys)`、`clip(line).instrument(voice)`、`track(Keys)`、`placement(first)` 或 `bus(room)`。`replace` 和 `insert` 需要提供完整的 `dsl`。插入会将顶层声明追加到文件末尾，前面的改动可以引用稍后才添加的名称。
+用 `edit` 将声明编辑和事件变换合成一次改动，设置 `op: "batch"` 和 `selector: "project"`，并在外层请求中传入当前的 `document_start`、`expected_revision` 和 `expected_content_epoch`。改动整项声明时，用 `replace` 或 `remove` 的选择器指定完整对象，例如 `preset(keys)`、`clip(line).instrument(voice)`、`track(Keys)`、`placement(first)` 或 `bus(room)`。`replace` 和 `insert` 需要提供完整的 `dsl`。插入会将顶层声明追加到文件末尾，前面的改动可以引用稍后才添加的名称。
+
+要重写单个乐器在某个区间内起奏的事件，可在 `changes` 中加入一项局部 `replace`。下面的例子替换乐段第一个四分音符内起奏的事件，保留从区间外延续进来的音符。
+
+```json
+{"op":"replace","selector":"clip(line).instrument(voice).range(0q,1q)","dsl":"@0q C4 8th v=80\n@1/2q E4 8th v=72"}
+```
+
+用默认的 `onset` 模式选中已有事件。要只编辑某一遍播放，可指定 `placement(a).pass(2).instrument(voice).range(5:1,5:2)`，需要隔离时在该项加上 `make_unique: true`。此时选择器使用工程时间，写入的每行事件仍须明确标出乐段内的位置，换算后必须落在所选区间内。自动化关键帧用 `transform_points` 编辑。
 
 替换乐器前，用 `query` 查询 `{"op":"preset_check","selector":"clip(line).instrument(voice)","preset":"preset(keys)"}`。这一步只比较一个候选预置，不修改工程。返回 `needs_mapping` 时，先核对缺少的鼓垫、变化的 MIDI 音高和目标鼓垫。长列表要检查截断标记。工程有变化时重新查询。
 
@@ -187,7 +195,7 @@ AI 助手排除以下工具：
 
 更换采样文件后请保留旧文件。跨目录另存时，应用也会复制撤销和重做所需的相对路径采样。若缺失，请先在原路径恢复文件。绝对路径仍指向原位置。
 
-每项 `transform_notes` 或 `transform_points` 都有自己的 `selector` 和嵌套的 `changes`，写法与单独调用事件变换时相同。需要隔离实例或某一遍重复播放时，在该项中传入 `make_unique: true`。省略外层的 `make_unique`，批次中也省略 `event_base`。
+每项 `transform_notes` 或 `transform_points` 都有自己的 `selector` 和嵌套的 `changes`，写法与单独调用事件变换时相同。需要隔离实例或某一遍重复播放时，在该项中传入 `make_unique: true`。外层不传 `make_unique` 和 `event_base`。如果整批只含局部事件替换、音符变换和自动化关键帧变换，可在同一版本查询各个选择器，并在每一项传入对应的 `event_base`。这样宿主可以保留其他地方的并发修改。任一目标有变化时整批拒绝。其他批次统一省略 `event_base`，使用当前版本提交。
 
 宿主按编辑前的工程解析所有选择器。将针对同一对象的一组改动写在同一项中。声明编辑和事件变换覆盖相同源码，或两项声明编辑的范围重叠时，`clip.overlapping_owners` 会给出两项从 1 开始的序号。每批最多 16 项，参数合计不超过 1 MiB。宿主统一校验最终工程，整批可一次撤销。在外层传入 `dry_run: true` 可以只做校验。试运行和提交回执都会在 `declaration_count` 中报告声明编辑的项数，在 `transform_count` 中报告事件变换的项数。
 

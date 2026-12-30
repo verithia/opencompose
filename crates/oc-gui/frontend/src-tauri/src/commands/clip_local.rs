@@ -2,6 +2,7 @@
 //! events before isolation can assign new identities to the same sequence.
 #[cfg(test)]
 pub(crate) mod fixture;
+pub(crate) mod range_write;
 mod takes;
 
 use super::{
@@ -110,9 +111,14 @@ pub(crate) enum DeclarationChange {
         #[schemars(range(min = 1))]
         output: Option<u32>,
     },
+    /// Replace a whole declaration or write event rows with explicit clip-local positions to an onset range on one instrument or placement pass.
     Replace {
         selector: String,
         dsl: String,
+        #[serde(default)]
+        make_unique: bool,
+        /// Echo the events query witness when every operation in the batch has one.
+        event_base: Option<String>,
     },
     Insert {
         dsl: String,
@@ -135,6 +141,8 @@ pub(crate) enum DeclarationChange {
         changes: Vec<EventTransform>,
         #[serde(default)]
         make_unique: bool,
+        /// Echo the events query witness when every operation in the batch has one.
+        event_base: Option<String>,
     },
     TransformPoints {
         selector: String,
@@ -142,6 +150,8 @@ pub(crate) enum DeclarationChange {
         changes: Vec<PointTransform>,
         #[serde(default)]
         make_unique: bool,
+        /// Echo the events query witness when every operation in the batch has one.
+        event_base: Option<String>,
     },
 }
 
@@ -180,6 +190,7 @@ fn edit_op(generator: &mut SchemaGenerator) -> Schema {
     EditOp::json_schema(generator)
 }
 const MAX_CHANGES: u32 = 256;
+const MAX_WRITE_EVENTS: usize = 65_536;
 fn changes(generator: &mut SchemaGenerator) -> Schema {
     let mut schema = Vec::<u32>::json_schema(generator).into_object();
     let mut item = schemars::schema::SchemaObject::default();
@@ -238,7 +249,7 @@ typed_arguments! {
         op:EditOp,
         /// Use the selector from query. A clip selector changes its definition for every use.
         selector:String,
-        /// Transform all matched events or use op=batch with selector=project for up to 16 disjoint declaration and event operations. Put make_unique on individual transforms.
+        /// Transform all matched events or use op=batch with selector=project for up to 16 disjoint declaration and event operations. Put isolation and event witnesses on individual operations.
         #[schemars(schema_with="changes")]
         changes:Changes,
         /// Echo event_base from query to preserve unrelated concurrent changes.
@@ -318,10 +329,56 @@ impl EditArgs {
             }
             (EditOp::Batch, _) | (_, Changes::Declarations(_)) => Err(Issue::refusal(
                 "clip.arguments",
-                "Use batch with selector project and 1 to 16 operations. Omit event_base and put make_unique on individual transforms.",
+                "Use batch with selector project and 1 to 16 operations. Put make_unique and event_base on individual operations.",
             )),
             _ => Ok(None),
         }
+    }
+
+    pub(crate) fn check_batch_base(
+        &self,
+        changes: &[DeclarationChange],
+        document: &ClipDocument,
+        source: &str,
+        stale: bool,
+    ) -> Result<(), Issue> {
+        if !stale
+            && !changes
+                .iter()
+                .any(|change| change.event_witness().is_some())
+        {
+            return Ok(());
+        }
+        let stamp = (
+            self.document_start,
+            self.expected_revision.0,
+            self.expected_content_epoch,
+        );
+        for change in changes {
+            let (selector, expected) = change.event_witness().ok_or_else(|| {
+                Issue::refusal(
+                    "clip.stale",
+                    "Pass event_base from an events query for each local operation in the batch.",
+                )
+            })?;
+            let resolved = Selector::parse(selector)?.resolve(document)?;
+            if matches!(change, DeclarationChange::Replace { .. })
+                && !range_write::is_local(&resolved)
+            {
+                return Err(Issue::refusal(
+                    "clip.scope",
+                    "Read the current base for whole declaration changes.",
+                ));
+            }
+            check_event_base(
+                document,
+                source,
+                selector,
+                (expected, stamp),
+                &resolved.events()?,
+            )?;
+        }
+        Ok(())
     }
 
     pub(crate) fn stage(&self, document: &mut ClipDocument, source: &str) -> Result<Staged, Issue> {
@@ -353,6 +410,7 @@ impl EditArgs {
             ..
         } = prepare(
             document,
+            source,
             &self.selector,
             changes,
             self.make_unique,
@@ -434,13 +492,35 @@ struct Plan {
     placement: Option<(oc_dsl::authored::TrackId, PlacementId)>,
 }
 
+type EventBase<'a> = (&'a str, (u64, u64, u64));
+
+fn check_event_base(
+    document: &ClipDocument,
+    source: &str,
+    selector: &str,
+    (expected, stamp): EventBase<'_>,
+    groups: &[crate::state::clip_document::selector::MatchedEvents],
+) -> Result<(), Issue> {
+    let base = crate::state::clip_document::selector::event_base(
+        document, source, selector, stamp, groups,
+    )?;
+    if base.as_deref() != Some(expected) {
+        return Err(Issue::refusal(
+            "clip.stale",
+            "The selected events or their placement changed. Repeat query.",
+        ));
+    }
+    Ok(())
+}
+
 fn prepare(
     document: &ClipDocument,
+    source: &str,
     selector: &str,
     changes: Transform<'_>,
     make_unique: bool,
     dry_run: bool,
-    base: Option<(&str, (u64, u64, u64))>,
+    base: Option<EventBase<'_>>,
 ) -> Result<Plan, Issue> {
     let len = match &changes {
         Transform::Notes(items) => items.len(),
@@ -458,15 +538,8 @@ fn prepare(
         ));
     }
     let groups = resolved.events()?;
-    if let Some((expected, stamp)) = base {
-        let base =
-            crate::state::clip_document::selector::event_base(document, selector, stamp, &groups)?;
-        if base.as_deref() != Some(expected) {
-            return Err(Issue::refusal(
-                "clip.stale",
-                "The selected events or their placement changed. Repeat query.",
-            ));
-        }
+    if let Some(base) = base {
+        check_event_base(document, source, selector, base, &groups)?;
     }
     let inserting = matches!(&changes, Transform::Points(points)
         if points.iter().any(|op| matches!(op, PointTransform::Insert{..})));
@@ -609,7 +682,40 @@ pub(crate) struct BatchTransform {
     pub patches: clip_scoped::BatchPatches,
 }
 
+/// The request may bypass the strict revision guard only when every batch
+/// operation has an events witness. Staging verifies each witness and its scope.
+pub(crate) fn has_event_base(args: &serde_json::Value) -> bool {
+    if args["op"] == "batch" {
+        return args["changes"].as_array().is_some_and(|ops| {
+            !ops.is_empty() && ops.iter().all(|op| op["event_base"].is_string())
+        });
+    }
+    args["event_base"].is_string()
+}
+
 impl DeclarationChange {
+    fn event_witness(&self) -> Option<(&str, &str)> {
+        let (selector, base) = match self {
+            Self::Replace {
+                selector,
+                event_base,
+                ..
+            }
+            | Self::TransformNotes {
+                selector,
+                event_base,
+                ..
+            }
+            | Self::TransformPoints {
+                selector,
+                event_base,
+                ..
+            } => (selector, event_base),
+            _ => return None,
+        };
+        Some((selector, base.as_deref()?))
+    }
+
     pub(crate) fn transform(
         &self,
         document: &ClipDocument,
@@ -653,16 +759,26 @@ impl DeclarationChange {
                 selector,
                 changes,
                 make_unique,
+                ..
             } => (selector, Transform::Notes(changes.as_slice()), *make_unique),
             Self::TransformPoints {
                 selector,
                 changes,
                 make_unique,
+                ..
             } => (
                 selector,
                 Transform::Points(changes.as_slice()),
                 *make_unique,
             ),
+            Self::Replace {
+                selector,
+                dsl,
+                make_unique,
+                ..
+            } => {
+                return range_write::stage(document, source, selector, dsl, *make_unique);
+            }
             _ => return Err(target()),
         };
         let Plan {
@@ -671,7 +787,7 @@ impl DeclarationChange {
             request,
             placement,
             ..
-        } = prepare(document, selector, changes, unique, false, None)?;
+        } = prepare(document, source, selector, changes, unique, false, None)?;
         let patches = if summary.stats.changed() {
             clip_scoped::batch_patches(
                 document.project.clone(),

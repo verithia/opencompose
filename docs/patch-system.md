@@ -379,8 +379,13 @@ result to the next page through `oc_dsl::diff::apply_owned_patches`.
 The desktop installs the result and moves the cursor only after every page
 succeeds. A malformed entry leaves the previous project and cursor intact.
 
-For an authored clip project, history replays reversible subtree changes and
-text splices. The journal writer adds a restart point to the first pending
+For an authored clip project, each journal row holds one compressed
+reversible edit. It pairs the exact source lines and the sparse typed
+changes needed to restore session identities. Each line hunk carries a
+before and after locator, with byte offsets relative to the declaration
+or its enclosing document. The bytes include comments, line endings and
+the final newline when present. Undo and Redo use opposite endpoints of
+the same row. The journal writer adds a restart point to the first pending
 row without a nearby predecessor and at intervals of 32 rows. If the patch
 and snapshot cannot fit in one row, the next row is eligible. A checkpoint
 in redo can cover subsequent rows, but the saved cursor can refer only to an
@@ -390,9 +395,9 @@ A distant jump can start at a nearby journal checkpoint. A branch keeps the
 highest identity already allocated, even if it discards the edit that created
 that identity.
 
-A scoped journal entry (`OC-CLIP` version 4) carries the typed subtree
-change and the source edits in each direction. A placement transfer
-records two track edits and the boundary between their source changes.
+A scoped journal entry carries the affected declarations and the checked
+byte ranges within the changed lines. A placement transfer records two
+track edits and the boundary between their source changes.
 Replay checks both tracks and preserves the intervening declarations.
 One undo restores both rows. The installed reader
 indexes declaration byte counts, UTF-16 lengths and source fingerprints.
@@ -413,9 +418,9 @@ reorder uses the existing list splice or layout. Scoped replay assembles
 each replacement from the checked UTF-8 spans of its original declaration.
 
 A structural change or a legacy row can invalidate the index. General
-replay verifies the complete result before installing it. Version 2
-entries retain their original checks. The journal format is independent
-of the version of the project language.
+replay verifies the complete result before installing it. Older directional
+entries retain their original checks. The journal format is independent of
+the version of the project language.
 
 The [desktop reply](components/oc-gui.md#desktop-edit-publications) describes
 the change from the visible project to the destination in one publication.

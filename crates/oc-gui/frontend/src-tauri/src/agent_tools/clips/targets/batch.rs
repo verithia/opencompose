@@ -2,7 +2,7 @@
 //! so forward references and simultaneous renames never expose a partial graph.
 use super::{super::projection::TOO_LARGE, *};
 use crate::{
-    commands::clip_local::DeclarationChange,
+    commands::clip_local::{DeclarationChange, range_write},
     state::clip_document::{
         selector::{ResolvedRoot, Selector},
         splice,
@@ -13,7 +13,7 @@ use crate::{
 fn scope() -> Issue {
     Issue::refusal(
         "clip.scope",
-        "Select a whole declaration. Use transform_notes or transform_points for a time range or repeat.",
+        "Select a whole declaration, or replace the event rows of one instrument in an onset range or placement pass.",
     )
 }
 
@@ -207,6 +207,15 @@ pub(in crate::agent_tools::clips) fn declarations(
             DeclarationChange::Replace { selector, .. }
             | DeclarationChange::Remove { selector } => {
                 let target = Selector::parse(selector)?.resolve(document)?;
+                if let DeclarationChange::Replace { make_unique, .. } = change {
+                    if range_write::is_local(&target) {
+                        transforms.push(change);
+                        continue;
+                    }
+                    if *make_unique {
+                        return Err(scope());
+                    }
+                }
                 if let ResolvedRoot::Form(part) = target.root {
                     let range = document
                         .session
@@ -426,7 +435,18 @@ pub(in crate::agent_tools::clips) fn declarations(
     // A batch of disjoint event rows can still belong to one definition.
     // The installed reader proves that scope or falls back to structural
     // reconciliation. No clock, use-set or identity guesses from the caller.
-    let mut candidate = if changes.len() == transform_count && pending.is_empty() {
+    let prior = document
+        .session
+        .as_ref()
+        .and_then(|session| session.readback(source));
+    let one_owner = prior
+        .and_then(|reader| reader.declaration_range_at(edits[0].0.start))
+        .is_some_and(|owner| {
+            edits.iter().all(|(span, _)| {
+                owner.start <= span.start && span.start < owner.end && span.end <= owner.end
+            })
+        });
+    let mut candidate = if changes.len() == transform_count && pending.is_empty() && one_owner {
         let patch = splice::SourcePatch::new(source, edits).ok_or_else(missing)?;
         Candidate::parse_edit_in_session(
             patch,
@@ -455,12 +475,12 @@ pub(in crate::agent_tools::clips) fn declarations(
             .as_ref()
             .map_or(&document.project, |(project, _)| project);
         let mut starts = HashMap::new();
-        let rendered = splice::render_splices_at(source, edits, |span, offset| {
+        let readback = splice::batch_readback(source, prior, edits, |span, offset| {
             if let Some(binding) = replacements.remove(span) {
                 starts.insert(offset, binding);
             }
         })?;
-        let candidate = Candidate::parse_batch(rendered, base, |parsed| {
+        let locate = |parsed: &authored::Document<'_>| {
             let mut anchors = Vec::with_capacity(starts.len());
             if starts.is_empty() {
                 return Ok(anchors);
@@ -468,7 +488,9 @@ pub(in crate::agent_tools::clips) fn declarations(
             // Parser IDs index the line table, not document order. A sibling
             // deletion can shift both the byte offset and the row number.
             for (index, line) in parsed.lines.iter().enumerate() {
-                if let Some((slot, id)) = starts.remove(&line.start()) {
+                if line.start() != line.end()
+                    && let Some((slot, id)) = starts.remove(&line.start())
+                {
                     anchors.push(slot.anchor(id, index as u64 + 1));
                     if starts.is_empty() {
                         break;
@@ -479,7 +501,13 @@ pub(in crate::agent_tools::clips) fn declarations(
                 return Err(scope());
             }
             Ok(anchors)
-        })?;
+        };
+        let candidate = match readback {
+            splice::BatchReadback::Indexed(reader) => {
+                Candidate::read_replacement(reader, base, document.session.as_deref(), locate)
+            }
+            splice::BatchReadback::Text(text) => Candidate::parse_batch(text, base, locate),
+        }?;
         validate_form(&document.project, &candidate.document.project)?;
         if let Some((_, guard)) = ordered_base {
             guard.check(&candidate.document.project)?;
@@ -636,10 +664,14 @@ fn mixed_insert_removal_checks_surviving_receivers_in_the_final_document() {
         output: None,
     };
     let route = |target: &str| DeclarationChange::Replace {
+        make_unique: false,
+        event_base: None,
         selector: "bus(key)".into(),
         dsl: format!("@bus key | routes: [{target}]"),
     };
     let lane = |target: &str| DeclarationChange::Replace {
+        make_unique: false,
+        event_base: None,
         selector: "clip(lane)".into(),
         dsl: format!("@clip lane | automation: {target}, length: 4q\n  @0 60%"),
     };
@@ -901,6 +933,8 @@ fn replacements_follow_spliced_starts_when_neighbors_leave_or_names_swap() {
     let before = &original.document.project.tracks;
     let changes = [
         DeclarationChange::Replace {
+            make_unique: false,
+            event_base: None,
             selector: "track(Blue)".into(),
             dsl: "@track Red".into(),
         },
@@ -908,6 +942,8 @@ fn replacements_follow_spliced_starts_when_neighbors_leave_or_names_swap() {
             selector: "track(Discard)".into(),
         },
         DeclarationChange::Replace {
+            make_unique: false,
+            event_base: None,
             selector: "track(Red)".into(),
             dsl: "@track Blue".into(),
         },
@@ -953,4 +989,116 @@ fn batch_rejects_repeated_or_mistyped_identity_claims() {
     ] {
         assert!(reader.reconcile_checked_with_anchors(p, &invalid).is_err());
     }
+}
+
+#[test]
+fn local_declaration_batch_parses_only_edited_owners_at_scale() {
+    fn run(unrelated_tracks: usize, edit_count: usize) -> (usize, oc_dsl::probe::Counts) {
+        let mut source = crate::commands::clip_local::fixture::passage();
+        source.push_str("@bus a | vol: -6dB\n@bus b | vol: -8dB\n");
+        for i in 0..unrelated_tracks {
+            source.push_str(&format!("@track unrelated_{i}\n  clip: line [0q - 4q]\n"));
+        }
+        let original = Candidate::parse(source.clone()).unwrap();
+        let changes = ["a", "b"].map(|name| DeclarationChange::Replace {
+            selector: format!("bus({name})"),
+            dsl: format!("@bus {name} | vol: -12dB"),
+            make_unique: false,
+            event_base: None,
+        });
+        let work = oc_dsl::probe::scope();
+        let next = declarations(&original.document, &source, &changes[..edit_count], None)
+            .unwrap()
+            .candidate
+            .unwrap();
+        let counts = work.counts();
+        let bytes = work.parsed_bytes();
+        drop(work);
+        let cold =
+            Candidate::parse_edit(next.source.to_string(), &original.document.project).unwrap();
+        assert_eq!(next.document.project, cold.document.project);
+        assert_eq!(next.prepared_score(), cold.prepared_score());
+        assert_eq!(next.source.matches("vol: -12dB").count(), edit_count);
+        (bytes, counts)
+    }
+    for edit_count in 1..=2 {
+        let (small, small_work) = run(16, edit_count);
+        let (large, large_work) = run(160, edit_count);
+        if oc_dsl::probe::ENABLED {
+            assert!(small > 0 && small < 256);
+            assert_eq!(small, large);
+            assert_eq!(small_work.parses, edit_count);
+            assert_eq!(small_work.validations, large_work.validations);
+            assert_eq!(small_work.lowerings, large_work.lowerings);
+        }
+    }
+}
+
+#[test]
+fn onset_replace_keeps_other_voices_held_notes_and_raw_comments() {
+    let source = "@project\r\n\
+        @preset keys | source: soundfont, program: 0\r\n\
+        @clip phrase | length: 4q\r\n  \
+        - lead | preset: keys\r\n    \
+        @0q C4 2q // held\r\n    \
+        @1q E4 q // local\r\n    \
+        // intervening\r\n    \
+        @2q G4 q // right edge\r\n  \
+        - bass | preset: keys\r\n    \
+        @1q C3 q // other voice";
+    let base = Candidate::parse(source.into()).unwrap();
+    let apply = |selector: &str, fragment: &str| {
+        let change = DeclarationChange::Replace {
+            selector: selector.into(),
+            dsl: fragment.into(),
+            make_unique: false,
+            event_base: None,
+        };
+        declarations(&base.document, source, &[change], None)
+    };
+    let select = "clip(phrase).instrument(lead).range(1q,2q)";
+    let next = apply(select, "@1q F4 2q\n@3/2q A4 q")
+        .unwrap()
+        .candidate
+        .unwrap();
+    for kept in [
+        "@0q C4 2q // held",
+        "// intervening",
+        "@2q G4 q // right edge",
+        "@1q C3 q // other voice",
+    ] {
+        assert!(
+            next.source.contains(kept),
+            "missing {kept} in {}",
+            next.source
+        );
+    }
+    assert!(
+        next.source
+            .contains("@1q F4 2q // local\r\n    // intervening\r\n    @3/2q A4 1q")
+    );
+    assert!(!next.source.ends_with('\n'));
+    assert!(next.document.local_edit_from(&base.document).is_some());
+    let removed = apply(select, "").unwrap().candidate.unwrap();
+    assert!(removed.source.contains("    // local\r\n"));
+    assert!(!removed.source.contains("@1q E4"));
+    for (selector, fragment, code) in [
+        (select, "@2q C4 q", "clip.scope"),
+        (select, "@1/2q C4 q", "clip.scope"),
+        ("clip(phrase).range(1q,2q)", "@1q C4 q", "clip.scope"),
+        (
+            "clip(phrase).instrument(lead).range(1q,2q,overlap)",
+            "@1q C4 q",
+            "clip.scope",
+        ),
+        (
+            "clip(phrase).instrument(lead).range(3q,4q)",
+            "@3q C4 q",
+            "clip.empty",
+        ),
+    ] {
+        assert!(matches!(apply(selector, fragment), Err(issue) if issue.code == code));
+    }
+    assert!(apply(select, "@track escaped").is_err());
+    assert!(apply(select, "@1q C4 q // payload comment").is_err());
 }
