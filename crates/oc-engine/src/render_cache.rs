@@ -62,8 +62,12 @@ mod cache;
 mod clap_prepare;
 pub use clap_prepare::load_project_clap_instances;
 mod clock;
+mod clock_dependencies;
 pub use clock::{
     MAX_EXPLICIT_TAPS, RangeClockTiming, RangeTrackTiming, SynchronizedRangeWithBuses,
+};
+pub use clock_dependencies::{
+    DependencyIssue, MAX_TAP_MEDIA_FACTS, MediaDependency, RangeDependencies, TapDependencies,
 };
 mod direct_audio;
 mod eager_media;

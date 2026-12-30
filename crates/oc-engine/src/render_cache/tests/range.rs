@@ -3511,6 +3511,72 @@ fn sampler_windows_terminal_cold_and_continued_seek_keep_the_full_mix_dirty() {
 }
 
 #[test]
+fn synchronized_dependencies_use_direct_sampler_media_and_qualify_kit_timing() {
+    let root = tempfile::tempdir().unwrap();
+    window_sample(root.path(), 8_000, 0.2, 0);
+    let render = |source: &str| {
+        let project = oc_dsl::authored::parse(source).unwrap().lower().unwrap();
+        let mut cache = RenderCache::new();
+        cache.set_resource_root(Some(root.path().into()));
+        cache
+            .render_synchronized_range_with_dependencies(
+                &project,
+                Path::new("unused.sf2"),
+                8_000,
+                &mut HashMap::new(),
+                RangeRenderRequest {
+                    start_sample: 0,
+                    end_sample: 2_000,
+                    tracks: None,
+                    stems: true,
+                },
+                &[],
+            )
+            .unwrap()
+    };
+    let sampler = r#"@project
+  tempo: 120
+@preset sampler | source: builtin, plugin: "builtin.sampler"
+  params: {sampler.sample_file: "voice.wav"}
+@clip line
+  - voice | preset: sampler
+    @0 C4 1q
+@track row
+  clip: line [0 - 1q]
+"#;
+    let ((first, ..), proof) = render(sampler);
+    assert!(first.audio.iter().any(|value| value.abs() > 0.01));
+    assert!(proof.master.deterministic, "{:?}", proof.master.issues);
+    assert_eq!(proof.master.media.len(), 1);
+    let original = &proof.master.media.first().unwrap().sha256;
+    window_sample(root.path(), 8_000, 0.05, 0);
+    let ((changed, ..), proof) = render(sampler);
+    assert_ne!(first.audio, changed.audio);
+    assert_ne!(proof.master.media.first().unwrap().sha256, *original);
+    let kit = r#"@project
+  tempo: 120
+@kit kit
+  pad kick | note: C2, one_shot: true
+  layer kick | low: 1, high: 127, sample: "voice.wav"
+@clip line
+  - voice | preset: kit, ch: 10
+    @0 kick 16th
+@track row
+  clip: line [0 - 1q]
+"#;
+    let ((output, ..), kit_proof) = render(kit);
+    assert!(output.audio.iter().any(|value| value.abs() > 0.01));
+    assert!(!kit_proof.master.deterministic);
+    assert!(
+        kit_proof
+            .master
+            .issues
+            .contains(&DependencyIssue::InstrumentTimingUnverified)
+    );
+    assert_eq!(kit_proof.master.media, proof.master.media);
+}
+
+#[test]
 fn sampler_windows_terminal_recheck_assets_and_decline_unproven_tails() {
     let root = tempfile::tempdir().unwrap();
     let project = window_sampler_project(root.path());

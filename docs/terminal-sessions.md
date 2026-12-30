@@ -494,6 +494,22 @@ frame span, musical clock, alignment and dependencies. A new document
 installation cannot be substituted for either capture. Keep both references
 before reopening. Use separate musical windows if the clock changes.
 
+For an explicit pair, the signal includes upstream sends, detector inputs
+and control feeds. Both captures must use the same renderer build when
+comparing dependency evidence. The host fingerprints direct audio clips and files
+loaded by the built-in sampler. It reports added and removed media in `project_clock.dependency_changes`.
+Keep existing files intact. Overwriting the same reference or location
+produces `project_clock_media_changed`, even if the file size is unchanged.
+Use a new filename to compare an intentional change of sample.
+
+A signal that depends on opaque plug-in state, unverified instrument or
+insert media, unverified kit timing, or an incomplete dependency record
+cannot establish a match. Capture both sides again if earlier artifacts
+lack the required evidence.
+Check `project_clock_dependencies_unverified` for the affected side and
+reason. To compare simultaneous taps of such a signal, capture them
+together and omit `revision_pair`.
+
 `render_range` and `audition_range` accept a musical `selector` instead of
 explicit time and target fields. For example, `project.range(5:1,7:1)` keeps
 the full graph. `bus(room).range(8s,10s)` taps the processed return.

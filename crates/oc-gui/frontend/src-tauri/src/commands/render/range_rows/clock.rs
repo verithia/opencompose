@@ -151,6 +151,26 @@ impl RowClock {
         self.slots[slot].is_some_and(|(row, output)| self.rows[row].outputs[output].captured)
     }
 
+    pub(super) fn dependencies(
+        &self,
+        tracks: &[oc_engine::render_cache::TapDependencies],
+    ) -> Vec<oc_engine::render_cache::TapDependencies> {
+        use oc_engine::render_cache::{DependencyIssue, TapDependencies};
+        let mut rows = vec![TapDependencies::new(); self.rows.len()];
+        for (index, slot) in self.slots.iter().enumerate() {
+            if let Some((row, _)) = *slot
+                && self.captures(index)
+            {
+                if let Some(proof) = tracks.get(index) {
+                    rows[row].include(proof);
+                } else {
+                    rows[row].issue(DependencyIssue::GraphUnavailable);
+                }
+            }
+        }
+        rows
+    }
+
     pub(super) fn sources(&self, timing: &[RangeTrackTiming]) -> Vec<RenderSource> {
         let mut rows = self.rows.clone();
         for (index, slot) in self.slots.iter().enumerate() {

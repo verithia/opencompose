@@ -1,5 +1,6 @@
 //! Backward input requirements for a disposable offline mix.
 
+use super::prepared::{PreparedKey, PreparedSignalNames};
 use super::*;
 use std::ops::Range;
 
@@ -38,9 +39,7 @@ enum Node {
 
 struct Inputs<'a> {
     graph: &'a AudioGraph,
-    tracks: HashMap<&'a str, usize>,
-    buses: HashMap<&'a str, usize>,
-    controls: HashMap<&'a str, usize>,
+    names: PreparedSignalNames<'a>,
     track_order: Vec<usize>,
     track_output: Vec<Demand>,
     bus_output: Vec<Demand>,
@@ -162,7 +161,7 @@ impl AudioGraph {
                 for route in &bus.routes {
                     let downstream = if route.target == "master" {
                         &master
-                    } else if let Some(&target) = inputs.buses.get(route.target.as_str()) {
+                    } else if let Some(&target) = inputs.names.buses.get(route.target.as_str()) {
                         if target <= index {
                             return None;
                         }
@@ -198,7 +197,7 @@ impl AudioGraph {
                 Demand::default()
             };
             for (send, (_, bus)) in plan.send_keys.iter().enumerate() {
-                let Some(&target) = inputs.buses.get(bus.as_str()) else {
+                let Some(&target) = inputs.names.buses.get(bus.as_str()) else {
                     continue;
                 };
                 let window = before_delay(&buses[target], self.send_delays.get(&(index, send)));
@@ -210,7 +209,7 @@ impl AudioGraph {
                 destination.include(window);
             }
             for (send, (_, bus)) in plan.aux_routes.iter().enumerate() {
-                if let Some(&target) = inputs.buses.get(bus.as_str()) {
+                if let Some(&target) = inputs.names.buses.get(bus.as_str()) {
                     // Auxiliary outputs go straight from the source to a bus.
                     let window =
                         before_delay(&buses[target], self.aux_send_delays.get(&(index, send)));
@@ -310,24 +309,7 @@ impl<'a> Inputs<'a> {
         }
         Self {
             graph,
-            tracks: graph
-                .track_names
-                .iter()
-                .enumerate()
-                .map(|(index, name)| (name.as_str(), index))
-                .collect(),
-            buses: prepared
-                .buses
-                .iter()
-                .enumerate()
-                .map(|(index, bus)| (bus.name.as_str(), index))
-                .collect(),
-            controls: graph
-                .control_runtimes
-                .iter()
-                .enumerate()
-                .map(|(index, control)| (control.name.as_str(), index))
-                .collect(),
+            names: PreparedSignalNames::new(graph, prepared),
             track_order,
             track_output: vec![Demand::default(); graph.routing.len()],
             bus_output: vec![Demand::default(); prepared.buses.len()],
@@ -353,9 +335,7 @@ impl<'a> Inputs<'a> {
             if !chain.ramps.is_empty() {
                 return None;
             }
-            let control = control
-                .as_deref()
-                .and_then(|name| self.controls.get(name).copied());
+            let control = control.as_deref().and_then(|name| self.names.control(name));
             let key = if control.is_some() {
                 // The DSP chain dispatches a resolved control ahead of a key.
                 None
@@ -413,13 +393,12 @@ impl<'a> Inputs<'a> {
     }
 
     fn key(&self, owner: Node, name: &str) -> Option<Node> {
-        if let Some(&track) = self.tracks.get(name) {
-            Some(Node::Track(track))
-        } else if matches!(owner, Node::Track(_)) {
-            None
-        } else {
-            self.buses.get(name).copied().map(Node::Bus)
-        }
+        self.names
+            .key(name, matches!(owner, Node::Track(_)))
+            .map(|key| match key {
+                PreparedKey::Track(index) => Node::Track(index),
+                PreparedKey::Bus(index) => Node::Bus(index),
+            })
     }
 
     fn control(&mut self, index: usize, window: &Demand, owner: Option<Node>) -> Option<()> {

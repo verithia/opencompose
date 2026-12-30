@@ -48,6 +48,7 @@ pub(super) struct BuiltinTrackJob {
 /// Slot for one built-in track's rendered buffer and latency.
 #[derive(Debug)]
 pub(super) struct BuiltinTrackOutput {
+    pub sample_evidence: Option<oc_synth::sampler::LoadedSampleEvidence>,
     pub(super) index: usize,
     pub(super) audio: Vec<f32>,
     pub(super) latency: u32,
@@ -365,6 +366,7 @@ pub(super) struct BuiltinRenderContext<'a> {
     pub cancel: Option<&'a crate::render_cancel::CancelToken>,
     pub worker_options: crate::render_parallel::RenderWorkerOptions,
     pub eager_work_budget: Option<&'a Mutex<f64>>,
+    pub prove_samples: bool,
 }
 
 /// Render independent built-in tracks in parallel, preserving track order.
@@ -386,6 +388,7 @@ pub(super) fn render_builtin_tracks_parallel(
         cancel,
         worker_options,
         eager_work_budget,
+        prove_samples,
     } = context;
     if jobs.is_empty() {
         return Ok(Vec::new());
@@ -524,7 +527,7 @@ pub(super) fn render_builtin_tracks_parallel(
                                 binding,
                                 clock,
                             )?;
-                            Ok(BuiltinTrackOutput { index: job.index, audio: buffer, latency, symmetry: oc_audio::ChannelSymmetry::Unknown })
+                            Ok(BuiltinTrackOutput { index: job.index, audio: buffer, latency, symmetry: oc_audio::ChannelSymmetry::Unknown, sample_evidence: None })
                         } else {
                             render_builtin_project_with_symmetry(
                                 &job.plugin_id,
@@ -542,6 +545,7 @@ pub(super) fn render_builtin_tracks_parallel(
                                 job.synth_base.as_deref(),
                                 pending,
                                 task.window.as_ref(),
+                                prove_samples,
                             ).map(|mut result| { result.index = job.index; result })
                         }
                     })().map_err(|error| format!("Built-in plugin '{}' for preset '{}' on render lane {}: {error}", job.plugin_id, job.preset_name, job.index));
@@ -638,6 +642,7 @@ pub(super) fn render_builtin_project_with_latency(
         None,
         None,
         None,
+        false,
     )
     .map(|result| (result.audio, result.latency))
 }
@@ -659,8 +664,10 @@ fn render_builtin_project_with_symmetry(
     synth_base: Option<&SynthPatch>,
     pending_trim: Option<&PresetDef>,
     synth_window: Option<&DryWindow>,
+    prove_samples: bool,
 ) -> Result<BuiltinTrackOutput, String> {
     let output = |audio, latency, symmetry| BuiltinTrackOutput {
+        sample_evidence: None,
         index: 0,
         audio,
         latency,
@@ -684,21 +691,35 @@ fn render_builtin_project_with_symmetry(
     if plugin_id == oc_synth::sampler::PLUGIN_ID {
         let params = params.map(Vec::as_slice).unwrap_or(&[]);
         let patch = oc_synth::sampler::patch_from_params(params, resource_root)?;
-        let mut sampler = match sample_pool {
-            Some(pool) => {
-                let mut pool = pool.lock().unwrap_or_else(|e| e.into_inner());
-                let sampler = oc_synth::sampler::Sampler::from_patch_in(&patch, &mut pool)?;
-                finish_sample_preparation(&mut pool);
-                sampler
+        let local = Mutex::default();
+        let (mut sampler, sample_evidence) = {
+            let mut pool = sample_pool
+                .unwrap_or(&local)
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if prove_samples {
+                pool.begin_evidence();
             }
-            None => oc_synth::sampler::Sampler::from_patch(&patch)?,
+            let sampler = oc_synth::sampler::Sampler::from_patch_in(&patch, &mut pool);
+            let mut evidence = pool.finish_evidence();
+            if let Some(evidence) = evidence.as_mut() {
+                // SFZ also has mutable parser inputs and sample search rules.
+                evidence.incomplete |= patch.sfz.is_some() || !patch.missing_samples.is_empty();
+            }
+            if sample_pool.is_some() {
+                finish_sample_preparation(&mut pool);
+            }
+            (sampler?, evidence)
         };
         let symmetry = sampler.channel_symmetry();
         let buffer = sampler.render_events_track(events, total_samples, sample_rate)?;
         if crate::render_cancel::stopped(cancel) {
             return Err(crate::render_cancel::cancelled());
         }
-        return Ok(output(buffer, 0, symmetry));
+        return Ok(BuiltinTrackOutput {
+            sample_evidence,
+            ..output(buffer, 0, symmetry)
+        });
     }
     if plugin_id == oc_synth::drumkit::PLUGIN_ID {
         let slice = params.map(Vec::as_slice).unwrap_or(&[]);
@@ -708,6 +729,9 @@ fn render_builtin_project_with_symmetry(
                 .unwrap_or(&local)
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            if prove_samples {
+                pool.begin_evidence();
+            }
             let prepared = oc_synth::drumkit::DrumKit::prepare_events(
                 slice,
                 events,
@@ -716,10 +740,11 @@ fn render_builtin_project_with_symmetry(
                 context,
                 &mut pool,
             );
+            let evidence = pool.finish_evidence();
             finish_sample_preparation(&mut pool);
-            prepared
+            prepared.map(|(kit, symmetry)| (kit, symmetry, evidence))
         };
-        let (mut kit, symmetry) = match full_program {
+        let (mut kit, symmetry, sample_evidence) = match full_program {
             Some(program) => program.with_context(prepare),
             None => prepare(&oc_audio::ChannelSymmetryContext::default()),
         }?;
@@ -731,7 +756,10 @@ fn render_builtin_project_with_symmetry(
         if crate::render_cancel::stopped(cancel) {
             return Err(crate::render_cancel::cancelled());
         }
-        return Ok(output(buffer, 0, symmetry));
+        return Ok(BuiltinTrackOutput {
+            sample_evidence,
+            ..output(buffer, 0, symmetry)
+        });
     }
     if plugin_id == oc_synth::synth::PLUGIN_ID {
         let patch = prepare_synth_patch(
@@ -863,6 +891,7 @@ fn try_render_track_via_builtin(
 ) -> Result<BuiltinTrackOutput, String> {
     use oc_audio::ChannelSymmetry::{DualMono, Unknown};
     let output = |audio, symmetry| BuiltinTrackOutput {
+        sample_evidence: None,
         index: 0,
         audio,
         latency: 0,
@@ -1170,6 +1199,7 @@ fn audition_partitions_restore_live_voices_before_crossing_the_next_chord() {
                     workers.try_into().unwrap(),
                 ),
                 eager_work_budget: None,
+                prove_samples: false,
             },
         )
         .unwrap()

@@ -5,6 +5,7 @@ use crate::render_clock::{
     self, DependencyScope, ManifestArtifact, RenderClock, RenderManifest, RenderSource, RenderTap,
     RenderValidity,
 };
+use oc_engine::render_cache::TapDependencies;
 use oc_engine::render_cancel::CancelToken;
 use std::path::{Path, PathBuf};
 
@@ -32,10 +33,20 @@ pub(super) enum Signal<'a> {
     Explicit(&'a SignalTap),
 }
 
-pub(super) struct ClockWriter(RenderManifest);
+pub(super) struct ClockWriter {
+    manifest: RenderManifest,
+    buses: std::vec::IntoIter<TapDependencies>,
+    remaining_media: usize,
+}
 
 impl ClockWriter {
-    pub(super) fn new(context: RenderClock, rows: Vec<RenderSource>) -> Self {
+    pub(super) fn new(
+        context: RenderClock,
+        rows: Vec<RenderSource>,
+        master_dependencies: TapDependencies,
+        row_dependencies: Vec<TapDependencies>,
+        buses: Vec<TapDependencies>,
+    ) -> Self {
         let mix = RenderSource {
             tap: RenderTap::MasterOutput,
             validity: RenderValidity::Absent,
@@ -47,20 +58,27 @@ impl ClockWriter {
             attribution_limits: Vec::new(),
             mix_sum_member: false,
         };
-        let artifacts = std::iter::once(mix)
-            .chain(rows)
-            .map(|source| ManifestArtifact {
+        let artifacts = std::iter::once((mix, master_dependencies))
+            .chain(rows.into_iter().zip(row_dependencies))
+            .map(|(source, dependencies)| ManifestArtifact {
                 file: None,
                 source,
                 output_sha256: None,
                 encoded_bytes: None,
+                dependencies: Some(dependencies),
             })
             .collect();
-        Self(RenderManifest {
-            schema: render_clock::MANIFEST_SCHEMA.to_owned(),
-            context,
-            artifacts,
-        })
+        Self {
+            manifest: RenderManifest {
+                schema: render_clock::MANIFEST_SCHEMA.to_owned(),
+                context,
+                artifacts,
+            },
+            buses: buses.into_iter(),
+            // Facts also appear in the individual sidecars. Bound the
+            // aggregate carried in the manifest independently of the PCM.
+            remaining_media: 1600,
+        }
     }
 
     pub(super) fn record(
@@ -76,8 +94,8 @@ impl ClockWriter {
             Signal::Master => 0,
             Signal::Track(index) => index + 1,
             Signal::Explicit(tap) => {
-                let slot = self.0.artifacts.len();
-                self.0.artifacts.push(ManifestArtifact {
+                let slot = self.manifest.artifacts.len();
+                self.manifest.artifacts.push(ManifestArtifact {
                     file: None,
                     source: RenderSource {
                         tap: tap.kind,
@@ -97,12 +115,13 @@ impl ClockWriter {
                     },
                     output_sha256: None,
                     encoded_bytes: None,
+                    dependencies: Some(self.buses.next().ok_or("Missing tap dependencies")?),
                 });
                 slot
             }
         };
         let artifact = self
-            .0
+            .manifest
             .artifacts
             .get_mut(slot)
             .ok_or("Missing range clock source")?;
@@ -119,7 +138,11 @@ impl ClockWriter {
         artifact.file = Some(file.to_owned());
         artifact.output_sha256 = Some(hash.clone());
         artifact.encoded_bytes = Some(length);
-        artifact.source.validity = if self.0.context.partial_render {
+        if let Some(dependencies) = &mut artifact.dependencies {
+            dependencies.limit_media(self.remaining_media);
+            self.remaining_media -= dependencies.media.len();
+        }
+        artifact.source.validity = if self.manifest.context.partial_render {
             RenderValidity::Partial
         } else if artifact.source.validity == RenderValidity::Muted {
             RenderValidity::Muted
@@ -129,8 +152,8 @@ impl ClockWriter {
             RenderValidity::Present
         };
         let clock = self
-            .0
-            .clock_for(&self.0.artifacts[slot])
+            .manifest
+            .clock_for(&self.manifest.artifacts[slot])
             .ok_or("Missing range artifact clock")?;
         files.check()?;
         render_clock::write(
@@ -147,7 +170,13 @@ impl ClockWriter {
     ) -> Result<(PathBuf, String), String> {
         files.check()?;
         let path = render_clock::manifest_path(output);
-        let digest = render_clock::write(&files.stage_metadata(&path), &self.0)?;
+        let mut manifest = self.manifest;
+        for entry in &mut manifest.artifacts {
+            if entry.file.is_none() {
+                entry.dependencies = None;
+            }
+        }
+        let digest = render_clock::write(&files.stage_metadata(&path), &manifest)?;
         Ok((path, digest))
     }
 }

@@ -796,6 +796,7 @@ pub(crate) mod tests {
                 },
                 output_sha256: Some(digest),
                 encoded_bytes: Some(bytes),
+                dependencies: None,
             });
         }
         let span = FrameSpan {

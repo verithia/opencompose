@@ -41,6 +41,8 @@ agent_api::dispatch  ◄──  POST /call, POST /mcp tools/call, panel calls
 
 设置 `alignment: "project_clock"` 后，`audio_compare` 需要同步渲染的文件，并使用其完整的原生采样帧范围进行比较。在 `project_clock` 中查看时钟与音频源元数据。候选音频较晚时，`alignment.measured_lag_samples` 为正。实际位移为零。缺少延迟测量依据时，实测延迟为 null。
 
+要比较一次已提交的编辑，在编辑前后渲染同一输出、同一采样帧区间。将两次的 `clock.capture_id` 按参考、候选的顺序填入 `revision_pair`。宿主会核对所选信号及其输入，包括侧链。`project_clock.dependency_changes` 列出编辑引入和移除的媒体。若原路径的采样内容被覆盖，比较会被拒绝。请把新录音另存为新文件。
+
 AI 助手为服务商缩减较大的报告时，会在有限长度的 `measurement_validity_preview` 中保留部分测量项的状态和评分概要。要查看完整的频段数据与评分分项，请读取原始工具结果，或用 `read_toolcall` 分页读取。
 
 调用 `audio_analyze` 并传入 `stereo_evidence: {start: 0, duration: 1}`，即可测量最长四秒的片段。读取 `stereo_evidence` 中采用 `oc.audio_stereo_evidence.v1` schema 的报告。报告提供源声道信息、源文件帧范围、频段覆盖率，以及各时间窗的左右声道电平差、相位、相干度、中侧功率和折叠为单声道的损失。若报告需要分页，AI 助手的 `stereo_evidence_preview` 会保留频段覆盖率及一帧示例。

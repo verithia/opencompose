@@ -1281,6 +1281,19 @@ impl RenderCache {
         let mut lv2_tracks: Vec<usize> = Vec::new();
         let mut builtin_tracks: Vec<usize> = Vec::new();
 
+        let mut dependencies = self
+            .range_clock
+            .as_mut()
+            .and_then(|clock| clock.dependencies.as_mut());
+        if let Some(dependencies) = dependencies.as_deref_mut() {
+            dependencies.prepare_tracks(&self.track_dirty);
+            for (i, track) in lane_project.tracks.iter().enumerate() {
+                if !source_chains[i].effects.is_empty() {
+                    dependencies
+                        .source_inserts(targets[i], &crate::source_lanes::effects(project, track));
+                }
+            }
+        }
         for (i, track) in lane_project.tracks.iter().enumerate() {
             if !self.track_dirty[targets[i]] {
                 continue;
@@ -1352,6 +1365,15 @@ impl RenderCache {
                 continue;
             }
 
+            if let Some(dependencies) = dependencies.as_deref_mut() {
+                dependencies.instrument(
+                    targets[i],
+                    is_clap || is_vst3 || is_vst2 || is_au || is_lv2,
+                    is_builtin,
+                    preset,
+                    track,
+                );
+            }
             if is_clap && has_clap_instance {
                 clap_tracks.push(i);
             } else if is_clap {
@@ -2215,6 +2237,10 @@ impl RenderCache {
                     cancel: cancel.as_ref(),
                     worker_options,
                     eager_work_budget: batch.and_then(|program| program.eager_work_budget.as_ref()),
+                    prove_samples: self
+                        .range_clock
+                        .as_ref()
+                        .is_some_and(|clock| clock.dependencies.is_some()),
                 },
             )?;
             crate::stage_log::push("builtin synth tracks", source_start);
@@ -2224,6 +2250,14 @@ impl RenderCache {
                 .collect();
             source_proof_plan.propagate(&proofs, &mut lane_symmetry);
             for result in rendered {
+                if let Some(dependencies) = self
+                    .range_clock
+                    .as_mut()
+                    .and_then(|clock| clock.dependencies.as_mut())
+                    && let Some(evidence) = result.sample_evidence
+                {
+                    dependencies.observe_instrument_samples(targets[result.index], evidence);
+                }
                 lane_buffers[result.index] = Some(result.audio);
                 lane_latencies[result.index] = result.latency;
                 lane_symmetry[result.index] = result.symmetry;
@@ -2406,7 +2440,26 @@ impl RenderCache {
                     {
                         let buffer =
                             clip_buffer.get_or_insert_with(|| vec![0.0; total_samples * 2]);
-                        if scope.window().is_some()
+                        if let Some(dependencies) = self
+                            .range_clock
+                            .as_mut()
+                            .and_then(|clock| clock.dependencies.as_mut())
+                            && !clip.muted
+                        {
+                            // Synchronized captures run the full source pass before
+                            // cropping. Report the same version the mixer consumed.
+                            let key = crate::audio_clip::mix_into_track_observed(
+                                crate::media_cache::shared(),
+                                crate::derived_cache::shared(),
+                                (timeline_start, buffer),
+                                project,
+                                clip,
+                                sample_rate,
+                                self.resource_root.as_deref(),
+                                true,
+                            )?;
+                            dependencies.observe_clip(i, &clip.file, key);
+                        } else if scope.window().is_some()
                             || matches!(scope, RenderScope::SourceBatch { .. })
                         {
                             crate::audio_clip::mix_into_track_window(
@@ -2655,6 +2708,9 @@ impl RenderCache {
                 .as_ref()
                 .and_then(|capture| capture.selection.buses.as_deref())
                 .unwrap_or_default();
+            if let Some(dependencies) = clock.dependencies.as_mut() {
+                dependencies.graph(&graph, project);
+            }
             clock.capture(&graph, &mut layout, timeline_start, total_samples, buses)?;
         }
         log::info!(

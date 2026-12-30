@@ -369,6 +369,13 @@ impl RangeRows {
         self.clock.as_ref().map(|clock| clock.sources(timing))
     }
 
+    pub(super) fn clock_dependencies(
+        &self,
+        tracks: &[oc_engine::render_cache::TapDependencies],
+    ) -> Option<Vec<oc_engine::render_cache::TapDependencies>> {
+        self.clock.as_ref().map(|clock| clock.dependencies(tracks))
+    }
+
     pub(super) fn publish(self, output: &mut RangeRenderOutput) -> Result<(), String> {
         output.tracks = self.indices;
         let mut grouped = BTreeMap::<usize, Vec<f32>>::new();

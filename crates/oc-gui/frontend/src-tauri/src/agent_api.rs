@@ -2296,12 +2296,13 @@ pub fn audio_compare_tool(args: &Value) -> Result<Value, String> {
 pub(crate) fn audio_compare_request(
     args: crate::agent_tools::audio_analysis::CompareArgs,
 ) -> Result<Value, String> {
-    audio_compare_cancellable_request(args, None).map_err(Into::into)
+    audio_compare_cancellable_request(args, None, false).map_err(Into::into)
 }
 
 pub(crate) fn audio_compare_cancellable_request(
     args: crate::agent_tools::audio_analysis::CompareArgs,
     flag: Option<&AtomicBool>,
+    retained: bool,
 ) -> Result<Value, ToolError> {
     use oc_engine::analysis::{
         ComparisonAlignment, ComparisonCancellation, ComparisonMode, ComparisonWindow,
@@ -2311,7 +2312,7 @@ pub(crate) fn audio_compare_cancellable_request(
     let cancel = ComparisonCancellation::new(&stopped);
     cancel.check()?;
     if args.alignment == Some(ComparisonAlignment::ProjectClock) {
-        return project_clock_comparison::compare(args, flag, cancel);
+        return project_clock_comparison::compare(args, flag, cancel, retained);
     }
     if args.revision_pair.is_some() {
         return Err(ToolError::new(

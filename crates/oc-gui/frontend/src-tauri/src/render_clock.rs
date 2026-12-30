@@ -2,7 +2,9 @@
 //! and can follow a byte-for-byte retained copy of the artifact.
 
 use oc_audio::bounded_file::BoundedRegularFile;
-use oc_engine::render_cache::{RangeClockTiming, RangeTrackTiming};
+use oc_engine::render_cache::{
+    MAX_TAP_MEDIA_FACTS, RangeClockTiming, RangeTrackTiming, TapDependencies,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -164,6 +166,8 @@ pub(crate) struct ArtifactClock {
     pub source: RenderSource,
     pub output_sha256: String,
     pub encoded_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dependencies: Option<TapDependencies>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -172,6 +176,8 @@ pub(crate) struct ManifestArtifact {
     pub source: RenderSource,
     pub output_sha256: Option<String>,
     pub encoded_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dependencies: Option<TapDependencies>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -189,6 +195,7 @@ impl RenderManifest {
             source: artifact.source.clone(),
             output_sha256: artifact.output_sha256.clone()?,
             encoded_bytes: artifact.encoded_bytes?,
+            dependencies: artifact.dependencies.clone(),
         })
     }
 }
@@ -338,9 +345,27 @@ fn valid_manifest(manifest: &RenderManifest) -> bool {
 }
 
 pub(crate) fn read(wav: &Path) -> Result<ArtifactClock, String> {
+    read_bound(wav, None)
+}
+
+/// Capture archive filenames bind metadata as well as PCM. Check that binding
+/// at the comparison read even after the session has resolved the reference.
+pub(crate) fn read_retained(wav: &Path) -> Result<ArtifactClock, String> {
+    let expected = wav
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| crate::project_data::is_sha256(stem))
+        .ok_or("Cannot identify the retained capture")?;
+    read_bound(wav, Some(expected))
+}
+
+fn read_bound(wav: &Path, expected: Option<&str>) -> Result<ArtifactClock, String> {
     let bytes = BoundedRegularFile::try_open_no_follow(&sidecar_path(wav), MAX_METADATA_BYTES)
         .map_err(|_| "The audio file has no readable project clock metadata")?
         .read()?;
+    if expected.is_some_and(|expected| format!("{:x}", Sha256::digest(&bytes)) != expected) {
+        return Err("Retained project clock metadata changed after publication".into());
+    }
     let clock: ArtifactClock =
         serde_json::from_slice(&bytes).map_err(|_| "Invalid project clock metadata")?;
     validate(&clock)?;
@@ -364,6 +389,21 @@ fn validate(clock: &ArtifactClock) -> Result<(), String> {
         .unwrap_or(false);
     if clock.schema != ARTIFACT_SCHEMA
         || !clock.source.valid_identity()
+        || clock.dependencies.as_ref().is_some_and(|proof| {
+            proof.engine_build.len() != 16
+                || !proof
+                    .engine_build
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit())
+                || proof.deterministic != proof.issues.is_empty()
+                || proof.media.len() > MAX_TAP_MEDIA_FACTS
+                || proof.media.iter().any(|fact| {
+                    !crate::project_data::is_sha256(&fact.reference_id)
+                        || !crate::project_data::is_sha256(&fact.location_id)
+                        || !crate::project_data::is_sha256(&fact.sha256)
+                        || fact.encoded_bytes == 0
+                })
+        })
         || context
             .musical_clock_sha256
             .as_deref()

@@ -94,6 +94,13 @@ for clock and source metadata. `alignment.measured_lag_samples` is positive
 when the candidate is late. The applied shift is zero. When the lag evidence
 is unavailable, the measured lag is null.
 
+To compare a committed edit, pass the two `clock.capture_id` values as
+`revision_pair` in reference and candidate order. Capture the same output
+and frame range on both sides. The host checks the selected signal and its
+inputs, including sidechains. `project_clock.dependency_changes` lists media
+added or removed by the edit. Replacing bytes behind an existing sample
+reference invalidates the comparison. Save a new take under a new name.
+
 When the panel abbreviates a large report for the provider, the bounded
 `measurement_validity_preview` carries selected measurement statuses and
 the score summary. To inspect the full band rows and score components,

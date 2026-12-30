@@ -1,5 +1,6 @@
 //! Timing of an explicit offline graph capture. All frame counts are native.
 
+use super::clock_dependencies::CaptureDependencies;
 use super::*;
 use serde::{Deserialize, Serialize};
 
@@ -31,6 +32,7 @@ pub(super) struct RangeClock {
     pub(super) tracks: Vec<RangeTrackTiming>,
     bus_trim_frames: Vec<u32>,
     pub(super) output_frames: usize,
+    pub(super) dependencies: Option<CaptureDependencies>,
 }
 
 impl RangeClock {
@@ -138,6 +140,54 @@ impl RenderCache {
         request: RangeRenderRequest,
         buses: &[String],
     ) -> Result<SynchronizedRangeWithBuses, String> {
+        self.capture_synchronized_range(
+            project,
+            soundfont,
+            sample_rate,
+            instances,
+            request,
+            buses,
+            false,
+        )
+        .map(|(capture, _)| capture)
+    }
+
+    /// Capture repeatability facts for the tapped signals alongside native PCM.
+    pub fn render_synchronized_range_with_dependencies(
+        &mut self,
+        project: &Project,
+        soundfont: &Path,
+        sample_rate: u32,
+        instances: &mut HashMap<String, ClapInstance>,
+        request: RangeRenderRequest,
+        buses: &[String],
+    ) -> Result<(SynchronizedRangeWithBuses, RangeDependencies), String> {
+        let (capture, dependencies) = self.capture_synchronized_range(
+            project,
+            soundfont,
+            sample_rate,
+            instances,
+            request,
+            buses,
+            true,
+        )?;
+        Ok((
+            capture,
+            dependencies.ok_or("Missing synchronized dependency evidence")?,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn capture_synchronized_range(
+        &mut self,
+        project: &Project,
+        soundfont: &Path,
+        sample_rate: u32,
+        instances: &mut HashMap<String, ClapInstance>,
+        request: RangeRenderRequest,
+        buses: &[String],
+        prove_dependencies: bool,
+    ) -> Result<(SynchronizedRangeWithBuses, Option<RangeDependencies>), String> {
         if request.tracks.is_some() || (!request.stems && buses.is_empty()) {
             return Err(
                 "A synchronized range requires the full graph and a track or bus tap".into(),
@@ -156,7 +206,10 @@ impl RenderCache {
         crate::graph::StemCaptureSelection::validate_buses(project, buses)?;
         self.capture_range_taps(request.stems, buses.to_vec());
         let start = request.start_sample;
-        self.range_clock = Some(RangeClock::default());
+        self.range_clock = Some(RangeClock {
+            dependencies: prove_dependencies.then(CaptureDependencies::default),
+            ..Default::default()
+        });
         let result = self.render_range(project, soundfont, sample_rate, instances, request);
         let clock = self
             .range_clock
@@ -192,6 +245,12 @@ impl RenderCache {
                 returned.push((name.clone(), samples));
             }
         }
-        Ok((result, clock.timing, clock.tracks, returned))
+        let dependencies = clock
+            .dependencies
+            .map(|dependencies| {
+                dependencies.finish(clock.tracks.len(), buses, self.cancel.as_ref())
+            })
+            .transpose()?;
+        Ok(((result, clock.timing, clock.tracks, returned), dependencies))
     }
 }

@@ -880,18 +880,15 @@ impl Client<'_> {
                     }
                     message
                 };
-                let mut report = crate::agent_tools::audio_analysis::dispatch_cancellable(
-                    id,
-                    &scoped,
-                    Some(cancel),
-                )
-                .map_err(|error| {
-                    DispatchFailure::tool(
-                        "analysis",
-                        error.kind().map(str::to_owned),
-                        restore(error.to_string()),
-                    )
-                })?;
+                let mut report =
+                    crate::agent_tools::audio_analysis::dispatch_retained(id, &scoped, cancel)
+                        .map_err(|error| {
+                            DispatchFailure::tool(
+                                "analysis",
+                                error.kind().map(str::to_owned),
+                                restore(error.to_string()),
+                            )
+                        })?;
                 for &key in keys {
                     let source = if key == "path" {
                         &mut report

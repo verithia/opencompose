@@ -195,6 +195,60 @@ pub(super) struct PreparedTrack {
     pub(super) inputs: Vec<(Option<String>, Option<String>)>,
 }
 
+#[cfg(any(feature = "plugin-host", test))]
+pub(super) enum PreparedKey {
+    Track(usize),
+    Bus(usize),
+}
+
+/// Resolve inputs at the same stage boundaries as the prepared mixer.
+#[cfg(any(feature = "plugin-host", test))]
+pub(super) struct PreparedSignalNames<'a> {
+    tracks: HashMap<&'a str, usize>,
+    pub(super) buses: HashMap<&'a str, usize>,
+    controls: HashMap<&'a str, usize>,
+}
+
+#[cfg(any(feature = "plugin-host", test))]
+impl<'a> PreparedSignalNames<'a> {
+    pub(super) fn new(graph: &'a AudioGraph, prepared: &'a PreparedGraph) -> Self {
+        Self {
+            tracks: graph
+                .track_names
+                .iter()
+                .enumerate()
+                .map(|(index, name)| (name.as_str(), index))
+                .collect(),
+            buses: prepared
+                .buses
+                .iter()
+                .enumerate()
+                .map(|(index, bus)| (bus.name.as_str(), index))
+                .collect(),
+            controls: graph
+                .control_runtimes
+                .iter()
+                .enumerate()
+                .map(|(index, control)| (control.name.as_str(), index))
+                .collect(),
+        }
+    }
+
+    pub(super) fn key(&self, name: &str, track_only: bool) -> Option<PreparedKey> {
+        if let Some(&index) = self.tracks.get(name) {
+            Some(PreparedKey::Track(index))
+        } else if track_only {
+            None
+        } else {
+            self.buses.get(name).copied().map(PreparedKey::Bus)
+        }
+    }
+
+    pub(super) fn control(&self, name: &str) -> Option<usize> {
+        self.controls.get(name).copied()
+    }
+}
+
 pub(super) struct PreparedGraph {
     pub(super) max_samples: usize,
     sample_rate: u32,

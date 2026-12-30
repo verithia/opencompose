@@ -149,6 +149,7 @@ fn unknown_builtin_live_source_and_native_performance_name_the_failed_plugin() {
             cancel: None,
             worker_options: crate::render_parallel::RenderWorkerOptions::default(),
             eager_work_budget: None,
+            prove_samples: false,
         },
     )
     .unwrap_err();
@@ -204,6 +205,7 @@ fn worker_normalization_matches_authoritative_parameters_and_exact_pcm() {
             cancel: None,
             worker_options: crate::render_parallel::RenderWorkerOptions::new(2.try_into().unwrap()),
             eager_work_budget: None,
+            prove_samples: false,
         },
     )
     .unwrap();
@@ -226,6 +228,7 @@ fn worker_normalization_matches_authoritative_parameters_and_exact_pcm() {
             cancel: None,
             worker_options: crate::render_parallel::RenderWorkerOptions::new(2.try_into().unwrap()),
             eager_work_budget: None,
+            prove_samples: false,
         },
     )
     .unwrap();
@@ -289,6 +292,7 @@ fn unsafe_normalization_cannot_enter_a_builtin_worker() {
             cancel: None,
             worker_options: crate::render_parallel::RenderWorkerOptions::default(),
             eager_work_budget: None,
+            prove_samples: false,
         },
     );
     assert!(result.unwrap_err().contains("requires serial preparation"));
