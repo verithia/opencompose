@@ -24,6 +24,20 @@ analysis tools the GUI and the agent surface call.
 | Voice work | `vocal_analysis`, `vocal_tune`, `vocal_snap` |
 | MIDI | `midi`, `midi_io` |
 
+## MIDI document boundary
+
+The engine owns [MIDI conversion](../midi-import-export.md). Its importer
+builds independent channel parts at source resolution before the clip
+adapter groups them into arrangement rows. The desktop can name each part
+or explicitly skip it. A missing mapping keeps the part. Score appends
+use the score importer and its destination clock.
+
+For clip export, select timeline rows before lowering their performances.
+Keep the source row mapping through channel assignment and the loss report.
+The CLI, desktop and session handoff use this same path. Hosts own file
+access, cancellation and publication. They do not reconstruct MIDI from a
+live playback snapshot.
+
 ## Hosted VST3 instrument preparation
 
 Streaming and offline preparation use the original preset layers and the
@@ -498,10 +512,12 @@ the same track fingerprint, sample rate and balance mode.
 ## Bouncing an arrangement row
 
 The CLI passes the physical source indices from the document's contribution
-map. A sample used across rows has one playback source. Its temporary score
-mutes out-of-row passes before rendering. The source plan expands shared
-plug-in outputs and supplies detector inputs to track inserts. Only the
-requested outputs enter the sum, once each, in score order.
+map. Sample placements share a playback source within an arrangement row
+when they have the same preview routing and role. Other rows get independent
+taps while decoded media stays shared. A detector-only use stays connected
+to its receiver even on the selected row. It contributes no dry signal to
+the row stem. The source plan expands shared plug-in outputs. Only requested
+outputs enter the sum, once each, in score order.
 
 The offline graph stops after track inserts. The tap precedes polarity,
 pan, faders and sends, so it needs no pan-law witness or bus and master

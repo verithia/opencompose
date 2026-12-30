@@ -9,6 +9,7 @@ plugin_output_pair   a plugin auxiliary output pair, not a tool
 audition_start_s     first mixer time in an audition result, not an agent tool
 sample_rate          the audio-frame rate of a sample or render, not a tool
 sample_format        the encoded sample format of a WAV, not a tool
+clip_resident        optional list of initially loaded Clip schemas in toolsets.json
 audio_input          the catalogue's audio-input capability block, not a tool
 read_mode            granular oscillator patch field
 
@@ -48,7 +49,6 @@ midi_live                                Rust module, not an agent tool
 midi_nonregular_input                    Shared MIDI input refusal code, not an agent tool
 midi_note                                DSL or serialized project field, not an agent tool
 midi_payload_limit                       Shared MIDI input refusal code, not an agent tool
-midi_project                             CLI adapter for authored MIDI export
 midi_to_import                           Data conversion API, not an agent tool
 midi_to_project                          Data conversion API, not an agent tool
 midi_unit                                DSL or serialized project field, not an agent tool

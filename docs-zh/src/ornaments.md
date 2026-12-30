@@ -7,22 +7,23 @@
   tempo: 120
   key: C major
 @preset piano | source: soundfont, program: 0
+@clip line
+  - keys | preset: piano
+    @0 C4 16th mf
+    @0.25 D4 16th mp
+    @0.5 C4 16th mf
+    @0.75 D4 16th mp
+    @1 E4 16th mf
+    @1.25 D4 16th mp
+    @1.5 E4 8th mf
+    @2 G4 h. mf
 @track "Keys"
-  @clip line [1:1 - 3:1]
-    - keys | preset: piano
-      C4 16th mf
-      D4 16th mp
-      C4 16th mf
-      D4 16th mp
-      E4 16th mf
-      D4 16th mp
-      E4 8th mf
-      G4 h. mf
+  clip: line [1:1 - 3:1]
 ```
 
 ## 琶奏和弦
 
-给和弦成员分别指定起点。下例三个音都在 1q 结束。修改偏移量可调节琶奏速度。若要同时奏响三个音，写 `[C4 E4 G4] q mf`。
+给和弦成员分别指定起点。下例三个音都在 1q 结束。修改偏移量可调节琶奏速度。若要同时奏响三个音，写 `@0 [C4 E4 G4] q mf`。
 
 ```ocp
 @clip roll
@@ -38,13 +39,13 @@
 
 在 C 大调，B4 的上方自然邻音是 C5，E4 的上方自然邻音是 F4。半音阶音型使用相邻半音。检查每次放置时生效的调性。显式音高不会随工程调性改变。
 
-若要让颤音回到起始音高，请选用奇数个等长音符。三个 `12th` 填满 1q。若过快而起音不清晰，可减少音符数或保留主音。若要延长末音又不移动后面的起音，请明确写出后续起点。
+若要让颤音回到起始音高，请选用奇数个等长音符。三个 `12th` 填满 1q。若过快而起音不清晰，可减少音符数或保留主音。若要延长末音，只需改变它的时值，后续音符的起点保持不变。
 
 ```ocp
 @clip turn
   - keys | preset: piano
-    B4 12th mf
-    C5 12th mp
-    B4 12th mf
+    @0 B4 12th mf
+    @12th C5 12th mp
+    @2*12th B4 12th mf
     @1 A4 h mf
 ```

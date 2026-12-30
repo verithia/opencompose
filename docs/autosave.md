@@ -69,6 +69,14 @@ under the keys that earlier builds wrote, so copies from either directory
 survive the move. Files in those directories that are not recovery copies stay
 where they are.
 
+When you move a clip project to a different folder, OpenCompose also
+collects relative samples used only by recovery copies or by the previous
+version that moves with the project. This includes sample clips, kit
+layers and direct sampler files. If a required sample is missing, restore
+it to its original location and retry. **Save As** keeps those restore
+points with the original project and copies the media used by the current
+document and its undo history. Neither action removes the source audio.
+
 ## Discovery and restore
 
 When a project loads and one of its copies is newer than the saved file, the

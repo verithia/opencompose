@@ -176,6 +176,15 @@ by applying the required changes to the current state or a nearby checkpoint,
 then validates the reconstructed document before publishing it. History also
 reads entries stored as complete clip snapshots.
 
+New clip edits also record the relative sample paths that enter or leave
+the edited definitions, including kit layers and direct sampler files.
+When saving to a different folder, OpenCompose
+collects the current media and the files needed on both sides of the history
+cursor. Keep earlier takes under their original filenames. Replacing a file
+in place changes what a historical reference plays. Generated prints carry
+an additional file digest, so a changed print blocks the copy. Older entries
+that lack media records cannot recover paths missing from the current project.
+
 History verifies a changed track, a shared clip or both rows of a placement
 transfer using cached fingerprints for the rest of the document. The live
 undo window counts the retained changes. Checkpoints stored only on disk

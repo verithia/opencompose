@@ -52,7 +52,7 @@ The desktop requests an explicit process exit only after approval.
 
 `Project::lower` builds the playback score. Each pass contributes events within its own time window. Sections and markers annotate the timeline. Each placement owns an independent performance for each instrument it uses. Passes of that placement share one note history, controller state, and insert chain. Reusing the clip creates separate performances while keeping the same authored preset. A single playlist row can feed several score tracks. In the remaining stages, a track means one of those channels.
 
-For ordinary playback, the lowering cache keeps inline clip positions with each immutable row. It can also reuse placement timing when the clock and every referenced definition still match. An edit to a shared definition invalidates the rows that use it. The scheduler still assembles active performances and charges expansion limits in document order, since earlier rows may have changed the remaining budget. Preview and contribution mapping build their own schedules.
+For ordinary playback, the lowering cache can reuse placement timing when the clock and every referenced definition still match. An edit to a shared definition invalidates the rows that use it. The scheduler still assembles active performances and charges expansion limits in document order, since earlier rows may have changed the remaining budget. Preview and contribution mapping build their own schedules.
 
 Timeline previews project the selected placement or track and its detector
 dependencies onto the original clock before lowering. They keep a detector's
@@ -64,6 +64,15 @@ output device still match. For a sample definition the producer receives
 the prepared clip lanes and keeps the file identity and version with the
 parked stream. The desktop checks the pinned folder and source again on
 a preview request, before attaching the stream to the device.
+
+Offline range preparation captures the authored project, its edit index and
+the media root together. A placement lookup uses the index when present.
+For a wider selection, match each definition once and collect its placements
+on the requested rows. Resolve the selection once before lowering. Reuse
+the retained main and detector edges for native port probes and SFZ
+diagnostics. Run file checks outside the document lock and validate the
+snapshot again before publishing. A prepared score does not guarantee
+that external files are unchanged.
 
 Sample edits keep two clocks. A crop, warp anchor or gain point refers to the original recording. Validate anchors against the original frame count before projecting them onto a cropped or reversed slice. Placement time controls which part of that result plays. Use the shared media preparation path for live and offline audio. A vocal bake also depends on the resolved harmony plan and the tuned lead samples.
 
@@ -96,6 +105,22 @@ including the value to restore when a lane ends.
 
 ## 4. Mix through the graph
 
+### Inspecting a signal
+
+The clip compiler records the insert stage and authored effect count for
+each output and bus before it folds balance into an insert chain. The
+contribution map resolves a single listening target in a disposable score.
+Detector-only sources are never candidates. The selected stage keeps the
+requested insert prefix and its parameter lanes. Its output is captured at
+unity ahead of pan and sends. A direct main output without an insert bus
+uses the engine's physical track tap. Neither result can populate the
+ordinary mix cache. The original document and its mix graph stay intact.
+
+Bounce uses the same insert boundary and compensates the common graph
+latency before placing the printed samples at their project time. It also
+checks whether a single replacement preserves routing. A listening tap can
+observe an externally keyed insert even when that replacement is unsafe.
+
 ### Signal order
 
 `AudioGraph` prepares a directed acyclic graph of channel and bus dependencies.
@@ -111,6 +136,22 @@ destination's audible mix.
 3. Collect the master input. The pre-master stem taps this sum. Process the
    master inserts, then apply the master gain ramp. Lowering the master fader
    therefore leaves the level driving a master compressor unchanged.
+
+### Window timing
+
+`RangeOrigin` distinguishes an offline file from an authored project window.
+`MixLayout` budgets the same total graph run for both. The project window
+discards the common path latency as well as master insert latency. Offline
+files keep the common lead-in. A change of origin invalidates the retained
+mix and its window cache. The eager worker and its foreground replacement
+both request project time. The reverse graph walk includes the lead-in when
+planning the raw frames needed for such a window.
+
+The synchronized clock reads each individual path's latency from that graph.
+A named bus request and a simultaneous capture use the same bus clock.
+Requesting the bus alone keeps the other paths running for sidechains
+without retaining a track stem per source. Effect delays that create an
+echo stay audible.
 
 ### Execution order
 

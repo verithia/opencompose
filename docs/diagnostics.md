@@ -59,11 +59,21 @@ block:
 |---|---|
 | `render.buffer.ms` | one offline buffer render |
 | `cache.full.ms`, `cache.incremental.ms` | full and incremental cache renders |
+| `render.cache.source_renders` | dirty source lanes admitted after shared-output expansion and track selection |
+| `render.cache.instrument_lanes` | lanes scheduled for an instrument, including shared output pairs and excluding direct audio-clip work |
+| `render.cache.mix_inputs`, `render.cache.mix_frames` | track buffers or block feeds admitted to the mixer and frames in its processing window |
 | `plugin.vst3.load.ms` | one VST3 load |
 | `plugin.vst3.editor.open.ms` | one editor attach |
 | `cmd.render_offline.ms`, `cmd.set_preset_params.ms`, `cmd.preview_pattern.ms`, `cmd.save_file.ms` | the UI-thread commands that stall most often |
 | `audio.callback.n`, `audio.callback.ms` | device callback count and worst duration |
 | `audio.underrun` | callbacks that ran the buffer dry while playing |
+
+For cache work counters, subtract the previous total from the current total
+to measure an isolated request. Each source or mixer pass reports only its
+own work. A request can use multiple passes, including width checks. A
+cache hit can skip them all. Shared output lanes can use one instrument
+instance. Mixer frames include any lookahead and warm-up and are counted
+once per pass, independent of track count.
 
 The audio callback only bumps atomics: counters are interned when the device
 opens, so the realtime thread never allocates or locks.

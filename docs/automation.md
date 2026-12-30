@@ -9,7 +9,7 @@ Use an automation clip to change one parameter over time. Put the target on the 
   params: {filter.cutoff: 1200Hz}
 @clip chord
   - keys | preset: pad
-    [D3 F3 A3] w mp
+    @0 [D3 F3 A3] w mp
 @clip brighten | automation: clip(chord).keys.filter.cutoff
   @0 1200Hz curve=smooth
   @2 4000Hz
@@ -47,7 +47,7 @@ For example, `mapping(linear, scale=19980, offset=20, input_quantization_steps=8
 
 ## Point timing and ownership
 
-A curve attribute shapes the segment leaving that point. For example, `curve=exponential curvature=-3` changes the speed of the transition. With `step: follow`, give every point a position. With a fixed step, the next implicit point advances by that step. The last point sets the inferred length without an extra step. For one point at zero supply a positive `length:`.
+A curve attribute shapes the segment leaving that point. For example, `curve=exponential curvature=-3` changes the speed of the transition. Give every point an explicit position. The last point sets the inferred length. For one point at zero supply a positive `length:`.
 
 An ordinary placement releases its target at the end. Add `hold` to retain its last value until another writer takes over. Avoid overlapping writers for the same target. A local sound lane on one instrument takes ownership of its sound parameters for the whole use. Other instruments can still inherit lanes addressed to `preset(pad)`.
 
@@ -167,10 +167,11 @@ playback uses the authored value. Offline renders also use the authored value.
 @bus routed
   effects:
     - multiband: band_count=four_bands
+@clip line
+  - lead | preset: voice, routes: [routed]
+    @0 C4 q
 @track Lead
-  @clip line [0 - 1q]
-    - lead | preset: voice, routes: [routed]
-      C4 q
+  clip: line [0 - 1q]
 @control_link sweep | from: cc(74, 1)
   -> target: bus(routed).fx1.crossover_1, formula: linear, smoothing: 20ms
 ```
@@ -431,4 +432,4 @@ In the clip editor, select the anchor at the start of a segment and choose **Bé
   clip: wave [1:1 - 3:1]
 ```
 
-Connect an instrument to `sound` to hear this example. To diagnose a flat control, verify the target, the active placement, the units and the mute state. An implicit point without a fixed step, a repeated writer for the same target or a position after a held pass can prevent preparation.
+Connect an instrument to `sound` to hear this example. To diagnose a flat control, verify the target, the active placement, the units and the mute state. A point without a position, a repeated writer for the same target or a position after a held pass can prevent preparation.

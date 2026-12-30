@@ -13,7 +13,6 @@ path instead of a copy of it:
 |---|---|
 | `main` | The clap command tree and one function per subcommand. |
 | `project` | Reads authored documents, checks diagnostics, formats canonical text and publishes edits. |
-| `midi_project` | Converts selected placements and supported controller events for MIDI export. |
 | `midi` | Port listing and monitoring. |
 | `samples` | Finds the original sample behind a placement for analysis, alignment and tuning. |
 | `play` | Streaming playback through the audio device, with optional live MIDI. |

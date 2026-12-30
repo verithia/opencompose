@@ -496,6 +496,16 @@ reserves 4 MiB of the same allowance for the description and keeps no track
 buffers. A different projection or source set requires a fresh render.
 The complete song master stays available separately.
 
+After an edit in the same document, the foreground range cache can retain
+one candidate stereo master. It discards the old stem buffers and graph.
+The engine checks the current routing, clock, instruments, media and source
+demand before returning audio. Exact prefixes include master lookahead.
+Listening windows use the graph's per-source deadlines. A later plain synth
+note may change if the earlier events, their order and the channel gain law
+remain stable. A changed detector, an uncertain dependency or a new document
+requires fresh work. Synchronized evidence capture still renders its own
+signals and publication still checks the live document generation.
+
 ## Streaming chunks
 
 Playback renders the project in chunks ahead of the device. A chunk of duration

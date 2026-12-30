@@ -9,10 +9,11 @@ Use a sample clip to place a recording, an effect or a stem. Keep the media file
 @clip intro | sample: "media/intro.flac", vol: -3dB
   gain: -2dB
 
+@clip alt | sample: "media/take2.wav"
 @track "Tape"
   clip: intro [1:1 - 3:1], offset: 250ms, fade_in: 5ms, fade_out: 120ms
   clip: intro [3:1 - 5:1], trim: -4dB
-  @clip alt [3:1 - 5:1], take_group: "verse", take: 2, mute | sample: "media/take2.wav"
+  clip: alt [3:1 - 5:1], take_group: "verse", take: 2, mute
 ```
 
 Here, both uses share the same gain. Only the first skips the first quarter-second and fades at the edges. Only the second has a quieter trim. The alternate take stays silent until you unmute it.
@@ -39,6 +40,11 @@ With **Keep Pitch** on, raising pitch by an octave doubles the stretch the engin
 | Where each pass starts reading | `offset: 250ms` | Clip playback after transforms |
 
 Move both range endpoints equally to delay a complete attack. Use an offset to skip material at the front. To repeat, set the range for one pass and use a count or a total `loop:` length. See [Arrangement](arrangement.md).
+
+For a stereo print, set `pan_law: balance` on the sample definition to
+keep both channels at unity at centre even if the channels match. Bounce
+sets this automatically for printed instrument output inserts. Omitting
+the field or using `pan_law: auto` lets the mixer select the law by width.
 
 ## Source processing
 

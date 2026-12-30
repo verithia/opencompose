@@ -13,9 +13,10 @@ back into the same clip fields the renderer already consumes:
 
 ```ocp
 @project "Comp"
+@clip take_b | sample: "media/take_b.wav"
+  stretch: 0.985222
 @track "Takes"
-  @clip take_b [1:1 - 5:1], offset: 0.0295s | sample: "media/take_b.wav"
-    stretch: 0.985222
+  clip: take_b [1:1 - 5:1], offset: 0.0295s
 ```
 
 No new DSL field, no new render path and no second stretch implementation: the

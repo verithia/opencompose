@@ -13,11 +13,12 @@ Start with [The .ocp file](dsl.md) to write a song. See [Units and positions](un
   effects:
     - room | reverb: decay=1.4s, mix=15%
 
+@clip rise
+  - keys | preset: piano, ch: 1
+    @0 [D4 F4] h mf
+    @2 A4 q v=90 // accent
 @track "Piano"
-  @clip rise [1:1 - 2:1], x2 | step: q
-    - keys | preset: piano, ch: 1
-      [D4 F4] h mf
-      @2 A4 q v=90 // accent
+  clip: rise [1:1 - 2:1], x2
 ```
 
 Indent each child under its owner. Return to the previous indentation to end a block. A header can carry scalar properties after `|` or put them on separate indented lines. Specify each property at most once. The formatter chooses a stable order and puts flags last.
@@ -32,7 +33,7 @@ Indent each child under its owner. Return to the previous indentation to end a b
 | `-`, `->` | A dash starts an instrument, output or insert. An arrow introduces a link target |
 | `"…"`, `//` | Quote names with spaces. Outside quotes a double slash starts a comment through the end of the line |
 
-A key such as `effects:` opens a list below it. A sub-block can also have its own header, as in `tune: | scale: inherit` with indented note decisions. A flag such as `mute`, `hold` or `x2` occupies a list item by itself. Write an inline clip's placement fields before `|` and definition fields after it.
+A key such as `effects:` opens a list below it. A sub-block can also have its own header, as in `tune: | scale: inherit` with indented note decisions. A flag such as `mute`, `hold` or `x2` occupies a list item by itself. Write clip properties on the top-level `@clip` definition and placement properties after the range on a track's `clip:` line. Start each timed event with an explicit position.
 
 ## Blocks and names
 
@@ -41,8 +42,8 @@ A key such as `effects:` opens a list below it. A sub-block can also have its ow
 | `@ocp`, `@project` | Optional version on the first line, then title, tempo, meter, key, swing and export settings |
 | `@section`, `@marker` | A named range with optional `label:`, or a named point |
 | `@preset`, `@kit` | One shared namespace for sound sources, settings and output effects |
-| `@clip` | A project-wide name, including inline clips. Each instrument name is local to that clip |
-| `@track` | A row with a name, optional `color:` and `mute`. Use `clip:` for references or `@clip` for inline definitions |
+| `@clip` | A top-level definition with a project-wide name. Each instrument name is local to that clip |
+| `@track` | A row with a name, optional `color:` and `mute`. Each `clip:` placement references a top-level definition |
 | `@group` | Project-wide group name. `members:` names placements. `link:` accepts `move`, `duplicate` and `range` |
 | `@control_source`, `@control_link` | A named output tap, then one or more targets of a declared source or a MIDI controller |
 | `@bus`, `@master` | Return channels and the final output. Effect labels are local to a chain |
@@ -76,6 +77,7 @@ Work on a copy. Convert the source and event owners first, then place the clips 
 
 | Earlier spelling | What to write |
 |---|---|
+| Track-local `@clip`, clip `step:`, events without positions | Move clip definitions to the top level, reference them with `clip:` and write each event’s original onset explicitly |
 | `@pattern`, `@phrase`, `events:`, `hits:` | `@clip` with `- keys \| preset: p` and indented events. The two keyword aliases accept only the clip body |
 | Track or clip `instrument:`, `preset:`, `engine:`, `engine_params:` | Define `@preset p` with `source:`, `plugin:` or `program:` and `params:`. Reference it from the instrument entry |
 | Track `channel:`, `ch:`, `transpose:` | Instrument `ch: 1` and `transpose: -12st`. `channel:` also works there |

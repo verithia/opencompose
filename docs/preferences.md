@@ -166,7 +166,7 @@ button, so you can recount one block without waiting for the others.
 | SoundFonts | The installed packs and the files in their folder. | **Open folder**. |
 | Plugins | Plugin files in the search folders, counted per format, and the size of each folder. | **Open folder** for each folder, and **Manage folders…**, which opens the Folders page. |
 | Clip audio cache | Decoded audio, processed audio, and vocal analyses and bakes against their 1 GiB budget. | **Clear unused clip audio** clears all three. |
-| Sample cache | Files and bytes in the open project's `media/samples` folder. | **Open folder**, **Clear**. |
+| Sample cache | Files and bytes in the open project's `media/samples` folder. | **Open folder**, **Review downloads…**, **Review unused renders…**. |
 | Other app data | Helper runtimes, the plugin catalog, the preset library, sample providers, audition scratch, loudness trims and diagnostic logs. | **Open folder**. |
 | Settings file | The path of the settings file. | **Open folder**, **Export preferences…**, **Import preferences…**. |
 
@@ -180,12 +180,22 @@ On macOS, startup leaves this data in place. On other systems, startup removes
 data for missing files and folders after 30 days without changes. You can
 remove it earlier with **Remove**. See [On-disk storage](storage-layout.md).
 
-**Clear** in the Sample cache block deletes every file in the open project's
-`media/samples` folder and keeps the folder. It does not touch the project
-file, audio clips stored outside that folder, or other projects. Samples that
-presets refer to go missing from the project, so the app asks first. A project
-that has never been saved has no media folder; the block says to save the
-project first.
+Save your Clip project first. In **Sample cache**, choose a review to see the
+number and size of eligible files. Nothing is deleted until you confirm.
+Deletion is permanent. Check for other projects outside this folder that
+share these files before confirming.
+
+- **Review downloads…** checks the download index, audio and credit files
+  together. A single retained sample reference can protect the whole set.
+  Recordings and other unindexed files stay in place.
+- **Review unused renders…** checks original Bounce and Consolidate files
+  from discarded edits. Undo alone keeps a render available for Redo.
+  Without an original file record the render stays in place.
+
+The review checks unplaced clips, Undo and Redo, the saved project, nearby
+project files and backups, current recovery copies and retained conversation
+versions. A change can require a new review. If removal stops partway through,
+review again to check what remains.
 
 The settings file is `~/.opencompose/gui-settings.yaml`. If the YAML file does
 not exist yet, the app reads an older `gui-settings.json` and writes YAML at

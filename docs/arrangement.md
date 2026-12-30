@@ -10,15 +10,16 @@ Write one pass, then choose how much time it occupies. At 4/4 the bass below pla
 @marker "Fill" @2:4
 @clip walk
   - bass | preset: bass
-    D2 q mf
-    A2 q mp
-    C3 h mf
+    @0 D2 q mf
+    @1 A2 q mp
+    @2 C3 h mf
+@clip fill
+  - bass | preset: bass
+    @0 F2 8th f
+    @0.5 G2 8th f
 @track "Bass"
   clip: walk [1:1 - 2:1], name: opening, x2
-  @clip fill [2:4 - 3:1], name: pickup
-    - bass | preset: bass
-      F2 8th f
-      G2 8th f
+  clip: fill [2:4 - 3:1], name: pickup
 @group intro | members: [opening, pickup], link: [move, duplicate]
 ```
 

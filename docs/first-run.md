@@ -33,9 +33,9 @@ Open the **DSL** sidebar, replace the blank project text, and click **Apply**.
 @preset piano | source: soundfont, program: 0
 @clip line
   - keys | preset: piano
-    D4 q
-    F4 q
-    A4 h
+    @0 D4 q
+    @1 F4 q
+    @2 A4 h
 @track Piano
   clip: line [1:1 - 2:1], name: first
   clip: line [2:1 - 3:1], name: reply

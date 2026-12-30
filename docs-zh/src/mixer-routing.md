@@ -4,10 +4,11 @@
 
 ```ocp
 @preset piano | source: soundfont, program: 0
+@clip chords
+  - keys | preset: piano, vol: -3dB, routes: [master, room: 25%]
+    @0 [C4 E4 G4] w mp
 @track "Keys"
-  @clip chords [1:1 - 2:1]
-    - keys | preset: piano, vol: -3dB, routes: [master, room: 25%]
-      [C4 E4 G4] w mp
+  clip: chords [1:1 - 2:1]
 @bus room | vol: -6dB, routes: [master]
   effects:
     - reverb: decay=2s, mix=100%
@@ -51,13 +52,14 @@
 ```ocp
 @preset low | source: soundfont, program: 33
 @preset kit | source: soundfont, program: 0
+@clip groove
+  - kick | preset: kit, ch: 10, routes: [master, bass.fx(duck).sidechain1]
+    @0 C2 8th f
+    @2 C2 8th f
+  - bass | preset: low, routes: [bass]
+    @0 C2 w mf
 @track "Rhythm"
-  @clip groove [1:1 - 2:1]
-    - kick | preset: kit, ch: 10, routes: [master, bass.fx(duck).sidechain1]
-      @0 C2 8th f
-      @2 C2 8th f
-    - bass | preset: low, routes: [bass]
-      C2 w mf
+  clip: groove [1:1 - 2:1]
 @bus bass
   effects:
     - duck | compression: threshold=-24dB, ratio=4:1

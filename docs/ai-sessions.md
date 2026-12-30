@@ -35,36 +35,28 @@ lock: listing, previewing and exporting a conversation only read it.
 
 ### Audition audio
 
-A rendered listening clip is archived beside the conversations in two
-content-addressed copies, so one render costs one file per copy however many
-messages carry it and every session and fork shares the archive.
+An audition can keep three forms of the same signal. All share the **256 MiB**
+archive budget. A session can retain the same content across messages without
+writing a new copy each time.
 
-- `<store root>/audition-media/<sha256>.<ext>` holds **the clip the model
-  listened to** — the bounded mono 16 kHz copy, at the duration the tool asked
-  for. Its descriptor is what a later request inlines, which is why the model
-  hears the same duration, channel count and rate it heard the first time, and
-  why the inline limit applies to the clip rather than to a render.
-- `<store root>/audition-renders/<sha256>.<ext>` holds the render the clip was
-  cut from, for the operator to play back. It is recorded on the message as
-  `source_render`, a path and not a descriptor: no request resolves it, so a
-  full-rate stereo file that exceeds the inline bound still cannot fail a turn.
+- `audition-media/` holds the bounded clip for the model. The active input
+  profile selects the delivery rate and channel count. A missing rate defaults
+  to 48 kHz. A provider that takes 16 kHz mono receives a downmix at that rate.
+  The descriptor on the message identifies the clip for replay.
+- `audition-renders/` holds the operator's listening copy. The message refers
+  to it as `source_render`. The full file stays out of model requests.
+- A session-scoped `native_reference` grants access to a verified copy of the
+  original WAV in the render archive. Use this reference for analysis and
+  comparison. Changing the listening format does not change the native
+  samples. If retention fails, check `native_reference_unavailable` and
+  request a fresh render when needed.
 
-A render that cannot be archived is a warning, never a failed message: the
-delivery still carries its clip. A clip whose render is gone is stored once.
+**Preferences ▸ Storage ▸ Session audio format** controls the operator's copy.
 
-`Preferences ▸ Storage ▸ Session audio format` picks the container:
-
-| Setting | What is written |
+| Setting | Operator copy |
 |---|---|
-| WAV | the render's own bytes, unchanged |
-| MP3 ≤ 160 kbps | the clip's own rate (16 kHz fits MPEG-2 directly) |
-| MP3 > 160 kbps | 44.1 kHz, because MPEG-2 stops at 160 kbps; the content stays 16 kHz-limited |
-
-An encode the encoder cannot express falls back to WAV. The archive is capped at
-**256 MiB across both directories**: `audition-media/` (the bounded clip a
-request replays) and `audition-renders/` (the full-rate render kept for
-listening). `sessions_clear_history` and `sessions_delete` collect the files no remaining
-message names, in both directories.
+| WAV | 44.1 kHz when conversion succeeds. An existing 44.1 kHz WAV is copied directly. |
+| MP3 | The source rate when supported, otherwise 48 kHz. The encoder selects a supported constant bitrate for that rate. |
 
 A full archive does not refuse a turn. Before a new clip or render is written,
 the archive evicts, oldest first, its unreferenced files; if that is not enough
@@ -183,6 +175,11 @@ conversation list at once, while opening a file outside a chosen workspace does
 not.
 
 ## Project versions
+
+A conversation version records the authored text and its original project
+identity. It does not contain a copy of the referenced audio. Moving the
+conversation to a new project path leaves those historical identities intact.
+Keep the original media if you need to revisit those versions.
 
 Before a saved provider request is sent, the native session layer attaches a
 content-addressed project version (`dsl_sha`) to each newly admitted human
@@ -924,18 +921,22 @@ The estimate has three parts:
    characters per token, and CJK text costs more than the wide-character rule
    assumes. One sample cannot move the average, and an absurd report is ignored.
 
-The panel also counts the **system prompt and the tool schemas**, which ride on
-every request and are the largest part of a small conversation. The backend
-counts them too when a turn is prepared: the system prompt and the serialized
-tool list of the conversation's toolsets are the overhead the threshold adds to
-the conversation, and attachments are estimated by kind (1,600 tokens per image,
-32 tokens per second of audio; a disk-only reference costs nothing).
+The panel counts the system prompt and the tool schemas. A project opened
+with a local reader such as `query` contributes no inline DSL. When a request
+includes a source excerpt, the card assigns that part of the prompt to
+**Project** once. Opening a large project no longer adds every line to the
+context estimate. The display uses the latest prepared prompt, visible media
+with known durations and the saved estimate for older messages.
 
-The figure under the composer is labelled an estimate, and the pre-send guard
-warns rather than refuses: only the provider can reject a request for size.
-The info card beside it breaks the same estimate into the system prompt, tool
-schemas, conversation, project text, draft and attachments, so a large request
-names what is using the window. The card's **Compact at** field sets the
+Each delivered image adds an estimated 1,600 positions. Audio uses the model
+profile's `tokens_per_second` or a fallback of 32. Local references contribute
+no audio positions. A change of PCM sample rate alone has no effect on this cost.
+
+The panel warns when the estimate is high. For a known window, the host also
+checks that the prepared input leaves space for a reply. It can reduce the
+generation allowance or return `context_overflow` before contacting the model.
+The provider's tokenizer can still count differently.
+The card's **Compact at** field sets the
 fraction at which **Compact now** appears (50-95 %, stored as a panel
 preference) and runs the same `sessions_compact` command as the session menu.
 The backend's automatic compaction uses the trigger below; the manual field

@@ -56,6 +56,38 @@ The legacy `score` fields retain their historical definitions. For an older
 report without a recognized validity schema, treat measurement support
 as unknown.
 
+In a terminal session, capture the master, a return and the summed signal
+driving a sidechain in one `render_range` call. Request `capture_buses: ["room"]`
+and `capture_detectors: ["bus(room).fx1.sidechain1"]` with `stems`, `float_wav`
+and `retain_audio` enabled. These taps share 16 slots with priority rows in
+`retain_tracks`. Inspect `retention_manifest` before comparing the returned
+`native_reference` values.
+
+A listening window starts on the project timeline. A whole exported file
+can have extra leading frames to align the paths before the master inserts.
+For a sample comparison use synchronized capture rather than slicing the
+export at an unadjusted time. Plain stem exports retain their file origin.
+
+To hear a single return, pass `bus(room).range(0s,2s)` as the selector to
+`audition_range` or `render_range`. The return follows the bus fader. Sidechain
+inputs stay connected. The host uses the same latency compensation and declared
+export rate as the synchronized bus capture, falling back to the device rate
+when the project has no rate. Intentional delays and echoes stay in the sound.
+The listening copy can use a lower rate. For timing comparisons use the
+synchronized references from the same capture.
+
+To trace a level change, compare two points on the same performance. Use
+`placement(a).instrument(lead).tap(source)` for its main output after placement
+trim and before inserts. Switch to `.tap(fx1)` for the first insert or
+`.tap(post_fx)` for the last one, before output pan, fader and sends.
+`bus(room).tap(source).range(0s,2s)` gives the bus input sum.
+`bus(room).tap(post_fx).range(0s,2s)` gives the processed signal before
+the bus fader. These single taps keep the detector feeds and project rate.
+An instrument can select a connected output by number or verified unique
+name, for example `placement(a).instrument(kit).out("Bus 2").tap(source)`.
+Use the number if a device supplies no names. Inspect
+`clip_evidence.signal_selector` to identify the requested signal.
+
 With `alignment: "project_clock"`, `audio_compare` requires synchronized render
 artifacts and compares their complete native frame spans. Read `project_clock`
 for clock and source metadata. `alignment.measured_lag_samples` is positive
@@ -77,7 +109,7 @@ example frame when the report requires paging. [Stereo measurement definitions](
 
 ## The catalog
 
-<!-- tool-registry: mcp=131 panel=103 -->
+<!-- tool-registry: mcp=133 panel=105 -->
 
 The catalog has one entry per MCP tool. The built-in panel adds three
 panel-local tools whose handlers live in the agent loop and not in `dispatch`:
@@ -101,6 +133,10 @@ each with an addressable `path`; for sections and markers the `path` points
 into `sections`.
 
 ## Edit receipts
+
+For an external [terminal session](terminal-sessions.md#find-a-lost-request),
+use `recent` to find a lost request ID and `progress ID` to recover its
+receipt. Keep request IDs opaque. Refresh the live project before editing.
 
 The panel, `/call` and MCP share the same edit replies. Use the top-level
 `revision` to identify a committed change. Inside a transaction several
@@ -145,10 +181,11 @@ edits the open document.
    ID is 2. Use `project_insert` to append or insert new top-level definitions
    without rewriting `project`; it returns the newly allocated target IDs. Use
    `project` only for a complete replacement.
-3. Editing a shared definition updates every use. To change one placement,
-   call `clip_operation` with `action: "make_unique"`, `name`, `placement_id`,
-   `expected_revision` and `expected_content_epoch`. Read the copied
-   definition's ID before editing it. To move a placement, use
+3. Use [`query` and `edit`](#local-queries-and-edits) to inspect and transform
+   a passage. For a source replacement that should affect one placement of a
+   shared clip, first call `clip_operation` with `action: "make_unique"`,
+   `name`, `placement_id`, `expected_revision` and `expected_content_epoch`.
+   Read the copied definition's ID before editing it. To move a placement, use
    `action: "move"` with `track_id` and `start` such as `3:1` in place of
    `name`. `clip_operation` also supports `action: "mute"`, `"unmute"`,
    `"trim"`, `"split"` (at `at` beat/bar), and `"duplicate"` (with optional
@@ -171,6 +208,11 @@ edits the open document.
    `placement_id`, `instrument_id`, `output_id`, or `dry: true`) for a
    listening excerpt; when truncated, `audition_range` returns `next_start_s`
    for contiguous paging and retains the full render in `source_render`.
+   For isolated rows or placements, SFZ checks follow the selected instruments
+   and their sidechain feeds. If `partial_render` is true, inspect
+   `missing_sfz_samples` before comparing the result with a reference.
+   A missing sample in an unrelated row does not invalidate that selection.
+   A full-mix render checks every unmuted placement.
 
 Edit acknowledgements and validation return at most eight warnings within
 a 3 KiB array. For more, pass `next_warning_offset` as `warning_offset`
@@ -188,6 +230,44 @@ the warning `authored.hosted_receiver_changed`, and
 when present. The source remains editable and the inactive clip emits no
 parameter writes.
 
+### Agent write shorthand
+
+A saved Clip project defines each clip at the top level and places it with
+`clip: NAME` on a track. Every timed event has a clip-local onset. Use this
+form for full document source, reads and saved files.
+
+The agent write adapter accepts inline clip bodies in track DSL submitted
+through `project_insert` or a scoped track replacement. The adapter also
+expands fixed `step:` and `step: follow` when writing clip bodies. Each
+instrument starts at quarter zero. Explicit positions reset its cursor.
+A fixed step advances from the onset by that amount. Follow mode, also used
+when no step is supplied, advances by the written duration. Supply a position
+or a fixed step if the next onset cannot be derived from a duration.
+
+For example, with a `piano` preset already in the project, pass this track
+block to `project_insert`.
+
+```text
+@track Keys
+  @clip groove [1:1 - 2:1] | step: 8th
+    - keys | preset: piano
+      C4 q
+      E4 8th
+```
+
+The resulting source has a separate definition and placement. The fixed step
+puts the second onset half a quarter after the first.
+
+```ocp
+@preset piano | source: soundfont, program: 0
+@clip groove
+  - keys | preset: piano
+    @0 C4 q
+    @0.5 E4 8th
+@track Keys
+  clip: groove [1:1 - 2:1]
+```
+
 A complete replacement for `project` follows. The track plays two passes.
 
 ```ocp
@@ -197,7 +277,7 @@ A complete replacement for `project` follows. The track plays two passes.
 @preset keys | source: builtin, plugin: "builtin.open_synth"
 @clip line
   - voice | preset: keys
-    C4 q
+    @0 C4 q
     @2 [E4 G4] h mf
 @track Keys
   clip: line [1:1 - 2:1], x2
@@ -206,11 +286,277 @@ A complete replacement for `project` follows. The track plays two passes.
 The desktop provides visual editing (Clip Editor, Presets, Drum Pads, Mixer
 with 34 built-in devices, Tempo/Meter lane, and Markers) alongside DSL source
 editing. The panel groups clip edits in a batch and offers `undo`.
-External clients can also call `redo` outside a batch. A read in the same
+External clients can also call `redo` outside a batch. Each tool can step
+only across its own caller's edits. If the next entry belongs to another
+session or to the person at the desktop, read the project again and revise
+the proposal. The person can still use the full desktop history.
+
+A read in the same
 model reply as an edit cannot refresh a stale proposal. Read the current
 project and use that result in the next reply. `GET /ai/tools` applies the same workspace and tool set filters
 as the panel. The full MCP catalog remains discoverable, and legacy score-only
 tool requests return a refusal.
+
+### Local queries and edits
+
+Call `query` with `op: "overview"` for every placement intersecting a project
+window. `continues_from_left` and `continues_to_right` identify placements
+that extend past the window. Use `op: "placements"`
+to select placement intervals by start or overlap, and `op: "events"` for
+authored event or automation point lines. Set `resolved: true` on an events
+query to include exact source and project coordinates in quarters where
+applicable. Use `op: "unused_clips"` with `selector: "project"` to list
+top-level clips without placements. Muted placements count as uses.
+
+The selector starts with `project`, `track(Keys)`, `clip(line)` or
+`placement(id)`. Add `.pass(2)` to a placement for its second repeat. Add
+`.instrument(voice)` to a clip or placement to choose its event sequence.
+Put `.range(start,end)` last. For an arrangement selector, `.section(chorus)`
+can supply the range. Quote names with spaces or punctuation and names made
+up of digits, as in `clip("Lead A")`. Unquoted numbers are IDs from a current
+read. A clip definition uses local quarters, such as `range(0q,4q)`.
+Arrangement selectors use the project clock, such as `range(5:1,7:1)`.
+
+Ranges include the start and exclude the end. The default `onset` selects
+events that start in the window. Use `range(start,end,overlap)` to include
+held events already in progress. Overlap selects the whole written event.
+Automation points use the same half-open position test in either mode.
+
+Keep the same selector and projection across pages. Pass `next_cursor` as
+`cursor`, `next_offset` as `offset`, and `document_start`, `expected_revision` and
+`expected_content_epoch`, copied from the first response's `document_start`,
+`revision` and `content_epoch`. Use the same three guard fields on every
+`edit`. If the response includes `event_base`, echo it to allow independent
+changes elsewhere. The host checks the selected owner, occurrence or use
+count and every matching event, including those beyond the returned page.
+Refresh the query on conflict. Without this field the revision must match.
+
+Use `edit` with `op: "batch"` and `selector: "project"` to group
+declaration edits and event transforms in one change. Pass the current
+`document_start`, `expected_revision` and `expected_content_epoch` on the
+outer request. Give each `replace` or `remove` a whole owner selector such
+as `preset(keys)`, `clip(line).instrument(voice)`, `track(Keys)`,
+`placement(first)` or `bus(room)`. Give `replace` and `insert` the complete
+`dsl`. An insert appends top-level declarations. A later insertion can supply
+a name referenced by an earlier operation.
+
+To reorder a chain use a batch entry such as
+`{"op":"move_effect","selector":"bus(room)","from":1,"to":2}`.
+To remove an insert use
+`{"op":"remove_effect","selector":"master","index":1}`.
+Slots start at 1. For `preset(keys)`, the optional one-based `output` selects
+a particular output chain and defaults to main. Apply at most one order
+change per chain in a batch. The host follows each receiver when updating
+automation, control links and detector routes. Named references keep their
+labels. A stale base or an unresolved receiver prevents publication.
+In the same batch you can remove or replace an automation clip or a
+declaration that sends a sidechain to the deleted insert. The order of these
+entries does not matter. A rewritten declaration must drop the old target
+or select a different one. Changing only the envelope or the send level
+would leave the old slot in use and the host refuses the entire edit.
+Detach control links first.
+
+For sample playback use a batch entry such as
+`{"op":"sample_settings","selector":"placement(hit).pass(2)","make_unique":true,"changes":{"reverse":true,"gain_db":-6,"source_tempo":null}}`.
+This isolates the second pass when necessary and keeps placement durations
+and source files intact. Use `clip(name)` without isolation to update every
+use of the definition. Ranges and instrument selectors are invalid here.
+Omitted fields stay unchanged. Only `source_tempo` accepts `null` to clear
+the value. Explicit zero gain in dB and false switches are preserved.
+The other controls are `speed`, `stretch`, `invert`, `pitch_st`, `keep_pitch`,
+`tempo_follow`, `formant`, `preserve_formants` and `bypass_processing`.
+
+By default a timing change preserves the placement. A length mismatch on
+the selected pass produces a warning. To move the end to the processed
+sample boundary, put `fit_placement` on the operation itself, for example
+`{"op":"sample_settings","selector":"placement(hit).pass(2)","changes":{"speed":2},"make_unique":true,"fit_placement":true}`.
+Use `"changes":{}` to fit without a playback change. Fit needs a placement.
+Select one specific pass of a repeated placement. Later placements keep
+their starts, so shortening can leave a gap and lengthening can overlap.
+The source range is cropped before processing. The placement offset uses
+the processed clip clock. Fit measures the remaining duration at the
+selected position, using cached decoded frames or the container's reported
+frame count. Some compressed formats can report an approximate count.
+If duration is unavailable the host refuses an explicit fit. Undo reverses
+the playback change, isolation and length edit together.
+
+To comp recorded sample passes, query `placements` with
+`track(Vox).range(5:1,7:1,overlap)`. Take rows report `take_group`, one-based
+`take`, track and placement mute flags, processed offset, trim, boundary
+fades and any source crop in seconds. Select the pass in a project batch
+using the revision, document start and content epoch from that query.
+
+`{"op":"comp_take","selector":"track(Vox).range(5:1,7:1,overlap)","take_group":"verse","take":2,"crossfade_ms":15}`
+uses take 2 from bar 5 up to bar 7. Explicit overlap includes passes starting
+before the edit. The chosen pass must cover that interval exactly once.
+Other groups and material outside the interval keep their existing state.
+Optional `trim_db` replaces the chosen fragment's placement trim.
+
+Omit `crossfade_ms` for a hard cut. A positive value fades both joins inside
+the interval. It requires a single alternate fragment and one audible pass
+extending beyond both ends. Choose a shorter fade if the two joins would
+meet. Linked, looped or detector-sending takes and cuts through existing
+fades require separate preparation. Use a fresh query before another edit
+to the same placement. The host keeps the source definitions and all passes
+in the project. One Undo restores the original placement lines.
+
+To print audio in a saved Clip project, use one change in a project batch
+with the current revision, document start and content epoch.
+
+- `{"op":"consolidate","selector":"track(Hits).range(1,4)"}` replaces
+  compatible sample placements with a single sample spanning their full
+  lengths and any gaps. The range selects onsets. A repeat stays whole.
+- `{"op":"bounce","selector":"placement(key)"}` creates a new track and
+  mutes the original placement. `placement(key).tap(post_fx)` names the
+  same boundary explicitly. For an earlier insert, use `render_range`
+  without replacing the performance. Bounce also accepts a track selector. Sources
+  can be sample clips, self-contained OpenSynth voices, built-in samplers
+  with a direct audio file, or drum kits with sample layers. Each file
+  must be readable. A missing layer blocks the print even if playback
+  could skip it. The print includes supported built-in main-output inserts.
+  Check `print.includes_port_inserts` before adding effects to the new clip.
+  A pre-FX branch needs the original dry signal. Keep it live. Insert
+  sidechains, hosted inserts, external state and SFZ trees can block a print.
+  Bounce includes the declared release by default. Set `cut_exactly` to true
+  to stop at the last selected placement boundary.
+
+Both print the common pre-fader signal. The new clip keeps the output mix
+and routes live. Separate incompatible outputs first. A muted source, take,
+group, explicit port or affected clip automation can prevent a safe print.
+Choose up to 256 placements and 128 MiB of stereo float32 PCM per operation.
+With `dry_run`, inspect `print.selected`, `frames`, `sample_rate` and
+`tail_seconds` before rendering. On success `print.file` gives a project-relative
+WAV under `media/`. `print.sha256` identifies the complete WAV, including its
+header. A dry run returns neither field. Undo restores the previous
+arrangement and keeps the file for Redo. A cross-folder Save As also copies
+prints held only by the undo or redo history. If a recorded print has gone
+missing or changed, restore the original file and retry the save.
+
+Only the user can remove unused renders through a separate review and
+confirmation in [Preferences](preferences.md). The agent cannot authorize
+disk cleanup through an edit.
+
+Redo and forward jumps in History check the size and SHA-256 of each
+generated WAV they cross. A missing, redirected or modified file stops
+the move before it changes the arrangement. Restore the original WAV at
+`print.file` and retry with a fresh request ID. For a large jump, use
+shorter steps if the verification limit is reached.
+
+When you replace a sample clip's source, keep the previous file. **Save As**
+to another directory collects project-relative audio needed to undo or redo
+those edits. If a historical sample is missing, restore it at its original
+path before retrying. An absolute reference still points outside the copy.
+History tracks ordinary samples by path. Use a new filename for each take
+to preserve the sound of earlier revisions.
+
+For a null test, compare synchronized float WAV stems at
+the same rate. A device-rate preview may synthesize at a different rate.
+
+Give a `transform_notes` or `transform_points` entry its own `selector`
+and nested `changes`, using the same syntax as a standalone transform.
+When a transform needs to isolate a placement or repeat, pass
+`make_unique: true` on that entry. Omit the outer `make_unique` and omit
+`event_base` throughout the batch.
+
+The host resolves all selectors against the original document. Use one
+entry for a set of changes to the same owner. If a declaration edit and a
+transform cover the same source, or declarations overlap,
+`clip.overlapping_owners` identifies their one-based change numbers. A batch
+accepts up to 16 entries and 1 MiB of arguments. The host validates the final
+project and commits the batch as one Undo. Use outer `dry_run: true` to
+validate the same batch without publishing. Both receipts report the number
+of structural entries in `declaration_count` and transform entries in
+`transform_count`.
+
+Track shorthand and isolation can generate clip definitions.
+`created_count` reports the number created or planned. A committed receipt
+lists each generated clip in `created` with its name, ID, path and affected
+placement count. A dry run reports the count. Use generated IDs after
+committing. Split batches whose generated clip list would exceed 64 entries
+or 64 KiB.
+
+Each event transform takes 1–256 entries in an ordered `changes` array for one
+instrument sequence or one automation clip. Use `op: "transform_notes"` with
+`set_pitch` to change the written MIDI pitch of one chord member. Supply its
+`event_id`, zero-based `member` and `pitch`. Use `scale_velocity` with a positive `factor` to scale
+the matched notes and hits. It rounds to the nearest integer, with ties up,
+and refuses values outside 1–127 unless you pass `clamp: true` on that change.
+
+For a whole phrase, list changes in the order they should run.
+
+| Change | Effect on selected events |
+| --- | --- |
+| `{"op":"transpose","semitones":-12}` | Shift all written pitches down one octave. |
+| `{"op":"invert_pitch","axis":60}` | Reflect each current key around middle C. A key of 64 becomes 56. |
+| `{"op":"velocity_ramp","from":48,"to":96}` | Set absolute velocities from the earliest to latest selected note or hit onset in clip time. Equal onsets share a value. A single onset takes `from`. Use 1–127 for both endpoints. Half steps round up. |
+| `{"op":"reset_velocity"}` | Remove the velocity override so written dynamics or the instrument default take effect. |
+
+The pitch operations leave drum hits alone. Written MIDI keys outside 0–127
+refuse the edit unless the change requests `clamp: true`. Check
+`clamped_events` for the number of affected events, counting a chord once.
+Clamped keys must still pass the project checks for overlapping notes.
+Rests and controllers stay in place. One edit reads each matched source event
+once even if several passes play it. If an event written in seconds lands
+on different beats in different passes, select one pass for a timed ramp.
+Constant velocity and pitch changes still work across all passes.
+
+For timing edits, use clip-relative musical values even when the selector
+uses project bars. Select onsets once, then apply the changes in array order.
+For example, use the following changes to tighten a phrase halfway toward the
+sixteenth-note grid and leave a small gap between attacks.
+
+```json
+[
+  {"op":"quantize","grid":"1/4q","strength_percent":50},
+  {"op":"legato","gap":"1/32q"}
+]
+```
+
+| Change | Effect |
+| --- | --- |
+| `quantize` | Use a positive grid measured from clip zero and an integer strength of 0–100. A tie goes to the later grid line. |
+| `legato` | End each gate at the next distinct selected onset minus the gap. Use `0q` to join the notes. The last group keeps its gates. A nonpositive resulting gate fails. |
+| `{"op":"shift_time","amount":"-1/6q"}` | Move attacks earlier by one sixth of a quarter note. Keep gate lengths. |
+| `{"op":"stretch_time","anchor":"1q","from":"2q","to":"3q"}` | Scale the distance from the anchor and each gate by 3/2. The placement stays fixed. |
+| `{"op":"reverse_time","start":"0q","end":"4q"}` | Mirror complete intervals. A note from 1q to 1.5q moves to 2.5q through 3q. The span must include every selected release. |
+| `{"op":"humanize","timing":"1/32q","velocity":7,"seed":42}` | Vary each written onset and base velocity together across its chord members. Use an unsigned 32-bit seed. Timing offsets round to the nearest 1/480q. Set either spread to zero to preserve that property. |
+
+Attacks stay inside the selected window. Timing does not move controllers or
+rests. A placed event measured in seconds uses that pass's clock. An attack
+that moves is written in musical units. To avoid ambiguity when repeats have
+different tempo maps, choose a specific pass. Use `clamp: true` on
+`humanize` to limit negative starts to zero and velocity to 1–127. The
+selector still applies. The receipt lists `variation_seeds` in change order.
+The journal retains the actual edited events for Undo and Redo.
+
+Use `replace_event` with `event_id` and a single `dsl` line such as
+`@0 [C4 G4] q mf` to rewrite the event at its existing explicit clip position.
+Leave comments out of that line. The source keeps the original comment.
+Later changes in the array act on the replacement.
+
+Use `op: "transform_points"` to edit automation keys. Both `set_value` and
+`delete` require an existing `point_id` in the selected range. For example,
+`{"op":"set_value","point_id":42,"value":"35%"}` updates a key. An empty
+range never creates keys on its own. To add one explicitly, pass
+`{"op":"insert","position":"2q","value":"35%"}` in `changes`. Supply the
+position relative to the clip, without the `@` prefix. A time in seconds
+requires a placement clock. The new key must lie inside the selected window,
+including the start and excluding the end. To insert the right boundary key,
+extend the window or select the entire clip. Read again for new point IDs.
+
+An edit to a shared `clip(...)` changes its definition for all uses. A
+`placement(...)` selector without a range or a pass targets the whole
+placement and transforms each matched source event once across its repeats.
+Use `.pass(n)` to target one repeat. A narrower arrangement range must
+resolve to a single pass and sequence. When the edit needs a split or an
+independent clip, authorize it with `make_unique: true`. When a single
+placement transform returns `transform.readback_selector`, pass that value
+directly to a fresh events query to get current event or point IDs. For
+example, selecting the second pass may yield
+`placement(153).instrument("voice").range(5:1,7:1)`. A track can hold many
+clips. Only a clip or placement accepts `.instrument(...)`. The range or
+section comes last. `dry_run: true` validates the same request and reports predicted changes
+without publishing an edit or adding an undo entry.
 
 ## What the panel may call
 
@@ -252,6 +598,26 @@ reached. `~/.opencompose/ai/toolsets.json` adds sets of your own; it may not
 redefine a bundled id. If that file is broken, the panel still opens with the
 bundled sets and logs the problem. A selection can only narrow the policy: an
 excluded tool stays excluded even when a set names it.
+
+In Clip projects the agent starts each turn with the eligible definitions for
+`query`, `edit`, `project_extract`, `edit_subtree`, `project_insert` and
+`audition_range`. It can page a long result with `read_toolcall`. When more
+tools are available, `lookup_tools` lists their names. Calling it with
+`{"names":["audio_compare"]}` loads the comparison schema for the next
+request. The agent still needs to call the comparison tool.
+
+The starting `edit` schema covers individual pitches, event lines, velocity
+scaling and automation points. Call `lookup_tools` with `{"names":["edit"]}`
+to see other phrase changes and batch arguments. The full definition
+replaces the compact one until four other tools displace it or the turn
+ends. This changes the visible parameters only. The same grant and argument
+checks apply on each call. Terminal schema queries return the full definition.
+
+To change the starting list, set `clip_resident` in the same file and restart
+the host. For example, `{"version":1,"clip_resident":["query","edit"]}`
+keeps just those two project operations ready if the selected sets allow
+them. An empty array defers all project operations. Omit the field for the
+default list. The host reads up to 1 MiB of configuration.
 
 ## Skills
 

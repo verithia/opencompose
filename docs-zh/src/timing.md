@@ -50,13 +50,14 @@
   tempo: 120
 @kit hats
   pad closed | note: F#2
+@clip pulse
+  - kit | preset: hats, ch: 10
+    @0 closed 8th f
+    @0.55 closed 8th mp
+    @1 closed 8th f
+    @1.55 closed 8th mp
 @track "Hats"
-  @clip pulse [1:1 - 1:3]
-    - kit | preset: hats, ch: 10
-      @0 closed 8th f
-      @0.55 closed 8th mp
-      @1 closed 8th f
-      @1.55 closed 8th mp
+  clip: pulse [1:1 - 1:3]
 ```
 
 ### 计算偏移

@@ -13,11 +13,12 @@
   effects:
     - room | reverb: decay=1.4s, mix=15%
 
+@clip rise
+  - keys | preset: piano, ch: 1
+    @0 [D4 F4] h mf
+    @2 A4 q v=90 // accent
 @track "Piano"
-  @clip rise [1:1 - 2:1], x2 | step: q
-    - keys | preset: piano, ch: 1
-      [D4 F4] h mf
-      @2 A4 q v=90 // accent
+  clip: rise [1:1 - 2:1], x2
 ```
 
 子项在所属块下缩进，退回上一层就结束该块。标量属性可写在标题的 `|` 后，也可单独缩进成行。每个属性只写一次。格式化时顺序固定，标志放在最后。
@@ -32,7 +33,7 @@
 | `-`、`->` | 短横线开始一个乐器、输出或插入效果器条目，箭头引出联动目标 |
 | `"…"`、`//` | 带空格的名称用双引号括起。引号外的双斜杠开始行尾注释 |
 
-`effects:` 等键在下方开启列表。子块也能带标题，如 `tune: | scale: inherit`，下方缩进写修音决定。`mute`、`hold`、`x2` 等标志各自占一个列表项。内联乐段在 `|` 前写放置属性，后写定义属性。
+`effects:` 等键在下方开启列表。子块也能带标题，如 `tune: | scale: inherit`，下方缩进写修音决定。`mute`、`hold`、`x2` 等标志各自占一个列表项。乐段属性写在顶层 `@clip` 定义中，放置属性写在轨道的 `clip:` 行上，紧跟放置范围。每个定时事件都要以显式位置开头。
 
 ## 块与名称
 
@@ -41,8 +42,8 @@
 | `@ocp`、`@project` | 可选的首行版本号，以及工程标题、速度、拍号、调性、摇摆和导出设置 |
 | `@section`、`@marker` | 可带 `label:` 的命名范围，或命名时间点 |
 | `@preset`、`@kit` | 音源、设置和输出效果器，两者共用一套名称 |
-| `@clip` | 乐段名称在整个工程内唯一，包括内联乐段；乐器名称仅在所属乐段内有效 |
-| `@track` | 有名称的时间线轨道，可带 `color:` 和 `mute`。用 `clip:` 引用或用 `@clip` 内联定义 |
+| `@clip` | 乐段在顶层定义，名称在工程内唯一。乐器名称仅在所属乐段内有效 |
+| `@track` | 有名称的时间线轨道，可带 `color:` 和 `mute`。每行 `clip:` 放置都引用顶层乐段定义 |
 | `@group` | 工程内唯一的组名。`members:` 引用放置名称。`link:` 可选 `move`、`duplicate` 和 `range` |
 | `@control_source`、`@control_link` | 命名的输出取样点，以及所声明的源或 MIDI 控制器的一个或多个目标 |
 | `@bus`、`@master` | 返回通道和最终输出。效果器标签仅在所属链内有效 |
@@ -76,6 +77,7 @@
 
 | 旧写法 | 新写法 |
 |---|---|
+| 轨道内的 `@clip`、乐段的 `step:`、缺少位置的事件 | 将乐段定义移到顶层，用 `clip:` 引用，并明确写出每个事件的原有起点 |
 | `@pattern`、`@phrase`、`events:`、`hits:` | `@clip` 下写 `- keys \| preset: p`，再缩进写事件。两个关键字别名只接受乐段主体 |
 | 轨道或乐段上的 `instrument:`、`preset:`、`engine:`、`engine_params:` | 用 `source:`、`plugin:` 或 `program:` 和 `params:` 定义 `@preset p`，在乐器条目中引用 |
 | 轨道上的 `channel:`、`ch:`、`transpose:` | 在乐器上写 `ch: 1` 和 `transpose: -12st`。这里也接受 `channel:` |
