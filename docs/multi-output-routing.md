@@ -59,6 +59,8 @@ For a supported multi-output instrument, use a numbered port such as `out2` when
 
 The host flattens wide buses into consecutive stereo pairs. `out2` maps to pair index 1. Sixteen stereo buses supply sixteen pairs. One plugin instance processes each block once and returns all requested pairs. CLAP and VST3 negotiate output buffers at load and reuse them. Cache entries distinguish the channel and pair.
 
+Streaming playback and offline rendering both check auxiliary sends against the restored instrument's port layout. When a requested pair is absent, the error reports the requested output and the available stereo pair count.
+
 When auditioning a named output, the host checks the selected instrument’s complete port list. A name must be unique even if only one of two matching ports is routed. Use a numbered output for duplicate names or a plug-in without a verified name list. A tap can only listen to a connected output.
 
 The CLI, session host and desktop use the same engine path to load CLAP instruments for offline clip renders. Selection happens before instantiation. Each retained performance gets its own instance on the application main thread. The render cache restores its state and parameters once per pass. A live score editor keeps its own instances and forks them for offline work.

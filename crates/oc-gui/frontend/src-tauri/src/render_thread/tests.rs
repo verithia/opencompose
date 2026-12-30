@@ -680,6 +680,39 @@ fn streaming_captures_a_plugin_aux_pair_and_mixes_its_return() {
 }
 
 #[test]
+fn streaming_refuses_an_aux_pair_outside_the_loaded_layout() {
+    use super::*;
+    oc_host::application_main::ApplicationMainExecutor::ensure_test_executor()
+        .expect("test application executor");
+    let valid = fake_aux_project("test.fake.two_bus_unity", 2, true);
+    let invalid = fake_aux_project("test.fake.two_bus_unity", 3, true);
+    let mut cache = oc_engine::render_cache::RenderCache::new();
+    cache.set_vst3_tail_probe(|_| Ok(0));
+    let Err(offline) = cache.render_export(&invalid, Path::new(""), 48_000) else {
+        panic!("offline render accepted an unavailable auxiliary pair");
+    };
+    let diagnostic = "instrument declares 2 stereo output pairs; auxiliary output 3 was requested";
+    assert!(offline.contains(diagnostic), "{offline}");
+
+    let mut state = RenderState::new(48_000);
+    state.load_project(&valid, PathBuf::new()).unwrap();
+    let reload = state.load_project(&invalid, PathBuf::new()).unwrap_err();
+    assert!(reload.contains(diagnostic), "{reload}");
+    let mixer = state
+        .apply_mixer(&invalid, PathBuf::new())
+        .err()
+        .expect("mixer accepted an unavailable auxiliary pair");
+    assert!(mixer.contains(diagnostic), "{mixer}");
+    assert_eq!(state.source_outputs[0].aux_pairs(), &[1]);
+    let mixed = state.render_chunk(super::CHUNK_FRAMES);
+    assert!(
+        (mixed[0] - 2.0).abs() < 1e-6,
+        "existing return {}",
+        mixed[0]
+    );
+}
+
+#[test]
 fn authored_auxiliary_insert_automation_reaches_the_streaming_graph() {
     let candidate = crate::state::clip_document::Candidate::parse(
         r#"@project "Auxiliary automation"

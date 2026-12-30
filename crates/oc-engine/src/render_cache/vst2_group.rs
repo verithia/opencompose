@@ -53,18 +53,14 @@ impl OutputPlan {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let capacity = ports.iter().map(AudioPort::pair_count).sum::<usize>();
-        if let Some(pair) = request
-            .aux_pairs
-            .iter()
-            .flat_map(|pairs| *pairs)
-            .find(|&&pair| pair >= capacity)
-        {
-            return Err(format!(
-                "VST2 preset '{}' declares {capacity} stereo pair(s); auxiliary output {} was requested",
-                request.preset,
-                pair + 1,
-            ));
-        }
+        validate_aux_output_pairs(
+            capacity,
+            request
+                .aux_pairs
+                .iter()
+                .flat_map(|pairs| pairs.iter().copied()),
+        )
+        .map_err(|error| format!("VST2 preset '{}': {error}", request.preset))?;
         let (pairs, tracks, slots) =
             super::plugin_tracks::plan_output_pairs(&main_pairs, request.aux_pairs);
         let aux = request

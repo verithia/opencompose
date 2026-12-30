@@ -266,10 +266,6 @@ pub(super) fn render_tracks_via_vst3(
         pre_roll_seconds,
         cancel,
     } = options;
-    pre_roll_plugin(super::offline_warmup::WarmupOptions {
-        seconds: pre_roll_seconds,
-        cancel,
-    })?;
     let track_indices = group.track_indices;
     let event_groups = group.event_groups;
     let profiles = group.profiles;
@@ -277,17 +273,15 @@ pub(super) fn render_tracks_via_vst3(
     let aux_pairs = group.aux_pairs;
     let block_size: u32 = 128;
     let capacity = output_count(&instance.output_ports());
-    if let Some(pair) = aux_pairs
-        .iter()
-        .flat_map(|pairs| pairs.iter())
-        .find(|pair| **pair >= capacity)
-    {
-        return Err(format!(
-            "VST3 instrument declares {} stereo outputs; auxiliary output {} was requested",
-            capacity,
-            pair + 1
-        ));
-    }
+    validate_aux_output_pairs(
+        capacity,
+        aux_pairs.iter().flat_map(|pairs| pairs.iter().copied()),
+    )
+    .map_err(|error| format!("VST3 {error}"))?;
+    pre_roll_plugin(super::offline_warmup::WarmupOptions {
+        seconds: pre_roll_seconds,
+        cancel,
+    })?;
     let mut buffers: Vec<Vec<f32>> = pairs
         .iter()
         .map(|_| Vec::with_capacity(total_samples * 2))

@@ -1468,8 +1468,6 @@ struct RenderState {
     aux_buffers: HashMap<(usize, usize), Vec<f32>>,
     /// Per-lane, per-pair PDC delay for auxiliary returns; sized at load.
     aux_delays: Vec<Vec<StereoDelayCompensator>>,
-    /// Auxiliary sends already reported as unsupported, so each warns once.
-    warned_aux: HashSet<(usize, usize)>,
     /// Tracks already reported to route an output port the source lacks.
     warned_ports: HashSet<usize>,
     /// Signature of everything an instrument or lane is built from. A project
@@ -1633,7 +1631,6 @@ impl RenderState {
             free_meter_frames: Vec::with_capacity(max_pending_meters(sample_rate)),
             aux_buffers: HashMap::new(),
             aux_delays: Vec::new(),
-            warned_aux: HashSet::new(),
             warned_ports: HashSet::new(),
             source_signature: None,
             preview_timing: None,
@@ -2684,7 +2681,6 @@ impl RenderState {
             self.load_project(project, soundfont_path)?;
             return Ok(MixerOutcome::Reloaded);
         }
-        self.soundfont_path = soundfont_path;
         let authored = project;
         let resolved = oc_dsl::preset::resolve_cow(project)?;
         let project = resolved.as_ref();
@@ -2697,15 +2693,15 @@ impl RenderState {
             .filter(|index| !self.source_tracks.contains(index))
             .filter(|index| !self.pending_sources.contains(index))
             .collect();
+        // Check new sends before publishing any mixer changes.
+        self.sync_aux_plan(project)?;
+        self.soundfont_path = soundfont_path;
         if let Some(graph) = self.graph.as_mut() {
             graph.apply_mixer_state(project);
             graph.apply_send_state(project);
             graph.set_master_gain_db(project.master.as_ref().map_or(0.0, |m| m.volume_db));
         }
-        // A send added or retargeted by the mixer changes what lanes capture.
-        let aux_result = self.sync_aux_plan(project);
         self.project = Some(resolved.into_owned());
-        aux_result?;
         self.prepare_streaming()?;
         if missing.is_empty() {
             return Ok(MixerOutcome::Patched);
@@ -2785,36 +2781,36 @@ impl RenderState {
 
     /// Plan every lane's auxiliary pairs from the project's sends.
     ///
-    /// A send the source cannot fan out keeps the main pair only and warns
-    /// once per load; offline rendering rejects that project instead.
+    /// Qualify all routes before changing the live capture buffers.
     fn sync_aux_plan(&mut self, project: &Project) -> Result<(), String> {
+        let requested = oc_engine::render_cache::aux_pairs_by_track(project);
+        let pairs = self
+            .renderers
+            .iter()
+            .zip(&self.source_tracks)
+            .map(|(source, &track)| {
+                lane_aux_pairs(source, &requested[track], &project.tracks[track].name)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         if self.source_outputs.len() != self.renderers.len() {
             self.source_outputs
                 .resize_with(self.renderers.len(), || SourceOutput::new(0, &[]));
         }
         let mut changed = self.aux_delays.len() != self.renderers.len();
         self.aux_delays.resize_with(self.renderers.len(), Vec::new);
-        let requested = oc_engine::render_cache::aux_pairs_by_track(project);
         let mut plans = HashMap::new();
-        let mut warned = std::mem::take(&mut self.warned_aux);
         let mut warned_ports = std::mem::take(&mut self.warned_ports);
-        for lane in 0..self.renderers.len() {
+        for (lane, wanted) in pairs.into_iter().enumerate() {
             let track = self.source_tracks[lane];
-            let pairs = requested.get(track).map(Vec::as_slice).unwrap_or(&[]);
-            let name = project
-                .tracks
-                .get(track)
-                .map_or("", |track| track.name.as_str());
+            let name = &project.tracks[track].name;
             let plan = plans.entry(track).or_insert_with(|| {
                 oc_engine::render_cache::TrackOutputPlan::new(project, track, self.sample_rate)
             });
             let main_pair = self.lane_main_pair(plan, lane, track, name, &mut warned_ports);
-            let wanted =
-                supported_aux_pairs(&self.renderers[lane], pairs, track, name, &mut warned);
             if wanted != self.source_outputs[lane].aux_pairs()
                 || main_pair != self.source_outputs[lane].main_pair()
             {
-                self.source_outputs[lane] = SourceOutput::new(main_pair, &wanted);
+                self.source_outputs[lane] = SourceOutput::new(main_pair, wanted);
                 self.aux_delays[lane].clear();
                 changed = true;
             }
@@ -2828,7 +2824,6 @@ impl RenderState {
                     .map_err(|error| error.to_string())?;
             }
         }
-        self.warned_aux = warned;
         self.warned_ports = warned_ports;
         if changed {
             self.rebuild_aux_buffers();
@@ -2905,7 +2900,13 @@ impl RenderState {
         if lanes.is_empty() {
             return Ok(());
         }
+        let requested = oc_engine::render_cache::aux_pairs_by_track(&project);
         for lane in &mut lanes {
+            lane_aux_pairs(
+                &lane.source,
+                &requested[lane.target],
+                &project.tracks[lane.target].name,
+            )?;
             Self::prepare_source_chain(&mut lane.chain)?;
         }
         // New lanes append to the existing event schedule. A loop scan
@@ -3743,37 +3744,21 @@ impl RenderState {
     }
 }
 
-/// Auxiliary pairs a lane captures, limited to what its source declares.
-///
-/// Returns the pairs in plan order; an unsupported pair is dropped and warned
-/// once per (track, pair) so a playback session does not repeat the message.
-fn supported_aux_pairs(
+/// Qualify sends when the source exists. A deferred lane is checked on admission.
+fn lane_aux_pairs<'a>(
     source: &SmartSource,
-    requested: &[usize],
-    track: usize,
+    requested: &'a [usize],
     track_name: &str,
-    warned: &mut HashSet<(usize, usize)>,
-) -> Vec<usize> {
-    if requested.is_empty() {
-        return Vec::new();
+) -> Result<&'a [usize], String> {
+    if requested.is_empty() || source.is_silent() {
+        return Ok(&[]);
     }
-    let capacity = source.aux_capacity();
-    let mut pairs = Vec::with_capacity(requested.len());
-    for &pair in requested {
-        if capacity.is_some_and(|capacity| pair < capacity) {
-            pairs.push(pair);
-        } else if warned.insert((track, pair)) {
-            log::warn!(
-                "[render_thread] track '{track_name}' sends auxiliary output {} but its instrument {}; that send is silent while streaming",
-                pair + 1,
-                capacity.map_or_else(
-                    || "hosts no plugin outputs".to_string(),
-                    |capacity| format!("declares {capacity} stereo pair(s)"),
-                ),
-            );
-        }
-    }
-    pairs
+    oc_engine::render_cache::validate_aux_output_pairs(
+        source.aux_capacity().unwrap_or_default(),
+        requested.iter().copied(),
+    )
+    .map_err(|error| format!("Track '{track_name}': {error}"))?;
+    Ok(requested)
 }
 
 /// Instantiate the sources for pruned lanes. Runs on the source worker so a

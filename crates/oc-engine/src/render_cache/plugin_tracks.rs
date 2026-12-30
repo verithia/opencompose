@@ -174,19 +174,13 @@ pub(super) fn render_tracks_via_clap(
     warmup: super::offline_warmup::WarmupOptions<'_>,
 ) -> Result<(Vec<Vec<f32>>, AuxOutputBuffers), String> {
     crate::processing_failure::effect(instance, None).map_err(|error| error.to_string())?;
+    validate_aux_output_pairs(
+        instance.output_count(),
+        aux_pairs.iter().flat_map(|pairs| pairs.iter().copied()),
+    )
+    .map_err(|error| format!("CLAP {error}"))?;
     pre_roll_plugin(warmup)?;
     let block_size: u32 = 128;
-    if let Some(pair) = aux_pairs
-        .iter()
-        .flat_map(|pairs| pairs.iter())
-        .find(|pair| **pair >= instance.output_count())
-    {
-        return Err(format!(
-            "CLAP instrument declares {} stereo outputs; auxiliary output {} was requested",
-            instance.output_count(),
-            pair + 1
-        ));
-    }
     let mut buffers: Vec<Vec<f32>> = pairs
         .iter()
         .map(|_| Vec::with_capacity(total_samples * 2))

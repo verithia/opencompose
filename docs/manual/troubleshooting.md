@@ -119,8 +119,8 @@ a 2 dB high-shelf cut at 10 kHz, use `dynamic_eq` with `band4_enabled=true`,
   tempo/meter changes arrive at block boundaries. Plugins that store extra
   non-standard state streams may not round-trip every setting.
 - **Multi-output instruments:** Both offline rendering and streaming capture
-  auxiliary outputs; if a loaded instrument cannot provide a requested output
-  pair, only the main pair plays with a warning.
+  auxiliary outputs. An auxiliary send outside the loaded instrument's layout
+  stops playback or export and reports the requested pair.
 - **Native plugin editors:** Qualified on macOS; automation updates plugin
   parameters once per audio block during playback.
 
