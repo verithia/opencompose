@@ -143,6 +143,143 @@ fn plan_evidence_requires_a_prior_request_and_refuses_forged_citations_atomicall
 }
 
 #[test]
+fn temporary_fold_rechecks_plan_evidence_before_sending_the_request() {
+    let receipt = json!({
+        "role": "tool",
+        "tool_call_id": "reused",
+        "content": json!({"journal_entry": 4, "committed": true}).to_string()
+    });
+    let citation = json!({
+        "kind": "tool_result",
+        "call": "reused",
+        "result_sha": crate::ai::sessions::continuity::receipt_digest(&receipt)
+    });
+    let plan = serde_json::from_value(json!({
+        "kind": "plan_set",
+        "items": [{
+            "text": "Check the bridge edit",
+            "status": "done",
+            "evidence": {"references": [citation.clone()]}
+        }]
+    }))
+    .unwrap();
+    let state = crate::ai::session_state::state_row(&plan);
+    for (folded, label, receipts) in [
+        (false, "Prior host commit receipt", 2),
+        (
+            true,
+            "Historical reference (unresolved or unauthorized at this cut)",
+            1,
+        ),
+    ] {
+        let mut history = vec![
+            round(&[("reused", "edit_subtree")]),
+            receipt.clone(),
+            citation_round("plan", citation.clone()),
+            json!({"role": "tool", "tool_call_id": "plan", "content": r#"{"status":"ok"}"#}),
+            state.clone(),
+        ];
+        if folded {
+            history.extend(
+                (0..wire::WIRE_MESSAGE_BUDGET)
+                    .map(|_| json!({"role": "assistant", "content": "Older discussion"})),
+            );
+        }
+        for index in 0..wire::WIRE_KEPT_TOOL_PAIRS - 1 {
+            let id = format!("recent-{index}");
+            history.push(round(&[(&id, "project_get")]));
+            history.push(json!({"role": "tool", "tool_call_id": id, "content": "{}"}));
+        }
+        // The same provider ID and receipt body later in the conversation
+        // cannot stand in for the original response at the plan's cut.
+        history.extend([round(&[("reused", "edit_subtree")]), receipt.clone()]);
+        let fake = Fake::new(vec![json!({"role":"assistant", "content":"Done."})]);
+        let mut spec = fake.spec(SessionPermission::Write);
+        spec.wire.splice(1..1, history);
+        let outcome = block_on(run_turn(&fake, spec, fake.cancel.clone()));
+        assert!(!outcome.failed, "{outcome:?}");
+        let world = fake.world();
+        let sent = &world.sent[0];
+        assert_eq!(
+            world
+                .events
+                .iter()
+                .any(|event| matches!(event, TurnEvent::WireFolded { .. })),
+            folded
+        );
+        assert_eq!(
+            sent.iter()
+                .filter(|row| {
+                    turns::answered_call(row).as_deref() == Some("reused")
+                        && row["content"] == receipt["content"]
+                })
+                .count(),
+            receipts
+        );
+        assert_eq!(check_pairing(sent), Ok(()));
+        assert_eq!(
+            wire::turn_ask(sent).map(|index| &sent[index]["content"]),
+            Some(&json!("make it"))
+        );
+        let derived = derived_plan(sent);
+        assert!(derived.contains(label), "{derived}");
+        assert_eq!(derived.contains("Prior host commit receipt"), !folded);
+    }
+}
+
+#[test]
+fn repeated_temporary_folds_keep_the_ask_after_a_steer_and_plan_update() {
+    let plan = |id, goal| {
+        let mut reply = round(&[(id, PLAN_UPDATE)]);
+        set_args_at(&mut reply, 0, json!({"goal": goal}));
+        reply
+    };
+    let mut replies = vec![
+        plan("plan-before-steer", "Mix the bridge"),
+        plan("plan-after-steer", "Extend and mix the drop"),
+    ];
+    for batch in 0..3 {
+        let ids: Vec<_> = (0..crate::ai::MAX_TOOL_CALLS_PER_BATCH)
+            .map(|index| format!("read-{batch}-{index}"))
+            .collect();
+        let tools: Vec<_> = ids.iter().map(|id| (id.as_str(), "project_get")).collect();
+        replies.push(round(&tools));
+    }
+    replies.push(json!({"role": "assistant", "content": "Done."}));
+    let fake = Fake::new(replies);
+    fake.world().steer_on_send = Some(1);
+    let mut spec = fake.spec(SessionPermission::Write);
+    spec.wire.splice(
+        1..1,
+        (0..wire::WIRE_MESSAGE_BUDGET)
+            .map(|_| json!({"role": "assistant", "content": "Older discussion"})),
+    );
+    let outcome = block_on(run_turn(&fake, spec, fake.cancel.clone()));
+    assert!(!outcome.failed, "{outcome:?}");
+    let world = fake.world();
+    assert!(
+        world
+            .events
+            .iter()
+            .filter(|event| matches!(event, TurnEvent::WireFolded { .. }))
+            .count()
+            >= 2
+    );
+    let sent = world.sent.last().unwrap();
+    let ask = sent
+        .iter()
+        .position(|row| row["content"] == "make it")
+        .unwrap();
+    let steer = sent
+        .iter()
+        .position(|row| row["content"] == "make the drop longer")
+        .unwrap();
+    assert!(ask < steer, "{ask} >= {steer}");
+    assert_eq!(check_pairing(sent), Ok(()));
+    assert!(derived_plan(sent).contains("Extend and mix the drop"));
+}
+
+#[test]
 fn plan_evidence_reopens_audio_and_keeps_the_rejection_when_the_artifact_expires() {
     use crate::ai::sessions::native_audio::tests::capture;
     let workspace = tempfile::tempdir().unwrap();
@@ -196,9 +333,16 @@ fn plan_evidence_reopens_audio_and_keeps_the_rejection_when_the_artifact_expires
     reopened
         .release_native_audio(&fake.session, &[reference.into()])
         .unwrap();
+    fake.world()
+        .replies
+        .push_back(Ok(citation_round("expired-reference", cited.clone())));
     let mut spec = fake.spec(SessionPermission::Write);
     spec.wire.splice(1..1, saved);
     block_on(run_turn(&fake, spec, fake.cancel.clone()));
+    assert_eq!(
+        fake.results().last().unwrap().1["error"],
+        "Plan audio evidence requires an authorized native reference in this conversation."
+    );
     let world = fake.world();
     let plan = derived_plan(world.sent.last().unwrap());
     assert!(plan.contains("original artifact unavailable"), "{plan}");
@@ -217,6 +361,55 @@ fn plan_evidence_reopens_audio_and_keeps_the_rejection_when_the_artifact_expires
         .push_back(Ok(citation_round("after-rewind", cited)));
     block_on(fake.run(SessionPermission::Write));
     assert!(fake.results().last().unwrap().1["error"].is_string());
+}
+
+#[test]
+fn compacted_native_audio_uses_the_current_grant_and_tool_authority() {
+    use crate::ai::sessions::continuity::EvidenceReference;
+    use crate::ai::sessions::message_protocol::{self, MessageMeta, SummaryMeta};
+    use crate::ai::sessions::native_audio::tests::capture;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let workspace = workspace.path().canonicalize().unwrap();
+    let (wav, sha) = capture(&workspace, 7, 0);
+    let fake = Fake::new(Vec::new());
+    let retained = fake
+        .store
+        .retain_render_set(&fake.session, &workspace, &wav, &sha, &fake.cancel.flag())
+        .unwrap();
+    let reference = retained["native_reference"].as_str().unwrap();
+    let cited = json!({"kind": "native_audio", "reference": reference});
+    let summary = message_protocol::typed_row(
+        MessageMeta::Summary(SummaryMeta {
+            evidence: vec![EvidenceReference::NativeAudio {
+                reference: reference.into(),
+            }],
+            ..Default::default()
+        }),
+        format!("Historical capture {reference}"),
+    );
+    for (id, toolsets, expected) in [
+        ("removed-origin", Some(vec!["dsl-edit".into()]), false),
+        (
+            "restored-origin",
+            Some(vec!["dsl-edit".into(), "ears".into()]),
+            true,
+        ),
+    ] {
+        fake.world()
+            .replies
+            .push_back(Ok(citation_round(id, cited.clone())));
+        let mut spec = fake.spec(SessionPermission::Write);
+        spec.toolsets = toolsets;
+        spec.wire.insert(1, summary.clone());
+        let outcome = block_on(run_turn(&fake, spec, fake.cancel.clone()));
+        assert!(!outcome.failed, "{outcome:?}");
+        let (_, result) = fake.results().pop().unwrap();
+        assert_eq!(result["status"] == "ok", expected, "{result}");
+        let world = fake.world();
+        let derived = derived_plan(world.sent.last().unwrap());
+        assert_eq!(derived.contains("Original native audio verified"), expected);
+    }
 }
 
 #[test]

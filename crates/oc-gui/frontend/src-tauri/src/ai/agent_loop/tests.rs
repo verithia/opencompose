@@ -28,6 +28,7 @@ struct World {
     history_turn: Option<String>,
     sent: Vec<Vec<Value>>,
     calls: Vec<String>,
+    stored_result_calls: Vec<String>,
     dsl: String,
     revision: u64,
     batch: Option<String>,
@@ -182,9 +183,22 @@ impl Fake {
 impl Host for Fake {
     type PreparedEdit = host::PreparedEdit;
 
-    async fn verify_plan_audio(&self, reference: &str, cancel: &Cancel) -> PlanAudioCheck {
-        self.store
-            .verify_plan_audio(&self.session, reference, &cancel.flag())
+    async fn plan_audio_tool(&self, reference: &str) -> Option<ToolId> {
+        self.store.native_audio_tool(&self.session, reference).ok()
+    }
+
+    async fn verify_plan_audio(
+        &self,
+        reference: &str,
+        toolsets: Option<&[String]>,
+        cancel: &Cancel,
+    ) -> PlanAudioCheck {
+        self.store.verify_plan_audio(
+            &self.session,
+            reference,
+            |tool| plan_evidence::allows_audio_origin(tool, toolsets),
+            &cancel.flag(),
+        )
     }
 
     fn checkpoint_steering(&self) -> bool {
@@ -512,7 +526,8 @@ impl Host for Fake {
         Ok(saved)
     }
 
-    async fn stored_result(&self, _call: &str, sha: &str) -> Option<String> {
+    async fn stored_result(&self, call: &str, sha: &str) -> Option<String> {
+        self.world().stored_result_calls.push(call.to_owned());
         self.store.stored_result(&self.session, sha).ok().flatten()
     }
 
@@ -1312,9 +1327,13 @@ fn a_large_result_is_paged_only_inside_its_conversation() {
 
 #[test]
 fn paging_requires_the_current_answer_and_the_original_tool_grant() {
+    use crate::ai::sessions::continuity::call_label;
+
+    let signed = "signed-tool-call-".repeat(30);
+    let alias = call_label(signed.as_str());
     for scenario in ["rewound", "reused", "deselected", "granted"] {
         let fake = Fake::new(vec![
-            round(&[("big", "big_read")]),
+            round(&[(signed.as_str(), "big_read")]),
             json!({"role":"assistant","content":"done"}),
         ]);
         block_on(fake.run(SessionPermission::Write));
@@ -1328,32 +1347,100 @@ fn paging_requires_the_current_answer_and_the_original_tool_grant() {
         match scenario {
             "rewound" => wire.clear(),
             "reused" => {
-                wire.push(round(&[("big", "project_get")]));
-                wire.push(json!({"role":"tool","tool_call_id":"big","content":"{}"}));
+                wire.push(round(&[(signed.as_str(), "project_get")]));
+                wire.push(json!({"role":"tool","tool_call_id":signed,"content":"{}"}));
             }
             "deselected" => spec.toolsets = Some(vec![]),
             _ => spec.toolsets = Some(vec!["dsl-edit".into()]),
         }
         spec.wire.splice(1..1, wire);
-        let mut page = round(&[("p", "read_toolcall")]);
-        page["tool_calls"][0]["function"]["arguments"] =
-            json!(r#"{"id":"big","offset":10,"limit":5}"#);
+        let page = read_pages(&[("alias", json!(alias)), ("legacy", json!(signed))]);
         fake.world().replies =
             vec![Ok(page), Ok(json!({"role":"assistant","content":"done"}))].into();
         block_on(run_turn(&fake, spec, fake.cancel.clone()));
-        let (_, result) = fake
-            .results()
-            .into_iter()
-            .find(|(id, _)| id == "p")
-            .unwrap();
-        if scenario == "granted" {
-            assert_eq!(result["text"], "xxxxx", "{result}");
-        } else {
-            assert!(
-                result["error"].is_string() && result.get("text").is_none(),
-                "{scenario} {result}"
-            );
+        let results = fake.results();
+        for (id, result) in results
+            .iter()
+            .filter(|(id, _)| id == "alias" || id == "legacy")
+        {
+            assert!(!result.to_string().contains(signed.as_str()));
+            if scenario == "granted" {
+                assert_eq!(result["text"], "xxxxx", "{id}: {result}");
+                assert_eq!(result["id"], alias.as_ref());
+            } else {
+                assert!(
+                    result["error"].is_string() && result.get("text").is_none(),
+                    "{scenario}, {id}: {result}"
+                );
+            }
         }
+        assert_eq!(
+            results
+                .iter()
+                .filter(|(id, _)| id == "alias" || id == "legacy")
+                .count(),
+            2
+        );
+    }
+}
+
+fn read_pages(requests: &[(&str, Value)]) -> Value {
+    let calls: Vec<_> = requests
+        .iter()
+        .map(|(id, _)| (*id, READ_TOOLCALL))
+        .collect();
+    let mut reply = round(&calls);
+    for (index, (_, selector)) in requests.iter().enumerate() {
+        reply["tool_calls"][index]["function"]["arguments"] =
+            json!(json!({"id":selector,"offset":10,"limit":5}).to_string());
+    }
+    reply
+}
+
+#[test]
+fn paging_reserves_its_alias_namespace_and_never_echoes_invalid_selectors() {
+    use crate::ai::sessions::continuity::call_label;
+
+    let signed = "signed-tool-call-".repeat(30);
+    let alias = call_label(signed.as_str());
+    let reserved_raw = format!("sha256:{}", "x".repeat(480));
+    let unknown_raw = "unknown-tool-call-".repeat(30);
+    let mut pages = read_pages(&[
+        ("matching-alias", json!(alias)),
+        ("reserved-raw", json!(reserved_raw)),
+        ("unknown-raw", json!(unknown_raw)),
+        ("invalid-type", json!({"id":unknown_raw})),
+        ("invalid-args", Value::Null),
+    ]);
+    pages["tool_calls"][4]["function"]["arguments"] = json!(json!([unknown_raw]).to_string());
+    let fake = Fake::new(vec![
+        round(&[(signed.as_str(), "big_read")]),
+        round(&[(alias.as_ref(), "project_get")]),
+        round(&[(reserved_raw.as_str(), "big_read")]),
+        pages,
+    ]);
+    block_on(fake.run(SessionPermission::Write));
+    let results = fake.results();
+    let matched = &results
+        .iter()
+        .find(|(id, _)| id == "matching-alias")
+        .unwrap()
+        .1;
+    assert_eq!(matched["id"], alias.as_ref());
+    assert_eq!(matched["text"], "xxxxx");
+    for denied in [
+        "reserved-raw",
+        "unknown-raw",
+        "invalid-type",
+        "invalid-args",
+    ] {
+        let result = &results.iter().find(|(id, _)| id == denied).unwrap().1;
+        assert!(result["error"].is_string(), "{denied}: {result}");
+        assert!(result.get("id").is_none() && result.get("text").is_none());
+        let content = result.to_string();
+        assert!(
+            !content.contains(unknown_raw.as_str()) && !content.contains(reserved_raw.as_str())
+        );
     }
 }
 
@@ -1446,20 +1533,28 @@ fn measurement_validity_survives_bounded_agent_results_and_paging() {
 
 #[test]
 fn a_large_result_is_read_from_the_saved_conversation_once_the_cache_lost_it() {
+    use crate::ai::sessions::continuity::call_label;
+
+    let signed = "signed-tool-call-".repeat(30);
+    let alias = call_label(signed.as_str());
     let fake = Fake::new(vec![
-        round(&[("big", "big_read")]),
+        round(&[(signed.as_str(), "big_read")]),
         json!({"role":"assistant","content":"done"}),
     ]);
     block_on(fake.run(SessionPermission::Write));
     let saved = fake.saved();
-    let row = saved.iter().find(|m| m["tool_call_id"] == "big").unwrap();
+    let row = saved
+        .iter()
+        .find(|m| m["tool_call_id"] == signed.as_str())
+        .unwrap();
+    let preview: Value = serde_json::from_str(row["content"].as_str().unwrap()).unwrap();
+    assert_eq!(preview["tool_call_id"], alias.as_ref());
+    assert!(!preview.to_string().contains(signed.as_str()));
     assert!(row["result_sha"].is_string());
     assert!(row.get("full_result").is_none());
     // A restart, or eviction by other conversations, empties the cache.
     results::with_results(|store| store.forget(&fake.session));
-    let page = json!({"role":"assistant","content":null,"tool_calls":[
-        {"id":"p","type":"function","function":{"name":"read_toolcall","arguments":"{\"id\":\"big\",\"offset\":10,\"limit\":5}"}}
-    ]});
+    let page = read_pages(&[("p", json!(alias))]);
     fake.world().replies = vec![Ok(page), Ok(json!({"role":"assistant","content":"done"}))].into();
     let mut wire = vec![json!({"role":"system","content":"sys"})];
     wire.extend(saved);
@@ -1485,6 +1580,9 @@ fn a_large_result_is_read_from_the_saved_conversation_once_the_cache_lost_it() {
         .map(|(_, body)| body)
         .unwrap();
     assert_eq!(read["text"], "xxxxx", "{results:?}");
+    assert_eq!(read["id"], alias.as_ref());
+    assert_eq!(fake.world().stored_result_calls, [signed]);
+    assert_eq!(check_pairing(&fake.saved()), Ok(()));
 }
 
 #[test]

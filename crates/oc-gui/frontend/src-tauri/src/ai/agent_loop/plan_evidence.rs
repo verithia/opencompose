@@ -73,6 +73,10 @@ fn allowed(tool: &str, toolsets: Option<&[String]>) -> bool {
         && toolsets.is_none_or(|selection| crate::ai::toolsets::offers(tool, selection))
 }
 
+pub(super) fn allows_audio_origin(tool: ToolId, toolsets: Option<&[String]>) -> bool {
+    allowed(tool.name(), toolsets)
+}
+
 pub(super) fn receipt_tool(tool: &str) -> bool {
     ToolId::parse(tool).is_some_and(|id| !matches!(id, ToolId::PlanUpdate | ToolId::AskUser))
 }
@@ -124,8 +128,8 @@ fn resolve(
                     _ => None,
                 });
                 let direct = answered_call(row).and_then(|id| {
-                    let label = continuity::call_label(id.clone());
-                    if label != *call {
+                    let label = continuity::call_label(id.as_str());
+                    if label.as_ref() != call.as_str() {
                         return None;
                     }
                     let digest = continuity::receipt_digest(row);
@@ -146,11 +150,8 @@ fn resolve(
                 .then_some((status, hash))
         }
         PlanReference::NativeAudio { reference } => {
-            let audio_allowed =
-                allowed("audition_range", toolsets) && allowed("render_range", toolsets);
-            if !audio_allowed {
-                return None;
-            }
+            // The transcript establishes visibility. Only the session's native
+            // grant identifies the tool that authorizes access.
             visible.iter().enumerate().any(|(index, row)| {
                 (continuity::native_reference(row, &visible[..index]).as_ref() == Some(reference)
                     && (row["role"] == "tool" || continuity::result_text(row).contains(reference.as_str())))

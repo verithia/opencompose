@@ -30,10 +30,13 @@ focus. The same projection serves named terminal schema queries.
 The session records the full allowed set for change notices. Loading a schema
 never grants execution rights. The dispatcher checks each call, even when the
 model knows a name without a lookup. Score turns retain their full tool list.
-The loop resolves `read_toolcall` against the newest matching answer in the
-current conversation and checks the original tool against the selected sets.
-Both the memory cache and the saved store use the session and result hash.
-Reusing a call ID cannot expose an older answer.
+Pass the `tool_call_id` from a truncated preview to `read_toolcall`. Previews
+and pages use bounded labels, with `sha256:` aliases for long or opaque IDs.
+Older raw IDs still work outside that namespace. Signed provider messages
+retain their original IDs for pairing. The newest
+matching answer in the current conversation owns paging, even when it lacks
+a stored result or its tool is deselected. The cache and saved store use the
+session and result hash.
 
 Use `effects_set_bypass` for a reversible comparison of an existing insert.
 Read its original bypass state and chain index with `project_extract`. Pass
@@ -186,7 +189,9 @@ request can support an update, including structured summary evidence. A result
 from a sibling call in the same reply becomes visible in the next request.
 An unrecognized, ambiguous or unauthorized citation refuses the entire update.
 The host binds a saved receipt citation to its result hash. A summary needs
-the originating tool identity to authorize a new citation.
+the originating tool identity to authorize a new receipt citation. A native
+audio citation uses the originating tool recorded by the session's grant,
+including after compaction. The tool must be enabled when adding the citation.
 
 An item can also carry `judgment` and `rejection_reason`. These are agent
 notes, bounded to 200 characters each and 800 characters across the plan.
@@ -1346,9 +1351,11 @@ the panel's provider layer decides that and the error carries `retryable`.
   turn's ask, the steering delivered after it, the latest compaction summary
   and the newest six call/result pairs stay whole. A cut lands only where the
   pairing rules allow a new message, never on a tool or text-protocol result
-  or a delivery, so a call is never separated from its result. For a known
-  window, the loop caps generation at the smaller of the model output limit
-  and the space left after the final input estimate, including offered tools.
+  or a delivery, so a call is never separated from its result. The loop
+  resolves plan citations again before measuring and sending the folded
+  request. A receipt no longer visible at the plan's cut is historical. For
+  a known window, the loop caps generation at the smaller of the model output
+  limit and the space left after the final input estimate, including offered tools.
   If no reply fits, the turn fails with `context_overflow` before sending. The fold is reported as its own transcript line, the
   summary row is marked `summary` without a checkpoint caption, and a Retry
   refolds the replayed conversation rather than sending the oversized one.

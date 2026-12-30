@@ -852,7 +852,22 @@ limit. Summary generation has an output allowance of at most 4,096 tokens.
 The model's answer becomes the
 first row of the new view, followed by the mechanical digest of the newest six
 tool pairs and the artifact inventory, so the compacted conversation never
-depends on the model having copied exact paths or results. The row keeps the
+depends on the model having copied exact paths or results.
+
+The artifact inventory keeps selected render and analysis facts as nested JSON.
+Object keys stay intact and arrays keep their source order. An `array_gaps`
+entry uses a JSON pointer and array indexes to identify omitted slots that
+appear as null. Other nulls come from the original result. The inventory
+retains original scalar values, with up to 64 selected scalars per receipt
+and up to 64 items considered in each array. It bounds nesting to 10 levels,
+paths to 512 bytes, and each serialized scalar to 8,192 bytes. Oversized
+values and bulk fields contribute to the omission count. The inventory
+includes at most 64 records and 32,000 serialized bytes, with older records
+omitted first. It reports a lower bound for omitted records. Saved
+inventories with flat fact pairs remain readable and
+keep their original paths across compaction.
+
+The row keeps the
 conversation's `standing_intent`, discarded audition count and rollback or
 proposal notices, and the newest pinned host notices stay beside it. The
 project's DSL is named by **digest** rather than carried, which would defeat the
