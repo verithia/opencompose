@@ -99,6 +99,31 @@ beforeEach(async () => {
 });
 
 describe("MidiImportDialog", () => {
+  it("imports only selected clip parts without changing the current clock or expanding pedals", async () => {
+    const tracks = [{ id: 1, name: "Existing", placements: [] }];
+    const snapshot = { ...makeSnapshot(), authored: { project: { tracks, clips: [], buses: [] }, playback_gap: null } };
+    invokeMock.mockImplementation(async (cmd: string) =>
+      cmd === "get_undo_state" ? { can_undo: false, can_redo: false } : snapshot);
+    await store.initProject();
+    const preview = summary([summaryTrack(0), summaryTrack(1)]);
+    midiMock.preview.mockResolvedValue(preview);
+    midiMock.start.mockReturnValue({ id: "parts", result: Promise.resolve({ snapshot, summary: preview }) });
+    const view = render(() => (
+      <MidiImportDialog path="/tmp/parts.mid" preferredTrack={0} onClose={() => {}} onImported={() => {}} />
+    ));
+    await waitFor(() => expect(view.container.querySelectorAll(".midi-name-input")).toHaveLength(2));
+    expect(view.container.querySelector(".midi-target-select")).toBeNull();
+    fireEvent.click(view.container.querySelector(".midi-table tbody input")!);
+    fireEvent.click(view.container.querySelector(".midi-import-confirm")!);
+    await waitFor(() => expect(midiMock.start).toHaveBeenCalledWith(
+      "/tmp/parts.mid",
+      { split_channels: true, expand_sustain: false, import_clock: false, drop_empty: false, mappings: [
+        { source_track: 0, channel: 1, target: "Drop", name: null },
+        { source_track: 1, channel: 1, target: "NewTrack", name: "Source 2" },
+      ] }, expect.any(Function),
+    ));
+  });
+
   it("renders a scrollable mapping table for a 35-track file and remaps one row", async () => {
     midiMock.preview.mockResolvedValue(summary(Array.from({ length: 35 }, (_, index) => summaryTrack(index))));
     const view = render(() => (
@@ -312,6 +337,26 @@ function exportReport(overrides?: Partial<MidiExportReport>): MidiExportReport {
 }
 
 describe("MidiExportDialog", () => {
+  it("uses timeline row indices and leaves instrument channels alone until overridden", async () => {
+    const tracks = ["Keys", "Ensemble"].map((name, id) => ({ id: id + 1, name, placements: [] }));
+    const snapshot = { ...makeSnapshot(), authored: { project: { tracks, clips: [], buses: [] }, playback_gap: null } };
+    invokeMock.mockImplementation(async (cmd: string) =>
+      cmd === "get_undo_state" ? { can_undo: false, can_redo: false } : snapshot);
+    await store.initProject();
+    midiMock.report.mockResolvedValue(exportReport());
+    const view = render(() => <MidiExportDialog trackIndex={1} onClose={() => {}} />);
+    await waitFor(() => expect(midiMock.report).toHaveBeenLastCalledWith(
+      expect.objectContaining({ scope: { Track: 1 }, channels: [] })));
+    const select = view.getByRole("combobox", { name: /Channel Ensemble/ });
+    expect(select).toHaveValue("0");
+    fireEvent.change(select, { target: { value: "4" } });
+    await waitFor(() => expect(midiMock.report).toHaveBeenLastCalledWith(
+      expect.objectContaining({ channels: [{ track: 1, channel: 4 }] })));
+    fireEvent.change(select, { target: { value: "0" } });
+    await waitFor(() => expect(midiMock.report).toHaveBeenLastCalledWith(
+      expect.objectContaining({ channels: [] })));
+  });
+
   it("renders the loss list kinds and reasons from the report", async () => {
     midiMock.report.mockResolvedValue(exportReport());
     const view = render(() => <MidiExportDialog onClose={() => {}} />);

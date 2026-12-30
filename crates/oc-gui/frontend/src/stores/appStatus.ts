@@ -218,7 +218,15 @@ export const clearClipPcmCache = () => invoke<ClipPcmStorage>("clear_clip_pcm_ca
 export const removeProjectData = (kind: DataKind, key: string) =>
   invoke<ProjectDataStorage>("remove_project_data", { kind, key });
 
-export const clearSampleCache = () => invoke<StorageReport>("clear_sample_cache");
+export type CleanupKind = "samples" | "prints";
+export interface CleanupPreview {
+  files: number;
+  bytes: number;
+  review: string;
+}
+
+export const reviewProjectMedia = (kind: CleanupKind, confirmation: string | null = null) =>
+  invoke<CleanupPreview>("review_project_media", { kind, confirmation });
 
 export const clearAuditionArchive = () =>
   invoke<StorageReport>("clear_audition_archive");

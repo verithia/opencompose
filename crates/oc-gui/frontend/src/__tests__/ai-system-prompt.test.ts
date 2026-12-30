@@ -47,10 +47,38 @@ describe("panel system prompt", () => {
     expect(buildSystemPrompt({ ...ctx, clips: true, projectDsl: projectDsl.repeat(90_000) }, capabilities, readers)).toBe(prompt);
   });
 
-  it("uses the clip example without score-only reference sections", () => {
+  it("teaches local queries and checked edits only for offered tools", () => {
+    const clip = { ...ctx, clips: true, projectDsl: "// only on request" };
+    const query = def("query", "project");
+    const edit = def("edit", "project");
+    expect(needsProjectSource([query])).toBe(false);
+    const readOnly = buildSystemPrompt(clip, capabilities, [query]);
+    expect(readOnly).toContain("overview for intersecting placements");
+    expect(readOnly).toContain("range(start,end,overlap)");
+    expect(readOnly).toContain("next_offset with the same selector and projection");
+    expect(readOnly).toContain("document_start, expected_revision and expected_content_epoch");
+    expect(readOnly).not.toContain("only on request");
+    expect(readOnly).not.toContain("transform_notes");
+    const editable = buildSystemPrompt(clip, capabilities, [query, edit]);
+    expect(editable).toContain("transform_notes with scale_velocity or set_pitch");
+    expect(editable).toContain("transpose, invert_pitch, velocity_ramp or reset_velocity");
+    expect(readOnly).not.toContain("velocity_ramp");
+    expect(editable).toContain("transform_points with set_value (matched point_id");
+    expect(editable).toContain("For new keys use explicit insertion");
+    expect(editable).toContain("A whole placement includes all repeats");
+    expect(editable).toContain("placement(id).pass(n)");
+    expect(editable).toContain("make_unique: true when authorized");
+    expect(editable).toContain("dry_run: true");
+  });
+
+  it("teaches canonical Clip files without score-only reference sections", () => {
     const prompt = buildSystemPrompt({ ...ctx, clips: true }, capabilities, []);
     expect(prompt).toContain("A complete example follows.");
-    expect(prompt).toContain("@clip line");
+    expect(prompt).toContain("Declare each clip at the top level with `@clip`.");
+    expect(prompt).toContain("Give every timed Clip event an explicit `@position`");
+    expect(prompt).toContain("Keep step and follow shorthand out of project files.");
+    expect(prompt).toContain("\n@clip line\n  - voice | preset: keys\n    @0 C4 q\n    @2 [E4 G4] h mf");
+    expect(prompt).toContain("\n@track Keys\n  clip: line [1:1 - 2:1], x2");
     expect(prompt).not.toContain("## DSL Syntax Reference");
     expect(prompt).not.toContain("### Named patterns");
     expect(prompt).not.toContain("Built-in effects: eq, passive_eq");
@@ -110,11 +138,28 @@ describe("panel system prompt", () => {
     expect(buildSystemPrompt(ctx, hearing, withoutAudition)).not.toContain("## Listening");
   });
 
+  it("distinguishes the Clip tool directory from a native request and the model copy from the source", () => {
+    const clip = { ...ctx, clips: true };
+    const hearing = { ...capabilities, audioIn: true };
+    const prompt = buildSystemPrompt(clip, { ...hearing, nativeToolCalling: true }, tools());
+    expect(prompt).toContain("lookup_tools");
+    expect(prompt).toContain("separate Undo entries");
+    expect(prompt).not.toContain("transaction_commit is deferred");
+    expect(prompt).toContain("inline_audio_format");
+    expect(prompt).toContain("native_reference");
+    expect(prompt).not.toContain("16 kHz mono");
+    expect(prompt).not.toContain("render_range(path,");
+    const text = buildSystemPrompt(clip, { ...hearing, nativeToolCalling: false }, tools());
+    expect(text).toContain("render_range(path,");
+    expect(buildSystemPrompt(clip, capabilities, [])).not.toContain("lookup_tools");
+  });
+
   it("teaches the comma form for notes at one position", () => {
     const prompt = buildSystemPrompt(ctx, capabilities, tools());
     expect(prompt).toContain("comma list");
     expect(prompt).toContain("@0.0 G4 q mf, G5 q mf");
     expect(prompt).toContain("[D4 F4 A4] h mp");
+    expect(prompt).toContain("without it the line follows the previous one");
   });
 
   it("summarises the advertised registry by area instead of copying schemas", () => {
@@ -125,7 +170,7 @@ describe("panel system prompt", () => {
     expect(prompt).toContain("### Transactions");
     expect(prompt).toContain("render_range(path, start, end, stems?)");
     expect(prompt).toContain("audition_range(path?, start?, end?, tracks?)");
-    expect(prompt).toContain("16 kHz mono clip");
+    expect(prompt).toContain("inline_audio_format");
     expect(prompt).toContain("analyze_notes(path, start?, end?, min_confidence?, max_notes?, tempo?, time_signature?, quantize?, project?)");
     expect(prompt).toContain("one monophonic detector");
     expect(prompt).toContain("polyphonic=true");

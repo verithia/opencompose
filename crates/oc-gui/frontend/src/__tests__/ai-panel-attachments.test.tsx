@@ -7,6 +7,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render } from "@solidjs/testing-library";
 import { invokeMock, makeSnapshot, openDialogMock, aiConfigWire } from "./setup";
 import { AiPanel } from "../components/AiPanel";
+import { aiWorkspace } from "../stores/aiWorkspace";
 import { aiSession } from "../stores/aiSession";
 import { answerFakeTurn, resetFakeTurns, runFakeTurn, type TurnStartArgs } from "./helpers/fakeTurn";
 import type { MediaAttachment } from "../ai/media";
@@ -135,6 +136,21 @@ beforeEach(() => {
 });
 
 describe("restored attachments", () => {
+  it("charges the audio override only for files that reach the model", async () => {
+    installBackend({ limits: {
+      provider_id: "deepseek-v4-flash", model_id: "deepseek-flash", bundled: null,
+      overridden: { context: 900000, max_output: 8192, input: { text: true, audio: true } },
+      effective_audio_input: { sample_rate: 16000, channels: 1, formats: ["wav"], tokens_per_second: 64 },
+    } });
+    const { container } = render(() => <AiPanel />);
+    await ready(container);
+    const base = aiWorkspace.contextEstimate();
+    aiSession.setAttachments([AUDIO, { ...AUDIO, local_reference: true }, { ...AUDIO, missing: true }]);
+    await vi.waitFor(() => expect(aiWorkspace.contextEstimate()).toBe(base + 640));
+    aiSession.setAttachments([]);
+    expect(aiWorkspace.contextEstimate()).toBe(base);
+  });
+
   it("paints a saved chip and lets the next turn send without retyping", async () => {
     const backend = installBackend({
       loaded: {

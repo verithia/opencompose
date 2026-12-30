@@ -349,7 +349,8 @@ describe("opening a paged conversation", () => {
     await mountPanel();
     await openConversation("paged conversation", "newest answer");
     const pageMessages = backend.open.s1.messages.map((message) => String(message.content)).join("\n");
-    const expected = textTokens(`${pageMessages}\n${store.dslSource()}`) + backend.open.s1.older;
+    // Loading the panel has not sent the project to a provider.
+    const expected = textTokens(pageMessages + "\n") + backend.open.s1.older;
     await waitFor(() => expect(aiWorkspace.contextEstimate()).toBe(expected));
   });
 

@@ -28,8 +28,8 @@ import {
   type PermissionMode,
 } from "../ai/permission";
 import { SessionSwitcher, type SessionMenu } from "./SessionSwitcher";
-import { buildSystemPrompt, needsProjectSource } from "../ai/system-prompt";
-import { contextMeter, contextUsed, estimateFromBase, resetContextCalibration, setCompactAt, setRequestOverhead, textTokens } from "../stores/aiContext";
+import { buildSystemPrompt, needsProjectSource, projectExcerpt } from "../ai/system-prompt";
+import { attachmentPositions, contextMeter, contextUsed, estimateFromBase, resetContextCalibration, setCompactAt, setRequestOverhead, textTokens } from "../stores/aiContext";
 import { beginUsageHydration, cancelUsageHydration, hydrateSessionUsage, usageHydrationNeedsReconcile, noteSentEstimate, resetSentEstimate, selectStatsSession, startAiStatsSession } from "../stores/aiStats";
 import { readProjectInstructions } from "../ai/projectInstructions";
 import { aiConfig, DEFAULT_THINKING_LEVEL, getActiveProvider, hasProvider, loadConfig, hasAnyKeyDraft, hasUnsavedConfig, wireOf } from "../ai/config";
@@ -82,7 +82,7 @@ import { i18n, type I18nKey } from "../stores/i18n";
 import { confirm } from "../stores/fileDialogs";
 import { bytesText } from "../utils/bytesText";
 import { authorName } from "../stores/historyText";
-import { CHARACTERS_PER_TOKEN, projectTokens, tokenUnits } from "../utils/tokenEstimate";
+import { CHARACTERS_PER_TOKEN, tokenUnits } from "../utils/tokenEstimate";
 import { aiLimits, effectiveLimits, type ModelLimitsView } from "../stores/aiLimits";
 import { aiSession, type QueuedMessage } from "../stores/aiSession";
 import { workspaceStore } from "../stores/workspace";
@@ -492,33 +492,6 @@ export function AiPanel(props: { onClose?: () => void }) {
   const modelBadge = () => currentModel()?.status === "deprecated" ? i18n.t("ai.model.deprecated") : undefined;
   /** The dialog and this header share one list and one update path. */
   const modelChoices = createMemo(() => listModelChoices(catalog()));
-  const historyUnits = createMemo(() => tokenUnits(messages().map(message => message.content).join("\n")));
-  const projectUnits = createMemo(() => projectTokens.read(store.dslSource()));
-  // One newline separates transcript and source in the prompt.
-  const estimateBaseTokens = createMemo(() =>
-    Math.ceil((historyUnits() + 1 + projectUnits()) / CHARACTERS_PER_TOKEN) + pager.olderTokens());
-  /** The estimate for a draft: the floor the composer shows, and the send guard. */
-  const estimateFor = (draft: string) => estimateFromBase(estimateBaseTokens(), draft);
-  /** The same estimate split into the parts a compaction would remove or keep. */
-  const contextBreakdown = createMemo<ContextBreakdown>(() => {
-    const ratio = contextMeter.ratio();
-    return {
-      system: Math.round((contextMeter.systemChars() / 4) * ratio),
-      tools: Math.round((contextMeter.toolChars() / 4) * ratio),
-      history: Math.round((Math.ceil(historyUnits() / CHARACTERS_PER_TOKEN) + pager.olderTokens()) * ratio),
-      project: Math.round(Math.ceil(projectUnits() / CHARACTERS_PER_TOKEN) * ratio),
-      draft: Math.round(textTokens(input()) * ratio),
-      attachments: attachments().filter(item => !item.missing).length,
-      attachmentBytes: attachments()
-        .filter(item => !item.missing)
-        .reduce((sum, item) => sum + item.bytes, 0),
-    };
-  });
-  // The provider's last reported prompt is the floor: the heuristic can only
-  // raise it, never pretend the conversation is smaller than the model saw.
-  const contextEstimate = createMemo(() => contextUsed(estimateFor(input())));
-  createEffect(() => aiWorkspace.setPanelBusy(loading()));
-  createEffect(() => aiWorkspace.setContextEstimate(contextEstimate()));
   /** The merged limits of the model on screen: context and input modalities. */
   const [activeLimits, setActiveLimits] = createSignal<ModelLimitsView | null>(null);
   let limitsRequest = 0;
@@ -527,6 +500,7 @@ export function AiPanel(props: { onClose?: () => void }) {
   createEffect(() => {
     const provider = getActiveProvider();
     const request = ++limitsRequest;
+    setActiveLimits(null);
     void aiLimits.loadModelLimits(provider.id, provider.model)
       .then(view => {
         // A reply for a selection that is no longer on screen describes another
@@ -567,8 +541,45 @@ export function AiPanel(props: { onClose?: () => void }) {
   const attachHint = () => i18n.t("ai.media.attachHint", {
     formats: MEDIA_EXTENSIONS.join(", "),
   });
-  const canTakeAudio = createMemo(() => audioAccepted(currentModel(), getActiveProvider()));
+  const canTakeAudio = createMemo(() => {
+    const limits = activeLimits();
+    return limits?.overridden?.input.audio ?? audioAccepted(currentModel(), getActiveProvider());
+  });
+  const audioRate = () => activeLimits()?.effective_audio_input?.tokens_per_second
+    ?? currentModel()?.audio_input?.tokens_per_second;
   const canTakeImage = createMemo(() => imageAccepted(effectiveLimits(activeLimits())));
+  const historyUnits = createMemo(() => tokenUnits(messages().map(message => message.content).join("\n")));
+  const estimateBaseTokens = createMemo(() =>
+    Math.ceil((historyUnits() + 1) / CHARACTERS_PER_TOKEN) + pager.olderTokens());
+  /** The estimate for a draft: the floor the composer shows, and the send guard. */
+  const mediaPositions = (media: readonly MediaAttachment[]) =>
+    attachmentPositions(media, canTakeAudio(), canTakeImage(), audioRate());
+  const draftMedia = createMemo(() => mediaPositions(attachments()));
+  const historyMedia = createMemo(() =>
+    messages().reduce((sum, row) => sum + (row.media ? mediaPositions(row.media) : 0), 0));
+  const estimateFor = (draft: string, media = draftMedia()) =>
+    estimateFromBase(estimateBaseTokens(), draft) + historyMedia() + media;
+  /** The same estimate split into the parts a compaction would remove or keep. */
+  const contextBreakdown = createMemo<ContextBreakdown>(() => {
+    const ratio = contextMeter.ratio();
+    return {
+      system: Math.round((contextMeter.systemChars() / 4) * ratio),
+      tools: Math.round((contextMeter.toolChars() / 4) * ratio),
+      history: Math.round((Math.ceil(historyUnits() / CHARACTERS_PER_TOKEN) + pager.olderTokens()) * ratio) + historyMedia(),
+      project: Math.round((contextMeter.sourceUnits() / CHARACTERS_PER_TOKEN) * ratio),
+      draft: Math.round(textTokens(input()) * ratio),
+      attachmentTokens: draftMedia(),
+      attachments: attachments().filter(item => !item.missing).length,
+      attachmentBytes: attachments()
+        .filter(item => !item.missing)
+        .reduce((sum, item) => sum + item.bytes, 0),
+    };
+  });
+  // The provider's last reported prompt is the floor: the heuristic can only
+  // raise it, never pretend the conversation is smaller than the model saw.
+  const contextEstimate = createMemo(() => contextUsed(estimateFor(input())));
+  createEffect(() => aiWorkspace.setPanelBusy(loading()));
+  createEffect(() => aiWorkspace.setContextEstimate(contextEstimate()));
   const usesLocalReference = (attachment: MediaAttachment) =>
     attachment.kind === "audio" && (attachment.local_reference || !canTakeAudio());
   const hasImage = createMemo(() => attachments().some(attachment => attachment.kind === "image" && !attachment.missing));
@@ -2199,8 +2210,7 @@ export function AiPanel(props: { onClose?: () => void }) {
     // queue puts it back only when neither happened.
     let posted = false;
     const provider = getActiveProvider();
-    const model = currentModel();
-    const supportsAudio = audioAccepted(model, provider);
+    const supportsAudio = canTakeAudio();
     // This turn owns the composer from here on: an older turn's late rows and
     // its queue flush are dropped instead of landing in this one.
     const token = ++turnToken;
@@ -2309,7 +2319,7 @@ export function AiPanel(props: { onClose?: () => void }) {
         // so the prompt does not repeat them and a rewind changes both.
         sent = buildMessages(systemPrompt, question);
         // Every request carries this text, so the context figure counts it.
-        setRequestOverhead(systemPrompt, tools);
+        setRequestOverhead(systemPrompt, tools, projectExcerpt(projectDsl));
       }
       // A context reply can arrive after a same-folder load or a provisional edit.
       if (cancelledFor(token)) return posted;
@@ -2438,7 +2448,7 @@ export function AiPanel(props: { onClose?: () => void }) {
     // The estimate is a heuristic, so an overflow warns and still sends: only
     // the provider can authoritatively reject the request. It counts the text
     // being sent, not whatever draft the composer holds now.
-    const estimatedBeforeSend = estimateFor(text);
+    const estimatedBeforeSend = estimateFor(text, mediaPositions(media));
     // Capture the document at dispatch, so even a queued message can rewind
     // to the project left by the turn before it.
     let dslSha: string | undefined;

@@ -2,9 +2,12 @@
  * Context-usage estimate for models with no tokenizer: a heuristic floor, a
  * provider anchor, and a calibration ratio learned from reported usage.
  */
-import { sourceCounter, tokenUnits } from "../utils/tokenEstimate";
+import type { MediaAttachment } from "../ai/media";
+import { projectExcerpt } from "../ai/system-prompt";
+import { tokenUnits } from "../utils/tokenEstimate";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
+  attachmentPositions,
   contextUsed,
   contextMeter,
   estimateContext,
@@ -77,26 +80,25 @@ describe("the context meter", () => {
   });
 });
 
-it("charges only replaced Unicode spans and never admits an abandoned source count", () => {
-  const seen: string[] = [];
-  const counter = sourceCounter(text => {
-    seen.push(text);
-    return tokenUnits(text);
-  });
-  const gap = "notes".repeat(5000);
-  const before = "A🎵" + gap + "琴";
-  const after = "A曲" + gap + "ab";
-  const discarded = {}, accepted = {};
-  counter.prepare(discarded, before, [[0, before.length, ""]]);
-  expect(seen).toEqual([]);
-  expect(counter.read(before)).toBe(tokenUnits(before));
-  seen.length = 0;
-  counter.prepare(discarded, before, [[0, 1, "ZZZ"]]);
-  counter.prepare(accepted, before, [[1, 2, "曲"], [gap.length, 1, "ab"]]);
-  expect(counter.read(before)).toBe(tokenUnits(before));
-  counter.install(accepted, after);
-  expect(counter.read(after)).toBe(tokenUnits(after));
-  expect(seen).toEqual(["ZZZ", "A", "曲", "🎵", "ab", "琴"]);
-  counter.install({}, "new project");
-  expect(counter.read("new project")).toBe(tokenUnits("new project"));
+it("counts only the bounded project text included in the prompt, once", () => {
+  const source = "琴".repeat(7_999) + "🎵" + "notes".repeat(100_000);
+  const excerpt = projectExcerpt(source);
+  expect(excerpt.length).toBe(7_999);
+  setRequestOverhead("read " + excerpt, [], excerpt);
+  expect(contextMeter.sourceUnits()).toBe(tokenUnits(excerpt));
+  expect(contextMeter.systemChars()).toBe(5);
+  expect(contextMeter.overheadChars()).toBe(7 + tokenUnits(excerpt));
+  setRequestOverhead("use query", []);
+  expect(contextMeter.sourceUnits()).toBe(0);
+  expect(contextMeter.overheadChars()).toBe(11);
+});
+
+it("counts only deliverable draft media at the active token rate", () => {
+  const audio: MediaAttachment = { kind: "audio", name: "take.wav", path: "take.wav", mime: "audio/wav",
+    bytes: 32_000, duration_secs: 1.25, sha256: "a".repeat(64) };
+  const files = [audio, { ...audio, local_reference: true }, { ...audio, missing: true },
+    { ...audio, kind: "image" as const, mime: "image/png" }];
+  expect(attachmentPositions(files, true, true, 64)).toBe(1680);
+  expect(attachmentPositions(files, true, false)).toBe(40);
+  expect(attachmentPositions(files, false, false)).toBe(0);
 });

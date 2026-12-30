@@ -42,6 +42,7 @@ export interface ModelLimitsView {
   /** The window a request uses: the override, the catalog, the known list, and
    * only then the saved provider default. Older backends omit it. */
   effective_context?: number;
+  effective_audio_input?: import("../ai/catalog").AudioInputSpec | null;
 }
 
 /** Documented estimate: 4 characters per token for narrow (ASCII) text and one

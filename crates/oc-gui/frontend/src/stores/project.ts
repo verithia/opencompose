@@ -1,5 +1,4 @@
 import { installSourceEdit } from "../utils/sourcePublication";
-import { projectTokens } from "../utils/tokenEstimate";
 import { captureParameterAdmission, type ParameterRequestOwner } from "./parameterAdmission";
 /**
  * Global project store — SolidJS signals wrapping the project state.
@@ -632,7 +631,6 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: Snaps
   });
   setDocumentRevision(appliedRevision);
   installSourceEdit(snap, dslSource(), snap.dsl_source, !!replacing);
-  projectTokens.install(snap, snap.dsl_source);
   setDslSource(snap.dsl_source);
   if (!replacing && dslDraft()?.generation === documentIdentity().generation &&
       dslDraft()?.source === snap.dsl_source) setDslDraft(null);
@@ -1844,10 +1842,13 @@ function applyMidiImportSnapshot(snapshot: ProjectSnapshot, firstNewTrack: numbe
   if (!applyWithUndo(snapshot)) return;
   setSelectedPatternName(null);
   setEditorSelection(null);
-  if (firstNewTrack !== null && firstNewTrack < snapshot.project.tracks.length) {
-    setSelectedTrackIndex(firstNewTrack);
+  const rows = snapshot.authored?.project.tracks;
+  if (firstNewTrack !== null) {
+    const first = rows?.[firstNewTrack]?.placements[0];
+    if (first) selectPlacement(first.id);
+    else if (!rows && firstNewTrack < snapshot.project.tracks.length) setSelectedTrackIndex(firstNewTrack);
   }
-  log.info("midi", `Imported ${snapshot.project.tracks.length} project tracks`);
+  log.info("midi", `Project now has ${rows?.length ?? snapshot.project.tracks.length} tracks`);
 }
 
 /**

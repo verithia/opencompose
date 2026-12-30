@@ -10,20 +10,14 @@ export interface CatalogCapabilities {
 }
 
 /**
- * What a model's audio input accepts, from its model card. A model that says
- * nothing gets the conservative default: one channel at 16 kHz.
+ * The backend resolves the current model card and operator overrides.
  */
 export interface AudioInputSpec {
   channels: number;
   sample_rate: number;
   formats: string[];
+  tokens_per_second?: number;
 }
-
-export const DEFAULT_AUDIO_INPUT: AudioInputSpec = {
-  channels: 1,
-  sample_rate: 16_000,
-  formats: ["wav", "mp3"],
-};
 
 export interface CatalogModel {
   id: string;
