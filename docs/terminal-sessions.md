@@ -292,6 +292,21 @@ and submits the registry argument object on standard input. For a file use
 one revision with one undo entry. A batch accepts up to 16 operations and
 1 MiB of combined mutation arguments. Use `call` for reads, undo, and redo. Use a fresh ID for each new operation.
 
+Use `--description` on a single call to title its row in the conversation.
+For a terminal batch, give each entry its own optional `description` beside
+`tool` and `args`. The following example uses the connected shell function above.
+
+```sh
+echo '{"view":"summary"}' | session call project_get --id inspect-summary \
+  --description 'Inspect the project before editing'
+```
+
+Use one line of plain text with at most 160 Unicode characters. Keep paths,
+source, credentials, and other private details out of the title, which can
+be saved in the conversation. A description that fails validation returns
+`invalid_description`. Omit the field or supply `null` in JSON to use the tool
+summary. Replaying a request ID requires the same arguments and descriptions.
+
 ```sh
 export ready
 python3 - <<'PY'
@@ -326,7 +341,7 @@ if replacement == source:
 check = call("project_validate", path=path, dsl=replacement)["result"]
 if not check["valid"] or check.get("playback_gap"):
     raise RuntimeError(check)
-edits = [{"tool": "project_edit", "args": {
+edits = [{"tool": "project_edit", "description": "Raise the opening note", "args": {
     "path": path,
     "expected_revision": summary["revision"],
     "base": current["base"],
@@ -620,15 +635,16 @@ Verify `mode` is `desktop` and check all four identities yourself.
 With the same shell function above, set `work`,
 the project filename, `conversation` and `host` to the selected values.
 Run `session attach` to use that open document, including unsaved changes.
-The status bar shows `[ocp]` while attached and a separate writing status
-during an edit. The indicator identifies an attached terminal client, which
-may be a script or an agent. It grants no exclusive control of the desktop.
+The status bar shows **External agent (ocp) · Connected** while attached.
+The client name remains visible during **Editing…** and **Syncing…**. An
+attached client can be a script or an agent. You can edit in the desktop
+while the terminal is idle.
 
-The assistant panel labels external tool calls by origin and derives their
-summaries from the action and target. A batch summary shows up to two
-operations. Expand the row for the bounded argument preview. DSL fields
-show their byte count, including inside a batch. The protocol has no
-separate field for a caller-supplied description.
+The assistant panel labels external tool calls by origin and shows the
+description you supply for each call. Without a description, the row shows
+the operation and target when available. A tool call containing an edit batch
+names up to two of its actions in its summary. Expand the row for the bounded
+argument preview. DSL fields show their byte count, including inside a batch.
 
 Apply or discard pending source
 text in the editor before an edit. The desktop keeps its own save decision.
@@ -662,12 +678,16 @@ changes after the request finishes. A tool requiring a person returns
 replace a project, save to another path,
 switch conversations, start playback or drive a provider. The catalog shows
 the current policy in `available` and `reason`. A skill gives guidance only.
-In desktop server mode, external tool calls stream live into the open
-conversation as individual unfolded tool entries (never folded into step
-groups) while releasing the interactive editor hold immediately after the
-committed document publishes. Successful edits and auditions are archived as
-structured external activity without advancing the conversation's human-edit
-watermark past unseen user edits. History identifies the external client.
+In desktop server mode, external tool calls stream live into the conversation
+as individual unfolded entries. When a batch rolls back, the rows distinguish
+the failing call, rolled-back calls, and skipped calls. The interactive editor
+hold ends as soon as the committed document publishes. The conversation saves
+bounded activity details for admitted calls, including reads, no-op edits,
+failures, and cancellations. Binding and envelope errors occur before
+admission and leave no tool row. A completed row describes execution.
+For committed changes, check `outcome.archived` in the receipt separately.
+If storage fails, a read or a failed request can remain visible only until
+the conversation closes. History identifies the external client.
 
 ### Clip-mode session tools
 

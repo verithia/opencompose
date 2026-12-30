@@ -39,6 +39,34 @@ tool_registry::catalog  ──►  /tools, /mcp tools/list, /ai/tools
 agent_api::dispatch  ◄──  POST /call, POST /mcp tools/call, panel calls
 ```
 
+## Describe an external tool call
+
+To give a tool row a title in the conversation, send `description` beside
+`tool` and `args` in `POST /call`. The tool receives the argument object as
+usual.
+
+```json
+{"tool":"project_get","args":{"view":"summary"},"description":"Inspect the chorus arrangement"}
+```
+
+For MCP, put the title in `params._meta["opencompose/description"]`.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_get","arguments":{"view":"summary"},"_meta":{"opencompose/description":"Inspect the chorus arrangement"}}}
+```
+
+Use one line of plain text with at most 160 Unicode characters. Omit paths,
+source, credentials, and other private text. A description that fails
+validation returns HTTP 400 with `kind: "invalid_description"` on `/call`,
+or JSON-RPC error `-32602` on MCP. Omit the description or send `null` to
+use the tool summary.
+
+The desktop shows live activity and saves the completed row in the
+conversation selected when the call starts. To bind a direct call to a
+specific saved conversation, send `session_id` and its absolute `project_path`
+alongside the tool and arguments. If the call has no conversation, there is
+nowhere to show or save the title. For terminal usage, see [Terminal sessions](terminal-sessions.md#edit-undo-and-retrieve-an-audition).
+
 ## Offline audio measurements
 
 Read `measurement_validity` inside `/call`'s `result`, or parse the JSON in

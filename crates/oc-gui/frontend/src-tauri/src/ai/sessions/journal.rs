@@ -353,6 +353,7 @@ pub(super) fn append_records_under(
             RecordKind::Compaction | RecordKind::Trim => view = record.messages.clone(),
         }
     }
+    super::turns::repair_pairing(&mut view);
     let kept = newest_that_fit(&view, cap / 2);
     if kept.is_empty() {
         return Err("This turn is larger than a session may hold.".into());

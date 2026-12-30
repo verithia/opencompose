@@ -44,6 +44,12 @@ cargo build --release -p oc-cli
 | `sample` | 搜索采样目录并下载一个采样。 |
 | `session` | 发现、启动、连接桌面或独立会话宿主并调用工程工具（见[终端会话指南（英文）](../../terminal-sessions.html)）。 |
 
+## 为终端工具调用添加说明 {#describe-a-terminal-tool-call}
+
+在会话的宿主、工作区、工程及对话参数之外，使用 `ocp session call NAME --id ID --description "查看副歌编排"`。请通过标准输入或 `--file` 提供工具参数。
+
+使用 `ocp session batch --id ID` 时，可以在每个条目中与 `tool`、`args` 同层添加可选的 `description`。每个标题使用不超过 160 个 Unicode 字符的单行纯文本，避免填写路径、源码及凭据。标题可以随调用保存到对话中。使用同一请求 ID 重试时，请保留原来的说明。[终端会话工作流程（英文）](../../terminal-sessions.html#edit-undo-and-retrieve-an-audition)
+
 ## 查看与检查
 
 ```sh

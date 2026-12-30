@@ -660,6 +660,39 @@ fn a_small_agent_edit_does_not_republish_unrelated_project_diagnostics() {
 }
 
 #[test]
+fn external_description_is_part_of_terminal_request_identity_but_not_tool_args() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let args = json!({"view":"summary"});
+    let first = json!({
+        "action":"invoke", "id":"describe-summary",
+        "calls":[{"tool":"project_get", "args":args, "description":"Read chorus overview"}]
+    });
+    let reply = rig.send(first.clone());
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(rig.send(first.clone()), reply);
+
+    let mut edited = first.clone();
+    edited["calls"][0]["description"] = json!("Read the whole project overview");
+    assert_eq!(rig.send(edited)["code"], "request_conflict");
+    let mut invalid = first;
+    invalid["id"] = json!("unsafe-description");
+    invalid["calls"][0]["description"] = json!("Open /private/project.ocp");
+    let refusal = rig.send(invalid);
+    assert_eq!(refusal["code"], "invalid_description");
+    assert!(!refusal.to_string().contains("/private/project.ocp"));
+
+    let id = "legacy-summary";
+    let omitted = rig.call(id, "project_get", args.clone());
+    let explicit_null = rig.send(json!({
+        "action":"invoke", "id":id,
+        "calls":[{"tool":"project_get", "args":args, "description":null}]
+    }));
+    assert_eq!(omitted["ok"], true);
+    assert_eq!(explicit_null, omitted);
+}
+
+#[test]
 fn standalone_owns_history_and_persisted_audio_across_restarts() {
     let dir = tempfile::tempdir().unwrap();
     let rig = Rig::new(dir.path(), true, None);
@@ -717,7 +750,12 @@ fn standalone_owns_history_and_persisted_audio_across_restarts() {
     assert_eq!(fs::read_to_string(&rig.binding.project).unwrap(), next);
     assert_eq!(rig.events.load(Ordering::SeqCst), 0);
     receipt::FAIL_ACK.set(true);
-    let audition = || rig.call("listen", "audition_range", json!({"start":0.0,"end":0.5}));
+    let audition = || {
+        rig.send(json!({"action":"invoke","id":"listen","calls":[{
+            "tool":"audition_range","description":"Listen to the pickup",
+            "args":{"start":0.0,"end":0.5}
+        }]}))
+    };
     let first = audition();
     assert_eq!(first["outcome"]["archived"]["state"], "done");
     assert_eq!(first["outcome"]["acknowledged"]["state"], "failed");
@@ -741,6 +779,14 @@ fn standalone_owns_history_and_persisted_audio_across_restarts() {
     let row = view.last().unwrap();
     assert_eq!(row["source_render"], path);
     assert_eq!(row["media"][0], audio["result"]["clip"]);
+    let activities = view.iter().filter(|message| {
+        message["message_meta"]["notice"]["operation"] == row["terminal_operation"]
+    });
+    let activities: Vec<_> = activities.collect();
+    assert_eq!(activities.len(), 1, "{view:?}");
+    let audition_call = &activities[0]["message_meta"]["notice"]["calls"][0];
+    assert_eq!(audition_call["description"], "Listen to the pickup");
+    assert_eq!(audition_call["status"], "done");
     let other_dir = tempfile::tempdir().unwrap();
     let other = Rig::new(other_dir.path(), true, None);
     assert!(
@@ -1058,6 +1104,10 @@ fn placement_batch_restores_the_epoch_on_failure_or_cancel_after_an_inverse() {
         .handle(job.to_string().as_bytes());
     assert_eq!(cancelled["code"], "cancelled", "{cancelled}");
     assert_eq!(rig.send(job), cancelled);
+    let view = rig.host.store.view(&rig.binding.session).unwrap();
+    let calls = &view.last().unwrap()["message_meta"]["notice"]["calls"];
+    assert_eq!(calls[0]["status"], "rolled_back");
+    assert_eq!(calls[1]["status"], "cancelled");
     assert_restored();
 
     // A successful inverse still invalidates outstanding preparations.
@@ -3473,11 +3523,13 @@ fn live_external_activity_streams_and_releases_ui_before_archival() {
 
     let order = Mutex::new(Vec::<String>::new());
     let events = Mutex::new(Vec::<Value>::new());
+    let mut call = edit(CLIPS, &next, rev);
+    call["description"] = json!("Change the first note");
     let req = json!({
         "action": "invoke",
         "id": "live-edit",
         "binding": rig.binding,
-        "calls": [edit(CLIPS, &next, rev)]
+        "calls": [call]
     });
     let reply = rig
         .client_full(
@@ -3491,10 +3543,22 @@ fn live_external_activity_streams_and_releases_ui_before_archival() {
                 order.lock().unwrap().push("release_ui".into());
             },
             &|payload| {
-                let status = payload["external_activity"]["status"]
-                    .as_str()
-                    .unwrap_or("unknown");
-                order.lock().unwrap().push(format!("activity:{status}"));
+                let activity = &payload["external_activity"];
+                let stage = if activity.get("meta").is_some() {
+                    "archived"
+                } else {
+                    activity["status"].as_str().unwrap()
+                };
+                if stage == "done" {
+                    assert!(
+                        rig.host
+                            .store
+                            .view(&rig.binding.session)
+                            .unwrap()
+                            .is_empty()
+                    );
+                }
+                order.lock().unwrap().push(format!("activity:{stage}"));
                 events.lock().unwrap().push(payload);
             },
         )
@@ -3502,16 +3566,21 @@ fn live_external_activity_streams_and_releases_ui_before_archival() {
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(reply["changed"], true);
 
-    // Order must be: activity:running -> notify -> release_ui -> activity:done (from archive).
     let log = order.lock().unwrap().clone();
     assert_eq!(
         log,
-        vec!["activity:running", "notify", "release_ui", "activity:done"],
+        vec![
+            "activity:running",
+            "notify",
+            "release_ui",
+            "activity:done",
+            "activity:archived"
+        ],
         "expected UI release immediately after notify and before archival"
     );
 
     let captured = events.lock().unwrap();
-    assert_eq!(captured.len(), 2);
+    assert_eq!(captured.len(), 3);
     assert_eq!(captured[0]["external_activity"]["status"], "running");
     assert_eq!(captured[1]["external_activity"]["status"], "done");
     assert_eq!(
@@ -3536,6 +3605,132 @@ fn live_external_activity_streams_and_releases_ui_before_archival() {
         rows[0]["message_meta"]["notice"]["kind"],
         "external_activity"
     );
+    let archived = &rows[0]["message_meta"]["notice"]["calls"];
+    assert_eq!(*archived, captured[1]["external_activity"]["calls"]);
+    assert_eq!(archived[0]["status"], "done");
+    assert_eq!(archived[0]["description"], "Change the first note");
+}
+
+#[test]
+fn external_activity_result_preview_bounds_nested_source_paths_and_audio() {
+    use crate::ai::host_notice::MAX_EXTERNAL_PREVIEW_CHARS;
+
+    let result = json!({
+        "region": {"dsl_text":"@secret score source", "source_text":"unpublished notes"},
+        "audio":{"base64":"never retain a PCM page", "frames":32},
+        "details":[{"summary":"Inspect C:\\workspace\\private.wav", "secret":"do not retain"}],
+        "tail":"  ".repeat(5000),
+    });
+    let preview = bounded_result_preview(&result).unwrap();
+    let value: Value = serde_json::from_str(&preview).unwrap();
+    assert!(preview.len() <= MAX_EXTERNAL_PREVIEW_CHARS);
+    assert_eq!(value["details"][0]["summary"], "Inspect [path]");
+    assert_eq!(value["audio"], json!({"frames":32}));
+    assert_eq!(value["region"]["dsl_text"], "[dsl: 20 bytes]");
+    assert!(!preview.contains("do not retain"));
+    assert!(!preview.contains("unpublished notes"));
+    let huge = json!({"results": vec![Value::Null; 4096]});
+    let preview: Value = serde_json::from_str(&bounded_result_preview(&huge).unwrap()).unwrap();
+    assert_eq!(preview, json!({"preview_truncated":true}));
+}
+
+#[test]
+fn external_activity_retains_reads_noops_and_failed_batches_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(dir.path(), true, None);
+    rig.as_desktop();
+    let seed = placement_move(&rig, "2:1");
+    let seeded = rig.send(json!({"action":"invoke","id":"seed","calls":[seed]}));
+    assert_eq!(seeded["ok"], true, "{seeded}");
+    let source = rig.source();
+    let revision = rig.revision();
+    let read = json!({"action":"invoke","id":"read","calls":[{
+        "tool":"project_get","args":{},"description":"Inspect the arrangement"
+    }]});
+    let noop = json!({"action":"invoke","id":"noop","calls":[placement_move(&rig,"2:1")]});
+    let moved = placement_move(&rig, "3:1");
+    let mut invalid = placement_move(&rig, "4:1");
+    invalid["args"]["placement_id"] = json!(999);
+    let batch = json!({"action":"invoke","id":"rollback","binding":rig.binding,
+        "calls":[moved,moved,invalid,placement_move(&rig,"4:1")]});
+    let read_reply = rig.send(read.clone());
+    assert_eq!(read_reply["ok"], true, "{read_reply}");
+    let noop_reply = rig.send(noop.clone());
+    assert_eq!(noop_reply["ok"], true, "{noop_reply}");
+    assert_eq!(noop_reply["changed"], false, "{noop_reply}");
+    assert_eq!(noop_reply["outcome"]["archived"]["state"], "done");
+
+    let captured = Mutex::new(Vec::new());
+    let failed = rig
+        .client_full(
+            &|id, args, owner| rig.dispatch(id, args, owner),
+            &|_| permit::AskOutcome::Admitted,
+            &|_| panic!("failed batch must not publish"),
+            &|| {},
+            &|payload| captured.lock().unwrap().push(payload),
+        )
+        .handle(batch.to_string().as_bytes());
+    assert_eq!(failed["index"], 2, "{failed}");
+    assert_eq!(failed["tool_code"], "clip.operation");
+    assert_eq!(rig.source(), source);
+    assert_eq!(rig.revision(), revision);
+    assert_eq!(rig.send(read), read_reply);
+    assert_eq!(rig.send(noop), noop_reply);
+    assert_eq!(rig.send(batch), failed);
+    let view = rig.host.store.view(&rig.binding.session).unwrap();
+    assert_eq!(view.len(), 4, "{view:?}");
+    let read = &view[1]["message_meta"]["notice"]["calls"][0];
+    assert_eq!(read["description"], "Inspect the arrangement");
+    assert_eq!(read["status"], "done");
+    let noop = &view[2]["message_meta"]["notice"]["calls"][0];
+    assert_eq!(noop["status"], "done");
+    assert_eq!(noop["changed"], false);
+    let stored = &view[3]["message_meta"]["notice"]["calls"];
+    let events = captured.lock().unwrap();
+    assert_eq!(events[1]["external_activity"]["status"], "failed");
+    assert_eq!(*stored, events[1]["external_activity"]["calls"]);
+    assert_eq!(stored[0]["status"], "rolled_back");
+    assert_eq!(stored[1]["status"], "done");
+    assert_eq!(stored[2]["status"], "failed");
+    assert_eq!(stored[2]["error_code"], "clip.operation");
+    assert_eq!(stored[3]["status"], "skipped");
+}
+
+#[test]
+fn external_activity_finishes_live_even_when_archive_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(dir.path(), true, None);
+    rig.as_desktop();
+    let (path, _) = rig.host.store.find(&rig.binding.session).unwrap();
+    let transcript = path.join(crate::ai::sessions::MESSAGES_FILE);
+    fs::create_dir(&transcript).unwrap();
+    let next = CLIPS.replace("C4 q", "G4 q");
+    let request = json!({"action":"invoke","id":"archive-blocked","binding":rig.binding,
+        "calls":[edit(CLIPS,&next,rig.revision())]});
+    let captured = Mutex::new(Vec::new());
+    let partial = rig
+        .client_full(
+            &|id, args, owner| rig.dispatch(id, args, owner),
+            &|_| permit::AskOutcome::Admitted,
+            &|_| true,
+            &|| {},
+            &|payload| captured.lock().unwrap().push(payload),
+        )
+        .handle(request.to_string().as_bytes());
+    assert_eq!(
+        partial["outcome"]["archived"]["code"], "session_store",
+        "{partial}"
+    );
+    assert_eq!(rig.source(), next);
+    let events = captured.lock().unwrap();
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[1]["external_activity"]["status"], "done");
+    assert_eq!(events[1]["external_activity"]["calls"][0]["status"], "done");
+    fs::remove_dir(transcript).unwrap();
+    let settled = rig.send(request.clone());
+    assert_eq!(settled["outcome"]["archived"]["state"], "done", "{settled}");
+    assert_eq!(rig.send(request), settled);
+    assert_eq!(rig.host.store.view(&rig.binding.session).unwrap().len(), 1);
 }
 
 #[test]

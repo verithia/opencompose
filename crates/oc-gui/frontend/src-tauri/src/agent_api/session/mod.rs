@@ -45,6 +45,7 @@ enum Error {
     Unavailable,
     ApprovalRequired,
     InvalidArgs,
+    InvalidDescription,
     RevisionRequired,
     NotOwner,
     NotAttached,
@@ -103,6 +104,7 @@ impl Error {
             Self::Arguments => {
                 "Check the request shape, request ID, and batch size against the session contract."
             }
+            Self::InvalidDescription => crate::ai::activity_description::INVALID_MESSAGE,
             Self::Archive => {
                 "Use a retained audio reference from this conversation. It may have expired."
             }

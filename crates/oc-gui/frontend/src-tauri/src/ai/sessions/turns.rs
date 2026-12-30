@@ -170,8 +170,9 @@ pub fn check_pairing(view: &[Value]) -> Result<(), PairingError> {
 /// way a reader sees it: a result without its call and a second result for one
 /// call are dropped, a round with two calls of one id is dropped with its
 /// results, and a round left open before a later message is closed with
-/// `outcome unknown`, since nothing records whether it ran. The round open at
-/// the end is left alone: the loop or the next preparation answers it. A
+/// `outcome unknown`, since nothing records whether it ran. An external notice
+/// can arrive while a round is open, and is ordered next to the paired round.
+/// The round open at the end is left for the loop or the next preparation. A
 /// well-formed conversation is returned unchanged; the repair is a pure
 /// function of the messages, so every read repairs them the same way.
 pub fn repair_pairing(view: &mut Vec<Value>) {
@@ -182,11 +183,16 @@ pub fn repair_pairing(view: &mut Vec<Value>) {
     let mut seen_calls: HashSet<String> = HashSet::new();
     let mut answered: HashSet<String> = HashSet::new();
     let mut open: Vec<String> = Vec::new();
+    let mut external = Vec::new();
+    let mut round_start = 0;
     for message in view.drain(..) {
         if let Some(id) = answered_call(&message) {
             if seen_calls.contains(&id) && answered.insert(id.clone()) {
                 open.retain(|call| call != &id);
                 out.push(message);
+                if open.is_empty() {
+                    out.append(&mut external);
+                }
             }
             continue;
         }
@@ -195,9 +201,21 @@ pub fn repair_pairing(view: &mut Vec<Value>) {
             continue;
         }
         if !open.is_empty() {
+            // An external client can finish while a panel call is open. Its
+            // notice waits in the view for the real results from that round.
+            if message["message_meta"]["notice"]["kind"] == "external_activity"
+                && matches!(
+                    message_protocol::notice(&message),
+                    Some(crate::ai::host_notice::HostNotice::ExternalActivity { .. })
+                )
+            {
+                external.push(message);
+                continue;
+            }
             let unknown: HashSet<String> = open.drain(..).collect();
             let closings = close_open(&out, &unknown);
             out.extend(closings);
+            out.append(&mut external);
         }
         seen_calls.clear();
         answered.clear();
@@ -210,8 +228,12 @@ pub fn repair_pairing(view: &mut Vec<Value>) {
             seen_calls.insert(id.clone());
             open.push(id);
         }
+        round_start = out.len();
         out.push(message);
     }
+    // A load can see the last round before the panel saves its results. Keep
+    // the notice visible without making the saved call look interrupted.
+    out.splice(round_start..round_start, external);
     *view = out;
 }
 

@@ -27,11 +27,14 @@ export type SessionState =
 
 /** Which server-mode surface invoked an external tool call. */
 export type ExternalSource = "terminal" | "http";
+export type ExternalCallStatus = "done" | "failed" | "rolled_back" | "skipped" | "cancelled";
 
 /** One bounded tool call record emitted by an external agent framework. */
 export interface ExternalCallEntry {
   tool: string;
   args_preview?: string;
+  description?: string;
+  status?: ExternalCallStatus;
   ok: boolean;
   error_code?: string;
   error_message?: string;
@@ -222,6 +225,18 @@ export function sessionState(value: unknown): SessionState | null {
 const MAX_EXTERNAL_CALLS = 16;
 const MAX_EXTERNAL_PREVIEW_CHARS = 2048;
 const MAX_EXTERNAL_ERROR_CHARS = 240;
+const MAX_EXTERNAL_DESCRIPTION_CHARS = 160;
+
+export function externalCallDescription(value: unknown): string | undefined {
+  if (typeof value !== "string" || value.length > MAX_EXTERNAL_DESCRIPTION_CHARS * 2) return;
+  if (/[\p{Cc}\p{Bidi_Control}\u2028\u2029]/u.test(value)) return;
+  const description = value.trim();
+  if (description && [...description].length <= MAX_EXTERNAL_DESCRIPTION_CHARS) return description;
+}
+
+export function externalCallStatus(value: unknown): ExternalCallStatus | undefined {
+  if (value === "done" || value === "failed" || value === "rolled_back" || value === "skipped" || value === "cancelled") return value;
+}
 
 function validExternalCall(value: unknown): ExternalCallEntry | null {
   if (!isRecord(value) || !validToolName(value.tool) || typeof value.ok !== "boolean") return null;
@@ -231,6 +246,8 @@ function validExternalCall(value: unknown): ExternalCallEntry | null {
     return field;
   };
   const args_preview = optStr(value.args_preview, MAX_EXTERNAL_PREVIEW_CHARS);
+  const description = externalCallDescription(value.description);
+  const status = externalCallStatus(value.status);
   const error_code = optStr(value.error_code, MAX_TOOL_NAME_CHARS);
   const error_message = optStr(value.error_message, MAX_EXTERNAL_ERROR_CHARS);
   const result_preview = optStr(value.result_preview, MAX_EXTERNAL_PREVIEW_CHARS);
@@ -245,6 +262,8 @@ function validExternalCall(value: unknown): ExternalCallEntry | null {
     tool: value.tool,
     ok: value.ok,
     ...(args_preview !== undefined ? { args_preview } : {}),
+    ...(description !== undefined ? { description } : {}),
+    ...(status !== undefined ? { status } : {}),
     ...(error_code !== undefined ? { error_code } : {}),
     ...(error_message !== undefined ? { error_message } : {}),
     ...(result_preview !== undefined ? { result_preview } : {}),

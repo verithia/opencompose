@@ -23,6 +23,24 @@ tool_registry::catalog  ──►  /tools, /mcp tools/list, /ai/tools
 agent_api::dispatch  ◄──  POST /call, POST /mcp tools/call, panel calls
 ```
 
+## 为外部工具调用添加说明 {#describe-an-external-tool-call}
+
+要在对话中为工具条目添加标题，请在 `POST /call` 请求中将 `description` 与 `tool` 和 `args` 放在同一层。工具仍按原样接收参数对象。
+
+```json
+{"tool":"project_get","args":{"view":"summary"},"description":"查看副歌编排"}
+```
+
+使用 MCP 时，请将标题放在 `params._meta["opencompose/description"]` 中。
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_get","arguments":{"view":"summary"},"_meta":{"opencompose/description":"查看副歌编排"}}}
+```
+
+请使用不超过 160 个 Unicode 字符的单行纯文本，避免写入路径、源码、凭据或其他隐私信息。说明未通过校验时，`/call` 返回 HTTP 400 和 `kind: "invalid_description"`，MCP 返回 JSON-RPC 错误 `-32602`。省略说明或传入 `null` 时，条目显示工具摘要。
+
+桌面端会在调用开始时选定的对话中显示实时活动，并将完成后的条目保存在该对话中。要将直接调用绑定到指定的已保存对话，请在工具和参数之外传入 `session_id` 及其绝对 `project_path`。标题的显示和保存需要有对应的对话。终端用法见[命令行](manual/cli.md#describe-a-terminal-tool-call)。
+
 ## 离线音频测量 {#offline-audio-measurements}
 
 在 `/call` 的 `result` 中读取 `measurement_validity`，或解析 MCP 的 `result.content[0].text` 中的 JSON。`oc.audio_measurement_validity.v1` schema 适用于 `audio_analyze` 的电平与频谱、`level_window` 和 `mono_fold` 报告，以及包含测量指标的 `audio_compare` 报告。使用测量值前，检查嵌套的 `valid`、`value`、`reason` 和覆盖率字段。值为 null 时可能附有上界或下界。调用成功时也可能有个别测量项不可用。
