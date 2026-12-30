@@ -2,6 +2,8 @@
 
 use super::super::*;
 
+mod stem_ranges;
+
 #[test]
 fn synchronized_range_tracks_use_the_compensated_master_clock() {
     let project = oc_dsl::parse(
@@ -105,10 +107,9 @@ fn synchronized_bus_subset_keeps_the_full_graph_and_compensates_each_return() {
     };
     let font = Path::new("unused.sf2");
     let mut plugins = HashMap::new();
-    let (legacy, legacy_clock, legacy_tracks) = cache
+    let (legacy, legacy_clock, legacy_tracks) = RenderCache::new()
         .render_synchronized_range(&project, font, 8_000, &mut plugins, request.clone())
         .unwrap();
-    let sources = cache.counters.source_renders;
     let (range, clock, tracks, buses) = cache
         .render_synchronized_range_with_buses(
             &project,
@@ -123,7 +124,6 @@ fn synchronized_bus_subset_keeps_the_full_graph_and_compensates_each_return() {
     assert_eq!(tracks, legacy_tracks);
     assert_eq!(range.audio, legacy.audio);
     assert_eq!(range.stems, legacy.stems);
-    assert_eq!(cache.counters.source_renders, sources);
     assert_eq!(buses.len(), 2);
     let (return_name, return_pcm) = &buses[0];
     let (room_name, room_pcm) = &buses[1];
@@ -137,6 +137,7 @@ fn synchronized_bus_subset_keeps_the_full_graph_and_compensates_each_return() {
         assert!((room * 0.5 - returned).abs() < 1e-6);
     }
 
+    let sources = cache.counters.source_renders;
     let start = clock.program_end_frame + clock.tail_frames;
     let (_, _, _, padded) = cache
         .render_synchronized_range_with_buses(
@@ -159,6 +160,7 @@ fn synchronized_bus_subset_keeps_the_full_graph_and_compensates_each_return() {
             ("room".to_owned(), vec![0.; 64])
         ]
     );
+    assert_eq!(cache.counters.source_renders, sources);
     assert!(cache.stems().is_none());
 }
 
@@ -3784,7 +3786,7 @@ fn synchronized_dependencies_follow_muted_bus_stage_inputs() {
                 start_sample: 0,
                 end_sample: 2_000,
                 tracks: None,
-                stems: false,
+                stems: true,
             },
             &[],
             &[StageTap::Bus {
@@ -3794,6 +3796,10 @@ fn synchronized_dependencies_follow_muted_bus_stage_inputs() {
         )
         .unwrap();
     assert!(master.audio.iter().all(|&value| value == 0.0));
+    assert_eq!(master.stems.len(), 1);
+    assert!(master.stems[0].2.iter().any(|value| value.abs() > 0.01));
+    assert!(proof.tracks[0].deterministic);
+    assert_eq!(proof.tracks[0].media.len(), 1);
     assert!(proof.master.media.is_empty());
     assert!(stages[0].samples.iter().any(|value| value.abs() > 0.01));
     assert!(proof.stages[0].deterministic);
