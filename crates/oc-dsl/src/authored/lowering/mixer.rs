@@ -6,7 +6,9 @@ use crate::{
     address::{EffectSelector, OutputSelector, RouteEntry, SidechainOwner},
     ast::ParamValue,
 };
-use contributions::{Edge, EdgeId, Link, MixOwner, Performance, Receiver, Routing, Stage, Target};
+use contributions::{
+    Edge, EdgeId, InsertBoundary, Link, MixOwner, Performance, Receiver, Routing, Stage, Target,
+};
 use routing::{
     DetectorReceiver, DetectorRequest, OutputLookup, PortId, PortSupport, ReceiverExpansion,
     RouteIssue, UseId,
@@ -489,8 +491,10 @@ impl Mixer<'_, '_, '_> {
         owner: &NodeOwner,
         input: usize,
         mix: &OutputMix,
-        fx: Vec<score::Effect>,
+        chain: &[Effect],
+        budget: &mut Budget,
     ) -> Result<()> {
+        let fx = effects(chain, budget)?;
         let slot = if matches!(&mix.routes,AuthoredRoutes::Explicit(routes) if routes.iter().any(|r|r.tap==Some(RouteTap::PreFx)))
         {
             self.through(input, Stage::Inserts { input })?
@@ -501,7 +505,11 @@ impl Mixer<'_, '_, '_> {
             let Some(Stage::Input { owner, .. }) = map.stages.get(input) else {
                 return Err(LowerError::InvalidProject);
             };
-            if map.inserts.insert(*owner, (slot, fx.len())).is_some() {
+            let boundary = InsertBoundary {
+                slot,
+                effects: chain.iter().map(|effect| effect.id).collect(),
+            };
+            if map.inserts.insert(*owner, boundary).is_some() {
                 return Err(LowerError::InvalidProject);
             }
         }
@@ -645,12 +653,7 @@ pub(super) fn project(
         )?;
         mixer.buses[index].mute = b.muted;
         let owner = NodeOwner::Bus(b.name.clone());
-        mixer.begin(
-            &owner,
-            index,
-            &b.mix,
-            effects(&b.effects, &mut plan.budget)?,
-        )?;
+        mixer.begin(&owner, index, &b.mix, &b.effects, &mut plan.budget)?;
         nodes.push((owner, index, &b.mix));
     }
     let default_mix = OutputMix::default();
@@ -714,14 +717,11 @@ pub(super) fn project(
                 },
                 routing: mix.into(),
             })?;
-            let chain = effects(
-                catalog
-                    .chain(instance.preset, &selected.port)
-                    .unwrap_or_default(),
-                &mut plan.budget,
-            )?;
+            let chain = catalog
+                .chain(instance.preset, &selected.port)
+                .unwrap_or_default();
             let owner = NodeOwner::Output(instance.id, selected.port.id);
-            mixer.begin(&owner, index, mix, chain)?;
+            mixer.begin(&owner, index, mix, chain, &mut plan.budget)?;
             nodes.push((owner, index, mix));
             mixer.record(
                 EdgeId::Send {
@@ -774,19 +774,16 @@ pub(super) fn project(
                 sidechain_source: None,
             });
         }
-        let chain = effects(
-            catalog
-                .chain(instance.preset, &main.port)
-                .unwrap_or_default(),
-            &mut plan.budget,
-        )?;
+        let chain = catalog
+            .chain(instance.preset, &main.port)
+            .unwrap_or_default();
         if !chain.is_empty() {
             let index = mixer.stage(Stage::Input {
                 owner: MixOwner::Main(source_index),
                 routing: mix.into(),
             })?;
             let owner = NodeOwner::Output(instance.id, main.port.id);
-            mixer.begin(&owner, index, mix, chain)?;
+            mixer.begin(&owner, index, mix, chain, &mut plan.budget)?;
             nodes.push((owner, index, mix));
             mixer.output(source_index, track, Target::Bus(index));
         }

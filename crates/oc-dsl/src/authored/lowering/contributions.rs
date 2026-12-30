@@ -6,7 +6,7 @@ mod tap;
 use crate::address::{EffectSelector, OutputSelector, RouteDestination, SidechainOwner};
 pub use print::{PrintError, RowPrint, RowTaps};
 use std::collections::HashMap;
-pub use tap::{OutputTap, TapNode, TapPoint};
+pub use tap::{CaptureStage, OutputTap, PerformanceStage, TapNode, TapPoint};
 
 /// A lowered performance and its matching graph coordinates.
 #[derive(Debug)]
@@ -46,11 +46,17 @@ pub struct ContributionMap {
     owners: BTreeMap<ClipId, BTreeSet<TrackId>>,
     pub(super) sources: Vec<Source>,
     pub(super) stages: Vec<Stage>,
-    /// Output owner to (insert bus, effect count before fader balance).
-    pub(super) inserts: HashMap<MixOwner, (usize, usize)>,
+    /// Graph insert boundary and authored slots before fader balance.
+    pub(super) inserts: HashMap<MixOwner, InsertBoundary>,
     pub(super) ports: HashMap<PresetId, std::sync::Arc<crate::address::PortIndex>>,
     pub(super) edges: Vec<Edge>,
     detectors: HashMap<RouteDestination, Option<(usize, EffectId)>>,
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct InsertBoundary {
+    pub slot: usize,
+    pub effects: Vec<EffectId>,
 }
 
 #[derive(Debug, PartialEq)]

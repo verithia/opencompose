@@ -51,6 +51,19 @@ impl Selector {
         matches!(self.root, Root::Project)
     }
 
+    pub(crate) fn is_complete_stage(&self) -> bool {
+        self.pass.is_none()
+            && self.time.is_none()
+            && matches!(self.root, Root::Bus(_) | Root::Placement(_))
+    }
+
+    pub(crate) fn project_range_bounds(self) -> Option<(String, String)> {
+        match (self.root, self.time) {
+            (Root::Project, Some(TimeRestriction::Range { start, end, .. })) => Some((start, end)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn parse(input: &str) -> Result<Self, Issue> {
         let (selector, tap) = Self::parse_signal(input)?;
         if tap.is_some() {

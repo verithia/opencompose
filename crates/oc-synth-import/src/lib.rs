@@ -138,11 +138,34 @@ pub fn load_project_patch_assets(
     params: &[(String, ParamValue)],
     root: Option<&std::path::Path>,
 ) -> Result<SynthPatch, String> {
+    load_patch_assets(params, root, None)
+}
+
+/// Load the same assets and attest only a self-contained portable OpenSynth file.
+pub fn load_project_patch_assets_with_evidence(
+    params: &[(String, ParamValue)],
+    root: Option<&std::path::Path>,
+    observed: &mut Option<document::LoadedPatchState>,
+) -> Result<SynthPatch, String> {
+    load_patch_assets(params, root, Some(observed))
+}
+
+fn load_patch_assets(
+    params: &[(String, ParamValue)],
+    root: Option<&std::path::Path>,
+    observed: Option<&mut Option<document::LoadedPatchState>>,
+) -> Result<SynthPatch, String> {
     let path = |value: &ParamValue| asset_path(value, root);
     let [native, foreign, content_root, wavetable] = project_patch_asset_paths(params);
     let mut patch = SynthPatch::default();
     if let Some(value) = native {
-        patch = document::PatchDocument::read_at(&path(value)?)?;
+        let path = path(value)?;
+        patch = match observed {
+            Some(observed) if foreign.is_none() && wavetable.is_none() => {
+                document::PatchDocument::read_at_with_evidence(&path, observed)?
+            }
+            _ => document::PatchDocument::read_at(&path)?,
+        };
     }
     if let Some(value) = foreign {
         let file = path(value)?;

@@ -662,11 +662,17 @@ impl Client<'_> {
             commit.reply["result"] = result;
             return Ok(receipt.acknowledge(commit, true));
         }
-        let transient_trial = !batch
-            && calls
-                .first()
-                .and_then(policy::Call::identity)
-                .is_some_and(|id| matches!(id, ToolId::TrialPrepare | ToolId::TrialCompare));
+        let transient_listening = !batch
+            && calls.first().is_some_and(|call| match call.identity() {
+                Some(ToolId::TrialPrepare | ToolId::TrialCompare) => true,
+                Some(ToolId::AudioCompare) => matches!(
+                    call.preview_args()
+                        .pointer("/blind/op")
+                        .and_then(Value::as_str),
+                    Some("prepare" | "replay")
+                ),
+                _ => false,
+            });
         let operation = receipt.operation();
         let mut entries: Vec<_> = calls
             .iter()
@@ -676,7 +682,19 @@ impl Client<'_> {
                     tool: id.map_or("unknown_tool", ToolId::name).to_owned(),
                     description: call.description().map(str::to_owned),
                     status: None,
-                    args_preview: id.and_then(|_| bounded_args_preview(call.preview_args())),
+                    args_preview: id.and_then(|id| {
+                        let args = call.preview_args();
+                        if id == ToolId::AudioCompare && args.get("blind").is_some() {
+                            let op = args.pointer("/blind/op").and_then(Value::as_str);
+                            return match op {
+                                Some("prepare" | "replay" | "judge") => {
+                                    Some(json!({"blind": {"op": op}}).to_string())
+                                }
+                                _ => None,
+                            };
+                        }
+                        bounded_args_preview(args)
+                    }),
                     ok: true,
                     error_code: None,
                     error_message: None,
@@ -733,7 +751,7 @@ impl Client<'_> {
             &entries,
             receipt.recovering,
         );
-        if transient_trial && reply["ok"] == true {
+        if transient_listening && reply["ok"] == true {
             return receipt.finish_transient(reply);
         }
         receipt.finish(reply)
@@ -1088,6 +1106,27 @@ impl Client<'_> {
                 scoped["out_dir"] = json!(out);
                 (self.dispatch)(id, &scoped, owner)
             }
+            ToolId::AudioCompare if args.get("blind").is_some() => {
+                use crate::agent_tools::audio_analysis::decode_blind;
+                use crate::ai::sessions::blind_listening::Authority;
+                decode_blind(args)
+                    .and_then(|command| {
+                        self.host.store.blind_listening(
+                            &binding.session,
+                            Authority::Terminal(&binding.host),
+                            command,
+                            cancel,
+                        )
+                    })
+                    .map(Dispatched::from)
+                    .map_err(|error| {
+                        DispatchFailure::tool(
+                            "analysis",
+                            error.kind().map(str::to_owned),
+                            error.to_string(),
+                        )
+                    })
+            }
             ToolId::AnalyzeNotes | ToolId::AudioAnalyze | ToolId::AudioCompare => {
                 let keys: &[&str] = if id == ToolId::AudioCompare {
                     &["reference", "candidate"]
@@ -1369,7 +1408,15 @@ impl Client<'_> {
             }
             let entry = &mut entries[index];
             entry.status = Some(ExternalCallStatus::Done);
-            entry.result_preview = bounded_result_preview(&result);
+            entry.result_preview = if call.id == ToolId::AudioCompare
+                && result
+                    .pointer("/blind/status")
+                    .is_some_and(|status| status == "awaiting_judgment")
+            {
+                Some(json!({"blind": {"status": "awaiting_judgment"}}).to_string())
+            } else {
+                bounded_result_preview(&result)
+            };
             entry.warnings = warnings;
             if edit {
                 let inner = self.state.lock_inner();

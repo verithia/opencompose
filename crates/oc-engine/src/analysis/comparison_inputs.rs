@@ -6,8 +6,9 @@ use std::path::Path;
 
 use super::{
     AudioBuffer, CompareOptions, ComparisonAlignment, ComparisonCancellation, ComparisonShape,
-    PreparedComparisonWav, check_comparison_budget, check_comparison_input,
-    check_listening_pair_budget, comparison_plan, prepare_comparison_wav,
+    LevelMetrics, PreparedComparisonWav, SingleMeasurementValidity, check_comparison_budget,
+    check_comparison_input, check_listening_pair_budget, comparison_plan,
+    level_window_measurement_validity_cancellable, prepare_comparison_wav_frames,
     prepare_comparison_wav_reader,
 };
 use crate::audio_clip;
@@ -37,6 +38,12 @@ pub struct ComparisonInput {
 pub struct ComparisonPair {
     pub reference: ComparisonInput,
     pub candidate: ComparisonInput,
+}
+
+/// An already verified source. Its path is a decoder hint and diagnostic label.
+pub struct OpenedComparisonSource<'a> {
+    pub path: &'a Path,
+    pub file: File,
 }
 
 /// A render artifact opened by the caller, with its verified native geometry.
@@ -74,6 +81,7 @@ pub fn check_project_clock_comparison_budget(
 
 fn stage_project_clock_wav(
     input: ProjectClockWav<'_>,
+    frames: std::ops::Range<usize>,
 ) -> Result<PreparedComparisonWav<'_, impl Read + Seek>, String> {
     let reader = crate::wav::open_file_reader(input.file)
         .map_err(|error| format!("{}: {error}", input.path.display()))?;
@@ -87,7 +95,7 @@ fn stage_project_clock_wav(
     {
         return Err("project-clock WAV does not match its declared native geometry".into());
     }
-    prepare_comparison_wav_reader(input.path, reader, None)
+    prepare_comparison_wav_frames(input.path, reader, frames)
 }
 
 /// Read two complete native spans, bounding both inputs before decoding PCM.
@@ -100,9 +108,13 @@ pub fn read_project_clock_pair_cancellable(
     let reference_error = |error: String| format!("comparison reference failed: {error}");
     let candidate_error = |error: String| format!("comparison candidate failed: {error}");
     cancel.check()?;
-    let reference = stage_project_clock_wav(reference).map_err(reference_error)?;
+    let reference_frames = reference.frames;
+    let reference =
+        stage_project_clock_wav(reference, 0..reference_frames).map_err(reference_error)?;
     cancel.check()?;
-    let candidate = stage_project_clock_wav(candidate).map_err(candidate_error)?;
+    let candidate_frames = candidate.frames;
+    let candidate =
+        stage_project_clock_wav(candidate, 0..candidate_frames).map_err(candidate_error)?;
     comparison_plan(
         reference.shape(),
         candidate.shape(),
@@ -121,6 +133,17 @@ pub fn read_project_clock_pair_cancellable(
             .finish(cancel)
             .map_err(candidate_error)?,
     })
+}
+
+/// Native level evidence for one verified project-clock artifact window.
+pub fn measure_project_clock_window(
+    input: ProjectClockWav<'_>,
+    frames: std::ops::Range<usize>,
+    cancel: ComparisonCancellation<'_>,
+) -> Result<(LevelMetrics, SingleMeasurementValidity), String> {
+    cancel.check()?;
+    let (buffer, _) = stage_project_clock_wav(input, frames)?.decode_cancellable(cancel)?;
+    level_window_measurement_validity_cancellable(&buffer, cancel).map_err(str::to_owned)
 }
 
 enum Pending<'a, R> {
@@ -152,22 +175,35 @@ impl<R: Read + Seek> Pending<'_, R> {
     }
 }
 
-fn stage_wav(
-    path: &Path,
+struct ComparisonMedia<'a> {
+    path: &'a Path,
+    opened: Option<File>,
+}
+
+fn stage_wav<'a>(
+    input: &mut ComparisonMedia<'a>,
     window: Option<(f64, f64)>,
-) -> Result<Option<PreparedComparisonWav<'_, impl Read + Seek>>, String> {
+) -> Result<Option<PreparedComparisonWav<'a, impl Read + Seek + use<>>>, String> {
+    let path = input.path;
     if path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
     {
-        return prepare_comparison_wav(path, window).map(Some);
+        let file = input
+            .opened
+            .take()
+            .map_or_else(|| File::open(path), Ok)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let reader = crate::wav::open_file_reader(file)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        return prepare_comparison_wav_reader(path, reader, window).map(Some);
     }
     Ok(None)
 }
 
 fn prepare<'a, R: Read + Seek>(
     wav: Option<PreparedComparisonWav<'a, R>>,
-    path: &Path,
+    input: ComparisonMedia<'_>,
     window: Option<(f64, f64)>,
     other: Option<ComparisonShape>,
     cancel: ComparisonCancellation<'_>,
@@ -177,9 +213,9 @@ fn prepare<'a, R: Read + Seek>(
         return Ok(Pending::Wav(wav));
     }
     let (buffer, start_s) = if let Some((start, duration)) = window {
-        decode_window(path, start, duration, other, cancel)?
+        decode_window(input, start, duration, other, cancel)?
     } else {
-        (decode_stream(path, other, cancel)?, 0.0)
+        (decode_stream(input.path, other, cancel)?, 0.0)
     };
     Ok(Pending::Media(ComparisonInput {
         buffer,
@@ -189,7 +225,7 @@ fn prepare<'a, R: Read + Seek>(
 }
 
 fn decode_window(
-    path: &Path,
+    input: ComparisonMedia<'_>,
     start: f64,
     duration: f64,
     other: Option<ComparisonShape>,
@@ -197,7 +233,8 @@ fn decode_window(
 ) -> Result<(AudioBuffer, f64), String> {
     let mut channels = vec![Vec::new(), Vec::new()];
     let extent = audio_clip::visit_passage(
-        path,
+        input.path,
+        input.opened,
         start,
         duration,
         || cancel.check().map_err(Into::into),
@@ -374,14 +411,59 @@ pub fn read_comparison_pair_cancellable(
     mode: ComparisonMode,
     cancel: ComparisonCancellation<'_>,
 ) -> Result<ComparisonPair, String> {
+    read_pair(
+        ComparisonMedia {
+            path: reference,
+            opened: None,
+        },
+        ComparisonMedia {
+            path: candidate,
+            opened: None,
+        },
+        window,
+        mode,
+        cancel,
+    )
+}
+
+/// Read a listening window from both already verified handles. Use their
+/// paths only as format hints and for diagnostic labels.
+pub fn read_open_listening_pair_cancellable(
+    reference: OpenedComparisonSource<'_>,
+    candidate: OpenedComparisonSource<'_>,
+    window: ComparisonWindow,
+    cancel: ComparisonCancellation<'_>,
+) -> Result<ComparisonPair, String> {
+    read_pair(
+        ComparisonMedia {
+            path: reference.path,
+            opened: Some(reference.file),
+        },
+        ComparisonMedia {
+            path: candidate.path,
+            opened: Some(candidate.file),
+        },
+        Some(window),
+        ComparisonMode::ListeningOnly,
+        cancel,
+    )
+}
+
+fn read_pair(
+    mut reference: ComparisonMedia<'_>,
+    mut candidate: ComparisonMedia<'_>,
+    window: Option<ComparisonWindow>,
+    mode: ComparisonMode,
+    cancel: ComparisonCancellation<'_>,
+) -> Result<ComparisonPair, String> {
     cancel.check()?;
     let reference_error = |error: String| format!("comparison reference failed: {error}");
     let candidate_error = |error: String| format!("comparison candidate failed: {error}");
     let reference_window = window.map(|w| (w.reference_start, w.duration));
     let candidate_window = window.map(|w| (w.candidate_start, w.duration));
-    let reference_wav = stage_wav(reference, reference_window).map_err(reference_error)?;
+    let reference_wav = stage_wav(&mut reference, reference_window).map_err(reference_error)?;
     cancel.check()?;
-    let candidate_wav = stage_wav(candidate, candidate_window).map_err(candidate_error)?;
+    let candidate_wav = stage_wav(&mut candidate, candidate_window).map_err(candidate_error)?;
     let candidate_shape = candidate_wav.as_ref().map(PreparedComparisonWav::shape);
     let reference = prepare(
         reference_wav,
@@ -420,6 +502,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn blind_comparison_reads_the_verified_handles_without_reopening_the_names() {
+        let folder = tempfile::tempdir().unwrap();
+        let samples: Vec<_> = (0..48_000)
+            .map(|frame| 0.2 * (std::f32::consts::TAU * 220.0 * frame as f32 / 48_000.0).sin())
+            .collect();
+        let wav = folder.path().join("retained.wav");
+        std::fs::write(&wav, crate::wav::mono_wav_bytes(&samples, 48_000).unwrap()).unwrap();
+        let verified = File::open(&wav).unwrap();
+        let hidden = folder.path().join("unlinked-from-retained-name.wav");
+        std::fs::rename(&wav, hidden).unwrap();
+        std::fs::write(&wav, b"replacement").unwrap();
+        let compressed =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sf3-tone-22050.ogg");
+        let opened_media = File::open(compressed).unwrap();
+        let path_hint = folder.path().join("missing.ogg");
+        let pair = read_open_listening_pair_cancellable(
+            OpenedComparisonSource {
+                path: &wav,
+                file: verified,
+            },
+            OpenedComparisonSource {
+                path: &path_hint,
+                file: opened_media,
+            },
+            ComparisonWindow {
+                reference_start: 0.0,
+                candidate_start: 0.0,
+                duration: 0.01,
+            },
+            ComparisonCancellation::default(),
+        )
+        .unwrap();
+        assert_eq!(pair.reference.buffer.channels.len(), 1);
+        assert_eq!(pair.reference.buffer.frames(), 480);
+        assert_eq!(pair.candidate.buffer.sample_rate, 22_050);
+        assert_eq!(pair.candidate.buffer.frames(), 221);
+    }
+
+    #[test]
     fn comparison_cancellation_stops_compressed_scan_during_lead_in() {
         use std::cell::Cell;
 
@@ -429,6 +550,7 @@ mod tests {
         let started = Cell::new(false);
         let error = audio_clip::visit_passage(
             &path,
+            None,
             duration * 0.75,
             duration * 0.1,
             || {

@@ -346,6 +346,23 @@ pub(super) enum EditPreparation {
     Clip(Box<PreparedProposal>),
 }
 
+pub(super) fn dispatch_blind_comparison(
+    store: &Store,
+    session: &str,
+    incarnation: &str,
+    args: &Value,
+    cancel: &AtomicBool,
+) -> Result<Dispatched, Value> {
+    use crate::agent_tools::audio_analysis::decode_blind;
+    use crate::ai::sessions::blind_listening::Authority;
+    decode_blind(args)
+        .and_then(|command| {
+            store.blind_listening(session, Authority::Panel(incarnation), command, cancel)
+        })
+        .map(Dispatched::from)
+        .map_err(|error| json!({"ok": false, "code": error.kind(), "error": error.to_string()}))
+}
+
 /// Resolve only explicit native references here. The registry keeps the
 /// ordinary file-path routes and owns all analysis arguments.
 pub(super) fn dispatch_native_analysis(
@@ -566,6 +583,26 @@ impl Host for AppHost {
             .and_then(|def| crate::tool_registry::validate_args(&def, args));
         if let Err(message) = checked {
             return Err(refusal(&message));
+        }
+        if tool == "audio_compare" && args.get("blind").is_some() {
+            let session = self.session_id.clone();
+            let incarnation = self.incarnation.clone().ok_or_else(|| {
+                json!({"ok": false, "code": "blind_listening.unavailable", "error": "Blind listening requires a saved conversation."})
+            })?;
+            let args = args.clone();
+            let stop = cancel.flag();
+            return self
+                .blocking(move |_| {
+                    dispatch_blind_comparison(
+                        &Store::config(),
+                        &session,
+                        &incarnation,
+                        &args,
+                        &stop,
+                    )
+                })
+                .await
+                .map_err(|error| refusal(&error))?;
         }
         let publishes = may_publish_project(tool);
         if publishes {

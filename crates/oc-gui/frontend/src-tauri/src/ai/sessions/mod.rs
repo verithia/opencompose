@@ -35,6 +35,7 @@
 //! copies the files its inherited rows name, and a read validates the hash and
 //! bounds the bytes it loads.
 mod artifacts;
+pub(crate) mod blind_listening;
 pub(crate) mod continuity;
 pub(crate) mod native_audio;
 mod summary;

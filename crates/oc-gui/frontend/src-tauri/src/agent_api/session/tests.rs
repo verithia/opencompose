@@ -18,6 +18,7 @@ use std::{
 };
 use tauri::test::{MockRuntime, mock_builder, mock_context, noop_assets};
 
+mod blind_listening;
 mod desktop_permit;
 mod form;
 mod local_edits;
@@ -4445,6 +4446,12 @@ fn retained_audition_reports_file_geometry_and_compares_to_a_48k_reference() {
         let artifact = rig.send(json!({"action":"artifact","id":id}));
         assert_eq!(artifact["ok"], true, "{artifact}");
         assert_eq!(artifact["source_render_format"], *retained);
+        let derivation = &artifact["listening_derivation"];
+        assert_eq!(derivation, &result["listening_derivation"]);
+        assert_eq!(derivation["input_nyquist_hz"], 24_000.0);
+        assert_eq!(derivation["bandwidth_ceiling_hz"], f64::from(rate) * 0.5);
+        assert_eq!(derivation["channel"], "stereo");
+        assert_eq!(derivation["resampled"], rate != 48_000);
         let inline = &artifact["inline_audio_format"];
         assert_eq!(inline, &result["inline_audio_format"]);
         let bytes = base64::engine::general_purpose::STANDARD

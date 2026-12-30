@@ -672,7 +672,10 @@ fn saved_audition_preview_preserves_archived_bytes_and_rejects_outside_files() {
     let archive = root.join("audition-media");
     std::fs::create_dir_all(&archive).unwrap();
     let bytes = oc_engine::wav::pcm_wav_bytes(&[0.25, -0.5, 0.125, 0.75], 24_000, 2).unwrap();
-    let name = format!("{}.wav", "a".repeat(64));
+    let name = format!(
+        "{}.wav",
+        crate::project_data::content_sha256_bytes(&bytes).unwrap()
+    );
     let path = archive.join(&name);
     std::fs::write(&path, &bytes).unwrap();
     let preview = crate::commands::read_saved_audition(&root, &path).unwrap();
@@ -683,6 +686,10 @@ fn saved_audition_preview_preserves_archived_bytes_and_rejects_outside_files() {
             .unwrap(),
         bytes,
     );
+    let mut altered = bytes.clone();
+    *altered.last_mut().unwrap() ^= 1;
+    std::fs::write(&path, &altered).unwrap();
+    assert!(crate::commands::read_saved_audition(&root, &path).is_err());
     let outside = root.join(&name);
     std::fs::write(&outside, &bytes).unwrap();
     assert!(crate::commands::read_saved_audition(&root, &outside).is_err());

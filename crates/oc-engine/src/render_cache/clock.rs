@@ -2,6 +2,8 @@
 
 use super::clock_dependencies::CaptureDependencies;
 use super::*;
+use crate::graph::StageCapture;
+pub use crate::graph::StageTap;
 use serde::{Deserialize, Serialize};
 
 /// Maximum number of explicit signal requests in a single synchronized capture.
@@ -32,6 +34,8 @@ pub(super) struct RangeClock {
     pub(super) tracks: Vec<RangeTrackTiming>,
     bus_trim_frames: Vec<u32>,
     pub(super) output_frames: usize,
+    start_frame: u64,
+    pub(super) stages: Vec<StageTap>,
     pub(super) dependencies: Option<CaptureDependencies>,
 }
 
@@ -92,6 +96,46 @@ impl RangeClock {
         Ok(())
     }
 
+    pub(super) fn prepare_stages(
+        &self,
+        graph: &AudioGraph,
+        layout: &mut MixLayout,
+    ) -> Result<Vec<StageCapture>, String> {
+        if !self.stages.is_empty() && self.timing.graph_start_frame != 0 {
+            return Err(
+                "A synchronized stage requires graph history from the project origin".into(),
+            );
+        }
+        let covered = self
+            .captured_end_frame()
+            .saturating_sub(self.start_frame)
+            .min(self.output_frames as u64) as usize;
+        self.stages
+            .iter()
+            .map(|tap| {
+                let trim = graph
+                    .stage_latency(tap)
+                    .ok_or("The graph does not process the requested synchronized stage")?;
+                let end = self
+                    .start_frame
+                    .saturating_add(covered as u64)
+                    .saturating_add(u64::from(trim));
+                if covered != 0 {
+                    layout.render_total = layout.render_total.max(
+                        usize::try_from(end).map_err(|_| "Synchronized stage frame overflow")?,
+                    );
+                }
+                Ok(StageCapture::new(
+                    tap.clone(),
+                    trim,
+                    self.start_frame.saturating_add(u64::from(trim)),
+                    covered,
+                    self.output_frames,
+                ))
+            })
+            .collect()
+    }
+
     pub(super) fn captured_end_frame(&self) -> u64 {
         self.timing.program_end_frame + self.timing.tail_frames
     }
@@ -104,6 +148,14 @@ pub type SynchronizedRangeWithBuses = (
     Vec<RangeTrackTiming>,
     Vec<(String, Vec<f32>)>,
 );
+
+/// A stage observed from the same processing pass as the other range taps.
+pub struct RangeStageOutput {
+    pub tap: StageTap,
+    pub samples: Vec<f32>,
+    /// Leading frames removed from this exact graph stage for project alignment.
+    pub trim_frames: Option<u32>,
+}
 
 impl RenderCache {
     /// Capture the master and pre-routing track taps on the same project clock.
@@ -147,9 +199,10 @@ impl RenderCache {
             instances,
             request,
             buses,
+            &[],
             false,
         )
-        .map(|(capture, _)| capture)
+        .map(|(capture, _, _)| capture)
     }
 
     /// Capture repeatability facts for the tapped signals alongside native PCM.
@@ -162,18 +215,51 @@ impl RenderCache {
         request: RangeRenderRequest,
         buses: &[String],
     ) -> Result<(SynchronizedRangeWithBuses, RangeDependencies), String> {
-        let (capture, dependencies) = self.capture_synchronized_range(
+        let (capture, dependencies, _) = self.render_synchronized_range_with_stages(
             project,
             soundfont,
             sample_rate,
             instances,
             request,
             buses,
+            &[],
+        )?;
+        Ok((capture, dependencies))
+    }
+
+    /// Observe individual source and insert stages without changing the graph.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_synchronized_range_with_stages(
+        &mut self,
+        project: &Project,
+        soundfont: &Path,
+        sample_rate: u32,
+        instances: &mut HashMap<String, ClapInstance>,
+        request: RangeRenderRequest,
+        buses: &[String],
+        stages: &[StageTap],
+    ) -> Result<
+        (
+            SynchronizedRangeWithBuses,
+            RangeDependencies,
+            Vec<RangeStageOutput>,
+        ),
+        String,
+    > {
+        let (capture, dependencies, stages) = self.capture_synchronized_range(
+            project,
+            soundfont,
+            sample_rate,
+            instances,
+            request,
+            buses,
+            stages,
             true,
         )?;
         Ok((
             capture,
             dependencies.ok_or("Missing synchronized dependency evidence")?,
+            stages,
         ))
     }
 
@@ -186,15 +272,29 @@ impl RenderCache {
         instances: &mut HashMap<String, ClapInstance>,
         request: RangeRenderRequest,
         buses: &[String],
+        stages: &[StageTap],
         prove_dependencies: bool,
-    ) -> Result<(SynchronizedRangeWithBuses, Option<RangeDependencies>), String> {
+    ) -> Result<
+        (
+            SynchronizedRangeWithBuses,
+            Option<RangeDependencies>,
+            Vec<RangeStageOutput>,
+        ),
+        String,
+    > {
         if request.tracks.is_some() || (!prove_dependencies && !request.stems && buses.is_empty()) {
             return Err(
                 "A synchronized range requires the full graph and a track or bus tap".into(),
             );
         }
-        if buses.len() > MAX_EXPLICIT_TAPS {
-            return Err("A synchronized range accepts at most 16 bus taps".into());
+        if buses.len().saturating_add(stages.len()) > MAX_EXPLICIT_TAPS {
+            return Err("A synchronized range accepts at most 16 explicit taps".into());
+        }
+        for (index, tap) in stages.iter().enumerate() {
+            tap.validate(project)?;
+            if stages[..index].contains(tap) {
+                return Err("A synchronized stage was requested twice".into());
+            }
         }
         if buses
             .iter()
@@ -208,6 +308,8 @@ impl RenderCache {
         let start = request.start_sample;
         self.range_clock = Some(RangeClock {
             dependencies: prove_dependencies.then(CaptureDependencies::default),
+            start_frame: start,
+            stages: stages.to_vec(),
             ..Default::default()
         });
         let result = self.render_range(project, soundfont, sample_rate, instances, request);
@@ -223,11 +325,9 @@ impl RenderCache {
             .saturating_sub(start)
             .min(result.frames as u64) as usize;
         let mut returned = Vec::with_capacity(buses.len());
+        let mut capture = capture.unwrap_or_default();
         if !buses.is_empty() {
-            let mut signals: HashMap<_, _> = capture
-                .into_iter()
-                .flat_map(|capture| capture.buses)
-                .collect();
+            let mut signals: HashMap<_, _> = capture.buses.drain(..).collect();
             for (index, name) in buses.iter().enumerate() {
                 let mut samples = vec![0.0; result.frames * 2];
                 if let Some(&trim) = clock.bus_trim_frames.get(index) {
@@ -245,12 +345,42 @@ impl RenderCache {
                 returned.push((name.clone(), samples));
             }
         }
+        let mut stage_buffers: HashMap<_, _> = capture
+            .stages
+            .drain(..)
+            .map(|stage| (stage.tap.clone(), stage))
+            .collect();
+        let outputs = stages
+            .iter()
+            .map(|tap| {
+                let (trim_frames, samples) = match stage_buffers.remove(tap) {
+                    Some(stage) if stage.samples.len() == result.frames * 2 => {
+                        (Some(stage.trim_frames), stage.samples)
+                    }
+                    _ if covered == 0 => (None, vec![0.0; result.frames * 2]),
+                    _ => {
+                        return Err(
+                            "The synchronized graph did not return a requested stage".to_owned()
+                        );
+                    }
+                };
+                Ok(RangeStageOutput {
+                    tap: tap.clone(),
+                    samples,
+                    trim_frames,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let dependencies = clock
             .dependencies
             .map(|dependencies| {
-                dependencies.finish(clock.tracks.len(), buses, self.cancel.as_ref())
+                dependencies.finish(clock.tracks.len(), buses, stages, self.cancel.as_ref())
             })
             .transpose()?;
-        Ok(((result, clock.timing, clock.tracks, returned), dependencies))
+        Ok((
+            (result, clock.timing, clock.tracks, returned),
+            dependencies,
+            outputs,
+        ))
     }
 }

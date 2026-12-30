@@ -265,7 +265,7 @@ impl Grant {
 
     fn clock(&self, token: &str) -> Value {
         match &self.provenance {
-            Provenance::Capture { artifact } => json!(artifact.context),
+            Provenance::Capture { artifact } => json!(artifact.context.receipt()),
             Provenance::Audition { clock, .. } => {
                 let mut value = json!(clock);
                 value["capture_id"] = json!(token);
@@ -289,6 +289,25 @@ impl Grant {
             result["capture_validity"] = json!(artifact.source.validity);
         }
         Ok(())
+    }
+
+    pub(super) fn blind_source_digest(&self) -> Option<&str> {
+        match &self.provenance {
+            Provenance::Capture { artifact } if !artifact.context.provisional => {
+                Some(&artifact.output_sha256)
+            }
+            Provenance::Audition {
+                clock,
+                output_sha256,
+                ..
+            } if !clock.provisional
+                && !clock.partial_render
+                && clock.audition_start_s.is_none() =>
+            {
+                Some(output_sha256)
+            }
+            _ => None,
+        }
     }
 
     pub(super) fn register(&self, session_dir: &Path) -> Result<(), String> {
@@ -399,7 +418,11 @@ fn trim_grants(
             .parent()
             .and_then(Path::parent)
             .ok_or("Missing native audio archive")?;
-        let pinned = active_pins(root, session_dir);
+        let mut pinned = active_pins(root, session_dir);
+        pinned.extend(super::blind_listening::pinned_tokens(
+            root,
+            Some(session_dir),
+        ));
         grants.retain(|entry| {
             entry
                 .path()
@@ -519,7 +542,7 @@ impl Store {
         })
     }
 
-    fn open_native_grant(
+    pub(super) fn open_native_grant(
         &self,
         session: &str,
         reference: &str,
@@ -666,14 +689,12 @@ impl Store {
         }
         let mut protected = pinned_tokens(&self.root, Some(&session_dir));
         protected.extend(tokens.iter().map(|token| (*token).to_owned()));
-        let bytes = protected.iter().fold(0u64, |bytes, token| {
-            let wav = audition_archive::render_dir(&self.root).join(format!("{token}.wav"));
-            bytes
-                .saturating_add(audition_archive::regular_len(&wav))
-                .saturating_add(audition_archive::regular_len(
-                    &crate::render_clock::sidecar_path(&wav),
-                ))
-        });
+        let mut paths: HashSet<_> = protected
+            .iter()
+            .map(|token| audition_archive::render_dir(&self.root).join(format!("{token}.wav")))
+            .collect();
+        paths.extend(super::blind_listening::pinned_paths(&self.root, None));
+        let bytes = audition_archive::pinned_bytes(&paths);
         if bytes
             > audition_archive::AUDITION_ARCHIVE_BUDGET
                 - crate::commands::AUDITION_MAX_BASE64_BYTES as u64
@@ -789,6 +810,7 @@ pub(crate) mod tests {
                     track_index,
                     bus: None,
                     detector: None,
+                    stage: None,
                     owner_id: track_index.map(|row| row as u64 + 10),
                     outputs: Vec::new(),
                     attribution_limits: Vec::new(),
@@ -812,6 +834,7 @@ pub(crate) mod tests {
                 content_epoch: revision + 1,
                 dsl_sha: "b".repeat(64),
                 musical_clock_sha256: Some("c".repeat(64)),
+                musical_grid: None,
                 provisional: false,
                 dependency_scope: DependencyScope::Document,
                 sample_rate: 48_000,
@@ -994,14 +1017,17 @@ pub(crate) mod tests {
         for inconsistent in [
             RenderSource {
                 detector: Some("room.fx(duck).sidechain1".into()),
+                stage: None,
                 ..detector.clone()
             },
             RenderSource {
                 detector: Some("bus(room).fx(duck).sidechain2".into()),
+                stage: None,
                 ..detector.clone()
             },
             RenderSource {
                 detector: Some("bus(room)".into()),
+                stage: None,
                 ..detector.clone()
             },
             RenderSource {

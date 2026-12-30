@@ -3511,28 +3511,13 @@ fn sampler_windows_terminal_cold_and_continued_seek_keep_the_full_mix_dirty() {
 }
 
 #[test]
-fn synchronized_dependencies_use_direct_sampler_media_and_qualify_kit_timing() {
+fn synchronized_dependencies_verify_sampler_media_and_kit_timing() {
     let root = tempfile::tempdir().unwrap();
     window_sample(root.path(), 8_000, 0.2, 0);
-    let render = |source: &str| {
-        let project = oc_dsl::authored::parse(source).unwrap().lower().unwrap();
+    let render = |source: &str, end| {
         let mut cache = RenderCache::new();
         cache.set_resource_root(Some(root.path().into()));
-        cache
-            .render_synchronized_range_with_dependencies(
-                &project,
-                Path::new("unused.sf2"),
-                8_000,
-                &mut HashMap::new(),
-                RangeRenderRequest {
-                    start_sample: 0,
-                    end_sample: 2_000,
-                    tracks: None,
-                    stems: true,
-                },
-                &[],
-            )
-            .unwrap()
+        synchronized_sample_proof(&mut cache, source, end)
     };
     let sampler = r#"@project
   tempo: 120
@@ -3544,13 +3529,13 @@ fn synchronized_dependencies_use_direct_sampler_media_and_qualify_kit_timing() {
 @track row
   clip: line [0 - 1q]
 "#;
-    let ((first, ..), proof) = render(sampler);
+    let ((first, ..), proof) = render(sampler, 2_000);
     assert!(first.audio.iter().any(|value| value.abs() > 0.01));
     assert!(proof.master.deterministic, "{:?}", proof.master.issues);
     assert_eq!(proof.master.media.len(), 1);
     let original = &proof.master.media.first().unwrap().sha256;
     window_sample(root.path(), 8_000, 0.05, 0);
-    let ((changed, ..), proof) = render(sampler);
+    let ((changed, ..), proof) = render(sampler, 2_000);
     assert_ne!(first.audio, changed.audio);
     assert_ne!(proof.master.media.first().unwrap().sha256, *original);
     let kit = r#"@project
@@ -3564,16 +3549,255 @@ fn synchronized_dependencies_use_direct_sampler_media_and_qualify_kit_timing() {
 @track row
   clip: line [0 - 1q]
 "#;
-    let ((output, ..), kit_proof) = render(kit);
+    let ((output, short_timing, ..), kit_proof) = render(kit, 25_000);
     assert!(output.audio.iter().any(|value| value.abs() > 0.01));
-    assert!(!kit_proof.master.deterministic);
+    assert!(output.audio[44_000..].iter().all(|&value| value == 0.0));
     assert!(
-        kit_proof
+        kit_proof.master.deterministic,
+        "{:?}",
+        kit_proof.master.issues
+    );
+    assert_eq!(kit_proof.master.media, proof.master.media);
+
+    window_sample(root.path(), 28_000, 0.2, 0);
+    let ((held, long_timing, ..), long_proof) = render(kit, 25_000);
+    assert!(
+        long_proof.master.deterministic,
+        "{:?}",
+        long_proof.master.issues
+    );
+    assert!(long_timing.program_end_frame > short_timing.program_end_frame);
+    assert!(held.audio[44_000..].iter().any(|value| value.abs() > 0.01));
+    assert_ne!(long_proof.master.media, kit_proof.master.media);
+
+    let missing = kit.replace(
+        "  layer kick",
+        "  layer kick | low: 127, high: 127, sample: \"missing.wav\"\n  layer kick",
+    );
+    let ((missing, ..), missing_proof) = render(&missing, 2_000);
+    assert!(missing.audio.iter().any(|value| value.abs() > 0.01));
+    assert!(!missing_proof.master.deterministic);
+    assert!(
+        missing_proof
             .master
             .issues
             .contains(&DependencyIssue::InstrumentTimingUnverified)
     );
-    assert_eq!(kit_proof.master.media, proof.master.media);
+}
+
+fn synchronized_sample_proof(
+    cache: &mut RenderCache,
+    source: &str,
+    end: u64,
+) -> (SynchronizedRangeWithBuses, RangeDependencies) {
+    let project = oc_dsl::authored::parse(source).unwrap().lower().unwrap();
+    cache
+        .render_synchronized_range_with_dependencies(
+            &project,
+            Path::new("unused.sf2"),
+            8_000,
+            &mut HashMap::new(),
+            RangeRenderRequest {
+                start_sample: 0,
+                end_sample: end,
+                tracks: None,
+                stems: true,
+            },
+            &[],
+        )
+        .unwrap()
+}
+
+#[test]
+fn synchronized_dependencies_bind_portable_open_synth_state() {
+    use oc_synth::synth::{SynthPatch, document::PatchDocument};
+    let root = tempfile::tempdir().unwrap();
+    let write_state = |gain| {
+        let patch = PatchDocument {
+            version: PatchDocument::PORTABLE_VERSION,
+            name: "State proof".into(),
+            author: "OpenCompose test".into(),
+            category: "Test".into(),
+            use_policy: "Synthetic test fixture".into(),
+            patch: SynthPatch {
+                gain,
+                ..SynthPatch::default()
+            },
+        };
+        std::fs::write(root.path().join("voice.json"), patch.to_json().unwrap()).unwrap();
+    };
+    let source = r#"@project
+  tempo: 120
+@preset synth | source: builtin, plugin: "builtin.open_synth"
+  params: {open_synth_state_file: "voice.json", output.loudness_trim_db: 0}
+@clip line
+  - voice | preset: synth
+    @0 C4 1q
+@track row
+  clip: line [0 - 1q]
+"#;
+    let render = |source| {
+        let mut cache = RenderCache::new();
+        cache.set_resource_root(Some(root.path().into()));
+        synchronized_sample_proof(&mut cache, source, 2_000)
+    };
+    write_state(0.1);
+    let ((quiet, ..), quiet_proof) = render(source);
+    assert!(quiet.audio.iter().any(|value| value.abs() > 0.001));
+    assert!(
+        quiet_proof.master.deterministic,
+        "{:?}",
+        quiet_proof.master.issues
+    );
+    assert_eq!(quiet_proof.master.media.len(), 1);
+    let ((repeat, ..), repeat_proof) = render(source);
+    assert_eq!(quiet.audio, repeat.audio);
+    assert_eq!(quiet_proof.master, repeat_proof.master);
+
+    write_state(0.4);
+    let ((loud, ..), loud_proof) = render(source);
+    assert_ne!(quiet.audio, loud.audio);
+    assert!(
+        loud_proof.master.deterministic,
+        "{:?}",
+        loud_proof.master.issues
+    );
+    let quiet_state = quiet_proof.master.media.first().unwrap();
+    let loud_state = loud_proof.master.media.first().unwrap();
+    assert_eq!(quiet_state.reference_id, loud_state.reference_id);
+    assert_eq!(quiet_state.location_id, loud_state.location_id);
+    assert_ne!(quiet_state.sha256, loud_state.sha256);
+
+    let calibrated = source.replace(", output.loudness_trim_db: 0", "");
+    let (_, calibrated_proof) = render(&calibrated);
+    assert!(!calibrated_proof.master.deterministic);
+    assert!(
+        calibrated_proof
+            .master
+            .issues
+            .contains(&DependencyIssue::InstrumentStateUnverified)
+    );
+}
+
+#[test]
+fn synchronized_dependencies_refuse_media_replaced_after_source_preparation() {
+    use crate::render_cancel::RenderStage;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let root = tempfile::tempdir().unwrap();
+    window_sample(root.path(), 8_000, 0.2, 0);
+    let source = r#"@project
+  tempo: 120
+@kit kit
+  pad kick | note: C2, one_shot: true
+  layer kick | low: 1, high: 127, sample: "voice.wav"
+@clip line
+  - voice | preset: kit, ch: 10
+    @0 kick 16th
+@track row
+  clip: line [0 - 1q]
+"#;
+    let fresh = || {
+        let mut cache = RenderCache::new();
+        cache.set_resource_root(Some(root.path().into()));
+        cache
+    };
+    let ((reference, ..), _) = synchronized_sample_proof(&mut fresh(), source, 2_000);
+    let changed = std::sync::Arc::new(AtomicBool::new(false));
+    let once = changed.clone();
+    let path = root.path().to_owned();
+    let mut cache = fresh();
+    cache.set_progress(Box::new(move |progress| {
+        if progress.stage == RenderStage::Mixing && !once.swap(true, Ordering::SeqCst) {
+            window_sample(&path, 9_000, 0.05, 0);
+        }
+    }));
+    let ((output, ..), proof) = synchronized_sample_proof(&mut cache, source, 2_000);
+    assert!(changed.load(Ordering::SeqCst));
+    assert_eq!(reference.audio, output.audio);
+    assert!(!proof.master.deterministic);
+    assert!(
+        proof
+            .master
+            .issues
+            .contains(&DependencyIssue::MediaIdentityChanged)
+    );
+    assert!(proof.master.media.is_empty());
+}
+
+#[test]
+fn synchronized_dependencies_limit_facts_per_tap_without_discarding_pcm() {
+    use std::fmt::Write;
+    let root = tempfile::tempdir().unwrap();
+    window_sample(root.path(), 32, 0.002, 32);
+    let mut source = String::from("@project\n  tempo: 120\n");
+    for index in 0..=MAX_TAP_MEDIA_FACTS {
+        let path = format!("voice_{index}.wav");
+        std::fs::copy(root.path().join("voice.wav"), root.path().join(&path)).unwrap();
+        writeln!(source, "@clip clip_{index} | sample: \"{path}\"\n@track track_{index}\n  clip: clip_{index} [0 - 1q]").unwrap();
+    }
+    let mut cache = RenderCache::new();
+    cache.set_resource_root(Some(root.path().into()));
+    let ((range, ..), proof) = synchronized_sample_proof(&mut cache, &source, 2_000);
+    assert!(range.audio.iter().any(|sample| sample.abs() > 0.01));
+    assert!(!proof.master.deterministic);
+    assert!(
+        proof
+            .master
+            .issues
+            .contains(&DependencyIssue::EvidenceBudget)
+    );
+    assert_eq!(proof.master.media.len(), MAX_TAP_MEDIA_FACTS);
+    assert_eq!(proof.tracks.len(), MAX_TAP_MEDIA_FACTS + 1);
+    assert!(
+        proof
+            .tracks
+            .iter()
+            .all(|track| track.deterministic && track.media.len() == 1)
+    );
+}
+
+#[test]
+fn synchronized_dependencies_follow_muted_bus_stage_inputs() {
+    let root = tempfile::tempdir().unwrap();
+    window_sample(root.path(), 8_000, 0.2, 0);
+    let project = oc_dsl::authored::parse(
+        r#"@project
+  tempo: 120
+@bus room | mute
+@clip take | sample: "voice.wav", routes: [room]
+@track row
+  clip: take [0 - 1q]
+"#,
+    )
+    .unwrap()
+    .lower()
+    .unwrap();
+    let mut cache = RenderCache::new();
+    cache.set_resource_root(Some(root.path().into()));
+    let ((master, ..), proof, stages) = cache
+        .render_synchronized_range_with_stages(
+            &project,
+            Path::new("unused.sf2"),
+            8_000,
+            &mut HashMap::new(),
+            RangeRenderRequest {
+                start_sample: 0,
+                end_sample: 2_000,
+                tracks: None,
+                stems: false,
+            },
+            &[],
+            &[StageTap::Bus {
+                name: "room".into(),
+                effects: 0,
+            }],
+        )
+        .unwrap();
+    assert!(master.audio.iter().all(|&value| value == 0.0));
+    assert!(proof.master.media.is_empty());
+    assert!(stages[0].samples.iter().any(|value| value.abs() > 0.01));
+    assert!(proof.stages[0].deterministic);
+    assert_eq!(proof.stages[0].media.len(), 1);
 }
 
 #[test]

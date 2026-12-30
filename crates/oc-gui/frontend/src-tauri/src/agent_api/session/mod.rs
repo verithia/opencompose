@@ -504,15 +504,16 @@ impl Host {
         }
         if can(ToolId::AudioAnalyze) {
             guide.push(
-                "Pass native_reference when available or a retained source_render to audio_analyze for levels, spectrum or attacks. Check measurement_validity before using a score or band. For stereo direction, request stereo_evidence on up to four seconds.",
+                "Pass native_reference when available or a retained source_render to audio_analyze for levels, spectrum or attacks. Check measurement_validity before using a score or band. For stereo direction, request stereo_evidence on up to four seconds. For a frequency interval, request band_window with low_hz, high_hz and duration up to 30 seconds on the original reference.",
             );
         }
         if can(ToolId::AudioCompare) {
             guide.push(
                 "Pass two native_reference or retained source_render references to audio_compare.",
             );
+            guide.push("Use audio_compare with blind to hear anonymous gain-matched excerpts from verified retained audio. Judge the pair to reveal its sources and gain.");
             if clips && can(ToolId::RenderRange) {
-                guide.push("For timing, use one full-graph render_range with stems, float_wav and retain_audio all true. Use capture_buses for named bus outputs, capture_detectors for summed sidechain inputs and retain_tracks for priority rows. Together these can request 16 sources. Compare native_reference values from retained_sources with alignment=project_clock. Check the measured lag separately from the applied shift. For two committed versions of one tap, pass revision_pair with both capture IDs in order.");
+                guide.push("For timing, use one full-graph render_range with stems, float_wav and retain_audio all true. Use capture_buses for named bus outputs, capture_detectors for summed sidechain inputs, capture_stages for supported source or insert taps and retain_tracks for priority rows. Together these can request 16 sources. Compare native_reference values from retained_sources with alignment=project_clock. Check the measured lag separately from the applied shift. For two committed versions of one tap, pass revision_pair with both capture IDs in order.");
             }
         }
         let directory =

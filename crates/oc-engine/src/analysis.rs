@@ -23,8 +23,9 @@ use comparison_budget::{
     dtw_band_seconds, dtw_layout,
 };
 pub use comparison_inputs::{
-    ComparisonInput, ComparisonMode, ComparisonPair, ComparisonWindow, ProjectClockWav,
-    check_project_clock_comparison_budget, read_comparison_pair, read_comparison_pair_cancellable,
+    ComparisonInput, ComparisonMode, ComparisonPair, ComparisonWindow, OpenedComparisonSource,
+    ProjectClockWav, check_project_clock_comparison_budget, measure_project_clock_window,
+    read_comparison_pair, read_comparison_pair_cancellable, read_open_listening_pair_cancellable,
     read_project_clock_pair_cancellable,
 };
 pub use export::measure_export;
@@ -371,6 +372,18 @@ fn prepare_comparison_wav_reader<'a, R: std::io::Read + std::io::Seek>(
         }
         None => 0..available,
     };
+    prepare_comparison_wav_frames(path, reader, frames)
+}
+
+fn prepare_comparison_wav_frames<'a, R: std::io::Read + std::io::Seek>(
+    path: &'a Path,
+    reader: hound::WavReader<R>,
+    frames: std::ops::Range<usize>,
+) -> Result<PreparedComparisonWav<'a, R>, String> {
+    if frames.end > reader.duration() as usize {
+        return Err("The requested frame range is outside the WAV".into());
+    }
+    let spec = reader.spec();
     let shape = ComparisonShape {
         sample_rate: spec.sample_rate,
         channels: usize::from(spec.channels),
@@ -1653,9 +1666,16 @@ pub fn level_metrics(buffer: &AudioBuffer) -> LevelMetrics {
 pub fn level_window_measurement_validity(
     buffer: &AudioBuffer,
 ) -> (LevelMetrics, SingleMeasurementValidity) {
-    let (level, support) = level_metrics_cancellable(buffer, ComparisonCancellation::default())
-        .expect("the default level analysis never stops");
-    (
+    level_window_measurement_validity_cancellable(buffer, ComparisonCancellation::default())
+        .expect("the default level analysis never stops")
+}
+
+fn level_window_measurement_validity_cancellable(
+    buffer: &AudioBuffer,
+    cancel: ComparisonCancellation<'_>,
+) -> Result<(LevelMetrics, SingleMeasurementValidity), &'static str> {
+    let (level, support) = level_metrics_cancellable(buffer, cancel)?;
+    Ok((
         level,
         SingleMeasurementValidity::new(
             buffer,
@@ -1664,7 +1684,7 @@ pub fn level_window_measurement_validity(
                 ..SingleMetrics::default()
             },
         ),
-    )
+    ))
 }
 
 fn level_metrics_cancellable(

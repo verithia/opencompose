@@ -352,6 +352,7 @@ pub(crate) fn eager_audition_score(
         RangeSource {
             project,
             session: None,
+            stage_document: None,
         },
         &RangeRequest::default(),
         None,
@@ -375,7 +376,7 @@ fn fork_offline_plugin_instances_with_cancel(
     if !warnings.is_empty() {
         return Err(warnings.join("; "));
     }
-    let (mut snapshot, plans, authored, session) = {
+    let (mut snapshot, plans, authored, session, stage_document) = {
         let inner = state.lock_inner();
         if let OfflinePurpose::Window {
             filter: Some(filter),
@@ -463,6 +464,12 @@ fn fork_offline_plugin_instances_with_cancel(
             plans,
             authored,
             inner.authored.as_ref().and_then(|d| d.session.clone()),
+            match purpose {
+                OfflinePurpose::Window { request, .. } if !request.capture_stages.is_empty() => {
+                    inner.authored.clone()
+                }
+                _ => None,
+            },
         )
     };
     oc_engine::encode::validate_sample_rate(snapshot.sample_rate)?;
@@ -495,6 +502,7 @@ fn fork_offline_plugin_instances_with_cancel(
                         RangeSource {
                             project,
                             session: session.as_ref(),
+                            stage_document: stage_document.as_ref(),
                         },
                         request,
                         filter,
@@ -1614,6 +1622,7 @@ pub struct RangeRequest {
     /// Authored names, resolved to the matching fader stages during lowering.
     pub capture_buses: Vec<String>,
     pub capture_detectors: Vec<String>,
+    pub capture_stages: Vec<String>,
     pub start_s: Option<f64>,
     pub end_s: Option<f64>,
     pub start_bar: Option<u32>,
@@ -1626,7 +1635,7 @@ pub struct RangeRequest {
 
 impl RangeRequest {
     fn tap_count(&self) -> usize {
-        self.capture_buses.len() + self.capture_detectors.len()
+        self.capture_buses.len() + self.capture_detectors.len() + self.capture_stages.len()
     }
 }
 
@@ -2079,14 +2088,14 @@ fn stage_window_filtered<'a>(
         });
     if request.tap_count() > 0 {
         if !synchronize {
-            return Err("Capturing buses or detectors requires full-mix float WAV stems with no isolation or dry filter".into());
+            return Err("Synchronized taps require full-mix float WAV stems with no isolation or dry filter".into());
         }
         if request.tap_count() > crate::render_clock::MAX_EXPLICIT_TAPS
             || request.capture_buses.iter().enumerate().any(|(i, name)| {
                 name.trim().is_empty() || request.capture_buses[..i].contains(name)
             })
         {
-            return Err("Choose up to 16 distinct nonempty bus and detector targets".into());
+            return Err("Choose up to 16 distinct nonempty synchronized taps".into());
         }
     }
     // Both single-return audition and simultaneous export resolve the authored
@@ -2290,7 +2299,7 @@ fn stage_window_filtered<'a>(
         && request.tap_count() > 0
         && (!capture_clock || signal_taps.len() != request.tap_count())
     {
-        return Err("Synchronized bus capture requires an authored clip project".into());
+        return Err("Synchronized signal capture requires an authored clip project".into());
     }
     let cacheable =
         !capture_clock && !filter.is_some_and(|f| f.dry || f.is_targeted() || f.tap.is_some());
@@ -2316,6 +2325,7 @@ fn stage_window_filtered<'a>(
     });
     let eager_hit = prepared.is_some();
     let mut signals = Vec::new();
+    let mut stage_trims = Vec::new();
     let (mut rendered, mut cache, render_guard, timing) = if let Some(rendered) = prepared {
         (rendered, RenderCache::new(), None, None)
     } else {
@@ -2372,18 +2382,27 @@ fn stage_window_filtered<'a>(
             // capture. Only the latter publishes a manifest and extra files.
             let names = match tapped_bus {
                 Some(name) => vec![name.to_owned()],
-                None => signal_taps.iter().map(|tap| tap.node.clone()).collect(),
+                None => signal_taps
+                    .iter()
+                    .filter(|tap| tap.stage.is_none())
+                    .map(|tap| tap.node.clone())
+                    .collect(),
             };
-            let (capture, dependencies) = if capture_clock {
-                let (capture, dependencies) = cache.render_synchronized_range_with_dependencies(
+            let stage_requests: Vec<_> = signal_taps
+                .iter()
+                .filter_map(|tap| tap.stage.as_ref().map(|stage| stage.graph.clone()))
+                .collect();
+            let (capture, dependencies, stages) = if capture_clock {
+                let (capture, dependencies, stages) = cache.render_synchronized_range_with_stages(
                     &project,
                     &soundfont_path,
                     sample_rate,
                     &mut instances,
                     range,
                     &names,
+                    &stage_requests,
                 )?;
-                (capture, Some(dependencies))
+                (capture, Some(dependencies), stages)
             } else {
                 (
                     cache.render_synchronized_range_with_buses(
@@ -2395,6 +2414,7 @@ fn stage_window_filtered<'a>(
                         &names,
                     )?,
                     None,
+                    Vec::new(),
                 )
             };
             let (mut rendered, timing, tracks, mut captured) = capture;
@@ -2411,7 +2431,22 @@ fn stage_window_filtered<'a>(
                 rendered.audio = audio;
                 (rendered, None)
             } else {
-                signals = captured;
+                if stages.len() != stage_requests.len()
+                    || stages
+                        .iter()
+                        .zip(&stage_requests)
+                        .any(|(stage, requested)| {
+                            &stage.tap != requested || stage.samples.len() != rendered.audio.len()
+                        })
+                {
+                    return Err("The synchronized stages do not match the requested window".into());
+                }
+                signals.extend(captured.into_iter().map(|(_, samples)| samples));
+                for stage in stages {
+                    stage_trims.push(stage.trim_frames);
+                    signals.push(stage.samples);
+                }
+
                 (
                     rendered,
                     Some((
@@ -2471,6 +2506,9 @@ fn stage_window_filtered<'a>(
                     musical_clock_sha256: Some(crate::render_clock::musical_clock_id(
                         &project.properties,
                     )?),
+                    musical_grid: crate::render_clock::MusicalGrid::from_properties(
+                        &project.properties,
+                    ),
                     provisional: evidence.provisional,
                     dependency_scope: range_clock::dependency_scope(&project),
                     sample_rate,
@@ -2490,7 +2528,11 @@ fn stage_window_filtered<'a>(
                 sources,
                 dependencies.master,
                 row_dependencies,
-                dependencies.buses,
+                dependencies
+                    .buses
+                    .into_iter()
+                    .chain(dependencies.stages)
+                    .collect(),
             ))
         }
         (false, None, _, _) => None,
@@ -2499,6 +2541,14 @@ fn stage_window_filtered<'a>(
     let mut signal_taps = Vec::new();
     if let Some(mut rows) = plugins.rows {
         signal_taps = std::mem::take(&mut rows.signal_taps);
+        for (stage, trim) in signal_taps
+            .iter_mut()
+            .filter_map(|tap| tap.stage.as_mut())
+            .zip(stage_trims)
+        {
+            stage.provenance.tap_trim_frames = trim;
+        }
+
         rows.publish(&mut rendered)?;
     }
     cache.clear_render_controls();
@@ -2597,7 +2647,7 @@ fn stage_window_filtered<'a>(
         });
     }
     let mut signal_stems = Vec::new();
-    for (index, (tap, (_, buffer))) in signal_taps.iter().zip(&signals).enumerate() {
+    for (index, (tap, buffer)) in signal_taps.iter().zip(&signals).enumerate() {
         // Keep user names out of filenames and distinguish these from track stems.
         let path = output.with_extension(format!("tap-{index:02}.wav"));
         let pre_encode = write_stem(&path, buffer, range_clock::Signal::Explicit(tap))?;
@@ -2708,6 +2758,32 @@ impl AuditionSpan {
     }
 }
 
+/// Geometry describes sampling limits, without assuming recorded bandwidth.
+#[derive(Debug, Serialize)]
+pub struct ListeningDerivation {
+    channel: AuditionChannel,
+    input_sample_rate_hz: u32,
+    input_nyquist_hz: f64,
+    output_sample_rate_hz: u32,
+    bandwidth_ceiling_hz: f64,
+    resampled: bool,
+    encoding: &'static str,
+}
+
+impl ListeningDerivation {
+    fn new(channel: AuditionChannel, input: u32, output: u32) -> Self {
+        Self {
+            channel,
+            input_sample_rate_hz: input,
+            input_nyquist_hz: f64::from(input) * 0.5,
+            output_sample_rate_hz: output,
+            bandwidth_ceiling_hz: f64::from(input.min(output)) * 0.5,
+            resampled: input != output,
+            encoding: "pcm16_wav",
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct AuditionRangeResult {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2752,6 +2828,7 @@ pub struct AuditionRangeResult {
     pub bus: Option<String>,
     /// Full-rate saved window before encoding, even when inline audio is truncated.
     pub pre_encode: RangeEncodingReport,
+    pub listening_derivation: ListeningDerivation,
     pub audio: AuditionAudio,
     #[serde(skip_serializing_if = "is_false")]
     pub truncated: bool,
@@ -2868,6 +2945,7 @@ fn audition_range_with_handoff(
         tracks: rendered.tracks,
         bus: rendered.bus,
         pre_encode: rendered.pre_encode,
+        listening_derivation: ListeningDerivation::new(channel, rendered.sample_rate, target_rate),
         audio: AuditionAudio {
             mime: "audio/wav",
             sample_rate: target_rate,
@@ -2909,6 +2987,7 @@ pub struct AuditionClipSourceResult {
     /// Total source duration when known without reading beyond the passage.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_duration_s: Option<f64>,
+    pub listening_derivation: ListeningDerivation,
     pub audio: AuditionAudio,
     #[serde(skip_serializing_if = "is_false")]
     pub truncated: bool,
@@ -2961,6 +3040,7 @@ pub(crate) fn audition_source_window(
         end_s: (start_s + duration_s).min((first + count) as f64 / rate),
         duration_s,
         source_duration_s: passage.source_frames.map(|frames| frames as f64 / rate),
+        listening_derivation: ListeningDerivation::new(channel, sample_rate, target_rate),
         audio: AuditionAudio {
             mime: "audio/wav",
             sample_rate: target_rate,
@@ -3071,14 +3151,21 @@ pub(crate) fn read_saved_audition(
 ) -> Result<SavedAuditionPreview, String> {
     use base64::Engine as _;
     use std::io::Read as _;
+    let expected = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or("Missing audition identity")?;
     let (path, mime) = archived_audition_file(root, path, "audition-media")?;
     let limit = (AUDITION_MAX_BASE64_BYTES / 4 * 3) as u64;
     let mut bytes = Vec::new();
-    std::fs::File::open(&path)
+    oc_audio::bounded_file::open_regular_no_follow(&path)
         .and_then(|file| file.take(limit + 1).read_to_end(&mut bytes))
         .map_err(|error| format!("Cannot read the saved audition: {error}"))?;
     if bytes.is_empty() || bytes.len() as u64 > limit {
         return Err("The saved audition is empty or exceeds the preview limit".into());
+    }
+    if crate::project_data::content_sha256_bytes(&bytes).as_deref() != Some(expected) {
+        return Err("The saved listening copy no longer matches its receipt".into());
     }
     Ok(SavedAuditionPreview {
         mime,
@@ -3196,7 +3283,8 @@ pub(crate) fn audio_file_preview_blocking(
 }
 
 /// Which side of the render an audition clip carries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AuditionChannel {
     /// Equal-weight downmix of both sides.
     #[default]
@@ -3292,17 +3380,27 @@ fn audition_clip(
 /// Eight seconds fits each encoded delivery at every supported audio rate.
 pub(crate) const PAIR_MAX_SECONDS: f64 = 8.0;
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ListeningMatch {
+    Matched,
+    Unmatched,
+    Unmeasured,
+}
+
 #[derive(Serialize)]
 pub(crate) struct ListeningPair {
-    status: &'static str,
+    #[serde(skip)]
+    pub(crate) frames: usize,
     duration_s: f64,
-    reference_lufs: Option<f64>,
-    candidate_lufs: Option<f64>,
+    pub(crate) status: ListeningMatch,
+    pub(crate) reference_lufs: Option<f64>,
+    pub(crate) candidate_lufs: Option<f64>,
     delta_lu: Option<f64>,
-    reference_gain_db: f64,
-    candidate_gain_db: f64,
-    reference_audio: AuditionAudio,
-    candidate_audio: AuditionAudio,
+    pub(crate) reference_gain_db: f64,
+    pub(crate) candidate_gain_db: f64,
+    pub(crate) reference_audio: AuditionAudio,
+    pub(crate) candidate_audio: AuditionAudio,
 }
 
 #[cfg(test)]
@@ -3414,11 +3512,12 @@ pub(crate) fn listening_pair_cancellable(
     let (candidate_audio, candidate_lufs) = encode(&takes[1])?;
     let delta_lu = reference_lufs.zip(candidate_lufs).map(|(a, b)| b - a);
     let status = match delta_lu {
-        Some(delta) if delta.abs() < 0.1 => "matched",
-        Some(_) => "unmatched",
-        None => "unmeasured",
+        Some(delta) if delta.abs() < 0.1 => ListeningMatch::Matched,
+        Some(_) => ListeningMatch::Unmatched,
+        None => ListeningMatch::Unmeasured,
     };
     Ok(ListeningPair {
+        frames,
         status,
         duration_s: frames as f64 / f64::from(rate),
         reference_lufs,

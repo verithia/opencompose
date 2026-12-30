@@ -463,3 +463,77 @@ fn stereo_evidence_native_decode_preserves_mono_and_stereo() {
     .unwrap_err();
     assert!(error.contains("exceeds the source duration"), "{error}");
 }
+
+#[test]
+fn focused_power_keeps_native_highs_and_bass_and_marks_missing_channels() {
+    let query = |rate: u32, duration: f64, hz, gain, band| {
+        let buffer = AudioBuffer {
+            sample_rate: rate,
+            channels: vec![tone(
+                rate,
+                (duration * f64::from(rate)) as usize,
+                hz,
+                gain,
+                0.0,
+            )],
+        };
+        focused::measure_band(
+            StereoInput {
+                buffer: &buffer,
+                first_frame: 11,
+                channel_origin: ChannelOrigin::PcmInput,
+            },
+            band,
+            ComparisonCancellation::default(),
+        )
+        .unwrap()
+    };
+    for (hz, band, duration) in [
+        (45.0, [30.0, 60.0], 5.9),
+        (16_000.0, [14_000.0, 18_000.0], 0.04),
+    ] {
+        let loud = query(RATE, duration, hz, 0.5, band);
+        let quiet = query(RATE, duration, hz, 0.25, band);
+        assert_eq!(loud.stereo.side_dbfs.reason(), Some(Reason::MissingChannel));
+        let power = loud.channel_mean_dbfs.value().unwrap();
+        close(power, -9.0309, 0.01);
+        close(
+            power - quiet.channel_mean_dbfs.value().unwrap(),
+            6.0206,
+            0.001,
+        );
+        assert_eq!(
+            loud.extra_window_start_frame.unwrap() + loud.window.window_frames,
+            loud.passage.end_frame_exclusive
+        );
+    }
+    for (band, reason) in [
+        ([14_000.0, 18_000.0], Reason::OutOfBand),
+        ([7_000.0, 9_000.0], Reason::PartialBand),
+        ([0.0, 1.0], Reason::InsufficientFrames),
+    ] {
+        let result = query(16_000, 0.04, 50.0, 0.5, band);
+        assert_eq!(result.channel_mean_dbfs.reason(), Some(reason));
+        assert!(result.channel_mean_dbfs.value().is_none());
+    }
+}
+
+#[test]
+fn focused_query_validates_before_opening_media() {
+    let path = Path::new("absent.wav");
+    let passage = StereoPassage {
+        start_s: 0.0,
+        duration_s: 1.0,
+    };
+    for hz in [[-1.0, 1.0], [0.0, f64::NAN], [60.0, 30.0], [1.0, 1.0]] {
+        assert!(
+            analyze_band(path, passage, hz, &|| false)
+                .unwrap_err()
+                .contains("Band limits")
+        );
+    }
+    assert_eq!(
+        analyze_band(path, passage, [30.0, 60.0], &|| true).unwrap_err(),
+        CANCELLED
+    );
+}

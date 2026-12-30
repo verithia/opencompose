@@ -41,8 +41,7 @@ impl Sample for First {
 /// Fixed-width WAV can prove its length by reading the first sample and
 /// checking the last byte. Hound supplies the container width even for
 /// extensible WAV. A claimed frame count alone cannot prove a valid tail.
-pub(super) fn duration(path: &Path) -> Option<f64> {
-    let mut reader = oc_audio::wav::open_reader(path).ok()?;
+pub(super) fn duration_reader(mut reader: WavReader<impl Read + Seek>) -> Option<f64> {
     let spec = reader.spec();
     let samples = reader.len();
     if spec.sample_rate == 0 || spec.channels == 0 || samples as usize > super::MAX_DECODED_SAMPLES

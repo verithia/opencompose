@@ -34,6 +34,31 @@ pub enum TapNode {
     Bus(usize),
 }
 
+pub enum CaptureStage {
+    Physical(usize),
+    Bus {
+        slot: usize,
+        effects: usize,
+        effect_id: Option<EffectId>,
+    },
+}
+
+pub struct PerformanceStage {
+    pub stage: CaptureStage,
+    pub clip: ClipId,
+    pub instrument: Option<InstrumentId>,
+    pub output: Option<OutputConfigurationId>,
+    pub port: u32,
+}
+
+/// A direct main port has no lowered insert bus. Both isolated previews
+/// and synchronized captures must validate that boundary identically.
+struct OutputBoundary {
+    insert: Option<MixOwner>,
+    port: u32,
+    output: Option<OutputConfigurationId>,
+}
+
 impl ExportScore {
     /// A row can contain simultaneous performances with different inserts.
     /// Its selected preview must leave just one main contributor. Other
@@ -49,13 +74,23 @@ impl ExportScore {
             [one] => *one,
             _ => return Err(PrintError::Ambiguous),
         };
+        match self.output_boundary(index, tap)?.insert {
+            None => Ok(TapNode::Physical(index)),
+            Some(owner) => self.insert_tap(owner, tap.point).map(TapNode::Bus),
+        }
+    }
+
+    fn output_boundary(
+        &self,
+        index: usize,
+        tap: &OutputTap,
+    ) -> std::result::Result<OutputBoundary, PrintError> {
+        let source = &self.contributions.sources[index];
         let port = match &tap.port {
             None | Some(OutputSelector::Main) => 1,
             Some(OutputSelector::Output(n)) => *n,
             Some(selector @ OutputSelector::Port(_)) => {
-                let Performance::Instrument { preset, .. } =
-                    &self.contributions.sources[index].performance
-                else {
+                let Performance::Instrument { preset, .. } = &source.performance else {
                     return Err(PrintError::Port);
                 };
                 let ports = self
@@ -68,36 +103,129 @@ impl ExportScore {
                     .ok_or_else(|| PrintError::Selector(ports.error(selector)))?
             }
         };
-        let owner = if port == 1 {
-            if self.contributions.sources[index].main.is_none() {
+        if port == 1 {
+            if source.main.is_none() {
                 return Err(PrintError::Port);
             }
-            MixOwner::Main(index)
-        } else {
-            self.contributions
-                .stages
-                .iter()
-                .find_map(|stage| match stage {
-                    Stage::Input {
-                        owner:
-                            owner @ MixOwner::Additional {
-                                source,
-                                port: number,
-                                ..
-                            },
-                        ..
-                    } if *source == index && *number == port => Some(*owner),
-                    _ => None,
-                })
-                .ok_or(PrintError::Port)?
-        };
-        if port == 1 && !self.contributions.inserts.contains_key(&owner) {
-            return match tap.point {
-                TapPoint::AfterInsert(_) => Err(PrintError::Insert),
-                _ => Ok(TapNode::Physical(index)),
-            };
+            let owner = MixOwner::Main(index);
+            let insert = self
+                .contributions
+                .inserts
+                .contains_key(&owner)
+                .then_some(owner);
+            if insert.is_none() {
+                tap.point.insert_count(0)?;
+            }
+            return Ok(OutputBoundary {
+                insert,
+                port,
+                output: None,
+            });
         }
-        self.insert_tap(owner, tap.point).map(TapNode::Bus)
+        self.contributions
+            .stages
+            .iter()
+            .find_map(|stage| match stage {
+                Stage::Input {
+                    owner:
+                        owner @ MixOwner::Additional {
+                            source,
+                            port: number,
+                            output,
+                        },
+                    ..
+                } if *source == index && *number == port => Some(OutputBoundary {
+                    insert: Some(*owner),
+                    port,
+                    output: Some(*output),
+                }),
+                _ => None,
+            })
+            .ok_or(PrintError::Port)
+    }
+
+    /// Locate an authored bus's insert boundary on this unmodified graph.
+    pub fn bus_capture_stage(
+        &self,
+        bus: BusId,
+        point: TapPoint,
+    ) -> std::result::Result<CaptureStage, PrintError> {
+        self.capture_insert_stage(MixOwner::Bus(bus), point)
+    }
+
+    /// Locate one exact performance/output on this unmodified graph. Sample
+    /// lanes reused by other placements cannot expose an individual placement.
+    pub fn placement_capture_stage(
+        &self,
+        target: PlacementId,
+        instrument: Option<InstrumentId>,
+        tap: &OutputTap,
+    ) -> std::result::Result<PerformanceStage, PrintError> {
+        let mut sources = self
+            .contributions
+            .sources
+            .iter()
+            .enumerate()
+            .filter(|(_, source)| {
+                source.tap_row().is_some()
+                    && match &source.performance {
+                        Performance::Instrument { placement, id, .. } => {
+                            *placement == target
+                                && instrument.is_none_or(|instrument| instrument == *id)
+                        }
+                        Performance::Sample { clips } => {
+                            instrument.is_none()
+                                && !clips.is_empty()
+                                && clips.iter().all(|pass| pass.placement == target)
+                        }
+                    }
+            });
+        let (index, source) = sources.next().ok_or(PrintError::Empty)?;
+        if sources.next().is_some() {
+            return Err(PrintError::Ambiguous);
+        }
+        let OutputBoundary {
+            insert,
+            port,
+            output,
+        } = self.output_boundary(index, tap)?;
+        let stage = match insert {
+            None => CaptureStage::Physical(index),
+            Some(owner) => self.capture_insert_stage(owner, tap.point)?,
+        };
+        let instrument = match source.performance {
+            Performance::Instrument { id, .. } => Some(id),
+            Performance::Sample { .. } => None,
+        };
+        Ok(PerformanceStage {
+            stage,
+            clip: source.clip,
+            instrument,
+            output,
+            port,
+        })
+    }
+
+    fn capture_insert_stage(
+        &self,
+        owner: MixOwner,
+        point: TapPoint,
+    ) -> std::result::Result<CaptureStage, PrintError> {
+        let boundary = self
+            .contributions
+            .inserts
+            .get(&owner)
+            .ok_or(PrintError::Port)?;
+        let effects = point.insert_count(boundary.effects.len())?;
+        let effect_id = match point {
+            TapPoint::AfterInsert(slot) => boundary.effects.get(slot.get() - 1).copied(),
+            _ => None,
+        };
+        Ok(CaptureStage::Bus {
+            slot: boundary.slot,
+            effects,
+            effect_id,
+        })
     }
 
     pub fn bus_tap(
@@ -116,11 +244,12 @@ impl ExportScore {
         owner: MixOwner,
         point: TapPoint,
     ) -> std::result::Result<usize, PrintError> {
-        let &(slot, count) = self
+        let boundary = self
             .contributions
             .inserts
             .get(&owner)
             .ok_or(PrintError::Port)?;
+        let (slot, count) = (boundary.slot, boundary.effects.len());
         let bus = self
             .score
             .buses

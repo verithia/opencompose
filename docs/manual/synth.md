@@ -351,6 +351,12 @@ For a mix balance change, set the track volume. To keep a controlled gain
 comparison, pin `output.loudness_trim_db` to a bare number in dB. For example,
 `output.loudness_trim_db: 0` applies unity trim. See [OpenSynth levels](../synth-levels.md).
 
+For a synchronized comparison across edits, a self-contained portable
+patch loaded with `open_synth_state_file` can supply file evidence when you pin
+the trim. If the patch reads sibling samples, uses an external wavetable or
+depends on automatic calibration, use the capture for listening. Keep the
+original patch file and give an intentional state replacement a new filename.
+
 ## The synth FX rack
 
 The rack runs after the voice sum and before the output stage, and holds up to

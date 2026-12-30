@@ -9,6 +9,108 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::sync::atomic::AtomicBool;
 
+pub(crate) const BLIND_DESCRIPTION: &str = "For an anonymous gain-matched pair from two verified sources in this conversation, send only blind with op=prepare, reference, candidate, and duration (0.4–8 seconds). Listen to A and B before sending blind with op=judge, pair_id, and preference=a, b, or tie. The judgment reveals source identities, gain and measured support. Use blind with op=replay and pair_id to hear the active pair again.";
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum BlindCommand {
+    /// Prepare two anonymous clips from verified conversation audio.
+    Prepare(BlindPrepare),
+    /// Deliver the same anonymous clips again while the pair is active.
+    Replay {
+        /// Pair ID returned by prepare in this conversation and client.
+        pair_id: String,
+    },
+    /// Record a listening preference and reveal the two source identities.
+    Judge {
+        /// Pair ID returned by prepare in this conversation and client.
+        pair_id: String,
+        preference: BlindPreference,
+    },
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BlindPrepare {
+    /// A retained native_reference or the source_render from audio_reference_attach.
+    pub reference: String,
+    /// A retained native_reference or the source_render from audio_reference_attach.
+    pub candidate: String,
+    /// Reference start in source seconds. Defaults to zero.
+    pub reference_start: Option<f64>,
+    /// Candidate start in source seconds. Defaults to zero.
+    pub candidate_start: Option<f64>,
+    /// Passage duration from 0.4 to 8 seconds. It must fit both sources.
+    pub duration: f64,
+    /// Delivery channels. The panel applies the current model's input limits.
+    pub channel: Option<BlindChannel>,
+    /// Delivery sample rate from 8000 to 48000 Hz.
+    #[schemars(with = "Option<i64>")]
+    pub clip_sample_rate: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum BlindChannel {
+    Mono,
+    Left,
+    Right,
+    Stereo,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum BlindPreference {
+    A,
+    B,
+    Tie,
+}
+
+typed_arguments! {
+    struct BlindArgs => AudioCompare {
+        blind: BlindCommand,
+    }
+}
+
+pub(crate) fn scope_blind_comparison(schema: &mut Value) {
+    use serde_json::json;
+    let mut blind = crate::tool_registry::arguments::schema::<BlindArgs>();
+    schema["properties"]["blind"] = blind["properties"]["blind"].take();
+    if let Some(definitions) = blind["definitions"].as_object_mut() {
+        let target = schema
+            .as_object_mut()
+            .expect("comparison schema is an object");
+        let current = target.entry("definitions").or_insert_with(|| json!({}));
+        current
+            .as_object_mut()
+            .expect("schema definitions are an object")
+            .append(definitions);
+    }
+    let comparison_required = schema["required"].take();
+    schema["oneOf"] = json!([
+        {"required": comparison_required, "properties": {"blind": {"type": "null"}}},
+        {"required": ["blind"], "maxProperties": 1}
+    ]);
+    schema["required"] = json!([]);
+}
+
+pub(crate) fn decode_blind(value: &Value) -> Result<BlindCommand, ToolError> {
+    if value.as_object().is_none_or(|args| args.len() != 1) {
+        return Err(ToolError::new(
+            "blind_listening.arguments",
+            "Supply only blind for blind listening. Put source, window and delivery options inside blind.",
+        ));
+    }
+    BlindArgs::decode(value)
+        .map(|args| args.blind)
+        .map_err(|_| {
+            ToolError::new(
+                "blind_listening.arguments",
+                "Invalid blind listening arguments.",
+            )
+        })
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 /// Mono-fold octave-loss measurement window.
 pub struct MonoFoldWindow {
@@ -25,6 +127,19 @@ pub struct StereoEvidenceWindow {
     pub start: Option<f64>,
     #[schemars(description = "Passage duration greater than 0 and at most 4 seconds")]
     pub duration: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+/// Native input measurement on a half-open frequency band.
+pub struct BandWindow {
+    /// Start in source seconds, default zero.
+    pub start: Option<f64>,
+    /// Seconds of recorded audio, greater than zero and at most 30.
+    pub duration: f64,
+    /// Inclusive lower frequency, in Hz.
+    pub low_hz: f64,
+    /// Exclusive upper frequency, in Hz.
+    pub high_hz: f64,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -83,6 +198,7 @@ macro_rules! inline_window_schema {
 }
 inline_window_schema!(InlineMonoFoldWindow, MonoFoldWindow);
 inline_window_schema!(InlineStereoEvidenceWindow, StereoEvidenceWindow);
+inline_window_schema!(InlineBandWindow, BandWindow);
 inline_window_schema!(InlineLevelWindow, LevelWindow);
 inline_window_schema!(InlineTransientWindow, TransientWindow);
 inline_window_schema!(InlineBeatGridWindow, BeatGridWindow);
@@ -115,12 +231,14 @@ typed_arguments! {
         #[schemars(with = "Option<i64>")]
         #[schemars(description = "Number of spectral peaks to return in levels mode (0-64, default 8)") ]
         pub top_peaks: Option<usize>,
-        #[schemars(description = "Measure octave-band loss against the stereo channel mean without normalization. Choose only one of stereo_evidence, mono_fold, level_window, beat_grid and transients.", with = "Option<InlineMonoFoldWindow>")]
+        #[schemars(description = "Measure octave-band loss against the stereo channel mean without normalization. Choose only one of stereo_evidence, mono_fold, level_window, band_window, beat_grid and transients.", with = "Option<InlineMonoFoldWindow>")]
         pub mono_fold: Option<MonoFoldWindow>,
-        #[schemars(description = "Measure signed channel balance, phase, smoothed coherence, mid/side and mono-fold loss in a native-rate passage. Choose only one of stereo_evidence, mono_fold, level_window, beat_grid and transients.", with = "Option<InlineStereoEvidenceWindow>")]
+        #[schemars(description = "Measure signed channel balance, phase, smoothed coherence, mid/side and mono-fold loss in a native-rate passage. Choose only one of stereo_evidence, mono_fold, level_window, band_window, beat_grid and transients.", with = "Option<InlineStereoEvidenceWindow>")]
         pub stereo_evidence: Option<StereoEvidenceWindow>,
-        #[schemars(description = "Read sample peak and RMS directly on a file window. Choose only one of stereo_evidence, mono_fold, level_window, beat_grid and transients.", with = "Option<InlineLevelWindow>")]
+        #[schemars(description = "Read sample peak and RMS directly on a file window. Choose only one of stereo_evidence, mono_fold, level_window, band_window, beat_grid and transients.", with = "Option<InlineLevelWindow>")]
         pub level_window: Option<LevelWindow>,
+        #[schemars(description = "Measure one frequency band in a native source passage. Use the original native_reference for frequencies above a listening copy's Nyquist limit. Do not combine with another window.", with = "Option<InlineBandWindow>")]
+        pub band_window: Option<BandWindow>,
         #[schemars(description = "Optional attack evidence mode. The passage must fit within the file.", with = "Option<InlineTransientWindow>")]
         pub transients: Option<TransientWindow>,
         #[schemars(description = "Optional pulse evidence mode. The passage must fit within the file.", with = "Option<InlineBeatGridWindow>")]
@@ -158,6 +276,8 @@ typed_arguments! {
         pub alignment: Option<ComparisonAlignment>,
         /// For project_clock only. Compare two committed revisions of the same tap by naming the reference and candidate capture IDs in that order. Omit for strict same-version comparison.
         pub revision_pair:Option<[String;2]>,
+        /// With project_clock and revision_pair, resolve a musical selector such as project.range(5:1,7:1) at each retained revision. Each window keeps its native duration and sample rate.
+        pub musical_range: Option<String>,
         #[schemars(description = "Reference passage start in source seconds, default 0. Requires duration.") ]
         pub reference_start: Option<f64>,
         #[schemars(description = "Candidate passage start in source seconds, default 0. Requires duration.") ]
@@ -226,6 +346,12 @@ pub(crate) fn dispatch_cancellable(
     value: &Value,
     cancel: Option<&AtomicBool>,
 ) -> Result<Value, ToolError> {
+    if id == ToolId::AudioCompare && value.get("blind").is_some() {
+        return Err(ToolError::new(
+            "blind_listening.session_required",
+            "Blind listening requires a permission-scoped conversation.",
+        ));
+    }
     execute(
         Request::decode(id, value).map_err(|error| error.to_string())?,
         cancel,
@@ -250,6 +376,40 @@ mod tests {
     use super::*;
     use crate::tool_registry::arguments::ArgumentErrorCode;
     use serde_json::json;
+
+    #[test]
+    fn blind_comparison_schema_and_decoder_accept_only_complete_scoped_operations() {
+        let spec = crate::tool_registry::panel_tool("audio_compare").unwrap();
+        let prep = json!({"blind": {"op":"prepare", "reference":"native:a", "candidate":"native:b", "duration":1.0,
+            "channel":"stereo", "clip_sample_rate": 16000}});
+        let replay = json!({"blind": {"op":"replay", "pair_id":"opaque"}});
+        let judge = json!({"blind": {"op":"judge", "pair_id":"opaque", "preference":"tie"}});
+        for args in [&prep, &replay, &judge] {
+            assert!(
+                crate::tool_registry::validate_args(&spec, args).is_ok(),
+                "{args}"
+            );
+            assert!(decode_blind(args).is_ok(), "{args}");
+            let refusal = dispatch_cancellable(ToolId::AudioCompare, args, None).unwrap_err();
+            assert_eq!(refusal.kind(), Some("blind_listening.session_required"));
+        }
+        for bad in [
+            json!({}),
+            json!({"reference":"native:a"}),
+            json!({"blind":{"op":"prepare", "reference":"native:a","duration":1}}),
+            json!({"blind":{"op":"judge", "pair_id":"opaque"}}),
+            json!({"blind":{"op":"judge", "pair_id":"opaque", "preference":"reference"}}),
+            json!({"blind":{"op":"replay","pair_id":"opaque"},"listen":true}),
+            json!({"blind": judge["blind"], "reference":"native:a", "candidate":"native:b"}),
+        ] {
+            assert!(
+                crate::tool_registry::validate_args(&spec, &bad).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(crate::tool_registry::validate_args(&spec,
+            &json!({"reference":"source-a.wav","candidate":"source-b.wav","listen":true,"duration":1.0})).is_ok());
+    }
 
     #[test]
     fn audio_compare_cancellation_is_host_owned_before_input_access() {

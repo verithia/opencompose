@@ -12,6 +12,9 @@ use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod musical;
+pub(crate) use musical::{MusicalGrid, musical_clock_id};
+
 pub(crate) const ARTIFACT_SCHEMA: &str = "oc.project_clock_artifact.v1";
 pub(crate) const MANIFEST_SCHEMA: &str = "oc.render_range_manifest.v1";
 pub(crate) const MAX_ROWS: usize = 128;
@@ -45,6 +48,8 @@ pub(crate) struct RenderClock {
     /// Captures can have identical lengths even when their beat maps differ.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub musical_clock_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub musical_grid: Option<MusicalGrid>,
     pub provisional: bool,
     pub dependency_scope: DependencyScope,
     pub sample_rate: u32,
@@ -60,6 +65,17 @@ pub(crate) struct RenderClock {
     pub partial_render: bool,
 }
 
+impl RenderClock {
+    /// Only the host resolves bar positions. Keep one grid in the manifest
+    /// and send its digest in receipts, even when many taps share a clock.
+    pub(crate) fn receipt(&self) -> Self {
+        Self {
+            musical_grid: None,
+            ..self.clone()
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum RenderTap {
@@ -67,6 +83,7 @@ pub(crate) enum RenderTap {
     VisibleRowTrackOutputs,
     BusOutput,
     DetectorInput,
+    InsertStage,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,6 +118,35 @@ pub(crate) struct RenderOutput {
     pub timing: Option<RangeTrackTiming>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum RenderStageOwner {
+    Bus,
+    Performance {
+        clip_id: u64,
+        instrument_id: Option<u64>,
+        output_id: Option<u64>,
+        port: u32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "point", rename_all = "snake_case")]
+pub(crate) enum RenderStagePoint {
+    Source,
+    AfterInsert { slot: u32, effect_id: u64 },
+    PostFx,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RenderStage {
+    pub selector: String,
+    pub owner: RenderStageOwner,
+    #[serde(flatten)]
+    pub position: RenderStagePoint,
+    pub tap_trim_frames: Option<u32>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RenderSource {
     pub tap: RenderTap,
@@ -110,6 +156,8 @@ pub(crate) struct RenderSource {
     pub bus: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detector: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<RenderStage>,
     pub owner_id: Option<u64>,
     pub outputs: Vec<RenderOutput>,
     pub attribution_limits: Vec<AttributionLimit>,
@@ -117,6 +165,43 @@ pub(crate) struct RenderSource {
 }
 
 impl RenderSource {
+    pub(super) fn same_tap(&self, other: &Self) -> bool {
+        if self.tap != other.tap || self.owner_id != other.owner_id {
+            return false;
+        }
+        match self.tap {
+            RenderTap::MasterOutput => true,
+            RenderTap::VisibleRowTrackOutputs => {
+                let ports = |source: &RenderSource| {
+                    source
+                        .outputs
+                        .iter()
+                        .map(|output| {
+                            (
+                                output.clip_id,
+                                output.instrument_id,
+                                output.output_id,
+                                output.port,
+                                output.captured,
+                            )
+                        })
+                        .collect::<std::collections::BTreeSet<_>>()
+                };
+                self.owner_id.is_some() && ports(self) == ports(other)
+            }
+            RenderTap::BusOutput => {
+                self.bus_identity().is_some() && self.bus_identity() == other.bus_identity()
+            }
+            RenderTap::DetectorInput => {
+                self.detector_identity().is_some()
+                    && self.detector_identity() == other.detector_identity()
+            }
+            RenderTap::InsertStage => {
+                self.stage_identity().is_some() && self.stage_identity() == other.stage_identity()
+            }
+        }
+    }
+
     pub(crate) fn bus_identity(&self) -> Option<(u64, &str)> {
         if self.tap != RenderTap::BusOutput || self.track_index.is_some() || self.detector.is_some()
         {
@@ -143,7 +228,38 @@ impl RenderSource {
         Some((self.owner_id?, address))
     }
 
+    fn stage_identity(&self) -> Option<(u64, RenderStageOwner, RenderStagePoint)> {
+        let stage = self.stage.as_ref()?;
+        if self.tap != RenderTap::InsertStage
+            || self.track_index.is_some()
+            || self.bus.is_some()
+            || self.detector.is_some()
+            || !self.outputs.is_empty()
+            || stage.selector.trim().is_empty()
+            || stage.selector.len() > 4096
+            || matches!(stage.owner, RenderStageOwner::Performance { port, output_id, .. }
+                if port == 0 || (port == 1) != output_id.is_none())
+            || matches!(
+                stage.position,
+                RenderStagePoint::AfterInsert { slot: 0, .. }
+            )
+        {
+            return None;
+        }
+        Some((self.owner_id?, stage.owner, stage.position))
+    }
+
+    pub(crate) fn is_explicit_tap(&self) -> bool {
+        matches!(
+            self.tap,
+            RenderTap::BusOutput | RenderTap::DetectorInput | RenderTap::InsertStage
+        )
+    }
+
     fn valid_identity(&self) -> bool {
+        if self.stage.is_some() != (self.tap == RenderTap::InsertStage) {
+            return false;
+        }
         match self.tap {
             RenderTap::MasterOutput => {
                 self.track_index.is_none() && self.bus.is_none() && self.detector.is_none()
@@ -155,6 +271,7 @@ impl RenderSource {
             }
             RenderTap::BusOutput => self.bus_identity().is_some(),
             RenderTap::DetectorInput => self.detector_identity().is_some(),
+            RenderTap::InsertStage => self.stage_identity().is_some(),
         }
     }
 }
@@ -214,24 +331,6 @@ pub(crate) fn manifest_path(wav: &Path) -> PathBuf {
     adjacent_path(wav, ".range.json")
 }
 
-pub(crate) fn musical_clock_id(
-    properties: &oc_dsl::ast::ProjectProperties,
-) -> Result<String, String> {
-    let mut digest = Sha256::new();
-    serde_json::to_writer(
-        &mut digest,
-        &(
-            properties.tempo,
-            &properties.tempo_map,
-            &properties.time_signature,
-            &properties.time_sig_map,
-            &properties.picture_clock,
-        ),
-    )
-    .map_err(|error| error.to_string())?;
-    Ok(format!("{:x}", digest.finalize()))
-}
-
 pub(crate) fn document_id(inner: &crate::state::AppStateInner) -> String {
     let key = format!("{}:{}", inner.session_id, inner.document_start);
     format!("{:x}", Sha256::digest(key))
@@ -272,6 +371,7 @@ fn valid_manifest(manifest: &RenderManifest) -> bool {
     let mut bus_names = HashSet::new();
     let mut bus_owners = HashSet::new();
     let mut detector_addresses = HashSet::new();
+    let mut stage_ids = HashSet::new();
     let mut files = HashSet::new();
     for entry in &manifest.artifacts {
         if !entry.source.valid_identity() {
@@ -306,14 +406,20 @@ fn valid_manifest(manifest: &RenderManifest) -> bool {
                     return false;
                 }
             }
+            RenderTap::InsertStage => {
+                if entry
+                    .source
+                    .stage_identity()
+                    .is_none_or(|id| !stage_ids.insert(id))
+                {
+                    return false;
+                }
+            }
         }
-        if bus_names.len() + detector_addresses.len() > MAX_EXPLICIT_TAPS {
+        if bus_names.len() + detector_addresses.len() + stage_ids.len() > MAX_EXPLICIT_TAPS {
             return false;
         }
-        if matches!(
-            entry.source.tap,
-            RenderTap::BusOutput | RenderTap::DetectorInput
-        ) {
+        if entry.source.is_explicit_tap() {
             let has_file = entry.file.is_some();
             let consistent_file = match entry.source.validity {
                 RenderValidity::Present | RenderValidity::Silent => has_file,
@@ -408,6 +514,10 @@ fn validate(clock: &ArtifactClock) -> Result<(), String> {
             .musical_clock_sha256
             .as_deref()
             .is_some_and(|id| !crate::project_data::is_sha256(id))
+        || context
+            .musical_grid
+            .as_ref()
+            .is_some_and(|grid| !grid.agrees_with(context.musical_clock_sha256.as_deref()))
         || context.channels != 2
         || context.file_start_frame != 0
         || context.project_origin_frame != 0

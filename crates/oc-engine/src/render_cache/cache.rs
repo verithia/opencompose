@@ -866,6 +866,18 @@ impl RenderCache {
             {
                 self.counters.instrument_tail_passes += 1;
             }
+            let timing_evidence = self
+                .range_clock
+                .as_mut()
+                .and_then(|clock| clock.dependencies.as_mut())
+                .map(|dependencies| {
+                    dependencies.prepare_timing(num_tracks);
+                    source_horizon::SourceTimingEvidence {
+                        dependencies,
+                        targets,
+                        cancel: cancel.as_ref(),
+                    }
+                });
             let tails = instrument_tails_by_lane(
                 state_files,
                 lane_project,
@@ -881,6 +893,7 @@ impl RenderCache {
                         active_lanes: &active_lanes,
                         kit_pool: (self.capture_foreground_media.is_some() || self.eager_audition)
                             .then_some(inputs.sample_pool.as_ref()),
+                        evidence: timing_evidence,
                     }),
                 },
             )?;
@@ -2149,6 +2162,10 @@ impl RenderCache {
             if crate::render_cancel::stopped(cancel.as_ref()) {
                 return Err(ScopedRenderError::Cancelled);
             }
+            let mut dependencies = self
+                .range_clock
+                .as_mut()
+                .and_then(|clock| clock.dependencies.as_mut());
             let jobs: Vec<BuiltinTrackJob> = builtin_tracks
                 .iter()
                 .map(|&i| {
@@ -2165,6 +2182,20 @@ impl RenderCache {
                                 track,
                             )
                         });
+                    let synth_base = synth_assets.cached(&params);
+                    if let Some(dependencies) = dependencies.as_deref_mut()
+                        && preset.and_then(|preset| preset.plugin.as_deref())
+                            == Some(oc_synth::synth::PLUGIN_ID)
+                    {
+                        dependencies.observe_synth_state(
+                            targets[i],
+                            &params,
+                            params
+                                .iter()
+                                .any(|(name, _)| name == crate::loudness::TRIM_PARAM),
+                            synth_base.and_then(|base| base.state.as_ref()),
+                        );
+                    }
                     // Only the normalization owner can authorize independent
                     // preparation. Asset-backed and hosted probes stay serial.
                     let trim_preset = if self.eager_audition {
@@ -2204,7 +2235,7 @@ impl RenderCache {
                         parallel
                     };
                     Ok(BuiltinTrackJob {
-                        synth_base: synth_assets.cached(&params),
+                        synth_base: synth_base.map(|base| base.patch.clone()),
                         full_program: source_proof_plan.program(i),
                         index: i,
                         preset_name: preset.map_or("", |p| p.name.as_str()).to_owned(),
@@ -2712,6 +2743,9 @@ impl RenderCache {
                 dependencies.graph(&graph, project);
             }
             clock.capture(&graph, &mut layout, timeline_start, total_samples, buses)?;
+            if let Some(capture) = stems {
+                capture.stages = clock.prepare_stages(&graph, &mut layout)?;
+            }
         }
         log::info!(
             target: "oc_engine::render_clock",
@@ -2807,7 +2841,10 @@ impl RenderCache {
                         0
                     };
                     let buses = selection.buses.as_ref().map_or(0, Vec::len);
-                    mix_memory.stereo(clock.output_frames, 1 + tracks + buses)?;
+                    mix_memory.stereo(
+                        clock.output_frames,
+                        1 + tracks + buses + capture.stages.len(),
+                    )?;
                 }
             }
             Ok(mix_memory)
@@ -2985,6 +3022,17 @@ impl RenderCache {
         }
         crate::processing_failure::graph(&graph, cancel.as_ref())
             .map_err(|error| error.to_string())?;
+        if let Some(capture) = stems {
+            for stage in &mut capture.stages {
+                if let crate::graph::StageTap::TrackPreFader(index) = stage.tap {
+                    stage.record(
+                        track_bufs
+                            .get(index)
+                            .ok_or("Missing source lane for a synchronized stage")?,
+                    );
+                }
+            }
+        }
         crate::stage_log::push("track fx chains", fx_start);
         if crate::render_cancel::stopped(cancel.as_ref()) {
             return Err(ScopedRenderError::Cancelled);
@@ -3106,6 +3154,14 @@ impl RenderCache {
         graph.end_mix_processing();
         crate::processing_failure::graph(&graph, cancel.as_ref())
             .map_err(|error| error.to_string())?;
+        if stems.as_ref().is_some_and(|capture| {
+            capture
+                .stages
+                .iter()
+                .any(|stage| graph.stage_latency(&stage.tap) != Some(stage.trim_frames))
+        }) {
+            return Err("The graph stage latency changed during synchronized capture".into());
+        }
         if crate::render_cancel::stopped(cancel.as_ref()) {
             return Err(ScopedRenderError::Cancelled);
         }
@@ -3201,7 +3257,11 @@ impl RenderCache {
             .and(self.stem_capture.as_ref())
             .and_then(|capture| capture.selection.buses.as_ref())
             .map_or(0, Vec::len);
-        let frames = validate_range_outputs(project, &request, buses)?;
+        let stages = self
+            .range_clock
+            .as_ref()
+            .map_or(0, |clock| clock.stages.len());
+        let frames = validate_range_outputs(project, &request, buses + stages)?;
         if let Some(clock) = &mut self.range_clock {
             clock.output_frames = frames;
         }
@@ -3549,6 +3609,7 @@ fn track_ramp_fingerprint(
 fn clear_failed_capture(capture: &mut crate::graph::StemCapture) {
     capture.tracks.clear();
     capture.buses.clear();
+    capture.stages.clear();
     capture.master_inputs.clear();
     capture.pre_master.clear();
 }

@@ -18,6 +18,7 @@ use oc_engine::render_cache::RangeRenderOutput;
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 mod clock;
+mod stages;
 use clock::RowClock;
 
 pub(super) struct RangeRows {
@@ -39,6 +40,7 @@ pub(super) struct SignalTap {
     pub kind: crate::render_clock::RenderTap,
     pub owner: u64,
     pub muted: bool,
+    pub stage: Option<stages::SelectedStage>,
 }
 
 /// The index belongs to this exact project snapshot. Eager preparation and
@@ -46,6 +48,7 @@ pub(super) struct SignalTap {
 pub(super) struct RangeSource<'a> {
     pub project: &'a Project,
     pub session: Option<&'a ClipSession>,
+    pub stage_document: Option<&'a crate::state::clip_document::ClipDocument>,
 }
 
 impl RangeSource<'_> {
@@ -283,6 +286,7 @@ impl RangeRows {
                     kind: crate::render_clock::RenderTap::BusOutput,
                     node: node.name.clone(),
                     muted: bus.muted,
+                    stage: None,
                 });
             }
             for address in &request.capture_detectors {
@@ -307,7 +311,26 @@ impl RangeRows {
                     kind: crate::render_clock::RenderTap::DetectorInput,
                     node: node.name.clone(),
                     muted: node.mute,
+                    stage: None,
                 });
+            }
+            if !request.capture_stages.is_empty() {
+                let document = source
+                    .stage_document
+                    .ok_or("Stage captures require an authored clip project")?;
+                for address in &request.capture_stages {
+                    let tap = stages::resolve(document, &export, address)?;
+                    if rows.signal_taps.iter().any(|existing| {
+                        existing
+                            .stage
+                            .as_ref()
+                            .zip(tap.stage.as_ref())
+                            .is_some_and(|(a, b)| a.graph == b.graph)
+                    }) {
+                        return Err("A physical stage was requested twice".into());
+                    }
+                    rows.signal_taps.push(tap);
+                }
             }
             if synchronized {
                 rows.clock = Some(RowClock::new(project, &export.contributions, &rows.owners)?);
@@ -456,7 +479,11 @@ mod tests {
         };
         assert_eq!(clock(&filter).unwrap(), (1.0, 4.0));
         for session in [document.session.as_ref(), None] {
-            let source = RangeSource { project, session };
+            let source = RangeSource {
+                project,
+                session,
+                stage_document: None,
+            };
             let select =
                 |rows: &[usize], f: &RangeFilter| source.matching_target_placements(rows, f);
             assert_eq!(select(&[0, 1], &filter).unwrap(), (vec![id], vec![1]));
@@ -492,6 +519,7 @@ mod tests {
             stems: false,
             capture_buses: Vec::new(),
             capture_detectors: Vec::new(),
+            capture_stages: Vec::new(),
             pre_roll: None,
             float_wav: true,
         };
@@ -499,6 +527,7 @@ mod tests {
             RangeSource {
                 project,
                 session: None,
+                stage_document: None,
             },
             &request,
             filter.as_ref(),

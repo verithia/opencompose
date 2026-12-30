@@ -644,6 +644,7 @@ impl AudioGraph {
                 .or_insert_with(|| StereoDelayCompensator::new(0))
                 .set_frames(delay);
         }
+        self.bus_input_latencies = bus_in;
         self.bus_output_latencies = bus_out;
         self.latency_diagnostics = diagnostics;
         self.latency_signature = self.current_latency_signature();

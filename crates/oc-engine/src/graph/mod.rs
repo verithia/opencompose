@@ -42,6 +42,8 @@ pub(crate) mod range_dependencies;
 mod rewind;
 #[cfg(feature = "plugin-host")]
 mod sampler_master;
+mod stage_taps;
+pub use stage_taps::{StageCapture, StageTap};
 mod stem_selection;
 mod stereo_delay;
 pub use process_boundary::EffectChainProcessError;
@@ -91,6 +93,7 @@ pub struct StemCapture {
     pub selection: StemCaptureSelection,
     pub tracks: Vec<(String, Vec<f32>)>,
     pub buses: Vec<(String, Vec<f32>)>,
+    pub stages: Vec<StageCapture>,
     pub master_inputs: Vec<(String, Vec<f32>)>,
     pub pre_master: Vec<f32>,
     /// Full routing diagnostics are optional for track/bus-only ZIP exports.
@@ -109,6 +112,7 @@ impl Default for StemCapture {
             selection: StemCaptureSelection::default(),
             tracks: Vec::new(),
             buses: Vec::new(),
+            stages: Vec::new(),
             master_inputs: Vec::new(),
             pre_master: Vec::new(),
             capture_master_inputs: true,
@@ -311,6 +315,7 @@ pub struct AudioGraph {
     bus_route_delays: HashMap<(String, String), StereoDelayCompensator>,
     bus_order: Vec<String>,
     bus_downstream_latencies: HashMap<String, u32>,
+    bus_input_latencies: HashMap<String, u32>,
     bus_output_latencies: HashMap<String, u32>,
     latency_signature: Vec<(String, u32)>,
     track_names: Vec<String>,
@@ -580,6 +585,8 @@ fn process_effect_aligned_control(
         offset += frames;
     }
 }
+
+type StageObserver<'a> = &'a mut dyn FnMut(usize, &[f32]);
 
 /// Effect chain: a series of effects applied in order.
 pub struct EffectChain {
@@ -1060,6 +1067,18 @@ impl EffectChain {
         sample_rate: u32,
         transport: Option<&PluginTransport>,
     ) -> Result<(), EffectChainProcessError> {
+        self.process_observed(buffer, sidechains, controls, sample_rate, transport, None)
+    }
+
+    fn process_observed(
+        &mut self,
+        buffer: &mut [f32],
+        sidechains: &impl SignalLookup,
+        controls: &impl SignalLookup,
+        sample_rate: u32,
+        transport: Option<&PluginTransport>,
+        mut observe: Option<StageObserver<'_>>,
+    ) -> Result<(), EffectChainProcessError> {
         self.boundary.admit(buffer.len(), transport)?;
         if let Some(audition) = &mut self.audition {
             let start = transport.map_or(audition.cursor, |transport| transport.sample_pos);
@@ -1089,6 +1108,9 @@ impl EffectChain {
         }
         let mut ramps = std::mem::take(&mut self.ramps);
         for (index, effect) in self.effects.iter_mut().enumerate() {
+            if let Some(observe) = observe.as_mut() {
+                observe(index, buffer);
+            }
             let control = effect
                 .control_source()
                 .and_then(|source| controls.signal(source));
@@ -1136,6 +1158,9 @@ impl EffectChain {
                 continue;
             }
             process_effect_aligned(effect.as_mut(), buffer, key, sample_rate, transport);
+        }
+        if let Some(observe) = observe {
+            observe(self.effects.len(), buffer);
         }
         self.ramps = ramps;
         Ok(())
@@ -2530,6 +2555,7 @@ impl AudioGraph {
             bus_route_delays: HashMap::new(),
             bus_order: Vec::new(),
             bus_downstream_latencies: HashMap::new(),
+            bus_input_latencies: HashMap::new(),
             bus_output_latencies: HashMap::new(),
             latency_signature: Vec::new(),
             track_names,
@@ -2869,6 +2895,29 @@ impl AudioGraph {
     /// Nominal latency at the return output, before outgoing route delays.
     pub(crate) fn bus_output_latency(&self, name: &str) -> u32 {
         self.bus_output_latencies.get(name).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn stage_latency(&self, tap: &StageTap) -> Option<u32> {
+        match tap {
+            StageTap::TrackPreFader(index) => {
+                if self.routing.get(*index)?.mute && !self.is_key_source(*index) {
+                    return None;
+                }
+                let source = *self.source_latencies.get(*index)?;
+                Some(source.saturating_add(self.track_chains.get(*index)?.latency_samples()))
+            }
+            StageTap::Bus { name, effects } => {
+                let chain = &self.bus_chains.get(name)?.chain;
+                let prefix = chain
+                    .effects
+                    .get(..*effects)?
+                    .iter()
+                    .fold(0u32, |latency, effect| {
+                        latency.saturating_add(effect.latency_samples())
+                    });
+                Some(self.bus_input_latencies.get(name)?.saturating_add(prefix))
+            }
+        }
     }
 
     fn bus_path_latency(&self, bus_name: &str) -> u32 {
@@ -3338,8 +3387,10 @@ impl AudioGraph {
             let pre_fader_tracks = capture.pre_fader_tracks;
             let align_master_exports = capture.align_master_exports;
             let selection = std::mem::take(&mut capture.selection);
+            let stages = std::mem::take(&mut capture.stages);
             *capture = StemCapture {
                 selection,
+                stages,
                 capture_master_inputs,
                 align_master_exports,
                 pre_fader_tracks,
@@ -3630,6 +3681,12 @@ impl AudioGraph {
         // Process buses source-before-target and fan each return into its
         // declared outgoing buses and/or the master output.
         let bus_stage = crate::stage_log::stage("bus chains");
+        let has_bus_stages = stems.as_ref().is_some_and(|capture| {
+            capture
+                .stages
+                .iter()
+                .any(|stage| matches!(stage.tap, StageTap::Bus { .. }))
+        });
         let scheduled = match block_workers {
             Some(workers) if stems.is_none() => self.process_buses_parallel(
                 prepared,
@@ -3642,7 +3699,7 @@ impl AudioGraph {
         };
         if scheduled {
             // Block workers ran every bus chain and gathered the master.
-        } else if let Some(barriers) = self.parallel_bus_barriers(bus_workers) {
+        } else if !has_bus_stages && let Some(barriers) = self.parallel_bus_barriers(bus_workers) {
             // Compute ready, independent chains ahead of the ordered routing
             // cursor. Their buffers cannot receive any later input: every
             // predecessor has already crossed the fan-out cursor.
@@ -3773,12 +3830,24 @@ impl AudioGraph {
                 {
                     analyser.push_interleaved(&source.buffer);
                 }
-                source.chain.process_with_lookup(
+                let mut observe = |slot, samples: &[f32]| {
+                    if let Some(capture) = stems.as_deref_mut() {
+                        for stage in &mut capture.stages {
+                            if matches!(&stage.tap, StageTap::Bus { name, effects } if *name == plan.name && *effects == slot)
+                            {
+                                stage.record(samples);
+                            }
+                        }
+                    }
+                };
+                let observer: Option<StageObserver<'_>> = has_bus_stages.then_some(&mut observe);
+                let _ = source.chain.process_observed(
                     &mut source.buffer,
                     &prepared.taps,
                     &prepared.controls,
                     self.sample_rate,
                     transport,
+                    observer,
                 );
                 if prepared.taps.has(&plan.name)
                     && !self.track_names.iter().any(|name| name == &plan.name)
