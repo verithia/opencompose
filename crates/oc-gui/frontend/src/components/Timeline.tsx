@@ -25,7 +25,7 @@ import { hitTimingOffset, hitWrittenQuarters, patternHitOnsets, swingOffsetQuart
 import { barMarks } from "../utils/tempoLane";
 import { TempoLane, TempoLaneHeader } from "./TempoLane";
 
-import { trackSoundDisplay, type AudioClip, type AutomationCurve, type AutomationLane, type BarBeat, type Clip, type GainAutomation, type HitEvent, type Marker, type NoteEvent, type Pattern, type PatternDef, type Phrase, type TimeRange, type TimeSignature, type Track } from "../types/project";
+import { trackSoundDisplay, type AudioClip, type AutomationCurve, type AutomationLane, type BarBeat, type Clip, type GainAutomation, type HitEvent, type NoteEvent, type Pattern, type PatternDef, type Phrase, type TimeRange, type TimeSignature, type Track } from "../types/project";
 import { AudioClipBlock } from "./AudioClipBlock";
 import { TakeHeaders, TakeLanes, takeGroupFor } from "./TakeLanes";
 import { GRID_OPTIONS, blockPositionNote, gridDivision, gridOptionLabel, setGridDivision, snapBlockQuarter } from "../stores/grid";
@@ -42,6 +42,7 @@ import { sanitizeName, uniqueName } from "../utils/naming";
 import { useTooltip, type TooltipContent, type TooltipRow } from "./Tooltip";
 import { openContextMenu, type ContextMenuItem } from "./ContextMenu";
 import { openTrackContextMenu } from "./trackMenu";
+import { RulerRanges, createRulerMarkers } from "./TimelineRuler";
 import { TextPromptDialog } from "./TextPromptDialog";
 import { PictureTimecodeDialog } from "./PictureTimecodeDialog";
 import { BounceDialog } from "./BounceDialog";
@@ -1387,41 +1388,6 @@ export function Timeline(props: { recordingSeconds?: number } = {}) {
     || store.auditionArrangementBeats() !== null;
 
   // ── Markers and the session loop region ──
-  const [markerDrag, setMarkerDrag] = createSignal<{ name: string; beat: number } | null>(null);
-  const [markerRename, setMarkerRename] = createSignal<Marker | null>(null);
-  const [markerDelete, setMarkerDelete] = createSignal<Marker | null>(null);
-  const [loopDrag, setLoopDrag] = createSignal<{ start: number; end: number } | null>(null);
-
-  const markerQuarter = (position: BarBeat) => barBeatToBeats(position, beatsPerBar());
-
-  /** The band follows the drag while it runs, then the committed region. */
-  const loopBand = createMemo(() => loopDrag() ?? store.loopRegion());
-
-  const openMarkerMenu = (event: MouseEvent, marker: Marker) => {
-    event.preventDefault();
-    event.stopPropagation();
-    openContextMenu({
-      x: event.clientX,
-      y: event.clientY,
-      className: "clip-context-menu",
-      ariaLabel: i18n.t("menu.actions"),
-      items: [
-        { type: "heading", label: marker.name },
-        {
-          label: i18n.t("marker.rename"),
-          onSelect: () => { setMarkerRename(marker); },
-        },
-        {
-          label: i18n.t("marker.delete"),
-          danger: true,
-          disabled: store.markerBusy(),
-          hint: store.markerBusy() ? i18n.t("marker.saving") : undefined,
-          onSelect: () => { setMarkerDelete(marker); },
-        },
-      ],
-    });
-  };
-
   /**
    * The ruler's gestures cancel the pointer's default to keep text selection
    * and native drags out, which also stops the press from moving focus. Focus
@@ -1431,51 +1397,9 @@ export function Timeline(props: { recordingSeconds?: number } = {}) {
    */
   const focusTimeline = () => timelineRef?.focus({ preventScroll: true });
 
-  /** Click jumps, drag moves once on release. */
-  const startMarkerDrag = (event: PointerEvent, marker: Marker) => {
-    if (event.button !== 0) return;
-    event.preventDefault();
-    event.stopPropagation();
-    focusTimeline();
-    const element = event.currentTarget as HTMLElement;
-    const pointerId = event.pointerId;
-    try { element.setPointerCapture(pointerId); } catch { /* not supported */ }
-    const startClientX = event.clientX;
-    const startClientY = event.clientY;
-    let moved = false;
-    const onMove = (ev: PointerEvent) => {
-      if (ev.pointerId !== pointerId) return;
-      // A click that shook by a pixel or two still seeks; it must not move the
-      // marker out from under the user.
-      if (
-        !moved &&
-        Math.abs(ev.clientX - startClientX) < DRAG_THRESHOLD &&
-        Math.abs(ev.clientY - startClientY) < DRAG_THRESHOLD
-      ) return;
-      moved = true;
-      setMarkerDrag({ name: marker.name, beat: Math.max(0, beatFromClientX(ev.clientX)) });
-    };
-    const cleanup = () => {
-      document.removeEventListener("pointermove", onMove);
-      document.removeEventListener("pointerup", onUp);
-      document.removeEventListener("pointercancel", onCancel);
-      try { element.releasePointerCapture(pointerId); } catch { /* not supported */ }
-    };
-    const onUp = (ev: PointerEvent) => {
-      if (ev.pointerId !== pointerId) return;
-      cleanup();
-      const preview = markerDrag();
-      setMarkerDrag(null);
-      if (!moved || !preview) { void store.seekToMarker(marker.position); return; }
-      const clock = projectClock(store.project.properties);
-      void store.moveMarker(marker.name, clock.barBeatAt(preview.beat));
-    };
-    const onCancel = () => { cleanup(); setMarkerDrag(null); };
-    document.addEventListener("pointermove", onMove);
-    document.addEventListener("pointerup", onUp);
-    document.addEventListener("pointercancel", onCancel);
-  };
-
+  const markers = createRulerMarkers({
+    at: x => beatFromClientX(x), scale: pxPerBeat, focus: focusTimeline,
+  });
   const openLoopMenu = (event: MouseEvent) => {
     event.preventDefault();
     event.stopPropagation();
@@ -1504,43 +1428,6 @@ export function Timeline(props: { recordingSeconds?: number } = {}) {
         },
       ],
     });
-  };
-
-  /** Drag the strip under the ruler to draw the region; the backend refuses
-   *  anything shorter than one beat and the reason is shown as a status. */
-  const startLoopDrag = (event: PointerEvent) => {
-    if (event.button !== 0) return;
-    event.preventDefault();
-    event.stopPropagation();
-    focusTimeline();
-    const element = event.currentTarget as HTMLElement;
-    const pointerId = event.pointerId;
-    try { element.setPointerCapture(pointerId); } catch { /* not supported */ }
-    const origin = beatFromClientX(event.clientX);
-    setLoopDrag({ start: origin, end: origin });
-    const onMove = (ev: PointerEvent) => {
-      if (ev.pointerId !== pointerId) return;
-      const beat = beatFromClientX(ev.clientX);
-      setLoopDrag({ start: Math.min(origin, beat), end: Math.max(origin, beat) });
-    };
-    const cleanup = () => {
-      document.removeEventListener("pointermove", onMove);
-      document.removeEventListener("pointerup", onUp);
-      document.removeEventListener("pointercancel", onCancel);
-      try { element.releasePointerCapture(pointerId); } catch { /* not supported */ }
-    };
-    const onUp = (ev: PointerEvent) => {
-      if (ev.pointerId !== pointerId) return;
-      cleanup();
-      const region = loopDrag();
-      setLoopDrag(null);
-      if (!region || region.end - region.start < 1e-6) return;
-      void store.setLoopRegion(region.start, region.end);
-    };
-    const onCancel = () => { cleanup(); setLoopDrag(null); };
-    document.addEventListener("pointermove", onMove);
-    document.addEventListener("pointerup", onUp);
-    document.addEventListener("pointercancel", onCancel);
   };
 
   const [pictureOpen, setPictureOpen] = createSignal(false);
@@ -3144,34 +3031,7 @@ export function Timeline(props: { recordingSeconds?: number } = {}) {
               onPointerDown={handleRulerPointerDown}
               onContextMenu={openRulerMenu}
             >
-              {/* Session loop region: a tinted band, drawn while dragging */}
-              <Show when={loopBand()}>
-                {(region) => (
-                  <div
-                    class="timeline-loop-band"
-                    classList={{ "loop-armed": store.loop().enabled }}
-                    data-loop-band
-                    style={{
-                      left: `${region().start * pxPerBeat()}px`,
-                      width: `${Math.max((region().end - region().start) * pxPerBeat(), 2)}px`,
-                    }}
-                  />
-                )}
-              </Show>
-              {/* Punch range: the span a take keeps notes inside. */}
-              <Show when={store.punchRegion()}>
-                {(region) => (
-                  <div
-                    class="timeline-punch-band"
-                    classList={{ "punch-armed": store.punch().enabled }}
-                    data-punch-band
-                    style={{
-                      left: `${region().start * pxPerBeat()}px`,
-                      width: `${Math.max((region().end - region().start) * pxPerBeat(), 2)}px`,
-                    }}
-                  />
-                )}
-              </Show>
+              <RulerRanges scale={pxPerBeat()} at={beatFromClientX} focus={focusTimeline} onContextMenu={openLoopMenu} />
               <For each={rulerLabels()}>
                 {(mark) => (
                   <span class="timeline-ruler-mark" style={{ left: `${mark.quarter * pxPerBeat()}px` }}>
@@ -3182,8 +3042,8 @@ export function Timeline(props: { recordingSeconds?: number } = {}) {
               {/* Marker flags: click jumps, drag moves once per gesture */}
               <For each={store.project.markers ?? []}>
                 {(marker) => {
-                  const preview = () => markerDrag()?.name === marker.name ? markerDrag()!.beat : null;
-                  const left = () => (preview() ?? markerQuarter(marker.position)) * pxPerBeat();
+                  const preview = () => markers.preview(marker);
+                  const left = () => (preview() ?? markers.quarter(marker)) * pxPerBeat();
                   return (
                     <div
                       class="timeline-marker"
@@ -3192,9 +3052,9 @@ export function Timeline(props: { recordingSeconds?: number } = {}) {
                       style={{ left: `${left()}px` }}
                       aria-label={i18n.t("marker.flagLabel", { name: marker.name })}
                       {...useTooltip(() => i18n.t("marker.flagHint", { name: marker.name }))}
-                      onPointerDown={(e) => startMarkerDrag(e, marker)}
-                      onDblClick={(e) => { e.preventDefault(); e.stopPropagation(); setMarkerRename(marker); }}
-                      onContextMenu={(e) => openMarkerMenu(e, marker)}
+                      onPointerDown={(e) => markers.start(e, marker)}
+                      onDblClick={(e) => { e.preventDefault(); e.stopPropagation(); markers.rename(marker); }}
+                      onContextMenu={(e) => markers.menu(e, marker)}
                     >
                       <span class="timeline-marker-flag" />
                       <span class="timeline-marker-name">{marker.name}</span>
@@ -3211,35 +3071,6 @@ export function Timeline(props: { recordingSeconds?: number } = {}) {
                   onPointerDown={handleRulerPointerDown}
                 />
               </Show>
-              <Show when={store.markerBusy() || store.markerError() || store.loopPending() || store.loopError() || store.loop().clamped}>
-                <div class="timeline-marker-status" role="status">
-                  <Show when={store.markerBusy()}>
-                    <span>{i18n.t("marker.saving")}</span>
-                  </Show>
-                  <Show when={!store.markerBusy() && store.markerError()}>
-                    <span>{i18n.t("marker.failed", { message: store.markerError() ?? "" })}</span>
-                  </Show>
-                  <Show when={!store.markerError() && store.loopPending()}>
-                    <span>{i18n.t("loop.pending")}</span>
-                  </Show>
-                  <Show when={!store.markerError() && !store.loopPending() && store.loopError()}>
-                    <span>{i18n.t("loop.failed", { message: store.loopError() ?? "" })}</span>
-                  </Show>
-                  <Show when={!store.markerError() && !store.loopPending() && !store.loopError() && store.loop().clamped}>
-                    <span>{i18n.t("loop.clamped")}</span>
-                  </Show>
-                </div>
-              </Show>
-
-              {/* Loop strip: drag here to draw the region; the ruler keeps seeking. */}
-              <div
-                class="timeline-loop-strip"
-                data-loop-strip
-                aria-label={i18n.t("loop.stripLabel")}
-                {...useTooltip(() => i18n.t("loop.stripHint"))}
-                onPointerDown={startLoopDrag}
-                onContextMenu={openLoopMenu}
-              />
             </div>
 
             <Show when={tempoLaneOpen()}>
@@ -3815,68 +3646,7 @@ export function Timeline(props: { recordingSeconds?: number } = {}) {
         />
       </Show>
 
-      {/* Marker rename: the webview has no prompt, so the app owns the dialog. */}
-      <Show when={markerRename()}>
-        {(marker) => (
-          <TextPromptDialog
-            title={i18n.t("marker.renameTitle")}
-            initial={marker().name}
-            onCancel={() => setMarkerRename(null)}
-            onConfirm={(name) => {
-              const target = marker();
-              setMarkerRename(null);
-              void store.renameMarker(target.name, name);
-            }}
-          />
-        )}
-      </Show>
-
-      {/* Marker delete: a confirmation, because the undo entry is not obvious. */}
-      <Show when={markerDelete()}>
-        {(marker) => (
-          <div
-            class="text-prompt-overlay"
-            onPointerDown={(event) => {
-              if (event.target === event.currentTarget) setMarkerDelete(null);
-            }}
-          >
-            <div
-              class="text-prompt"
-              role="alertdialog"
-              aria-modal="true"
-              aria-label={i18n.t("marker.deleteTitle")}
-              onKeyDown={(event) => {
-                if (event.key === "Escape") {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  setMarkerDelete(null);
-                }
-              }}
-            >
-              <div class="text-prompt-label">
-                <span>{i18n.t("marker.deleteTitle")}</span>
-                <p>{i18n.t("marker.deleteBody", { name: marker().name })}</p>
-              </div>
-              <div class="text-prompt-actions">
-                <button
-                  type="button"
-                  class="text-prompt-btn"
-                  onClick={() => setMarkerDelete(null)}
-                >{i18n.t("dialog.cancel")}</button>
-                <button
-                  type="button"
-                  class="text-prompt-btn primary"
-                  onClick={() => {
-                    const target = marker();
-                    setMarkerDelete(null);
-                    void store.removeMarker(target.name);
-                  }}
-                >{i18n.t("marker.delete")}</button>
-              </div>
-            </div>
-          </div>
-        )}
-      </Show>
+      <markers.Dialogs />
       <BounceDialog />
     </div>
   );

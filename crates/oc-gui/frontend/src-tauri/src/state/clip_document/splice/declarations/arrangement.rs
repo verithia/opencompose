@@ -73,6 +73,11 @@ pub(crate) fn arrangement_patches(
             patches.extend(edits);
         }
     }
+    for (row, p) in &plan.additions {
+        let block = serialize_placement(&plan.project, p)?;
+        charge(&mut budget, block.len())?;
+        append.entry(*row).or_default().push_str(&block);
+    }
     for (row, block) in append {
         let parent = reader.track_block(row).ok_or_else(missing)?;
         let (range, mut text) = insert_with_newline(source, &parent, &block, 2, nl)?;
@@ -144,6 +149,7 @@ fn group_patches(
             .placements
             .iter()
             .flat_map(|e| &e.pieces)
+            .chain(&plan.additions)
             .filter_map(|(_, p)| p.name.as_ref().map(|name| (p.id, name.clone())))
             .collect();
         let block = serialize_placement_groups(&new[retained..], &names)?;
@@ -156,7 +162,14 @@ fn group_patches(
         if source.ends_with('\n') {
             text.push_str(nl);
         }
-        patches.push((source.len()..source.len(), text));
+        if let Some((_, tail)) = patches
+            .iter_mut()
+            .find(|(range, _)| range.start == source.len())
+        {
+            tail.push_str(&text);
+        } else {
+            patches.push((source.len()..source.len(), text));
+        }
     }
     Ok(())
 }

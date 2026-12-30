@@ -23,6 +23,7 @@ export const ja = {
   "arrangement.renameClip": "クリップ名を変更…",
   "arrangement.nameRequired": "名前を入力してください。",
   "arrangement.duplicateName": "この名前は使用中です。別の名前を選んでください。",
+  "arrangement.partialGroup": "個別に削除するには、先にグループを解除してください。",
   "arrangement.labelError": "編集を適用できませんでした。名前と現在の選択を確認してください。",
   "arrangement.overlaps": "重なっているクリップ（{n}）",
   "status.terminalWriting": "端末から編集中…",

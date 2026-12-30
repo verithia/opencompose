@@ -340,3 +340,24 @@ impl PreviewPath for Reference {
         Candidate::from_preview_reference(editor, gesture, edit)
     }
 }
+
+impl Candidate {
+    /// Desktop gestures and agent transfers publish through the same indexed splice.
+    pub(crate) fn from_arrangement(
+        base: &authored::Project,
+        session: &ClipSession,
+        source: &str,
+        plan: authored::ops::ArrangementPlan,
+    ) -> Result<Self, Issue> {
+        let reader = session.readback(source).ok_or_else(missing_source_owner)?;
+        let edits = splice::arrangement_patches(reader, base, &plan)?;
+        if edits.is_empty() {
+            return Err(missing_source_owner());
+        }
+        let (readback, ranges) =
+            splice::batch_readback_with_ranges(source, Some(reader), edits, |_, _| {})?;
+        let mut candidate = Self::from_splice_readback(plan.project, Some(session), readback)?;
+        candidate.retain_structural_ranges(Some(reader), ranges);
+        Ok(candidate)
+    }
+}

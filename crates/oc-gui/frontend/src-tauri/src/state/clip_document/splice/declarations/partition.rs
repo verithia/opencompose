@@ -57,6 +57,7 @@ pub(crate) fn header_updates(
         changes.push((pass, canonical[next_pass].to_owned()));
     }
     for (key, changed) in [
+        ("name", before.name != after.name),
         ("loop", before.loop_length != after.loop_length),
         ("offset", before.offset != after.offset),
         ("fade_in", before.fades.fade_in != after.fades.fade_in),

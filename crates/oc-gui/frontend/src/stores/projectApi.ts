@@ -335,6 +335,14 @@ export const clipSetClockMap = (
     | { kind: "time_sig_map"; points: import("../types/project").TimeSigPoint[] },
 ) => invoke<EditReply>("clip_set_clock_map", { request: { base, change } });
 
+export type ClipSectionAction =
+  | { kind: "add"; name: string; start: string; end: string }
+  | { kind: "resize"; index: number; edge: "start" | "end"; position: string }
+  | { kind: "rename"; index: number; name: string }
+  | { kind: "remove"; index: number };
+export const clipEditSections = (base: ClipBase, action: ClipSectionAction) =>
+  invoke<EditReply>("clip_edit_sections", { request: { base, action } });
+
 export type ClipMarkerAction =
   | { kind: "add"; name: string; position: import("../types/project").BarBeat }
   | { kind: "move"; name: string; position: import("../types/project").BarBeat }
@@ -388,3 +396,14 @@ export type ClipBusAction =
 
 export const manageClipBus = (base: ClipBase, action: ClipBusAction) =>
   invoke<EditReply>("clip_manage_bus", { request: { base, action } });
+
+export type PlacementAction =
+  | { kind: "group" | "ungroup" | "delete" | "copy" | "cut" | "duplicate" }
+  | { kind: "move"; anchor: number; track: number; start?: string }
+  | { kind: "trim"; anchor: number; edge: "start" | "end"; position: string }
+  | { kind: "paste"; track?: number; start: string }
+  | { kind: "split"; position: string };
+
+export function editPlacementSelection(base: ClipBase, ids: number[], action: PlacementAction, single: boolean) {
+  return invoke<{ edit: EditReply | null; selected: number[] }>("clip_edit_selection", {request: { base, ids, action, single }});
+}

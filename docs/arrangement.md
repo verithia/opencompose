@@ -36,7 +36,24 @@ Choose one suffix. An explicit total stays fixed when you edit the pass length. 
 
 ## Linked edits
 
-Name each placement you want to group. Selection always travels with the group. The default links are move and duplicate. Include `range` to link boundary edits. A group creates no audio connection. To repeat a section containing several placements, duplicate those placements together. To vary one use of a shared clip, give that placement its own copy of the definition.
+On the timeline, Shift-click placements to toggle them, or Shift-drag from
+empty space to select everything the box touches. Use Command on macOS or
+Ctrl elsewhere to extend a box selection. Press Command/Ctrl+G to group and
+Command/Ctrl+Shift+G to ungroup. A link icon marks each group member.
+Option/Alt-click or drag to work on one member. Ungroup first to delete only
+one member. Moving across tracks keeps the row spacing. If any member would
+leave the track list, the whole move is refused.
+
+Command/Ctrl+D repeats the selection after its last end. Use Command/Ctrl+C
+or X then V to copy or cut and paste at the cursor within the same project.
+Click empty space on the destination track first to choose the top row.
+Shared placements keep their clip references. Delete and Backspace remove
+placements and leave the clip definitions available. Each edit takes one
+Undo. The placement menu also offers Split at an interior cursor position.
+Assign a shortcut to Split in Preferences if needed.
+
+In the DSL, name each placement you want to group. The timeline supplies
+missing names when you create a group. Selection always travels with the group. The default links are move and duplicate. Include `range` to link boundary edits. A group creates no audio connection. To repeat a section containing several placements, duplicate those placements together. To vary one use of a shared clip, give that placement its own copy of the definition.
 
 If the last instrument placement ends with a rest, playback and whole-project export keep that time. A longer release can still ring out. Rendering a selected range keeps its own endpoints.
 

@@ -7,7 +7,7 @@ import { store } from "../../stores/project";
 import { i18n } from "../../stores/i18n";
 import { dispatchKeydown, resetBinding, setBinding } from "../../stores/keymap";
 import { parseBinding } from "../../stores/commands";
-import { gridDivision } from "../../stores/grid";
+import { gridDivision, setGridDivision } from "../../stores/grid";
 import { closeNewClip, newClipRequest } from "../../stores/clipResources";
 import { panelStore } from "../../stores/panels";
 import { ClipTimeline } from "../../components/ClipTimeline";
@@ -636,8 +636,10 @@ it("moves only on release, targets the authored ID and preserves a vertical move
     pointer(placement(4), "down", 10);
     pointer(window, "move", 10, 49);
     expect(edits()).toEqual([]);
+    invokeMock.mockResolvedValueOnce({ edit: fixture(2), selected: [4] });
     pointer(window, "up", 10, 49);
-    expect(edits()).toEqual([{ action: "move", placement_id: 4, track_id: 7, start: "1:1+0s", expected_revision: 1 }]);
+    expect(selectionCalls()).toMatchObject([{ ids: [4], action: {kind: "move", anchor: 4, track: 7} }]);
+    expect(selectionCalls()[0].action.start).toBeUndefined();
     await waitFor(() => expect(store.documentRevision()).toBe(2));
   } finally {
     Reflect.deleteProperty(document, "elementFromPoint");
@@ -2093,4 +2095,258 @@ it("detaches on user pan, follows a scrub temporarily, and reattaches on fresh P
     store.setScrubPosition(null);
     store.adoptTransport(TRANSPORT_STOPPED());
   }
+});
+
+function withSections() {
+  const at = (bar: number) => ({ bar, beat: 1, subdivision: 0 });
+  const lead = { name: "Lead", label: "Full band", pass: { start: at(2), end: at(4) } };
+  const breakdown = { name: "Break", pass: { start: at(4), end: at(7) } };
+  const frame = fixture(2);
+  const markers = [{ name: "Cue", position: { ...at(1), exact: {
+    anchored: false, musical: { num: 3, den: 2 }, has_time: false,
+  } } }];
+  const authored = { ...frame.authored, project: { ...frame.authored.project, markers, sections: [lead, breakdown] } };
+  const properties = { ...frame.project.properties,
+    time_sig_map: [{position: at(2), numerator: 3, denominator: 4}],
+    key_map: [{ position: at(2), root: "D" as const, accidental: "Flat" as const, mode: "Minor" }] };
+  expect(store.applyExternalSnapshot({ ...frame, authored, project: { ...frame.project, properties } })).toBe(true);
+  const original = invokeMock.getMockImplementation()!;
+  invokeMock.mockImplementation(async (cmd, args) => {
+    if (cmd === "set_loop_region") return { start_beats: args.startBeats, end_beats: args.endBeats, enabled: args.enabled };
+    if (cmd === "clip_edit_sections" || cmd === "clip_edit_markers") return fixture(3);
+    return original(cmd, args);
+  });
+  return render(() => <><ClipTimeline /><ContextMenuLayer /></>);
+}
+
+const sectionEdits = () => invokeMock.mock.calls.filter(([cmd]) => cmd === "clip_edit_sections").map(([, args]) => args.request);
+
+it("aligns sections with meter changes, key events and the rehearsal range without editing the project", async () => {
+  const { container } = withSections();
+  const lead = screen.getByRole("button", {name: /^Lead 2:1:0/});
+  expect(lead.parentElement?.style.left).toBe("112px");
+  expect(lead.parentElement?.style.width).toBe("168px");
+  expect(screen.getByText("D♭m").style.left).toBe("112px");
+  expect(screen.getByText("Full band")).toBeVisible();
+  fireEvent.click(lead);
+  await waitFor(() => expect(store.loopRegion()).toEqual({start: 4, end: 10}));
+  expect(container.querySelector<HTMLElement>("[data-loop-band]")?.style.width).toBe("168px");
+  expect(lead).toHaveAttribute("aria-pressed", "true");
+  expect(sectionEdits()).toHaveLength(0);
+  await store.clearLoopRegion();
+});
+
+it("commits one section edge on release, cancels on Escape and never writes a crossed edge", async () => {
+  withSections();
+  const handle = screen.getByRole("button", {name: "End of Lead"});
+  pointer(handle, "down", 280);
+  pointer(document, "move", 224);
+  expect(handle.parentElement?.style.width).toBe("112px");
+  fireEvent.keyDown(document, {key: "Escape"});
+  expect(handle.parentElement?.style.width).toBe("168px");
+  pointer(handle, "down", 280);
+  pointer(document, "move", 28);
+  pointer(document, "up", 28);
+  expect(sectionEdits()).toHaveLength(0);
+  pointer(handle, "down", 280);
+  pointer(document, "move", 245);
+  pointer(document, "move", 224);
+  expect(sectionEdits()).toHaveLength(0);
+  pointer(document, "up", 224);
+  await waitFor(() => expect(sectionEdits()).toHaveLength(1));
+  expect(sectionEdits()[0]).toMatchObject({base:{revision:2},action:{
+    kind:"resize",index:0,edge:"end",position: (8 * gridDivision()) + "/" + gridDivision() + "q",
+  }});
+});
+
+it("renames the authored section", async () => {
+  withSections();
+  fireEvent.dblClick(screen.getByRole("button", {name:/^Lead 2:/}));
+  const field = screen.getByRole("textbox", {name:"Rename section"});
+  fireEvent.input(field, {target:{value:"Chorus"}});
+  fireEvent.submit(field.closest("form")!);
+  await waitFor(() => expect(sectionEdits()[0]?.action).toEqual({kind:"rename",index:0,name:"Chorus"}));
+});
+
+it("turns the drawn rehearsal span into a section through the ruler menu", async () => {
+  const { container } = withSections();
+  const strip = container.querySelector("[data-loop-strip]")!;
+  pointer(strip, "down", 224);
+  pointer(document, "move", 112);
+  pointer(document, "up", 112);
+  await waitFor(() => expect(store.loopRegion()).toEqual({start:4,end:8}));
+  fireEvent.contextMenu(strip);
+  fireEvent.click(await screen.findByRole("menuitem", {name:"Create section from range"}));
+  const field = screen.getByRole("textbox", {name:"Add section here"});
+  fireEvent.input(field, {target:{value:"Theme"}});
+  fireEvent.submit(field.closest("form")!);
+  await waitFor(() => expect(sectionEdits()[0]?.action).toMatchObject({kind:"add",name:"Theme",start:"4q",end:"8q"}));
+  await store.clearLoopRegion();
+});
+
+it("drops stale section edits when another author replaces the arrangement", () => {
+  withSections();
+  fireEvent.dblClick(screen.getByRole("button", {name:/^Lead 2:/}));
+  expect(screen.getByRole("textbox", {name:"Rename section"})).toBeVisible();
+  expect(store.applyExternalSnapshot(fixture(3))).toBe(true);
+  expect(screen.queryByRole("textbox", {name:"Rename section"})).toBeNull();
+  expect(sectionEdits()).toHaveLength(0);
+});
+
+it("places exact marker positions and punch ranges on the same axis as the sections", () => {
+  const { container } = withSections();
+  const cue = container.querySelector<HTMLElement>('[data-marker="Cue"]')!;
+  expect(cue.style.left).toBe("42px");
+  pointer(cue, "down", 42);
+  pointer(document, "move", 112);
+  expect(cue.style.left).toBe("112px");
+  fireEvent.keyDown(document, {key: "Escape"});
+  expect(cue.style.left).toBe("42px");
+  store.adoptPunch({start_beats:1, end_beats:3, enabled:true});
+  const band = container.querySelector<HTMLElement>("[data-punch-band]")!;
+  expect(band.style.left).toBe("28px");
+  expect(band.style.width).toBe("56px");
+  store.adoptPunch({start_beats:null,end_beats:null,enabled:false});
+});
+
+it("commits a marker at a triplet position without rounding it down to a sixteenth", async () => {
+  const previous = gridDivision();
+  onTestFinished(() => { setGridDivision(previous); });
+  setGridDivision(3);
+  const { container } = withSections();
+  const cue = container.querySelector<HTMLElement>('[data-marker="Cue"]')!;
+  pointer(cue, "down", 42);
+  pointer(document, "move", 9);
+  pointer(document, "up", 9);
+  await waitFor(() => {
+    const change = invokeMock.mock.calls.find(([cmd]) => cmd === "clip_edit_markers");
+    expect(change?.[1].request.action).toMatchObject({kind: "move", name: "Cue", position: {authored: "1/3q"}});
+  });
+});
+
+function linkedFixture() {
+  const next = fixture(2);
+  Object.assign(next.authored.project, { placement_groups: [
+    { id: 18, name: "Duo", members: [4, 6], linked_operations: ["Selection", "Move", "Duplicate"] },
+  ] });
+  expect(store.applyExternalSnapshot(next)).toBe(true);
+  panelStore.setActiveRegion("timeline");
+  render(() => <ClipTimeline />);
+}
+
+const selectionCalls = () => invokeMock.mock.calls.filter(([cmd]) => cmd === "clip_edit_selection")
+  .map(([, args]) => args.request);
+
+it("highlights linked placements but sends only the explicit anchor to a remapped duplicate", async () => {
+  linkedFixture();
+  fireEvent.click(placement(6));
+  expect(placement(4)).toHaveAttribute("aria-pressed", "true");
+  expect(placement(6)).toHaveAttribute("aria-description", "Duo");
+  invokeMock.mockResolvedValueOnce({ edit: fixture(3), selected: [4, 6] });
+  try {
+    expect(setBinding("edit.duplicate", parseBinding("Mod+Shift+Y")!).ok).toBe(true);
+    expect(dispatchKeydown(new KeyboardEvent("keydown", { key: "y", ctrlKey: true, shiftKey: true }))).toBe(true);
+    await waitFor(() => expect(selectionCalls()).toMatchObject([{ action: { kind: "duplicate" }, ids: [6], single: false }]));
+    await waitFor(() => expect(store.documentRevision()).toBe(3));
+  } finally { resetBinding("edit.duplicate"); }
+});
+
+it("keeps a single-member override and leaves text and inactive panels alone", async () => {
+  linkedFixture();
+  fireEvent.click(placement(6), { altKey: true });
+  expect(placement(4)).toHaveAttribute("aria-pressed", "false");
+  const copy = () => dispatchKeydown(new KeyboardEvent("keydown", { key: "c", ctrlKey: true }));
+  const input = document.createElement("input");
+  document.body.appendChild(input);
+  input.focus();
+  try { expect(copy()).toBe(false); } finally { input.remove(); }
+  panelStore.setActiveRegion("bottom");
+  expect(copy()).toBe(false);
+  expect(selectionCalls()).toEqual([]);
+  panelStore.setActiveRegion("timeline");
+  invokeMock.mockResolvedValueOnce({ edit: null, selected: [6] });
+  expect(copy()).toBe(true);
+  await waitFor(() => expect(selectionCalls()).toMatchObject([{ action: { kind: "copy" }, ids: [6], single: true }]));
+  expect(store.documentRevision()).toBe(2);
+});
+
+it("toggles explicit picks and groups once through the registered command", async () => {
+  render(() => <ClipTimeline />);
+  panelStore.setActiveRegion("timeline");
+  fireEvent.click(placement(4));
+  fireEvent.click(placement(6), { shiftKey: true });
+  expect(placement(4)).toHaveAttribute("aria-pressed", "true");
+  expect(placement(6)).toHaveAttribute("aria-pressed", "true");
+  invokeMock.mockResolvedValueOnce({ edit: fixture(2), selected: [4, 6] });
+  expect(dispatchKeydown(new KeyboardEvent("keydown", { key: "g", ctrlKey: true }))).toBe(true);
+  await waitFor(() => expect(selectionCalls()).toMatchObject([{ action: { kind: "group" }, ids: [4, 6] }]));
+  await waitFor(() => expect(store.documentRevision()).toBe(2));
+});
+
+it("previews the entire linked move and cancels without a write", () => {
+  linkedFixture();
+  const band = document.querySelector('[data-clip-row="7"] .clip-band');
+  Object.defineProperty(document, "elementFromPoint", { value: () => band, configurable: true });
+  try {
+    pointer(placement(4), "down", 10);
+    pointer(window, "move", 66, 100);
+    expect(band?.querySelectorAll(".clip-drop")).toHaveLength(2);
+    pointer(window, "cancel", 66, 100);
+    expect(document.querySelector(".clip-drop")).toBeNull();
+    expect(selectionCalls()).toEqual([]);
+  } finally { Reflect.deleteProperty(document, "elementFromPoint"); }
+});
+
+it("does not delete or duplicate the previous placement after choosing a section", async () => {
+  withSections();
+  panelStore.setActiveRegion("timeline");
+  fireEvent.click(placement(4));
+  fireEvent.click(screen.getByRole("button", {name: /^Lead 2:1:0/}));
+  await waitFor(() => expect(store.loopRegion()).toEqual({start: 4, end: 10}));
+  expect(placement(4)).toHaveAttribute("aria-pressed", "false");
+  dispatchKeydown(new KeyboardEvent("keydown", { key: "Backspace" }));
+  dispatchKeydown(new KeyboardEvent("keydown", { key: "d", ctrlKey: true }));
+  expect(selectionCalls()).toEqual([]);
+  expect(edits()).toEqual([]);
+  await store.clearLoopRegion();
+});
+
+it("explains why a partial group cannot be cut without changing the selection", async () => {
+  linkedFixture();
+  fireEvent.click(placement(4), { altKey: true });
+  invokeMock.mockRejectedValueOnce({code: "clip.partial_group", message: "refused"});
+  expect(dispatchKeydown(new KeyboardEvent("keydown", {key: "x", ctrlKey: true}))).toBe(true);
+  await waitFor(() => expect(store.error()).toBe(i18n.t("arrangement.partialGroup")));
+  expect(placement(4)).toHaveAttribute("aria-pressed", "true");
+  expect(placement(6)).toHaveAttribute("aria-pressed", "false");
+  expect(store.documentRevision()).toBe(2);
+});
+
+it("box-selects across rows and keeps the last picks when another box is cancelled", async () => {
+  const next = fixture(2);
+  const [upper, lower] = next.authored.project.tracks;
+  lower.placements.push(upper.placements.pop()!);
+  expect(store.applyExternalSnapshot(next)).toBe(true);
+  const { container } = render(() => <ClipTimeline />);
+  const rows = container.querySelectorAll(".clip-row");
+  rows.forEach((row, i) => Object.defineProperties(row, {
+    offsetTop: { value: 60 + i * 54 }, offsetHeight: { value: 54 },
+  }));
+  const band = rows[0].querySelector(".clip-band")!;
+  const begin = () => {
+    const down = new MouseEvent("pointerdown", { bubbles: true, shiftKey: true, clientX: 300, clientY: 75 });
+    Object.defineProperty(down, "pointerId", { value: 5 });
+    band.dispatchEvent(down);
+    pointer(window, "move", 40, 151);
+  };
+  begin();
+  expect(container.querySelector(".clip-selection-box")).not.toBeNull();
+  pointer(window, "up", 40, 151);
+  expect(placement(4)).toHaveAttribute("aria-pressed", "true");
+  expect(placement(6)).toHaveAttribute("aria-pressed", "true");
+  begin();
+  fireEvent.keyDown(window, {key: "Escape"});
+  expect(container.querySelector(".clip-selection-box")).toBeNull();
+  expect(placement(6)).toHaveAttribute("aria-pressed", "true");
+  expect(selectionCalls()).toEqual([]);
 });

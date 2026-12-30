@@ -22,9 +22,8 @@ pub(super) fn stage(
         .map(|change| change.arrangement(document))
         .collect::<Result<Vec<_>, _>>()?;
     let session = document.session.as_ref().ok_or_else(missing)?;
-    let reader = session.readback(source).ok_or_else(missing)?;
     let base = &document.project;
-    let plan = base.plan_arrangement(&operations, session).map_err(|e| match e {
+    let mut plan = base.plan_arrangement(&operations, session).map_err(|e| match e {
         EditError::IsolationRequired => Issue::refusal("clip.make_unique", "This edit splits an existing placement. Use make_unique: true to authorize the split."),
         EditError::Dependency(_) => Issue::refusal("clip.arrangement_dependency", e.to_string()),
         EditError::Arrangement(_) => Issue::refusal("clip.arrangement", e.to_string()),
@@ -39,12 +38,6 @@ pub(super) fn stage(
             macro_results: Vec::new(),
         });
     }
-    let edits = splice::arrangement_patches(reader, base, &plan)?;
-    if edits.is_empty() {
-        return Err(missing());
-    }
-    let (readback, ranges) =
-        splice::batch_readback_with_ranges(source, Some(reader), edits, |_, _| {})?;
     const MAX_CREATED: usize = 64;
     let mut created = Vec::new();
     let mut created_total = 0;
@@ -63,15 +56,16 @@ pub(super) fn stage(
             }
         }
     }
-    let mut candidate = Candidate::from_splice_readback(plan.project, Some(session), readback)?;
-    candidate.retain_structural_ranges(Some(reader), ranges);
-    if plan.cuts {
+    let cuts = plan.cuts;
+    let durations = std::mem::take(&mut plan.durations);
+    let mut candidate = Candidate::from_arrangement(base, session, source, plan)?;
+    if cuts {
         candidate.warnings.push(Issue::refusal(
             "clip.arrangement_cut",
             "Cut boundaries may retrigger held notes or change audio and automation transitions.",
         ));
     }
-    for d in plan.durations {
+    for d in durations {
         candidate.warnings.push(Issue::refusal(
             "clip.arrangement_clock",
             format!("Destination clock changes the slice from {} bars ({:.6} seconds) to {} bars ({:.6} seconds).", d.source_bars, d.source_seconds, d.destination_bars, d.destination_seconds),

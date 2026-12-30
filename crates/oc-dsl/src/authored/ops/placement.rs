@@ -4,7 +4,8 @@ mod arrangement;
 mod isolation;
 mod takes;
 pub use arrangement::{
-    ArrangementEdit, ArrangementPlan, ArrangementRange, RangeTransfer, TransferKind,
+    ArrangementEdit, ArrangementPlan, ArrangementRange, PlacementClipboard, RangeTransfer,
+    SelectionAction, SelectionPlan, TransferKind,
 };
 pub use isolation::{IsolatedPlacement, PlacementIsolation};
 pub use takes::TakeRegion;
@@ -18,32 +19,36 @@ pub(super) fn affected(
     p.locate(id)?;
     let mut result = BTreeSet::from([id]);
     if scope == Scope::Linked {
-        let mut adjacent = BTreeMap::<PlacementId, Vec<usize>>::new();
-        for (index, g) in p
-            .placement_groups
-            .iter()
-            .enumerate()
-            .filter(|(_, g)| g.linked_operations.contains(&operation))
-        {
-            for member in &g.members {
-                adjacent.entry(*member).or_default().push(index)
-            }
+        expand_linked(p, &mut result, operation);
+    }
+    Ok(result)
+}
+
+fn expand_linked(p: &Project, result: &mut BTreeSet<PlacementId>, operation: GroupOperation) {
+    let mut adjacent = BTreeMap::<PlacementId, Vec<usize>>::new();
+    for (index, g) in p
+        .placement_groups
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| g.linked_operations.contains(&operation))
+    {
+        for member in &g.members {
+            adjacent.entry(*member).or_default().push(index)
         }
-        let mut queue = vec![id];
-        let mut visited = BTreeSet::new();
-        while let Some(id) = queue.pop() {
-            for index in adjacent.remove(&id).unwrap_or_default() {
-                if visited.insert(index) {
-                    for member in &p.placement_groups[index].members {
-                        if result.insert(*member) {
-                            queue.push(*member)
-                        }
+    }
+    let mut queue: Vec<_> = result.iter().copied().collect();
+    let mut visited = BTreeSet::new();
+    while let Some(id) = queue.pop() {
+        for index in adjacent.remove(&id).unwrap_or_default() {
+            if visited.insert(index) {
+                for member in &p.placement_groups[index].members {
+                    if result.insert(*member) {
+                        queue.push(*member)
                     }
                 }
             }
         }
     }
-    Ok(result)
 }
 
 #[derive(Clone, Copy)]
@@ -296,65 +301,7 @@ impl Candidate {
     ) -> Result<()> {
         let p = &mut self.snapshot.project.tracks[row].make_mut().placements[slot];
         let clock = &self.clock;
-        let (start, period, total) = clock.span(p)?;
-        let end = start.checked_add(total)?;
-        let original_loop = p.loop_length;
-        let loop_length = |length, from, to| -> Result<PlaybackLength> {
-            Ok(match original_loop {
-                Some(PlaybackLength::Seconds(_)) => {
-                    PlaybackLength::Seconds(clock.elapsed_length(from, to)?)
-                }
-                _ => PlaybackLength::Quarters(length),
-            })
-        };
-        match boundary {
-            Boundary::End(at) => {
-                let target = clock.at(at)?;
-                if target == end {
-                    return Ok(());
-                }
-                let length = target.checked_sub(start)?;
-                if !length.is_positive() {
-                    return Err(EditError::Invalid);
-                }
-                if p.loop_length.is_some() {
-                    p.loop_length = Some(loop_length(length, start, target)?);
-                } else {
-                    p.pass.end = at.clone();
-                }
-            }
-            Boundary::Start(at) => {
-                let target = clock.at(at)?;
-                if target == start {
-                    return Ok(());
-                }
-                let remaining = end.checked_sub(target)?;
-                if target.is_negative() || !remaining.is_positive() {
-                    return Err(EditError::Invalid);
-                }
-                if p.loop_length.is_none() {
-                    p.offset = Some(clock.shift_offset(p, start, target)?);
-                } else {
-                    let phase = loop_phase(target.checked_sub(start)?, period)?;
-                    if phase.is_zero() {
-                        p.loop_length = Some(loop_length(remaining, target, end)?);
-                        p.pass.end = position(target.checked_add(period)?)?;
-                    } else {
-                        // The first partial pass cannot share its shifted offset with a wrap.
-                        if remaining > period.checked_sub(phase)? || p.fades.crossfade.is_some() {
-                            return Err(EditError::LoopWindow);
-                        }
-                        p.offset =
-                            Some(clock.shift_offset(p, target.checked_sub(phase)?, target)?);
-                        p.pass.end = position(end)?;
-                        p.loop_length = None;
-                    }
-                }
-                p.pass.start = at.clone();
-            }
-        }
-        clock.span(p)?;
-        Ok(())
+        trim_boundary(clock, p, boundary)
     }
 
     pub(super) fn repeat(&mut self, id: PlacementId, total: Repeat) -> Result<()> {
@@ -471,4 +418,65 @@ impl Candidate {
         self.snapshot.selection = copies.into_values().collect();
         Ok(())
     }
+}
+
+fn trim_boundary(clock: &Clock, p: &mut Placement, boundary: &Boundary) -> Result<()> {
+    let (start, period, total) = clock.span(p)?;
+    let end = start.checked_add(total)?;
+    let original_loop = p.loop_length;
+    let loop_length = |length, from, to| -> Result<PlaybackLength> {
+        Ok(match original_loop {
+            Some(PlaybackLength::Seconds(_)) => {
+                PlaybackLength::Seconds(clock.elapsed_length(from, to)?)
+            }
+            _ => PlaybackLength::Quarters(length),
+        })
+    };
+    match boundary {
+        Boundary::End(at) => {
+            let target = clock.at(at)?;
+            if target == end {
+                return Ok(());
+            }
+            let length = target.checked_sub(start)?;
+            if !length.is_positive() {
+                return Err(EditError::Invalid);
+            }
+            if p.loop_length.is_some() {
+                p.loop_length = Some(loop_length(length, start, target)?);
+            } else {
+                p.pass.end = at.clone();
+            }
+        }
+        Boundary::Start(at) => {
+            let target = clock.at(at)?;
+            if target == start {
+                return Ok(());
+            }
+            let remaining = end.checked_sub(target)?;
+            if target.is_negative() || !remaining.is_positive() {
+                return Err(EditError::Invalid);
+            }
+            if p.loop_length.is_none() {
+                p.offset = Some(clock.shift_offset(p, start, target)?);
+            } else {
+                let phase = loop_phase(target.checked_sub(start)?, period)?;
+                if phase.is_zero() {
+                    p.loop_length = Some(loop_length(remaining, target, end)?);
+                    p.pass.end = position(target.checked_add(period)?)?;
+                } else {
+                    // The first partial pass cannot share its shifted offset with a wrap.
+                    if remaining > period.checked_sub(phase)? || p.fades.crossfade.is_some() {
+                        return Err(EditError::LoopWindow);
+                    }
+                    p.offset = Some(clock.shift_offset(p, target.checked_sub(phase)?, target)?);
+                    p.pass.end = position(end)?;
+                    p.loop_length = None;
+                }
+            }
+            p.pass.start = at.clone();
+        }
+    }
+    clock.span(p)?;
+    Ok(())
 }

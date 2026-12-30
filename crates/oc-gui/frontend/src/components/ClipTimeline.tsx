@@ -16,7 +16,10 @@ import { registerCommand } from "../stores/commands";
 import { beginBlockGesture, endBlockGesture, isSecondaryClick } from "../stores/gesture";
 import { gridDivision, GRID_OPTIONS, gridOptionLabel, setGridDivision, snappedQuarterText, snapQuarterToGrid } from "../stores/grid";
 import { i18n } from "../stores/i18n";
-import { rowInk, type ClipRow, type ClipRowPlacement } from "../utils/clipRows";
+import { createPlacementSelection, timelineEditError } from "./PlacementSelection";
+import { createClipSections } from "./ClipSections";
+import { RulerRanges, createRulerMarkers } from "./TimelineRuler";
+import { clipPosition, rowInk, type ClipRow, type ClipRowPlacement } from "../utils/clipRows";
 import { projectClock } from "../utils/projectClock";
 import { beginPointerDrag } from "../utils/pointerDrag";
 import { createTimelineViewport } from "../utils/timelineViewport";
@@ -126,7 +129,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement; recordingSecond
   let tabOpener: HTMLElement | undefined;
   let viewport!: HTMLDivElement;
   let gutter!: HTMLDivElement;
-  const headerHeight = () => gutter.offsetHeight;
+  const headerHeight = () => gutter.offsetHeight + form.height();
   let ruler!: HTMLDivElement;
   const visibility = createTimelineViewport(() => viewport, !!props.recordingSeconds);
   const clock = createMemo(() => projectClock(store.project.properties));
@@ -141,16 +144,23 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement; recordingSecond
     }
     return next;
   }, new Map());
-  const isSelected = createSelector(store.selectedPlacementId);
   const isolatedTracks = createMemo(() => new Set(store.clipSoloTracks()));
   const hasIsolation = createMemo(() => isolatedTracks().size > 0);
   const isIsolated = createSelector(isolatedTracks, (track: number, tracks) => tracks.has(track));
   const dormant = createMemo(() => new Set(store.authored()?.dormant_hosted_automation));
   const isDormant = createSelector(dormant, (id: number, ids) => ids.has(id));
   const recordingEnd = createMemo(() => props.recordingSeconds ? clock().quarterAtSeconds(props.recordingSeconds) : 0);
+  const form = createClipSections({ clock, takeFocus: () => selection.clear(), blocked: () => blocked(), scale: () => scale(), bounds: () => bounds(), at: x => at(x) });
+  const authoredMarkers = createMemo(() => {
+    const raw = (store.authored()?.project as { markers?: import("../types/project").Marker[] } | undefined)?.markers;
+    return raw ?? store.project.markers ?? [];
+  });
+  const markerEnd = createMemo(() => authoredMarkers().reduce(
+    (q, marker) => Math.max(q, clipPosition(marker.position, clock()) + 1), 0,
+  ));
   const total = createMemo(() => {
     if (recordingEnd() > 0) return recordingEnd();
-    let end = 16;
+    let end = Math.max(16, form.end(), markerEnd());
     for (const { layout } of layouts().values()) end = Math.max(end, layout.end);
     return end;
   });
@@ -177,13 +187,9 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement; recordingSecond
   const [bounds, setBounds] = createSignal({ left: 0, right: 0 });
 
   const [prompt, setPrompt] = createSignal<{ placement: ClipRowPlacement; unique: boolean; track: number }>();
-  const [markerPrompt, setMarkerPrompt] = createSignal<{ kind: "add"; position: { bar: number; beat: number; subdivision: number } } | { kind: "rename"; name: string }>();
+  const [markerPrompt, setMarkerPrompt] = createSignal<{ generation: number; revision: number; position: import("../types/project").BarBeat }>();
   const [tempoLaneOpen, setTempoLaneOpen] = createSignal(false);
   const [rename, setRename] = createSignal<RenameTarget>();
-  const authoredMarkers = createMemo(() => {
-    const raw = (store.authored()?.project as { markers?: { name: string; position: { bar: number; beat: number; subdivision?: number } }[] } | undefined)?.markers;
-    return raw ?? store.project.markers ?? [];
-  });
   const [menuRow, setMenuRow] = createSignal<number>();
   const [openByRow, setOpenByRow] = createStore<Record<number, number | undefined>>({});
   const [revealedByRow, setRevealedByRow] = createStore<Record<number, number | undefined>>({});
@@ -216,7 +222,12 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement; recordingSecond
     });
   });
   const [ghost, setGhost] = createSignal<PlacementPreview | undefined>(undefined, { equals: samePreview });
-  const showsGhost = createSelector(createMemo(() => ghost()?.row));
+  let dragPreview: ((target: PlacementPreview) => Map<number, PlacementPreview[]>) | undefined;
+  const ghosts = createMemo(() => {
+    const target = ghost();
+    return target && dragPreview?.(target);
+  });
+  const showsGhost = createSelector(ghosts, (id: number, map) => !!map?.has(id));
   const seeking = store.scrubPosition;
   const cursor = () => store.transport().playing ? store.smoothPositionBeats() : store.transport().position_beats;
   // Preview time is visible without moving the arrangement's insertion point.
@@ -417,7 +428,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement; recordingSecond
         (document.activeElement !== document.body && document.activeElement !== opener)) return;
       header(id)?.focus();
     } catch (error) {
-      if (generation === store.documentIdentity().generation) store.setError(String(error));
+      if (generation === store.documentIdentity().generation) store.setError(timelineEditError(error));
     }
   }
   async function edit(id: number | { track: number; control?: string }, run: () => Promise<boolean>, owner?: DraftReader) {
@@ -449,7 +460,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement; recordingSecond
       return true;
     }
     catch (err) {
-      if (generation === store.documentIdentity().generation) store.setError(String(err));
+      if (generation === store.documentIdentity().generation) store.setError(timelineEditError(err));
       return false;
     }
     finally {
@@ -457,6 +468,14 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement; recordingSecond
     }
   }
   const at = (clientX: number) => Math.max(0, (clientX - ruler.getBoundingClientRect().left) / scale());
+  const focusRuler = () => viewport.focus({ preventScroll: true });
+  const gridAt = (x: number) => snapQuarterToGrid(at(x), gridDivision());
+  const markers = createRulerMarkers({ at: gridAt, scale, focus: focusRuler, blocked, position: q => {
+    const point = clock().barBeatAt(q);
+    // A legacy subdivision cannot express all divisions of the editing grid.
+    if (Math.abs(clock().quarterAt(point) - q) > 1e-9) point.authored = snappedQuarterText(q, gridDivision());
+    return point;
+  } });
   const scrubAt = (clientX: number) => Math.min(total(), at(clientX));
   function snappedAt(x: number) {
     return snappedQuarterText(at(x), gridDivision());
@@ -488,7 +507,17 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement; recordingSecond
     setPrompt(undefined);
   }, { defer: true }));
   createEffect(() => { if (terminalEditing() && dragging()) cancel?.(); });
-  const scrub = createRulerScrub(scrubAt, () => viewport.focus({ preventScroll: true }));
+  const selection = createPlacementSelection({
+    blocked, cursor, viewport: () => viewport, focus, edit, at, scale,
+    intersect(row, left, right) {
+      const layout = layouts().get(row)?.layout;
+      return layout ? layout.spans.query(left, right).map(i => layout.ids[i]).filter(id => {
+        const item = uses().byPlacement.get(id)?.item;
+        return item && item.start < right && item.end > left;
+      }) : [];
+    },
+  });
+  const scrub = createRulerScrub(scrubAt, focusRuler);
   function gesture(e: PointerEvent & { currentTarget: Element }, row?: ClipRow, p?: ClipRowPlacement) {
     if (e.button !== 0 || isSecondaryClick(e) || store.documentLoadPending) return;
     if (!p || !row) {
@@ -499,7 +528,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement; recordingSecond
       return;
     }
     // Selecting a different placement can drop the active editor fields.
-    if (blocked() || !store.selectPlacement(p.id)) return;
+    if (blocked() || !canSelectPlacement(p.id) || !selection.press(e, p.id)) return;
     const revision = store.documentRevision();
     const generation = store.documentIdentity().generation;
     const grip = (e.target as HTMLElement).dataset?.trim;
@@ -526,6 +555,28 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement; recordingSecond
     };
     let owner: number | undefined;
     cancel?.();
+    // Capture once per gesture. Repaint only linked placements, using the
+    // same relative row and time deltas as the document operation.
+    const preview = () => {
+      const members = selection.dragMembers(p.id, !!edge).map(id => uses().byPlacement.get(id)!);
+      const origin = uses().byPlacement.get(p.id)!.rowIndex;
+      return (target: PlacementPreview) => {
+        const map = new Map<number, PlacementPreview[]>();
+        const shift = target.row === row.id ? 0 : rowIds().indexOf(target.row) - origin;
+        const delta = target.start - p.start;
+        const resize = target.duration - (p.end - p.start);
+        for (const { item, rowIndex } of members) {
+          const dest = rowIds()[rowIndex + shift];
+          const start = item.start + delta;
+          const duration = item.end - item.start + resize;
+          if (dest == null || start < 0 || duration <= 0) return new Map<number, PlacementPreview[]>();
+          let entries = map.get(dest);
+          if (!entries) map.set(dest, entries = []);
+          entries.push({row: dest, start, duration});
+        }
+        return map;
+      };
+    };
     batch(() => {
       setHeldByRow(row.id, p.id);
       setDragging(true);
@@ -536,7 +587,10 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement; recordingSecond
       onMove(x, y) {
         if (!current()) { cancel?.(); return; }
         if (!owner && Math.hypot(x - e.clientX, y - e.clientY) < 5) return;
-        owner ??= beginBlockGesture(edge ? "resize" : "move");
+        if (!owner) {
+          dragPreview = preview();
+          owner = beginBlockGesture(edge ? "resize" : "move");
+        }
         setGhost(dropTarget(x, y));
       },
       onEnd(committed, release) {
@@ -547,6 +601,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement; recordingSecond
           setDragging(false);
         });
         setGhost(undefined);
+        dragPreview = undefined;
         try {
           if (!committed || !release || !current()) return;
           if (owner === undefined) return;
@@ -556,13 +611,13 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement; recordingSecond
           if (!end) return;
           if (edge) {
             const q = edge === "start" ? end.start : end.start + end.duration;
-            if (q !== p[edge]) void edit(p.id, () => store.trimPlacement(p.id, edge, snappedQuarterText(q, division), revision));
+            if (q !== p[edge]) void edit(p.id, () => selection.trim(p.id, edge, snappedQuarterText(q, division), revision));
             return;
           }
           if (row?.id === end.row && p.start === end.start) return;
           // Vertical motion must preserve the source expression, including exact time.
-          const text = p.start === end.start ? p.startExpression : snappedQuarterText(end.start, division);
-          if (text) void edit(p.id, () => store.movePlacement(p.id, end.row, text, revision));
+          const text = p.start === end.start ? undefined : snappedQuarterText(end.start, division);
+          void edit(p.id, () => selection.move(p.id, end.row, text, revision));
         } finally { releaseDrag?.(); }
       },
     });
@@ -574,7 +629,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement; recordingSecond
     const opener = e.currentTarget as HTMLElement;
     opener.focus({ preventScroll: true });
     // Opening another menu must not unmount the form before checking its draft.
-    if (p && canSelectPlacement(p.id)) store.selectPlacement(p.id);
+    if (p && canSelectPlacement(p.id)) selection.press(e, p.id, true);
     const revision = store.documentRevision();
     const generation = store.documentIdentity().generation;
     const current = () => generation === store.documentIdentity().generation &&
@@ -630,36 +685,23 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement; recordingSecond
       label: t("clipEditor.addInstrument"), disabled: blocked() || picker.blocked(),
       onSelect: () => { if (current() && !blocked() && picker.open(p.id)) tabOpener = opener; },
     });
-    if (p.startExpression && rows().length > 1) items.push({
+    if (rows().length > 1) items.push({
       type: "group", label: t("arrangement.moveTo"), disabled: blocked(),
       items: rows().filter(other => other !== row).map(other => ({
         label: other.name, onSelect: () => {
-          if (current()) void edit(p.id, () => store.movePlacement(p.id, other.id, p.startExpression!, revision));
+          if (current()) void edit(p.id, () => selection.move(p.id, other.id, undefined, revision));
         },
       })),
     });
     if (p.shared) items.push({ label: t("arrangement.unique"), disabled: blocked(), onSelect: () => {
       if (current()) setPrompt({ placement: p, track: row.id, unique: true });
     } });
-    const playheadAt = cursor();
-    const canSplitAtCursor = Number.isFinite(playheadAt) && playheadAt > p.start + 1e-6 && playheadAt < p.end - 1e-6;
     items.push(
-      {
-        label: t("menu.clip.split"),
-        disabled: blocked() || !canSplitAtCursor,
-        onSelect: () => {
-          if (current() && canSplitAtCursor) {
-            void edit(p.id, () => store.splitPlacement(p.id, snappedQuarterText(playheadAt, gridDivision()), revision));
-          }
-        },
-      },
-      {
-        label: t("menu.clip.duplicate"),
-        disabled: blocked(),
-        onSelect: () => {
-          if (current()) void edit(p.id, () => store.duplicatePlacement(p.id, revision));
-        },
-      },
+      { label: t("menu.clip.split"), disabled: !selection.enabled("split"),
+        onSelect: () => { if (current()) selection.run("split"); } },
+      { label: t("menu.clip.duplicate"), disabled: !selection.enabled("duplicate"),
+        onSelect: () => { if (current()) selection.run("duplicate"); } },
+      ...selection.menu(current),
     );
     items.push({ label: t("arrangement.editSource"), onSelect: () => { if (current()) showClipSource(); } });
     if (sameTime.length > 1) {
@@ -701,6 +743,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement; recordingSecond
     }) : null;
     observer?.observe(viewport);
     const commands = [
+      ...selection.register(),
       registerCommand("view.toggleClips", () => {
         if (!panelStore.getFloating("clips")) return false;
         panelStore.toggleMinimize("clips");
@@ -720,7 +763,8 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement; recordingSecond
       commands.forEach(dispose => dispose());
     });
   });
-  return <div class="timeline-panel clip-arrangement" aria-busy={terminalEditing()} onPointerDown={() => panelStore.setActiveRegion("timeline")}>
+  return <div class="timeline-panel clip-arrangement" aria-busy={terminalEditing()} onPointerDown={() => panelStore.setActiveRegion("timeline")}
+    onFocusIn={() => panelStore.setActiveRegion("timeline")}>
     <picker.View />
     <div class="clip-scroll" ref={viewport} tabIndex={-1} onWheel={wheel}>
       <div class="clip-sheet" style={{ width: `calc(var(--track-header-width) + ${px(width())})`, "--clip-cursor-wing": px(cursorWing) }}>
@@ -733,14 +777,19 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement; recordingSecond
             onContextMenu={e => {
               e.preventDefault();
               if (blocked()) return;
-              const q = snapQuarterToGrid(at(e.clientX), gridDivision());
-              const pos = clock().barBeatAt(q);
+              const q = gridAt(e.clientX);
+              const revision = store.documentRevision();
+              const generation = store.documentIdentity().generation;
               openContextMenu({
                 x: e.clientX,
                 y: e.clientY,
-                items: [{
+                available: () => generation === store.documentIdentity().generation && revision === store.documentRevision(),
+                items: [...form.addItems(q), ...(store.loopRegion() ? [
+                  { label: t("loop.toggle"), checked: store.loop().enabled, onSelect: () => void store.toggleLoop() },
+                  { label: t("loop.clear"), onSelect: () => void store.clearLoopRegion() },
+                ] : []), {
                   label: t("marker.add"),
-                  onSelect: () => { setMarkerPrompt({ kind: "add", position: { bar: pos.bar, beat: pos.beat, subdivision: pos.subdivision ?? 0 } }); },
+                  onSelect: () => { if (revision === store.documentRevision()) setMarkerPrompt({ generation, revision, position: clock().barBeatAt(cursor()) }); },
                 }],
               });
             }}
@@ -757,28 +806,18 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement; recordingSecond
                 <For each={marks().bars}>{bar => <span style={{ left: barLeft(bar) }}>{marks().labels.has(bar) ? bar : ""}</span>}</For>
               </div>
             </div>
+            <RulerRanges scale={scale()} at={gridAt} focus={focusRuler} />
             <Show when={authoredMarkers().length}>
               <div class="clip-markers-layer" style={{ width: px(spanWidth()) }}>
                 <For each={authoredMarkers()}>{marker => {
-                  const q = () => clock().quarterAt({ bar: marker.position.bar, beat: marker.position.beat, subdivision: marker.position.subdivision ?? 0 });
-                  return <button type="button" class="clip-marker-flag"
-                    style={{ left: `${(q() / total()) * 100}%` }}
-                    title={marker.name}
-                    onClick={e => { e.stopPropagation(); void store.seek(q()); }}
-                    onContextMenu={e => {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      if (blocked()) return;
-                      openContextMenu({
-                        x: e.clientX,
-                        y: e.clientY,
-                        items: [
-                          { type: "heading", label: marker.name },
-                          { label: t("marker.rename"), onSelect: () => { setMarkerPrompt({ kind: "rename", name: marker.name }); } },
-                          { label: t("marker.delete"), danger: true, onSelect: () => void store.removeMarker(marker.name) },
-                        ],
-                      });
-                    }}>{marker.name}</button>;
+                  const q = () => markers.preview(marker) ?? markers.quarter(marker);
+                  return <button type="button" class="clip-marker-flag" data-marker={marker.name}
+                    style={{ left: px(q() * scale()) }}
+                    {...useTooltip(() => t("marker.flagHint", { name: marker.name }))}
+                    onPointerDown={e => markers.start(e, marker)}
+                    onClick={e => { if (!e.detail) void store.seekToMarker(marker.position); }}
+                    onDblClick={() => markers.rename(marker)}
+                    onContextMenu={e => markers.menu(e, marker)}>{marker.name}</button>;
                 }}</For>
               </div>
             </Show>
@@ -793,6 +832,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement; recordingSecond
             </Show>
           </div>
         </div>
+        <form.Lane />
         <Show when={tempoLaneOpen()}>
           <div class="clip-tempo-row">
             <div class="clip-gutter clip-tempo-gutter"><TempoLaneHeader /></div>
@@ -928,7 +968,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement; recordingSecond
               }}
               onFocusOut={e => {
               if (!(e.relatedTarget instanceof Node && e.currentTarget.contains(e.relatedTarget))) setFocused(undefined);
-            }} onPointerDown={e => { if (e.target === e.currentTarget) gesture(e); }}>
+            }} onPointerDown={e => { if (e.target === e.currentTarget && !selection.background(e, id)) gesture(e); }}>
               <PlacementButtons placements={visible()} width={spanWidth()}>{(placementId, host) => {
                 const initial = untrack(() => placement(placementId)!);
                 const p = createMemo(() => placement(placementId) ?? initial);
@@ -957,14 +997,16 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement; recordingSecond
                 return <button class="clip-use" classList={{ inactive: inactive() }}
                   data-placement={placementId} data-kind={p().kind} data-muted={p().muted || undefined} aria-haspopup="menu"
                   aria-label={title() + (p().muted || muted() ? " · " + t("tooltip.muted") : "")}
-                  aria-description={[isDormant(p().clipId) && t("clipEditor.hostedReceiverChanged"), isolationMuted()]
+                  aria-description={[selection.belongs(placementId)?.map(g => g.name).join(", "), isDormant(p().clipId) && t("clipEditor.hostedReceiverChanged"), isolationMuted()]
                     .filter(Boolean).join(" · ") || undefined}
-                  aria-pressed={isSelected(placementId)}
+                  aria-pressed={selection.marked(placementId)}
+                  data-grouped={selection.belongs(placementId)?.length || undefined}
                   style={{ left: left(), width: `${duration() * 100 / total()}%`, "--clip-ink": ink() }}
                   onFocus={() => setFocused(placementId)}
                   onPointerDown={e => gesture(e, row(), p())}
                   onClick={e => {
-                    if (!canSelectPlacement(placementId) || !store.selectPlacement(placementId)) return;
+                    if (!canSelectPlacement(placementId)) return;
+                    if ((!e.detail || !e.shiftKey && !e.metaKey && !e.ctrlKey) && !selection.press(e, placementId)) return;
                     tabOpener = undefined;
                     // WebKit leaves pointer-clicked buttons unfocused, so
                     // Tab would otherwise skip the selected placement.
@@ -989,11 +1031,6 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement; recordingSecond
                       e.stopPropagation();
                       if (canSelectPlacement(placementId)) showClipEditor(placementId);
                     }
-                    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "d" && !e.isComposing && !blocked()) {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      void edit(placementId, () => store.duplicatePlacement(placementId, store.documentRevision()));
-                    }
                     if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) context(e, row(), p());
                   }}
                   onContextMenu={e => context(e, row(), p())}
@@ -1002,6 +1039,11 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement; recordingSecond
                   {/* Grips stay on blocks too short for a caption: they are the only way to trim. */}
                   <i class="clip-trim" data-trim="start" aria-hidden="true" />
                   <i class="clip-trim" data-trim="end" aria-hidden="true" />
+                  <Show when={selection.belongs(placementId) && duration() * scale() > 42}>
+                    <svg class="clip-link" aria-hidden="true" viewBox="0 0 20 14">
+                      <path d="M7 4H5a3 3 0 0 0 0 6h2m6 0h2a3 3 0 0 0 0-6h-2M6 7h8" />
+                    </svg>
+                  </Show>
                   <Show when={showsCaption(duration())}>
                     <span classList={{ compact: duration() * scale() < 32 }}>{caption(p(), duration() * scale() - (badge() ? 29 : 0))}</span>
                     <Show when={badge()}><small>♪ {count()}</small></Show>
@@ -1021,11 +1063,18 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement; recordingSecond
                 </div>
               </Show>
               <Show when={showsGhost(id)}>
-                <div class="clip-drop" style={{ left: px((ghost()?.start ?? 0) * scale()), width: px((ghost()?.duration ?? 0) * scale()) }} />
+                <For each={ghosts()?.get(id)}>{item =>
+                  <div class="clip-drop" style={{ left: px(item.start * scale()), width: px(item.duration * scale()) }} />
+                }</For>
               </Show>
             </div>
           </div>;
         }}</For>}</Show>
+        <Show when={selection.box()}>{rect =>
+          <div class="clip-selection-box" aria-hidden="true" style={{
+            left: px(rect().left), top: px(rect().top), width: px(rect().width), height: px(rect().height),
+          }} />
+        }</Show>
         <Show when={!uses().byClip.size}>
           <div class="clip-empty">{t("arrangement.empty")}
             <button class="toolbar-btn text-btn" onClick={() => openNewClip()} disabled={blocked()}>{t("resources.newClip")}</button>
@@ -1073,17 +1122,18 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement; recordingSecond
     </div>
     <Show when={rename()} keyed>{target => <InlineTimelineName target={target}
       close={() => { if (rename() === target) setRename(undefined); }} />}</Show>
+    <form.Dialog />
+    <markers.Dialogs />
     <Show when={markerPrompt()} keyed>{mp => (
       <TextPromptDialog
-        title={t(mp.kind === "add" ? "marker.add" : "marker.rename")}
-        initial={mp.kind === "add" ? `Marker ${authoredMarkers().length + 1}` : mp.name}
+        title={t("marker.add")}
+        initial=""
         onCancel={() => setMarkerPrompt(undefined)}
         onConfirm={value => {
           setMarkerPrompt(undefined);
           const trimmed = value.trim();
           if (!trimmed) return;
-          if (mp.kind === "add") void store.addMarker(trimmed, mp.position);
-          else void store.renameMarker(mp.name, trimmed);
+          if (mp.generation === store.documentIdentity().generation && mp.revision === store.documentRevision()) void store.addMarker(trimmed, mp.position);
         }}
       />
     )}</Show>
@@ -1097,7 +1147,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement; recordingSecond
           if (prompt() !== item) return;
           close();
           void edit(p.id, () => item.unique ? store.makePlacementUnique(p.id, value, revision)
-            : store.movePlacement(p.id, item.track, value, revision));
+            : selection.move(p.id, item.track, value, revision));
         }} />;
     }}</Show>
   </div>;

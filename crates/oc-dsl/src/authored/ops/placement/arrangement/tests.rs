@@ -282,3 +282,96 @@ fn a_cut_refuses_a_scoped_detector_and_active_fade() {
         Err(EditError::Arrangement(_))
     ));
 }
+
+#[test]
+fn selection_links_follow_the_action_and_stop_at_unlinked_edges() {
+    let p = parse(
+        r#"@clip hit | sample: "hit.wav"
+@track row
+  clip: hit [0q - 2q], name: a
+  clip: hit [2q - 4q], name: b
+  clip: hit [4q - 6q], name: c
+@group ab | members: [a, b], link: [move, range]
+@group bc | members: [b, c], link: [duplicate]
+"#,
+    )
+    .unwrap();
+    let proof = SessionProof::new(&p).unwrap();
+    let row = &p.tracks[0];
+    let b = row.placements[1].id;
+    let plan = |scope, action| {
+        p.plan_selection(&proof, &[b], scope, action, |id| {
+            row.placements
+                .iter()
+                .position(|e| e.id == id)
+                .map(|i| (0, i))
+        })
+    };
+    let shift = || SelectionAction::Move {
+        anchor: b,
+        start: Some(position(q(3)).unwrap()),
+        to: row.id,
+    };
+    let moved = plan(Scope::Linked, shift()).unwrap().edit.unwrap();
+    assert_eq!(
+        windows(&moved.project, 0),
+        [(q(1), q(3)), (q(3), q(5)), (q(4), q(6))]
+    );
+    let single = plan(Scope::Single, shift()).unwrap().edit.unwrap();
+    assert_eq!(
+        windows(&single.project, 0),
+        [(q(0), q(2)), (q(3), q(5)), (q(4), q(6))]
+    );
+    let trimmed = plan(
+        Scope::Linked,
+        SelectionAction::Trim {
+            anchor: b,
+            boundary: Boundary::End(position(q(3)).unwrap()),
+        },
+    )
+    .unwrap()
+    .edit
+    .unwrap();
+    assert_eq!(
+        windows(&trimmed.project, 0),
+        [(q(0), q(1)), (q(2), q(3)), (q(4), q(6))]
+    );
+    let dup = plan(Scope::Linked, SelectionAction::Duplicate)
+        .unwrap()
+        .edit
+        .unwrap();
+    assert_eq!(windows(&dup.project, 0)[3..], [(q(6), q(8)), (q(8), q(10))]);
+    assert_eq!(dup.project.placement_groups.len(), 3);
+    assert!(plan(Scope::Single, SelectionAction::Cut).is_err());
+    let deleted = plan(Scope::Linked, SelectionAction::Delete)
+        .unwrap()
+        .edit
+        .unwrap();
+    assert!(deleted.project.placement_groups.is_empty());
+    assert!(deleted.project.tracks[0].placements.is_empty());
+    assert_eq!(deleted.project.clips.len(), 1);
+}
+
+#[test]
+fn vertical_moves_keep_the_stored_expression_including_elapsed_time() {
+    let p = parse("@clip hit | sample: \"hit.wav\"\n@track row\n  clip: hit [1:1+0.25s - 2:1]\n@track empty\n").unwrap();
+    let orig = &p.tracks[0].placements[0];
+    let proof = SessionProof::new(&p).unwrap();
+    let moved = p
+        .plan_selection(
+            &proof,
+            &[orig.id],
+            Scope::Linked,
+            SelectionAction::Move {
+                anchor: orig.id,
+                start: None,
+                to: p.tracks[1].id,
+            },
+            |_| Some((0, 0)),
+        )
+        .unwrap()
+        .edit
+        .unwrap();
+    assert!(moved.project.tracks[0].placements.is_empty());
+    assert_eq!(&moved.project.tracks[1].placements[0], orig);
+}

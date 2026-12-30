@@ -22,6 +22,7 @@ export const zhHant = {
   "arrangement.renameClip": "重新命名樂段…",
   "arrangement.nameRequired": "請輸入名稱。",
   "arrangement.duplicateName": "此名稱已被使用，請改用其他名稱。",
+  "arrangement.partialGroup": "請先取消群組，再單獨移除其中一個實例。",
   "arrangement.labelError": "無法套用此編輯。請檢查名稱和目前的選取項目。",
   "arrangement.overlaps": "重疊樂段（{n}）",
   "status.terminalWriting": "終端機正在編輯…",

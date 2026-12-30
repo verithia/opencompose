@@ -285,17 +285,14 @@ fn bar_beat_to_position(
     bb: &oc_dsl::ast::BarBeat,
     project: &Project,
 ) -> Result<oc_dsl::position::Position, crate::state::clip_document::Issue> {
-    let text = if bb.exact().is_some() {
-        bb.canonical_project_text(Some(&project.properties()))
-    } else if bb.subdivision > 0 {
-        format!("{}:{}.{}", bb.bar, bb.beat, bb.subdivision)
-    } else {
-        format!("{}:{}", bb.bar, bb.beat)
-    };
+    // Legacy subdivisions must use the meter-aware writer. Decimal beat
+    // spellings are invalid, and a snapped triplet can carry its own DSL text.
+    let properties = project.properties();
+    let text = bb.canonical_project_text(Some(&properties));
     oc_dsl::position::parse_position(
         &text,
         oc_dsl::position::PositionContext::Project,
-        Some(&project.properties()),
+        Some(&properties),
     )
     .map_err(|e| crate::state::clip_document::Issue::refusal("clip.position", e.to_string()))
 }
@@ -662,6 +659,24 @@ mod tests {
                 request(&inner, edit).stage(&project, text.clone().into()),
                 Err(ClipClockError::Mapped)
             ));
+        }
+    }
+
+    #[test]
+    fn marker_positions_round_trip_subdivisions_and_exact_grid_text() {
+        let (_dir, state) = opened();
+        let inner = state.lock_inner();
+        let project = &inner.authored.as_ref().unwrap().project;
+        let mut point = oc_dsl::ast::BarBeat::new(1, 1, 1);
+        for (spelling, quarter) in [(None, "1/4"), (Some("1/3q"), "1/3")] {
+            point.authored = spelling.map(Into::into);
+            let pos = bar_beat_to_position(&point, project).unwrap();
+            assert_eq!(
+                pos.resolve_musical_exact(Some(&project.properties()))
+                    .unwrap()
+                    .to_string(),
+                quarter
+            );
         }
     }
 

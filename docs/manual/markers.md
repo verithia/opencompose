@@ -95,4 +95,19 @@ armed, pressing **Play** jumps back to the region start.
 
 ## Sections, placements and the loop
 
+In a clip project, right-click the ruler and choose **Add section here**.
+The section starts at the snapped position and ends at the next bar line.
+For a longer passage, drag along the bottom strip of the ruler, then
+right-click and choose **Create section from range**.
+
+The **Sections** lane appears below the ruler when the project has a section.
+Click a section to set the rehearsal range. This leaves the loop switch
+unchanged. The ruler reports any playback limit on that range.
+
+Double-click a name or press F2 while it has focus to rename it. Drag either
+edge to adjust the range, or focus the edge and use the left and right arrow
+keys. Escape cancels a drag. Right-click and choose **Remove section** to
+delete the label and its range. These edits leave placements and notes in
+place and can be undone.
+
 `@section` labels a structural range and does not schedule audio. To repeat a clip within one [placement](../arrangement.md) (which still counts as a single placement), add `x2`. For rehearsal, set a transport loop. If the loop covers only the end of the second pass, the transport repeats just that passage. Both written passes remain when you disable the loop.

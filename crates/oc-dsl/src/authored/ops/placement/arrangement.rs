@@ -5,6 +5,8 @@ use super::*;
 use crate::authored::PlacementSpan;
 
 mod clock;
+mod selection;
+pub use selection::{PlacementClipboard, SelectionAction, SelectionPlan};
 #[cfg(test)]
 mod tests;
 
@@ -61,6 +63,7 @@ pub enum ArrangementEdit {
 pub struct ArrangementPlan {
     pub project: Project,
     pub placements: Vec<ArrangementPlacementChange>,
+    pub additions: Vec<(usize, Placement)>,
     pub cuts: bool,
     pub durations: Vec<ArrangementDuration>,
 }
@@ -228,12 +231,7 @@ impl Project {
         check_groups(self, &by_id)?;
 
         if work.values().any(|item| item.cut || item.duplicate()) {
-            allocations.names = self
-                .tracks
-                .iter()
-                .flat_map(|row| &row.placements)
-                .filter_map(|p| p.name.clone())
-                .collect();
+            allocations.names = placement_names(self);
         }
         let mut placements = Vec::with_capacity(work.len());
         let mut copies = BTreeMap::new();
@@ -288,6 +286,7 @@ impl Project {
         Ok(ArrangementPlan {
             project,
             placements,
+            additions: Vec::new(),
             cuts,
             durations,
         })
@@ -296,6 +295,14 @@ impl Project {
 
 fn dependency(cause: Dependency) -> EditError {
     EditError::Dependency(Box::new(cause))
+}
+
+fn placement_names(p: &Project) -> BTreeSet<String> {
+    p.tracks
+        .iter()
+        .flat_map(|t| &t.placements)
+        .filter_map(|p| p.name.clone())
+        .collect()
 }
 
 fn protect_detectors(p: &Project, names: &BTreeSet<&str>) -> Result<()> {

@@ -328,8 +328,8 @@ function projectPlacement(placement: Placement, clock: ProjectClock, catalogue: 
     stereoOffset: placement.stereo_offset ? seconds(placement.stereo_offset) : undefined,
     start, end, pass: stop - start, offset: skipped,
     offsetSeconds: offset && "Seconds" in offset ? seconds(offset.Seconds) : undefined,
-    startExpression: pass.start.authored ?? (pass.start.exact ? undefined
-      : [pass.start.bar, pass.start.beat, pass.start.subdivision].join(":")),
+    startExpression: pass.start.authored ?? (pass.start.exact || pass.start.subdivision ? undefined
+      : [pass.start.bar, pass.start.beat].join(":")),
     ...describe(definition.content),
   };
 }

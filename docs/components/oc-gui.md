@@ -369,9 +369,31 @@ Duplicate names still produce candidates in document order. A miss on an
 indexed document is final. A detached document without an index uses
 direct lookup. This does not change the cost of listing an entire project.
 
+The clip timeline keeps explicit picks separate from the highlighted group.
+The command registry owns shortcut bindings. Group membership drives the
+highlight and the drag preview. The desktop command sends the explicit IDs,
+single-member override, operation and document base to the placement planner.
+It resolves links for that operation against the installed document. A move
+preserves row offsets and musical distances. A section takes focus away from
+the placement selection so its keystrokes cannot edit hidden targets.
+
+The placement clipboard is local to the open document. It stores shared
+references, relative rows, source windows and complete groups. Copy adds no
+undo entry. Cut replaces the clipboard only after publication succeeds. Paste
+resolves clip identities again and allocates fresh placement and group IDs.
+Selection edits and agent arrangement batches share the source splice and
+validated readback path. One successful operation produces one undo entry.
+
 The installed reader also indexes the project header, sections and markers
 by declaration slot. The form query, declaration batch and desktop marker
-commands use these source ranges. A name must resolve once before an edit.
+and section commands use these source ranges. A name-based edit requires a
+unique match. The section lane sends the slot with the document revision.
+A rename or boundary drag changes one token in that declaration, preserving
+the label, comments and the spelling of the other endpoint. A drag produces
+one history entry on release. The lane shares the placement clock and span
+index implementation. Both timelines use the same marker gestures, loop
+strip and punch overlay in `TimelineRuler`.
+
 A clock map change rewrites the header and keeps surrounding text. A
 marker edit replaces just its declaration. The resulting structural edit
 still needs document validation because a clock change can affect every
