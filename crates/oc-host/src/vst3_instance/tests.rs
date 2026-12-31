@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn restored_insert_publishes_latency_on_a_stopped_frame_at_the_project_origin() {
+fn restored_insert_publishes_latency_at_the_second_stopped_boundary() {
     let control = Arc::new(test_support::FakeControl::default());
     control.input_bus_count.store(1, Ordering::Relaxed);
     control.latency_after_process.store(51, Ordering::Relaxed);
@@ -14,13 +14,14 @@ fn restored_insert_publishes_latency_on_a_stopped_frame_at_the_project_origin() 
     assert_eq!(plugin.latency_samples(), 51);
     {
         let contexts = control.contexts.lock().unwrap();
-        assert_eq!(contexts.len(), 1);
-        let stopped = contexts[0];
-        assert_eq!(stopped.num_samples, 1);
-        assert_eq!(stopped.project_time_samples, 512);
-        assert_eq!(stopped.tempo, 156.0);
-        assert_eq!(stopped.time_sig_numerator, 5);
-        assert!(!stopped.playing);
+        assert_eq!(contexts.len(), 2);
+        for stopped in contexts.iter() {
+            assert_eq!(stopped.num_samples, 1);
+            assert_eq!(stopped.project_time_samples, 512);
+            assert_eq!(stopped.tempo, 156.0);
+            assert_eq!(stopped.time_sig_numerator, 5);
+            assert!(!stopped.playing);
+        }
         assert_eq!(*control.input_bus_peaks.lock().unwrap(), [0.0]);
         let values = control.param_changes.lock().unwrap();
         assert_eq!(values.len(), 1);
@@ -31,8 +32,8 @@ fn restored_insert_publishes_latency_on_a_stopped_frame_at_the_project_origin() 
     plugin.process_with_transport(&mut [0.1; 64], 44_100, Some(clock));
     assert_eq!(plugin.latency_samples(), 51);
     let contexts = control.contexts.lock().unwrap();
-    assert_eq!(contexts[1].project_time_samples, 512);
-    assert!(contexts[1].playing);
+    assert_eq!(contexts[2].project_time_samples, 512);
+    assert!(contexts[2].playing);
 }
 
 fn class_info(name: &str, vendor: &str) -> Vst3ClassInfo {

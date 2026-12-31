@@ -376,6 +376,10 @@ impl AudioEffect for RoutedEffect {
     fn set_param(&mut self, name: &str, value: f64) {
         self.inner.set_param(name, value);
     }
+    fn validate_automation_targets(&self, names: &[&str]) -> Result<(), String> {
+        self.inner.validate_automation_targets(names)
+    }
+
     fn prepare_parameter(&mut self, name: &str) -> Option<oc_audio::PreparedParameterHandle> {
         self.inner.prepare_parameter(name)
     }

@@ -303,6 +303,27 @@ describe("audio export dialog", () => {
     expect(summaryLine(view.container)).toContain("24-bit / 44.1 kHz");
   });
 
+  it("treats a zero tail as an explicit cut and forgets the limit on reopen", async () => {
+    await load(snapshot());
+    saveDialogMock.mockResolvedValue("/tmp/mix.wav");
+    const view = await mountDialog();
+    fireEvent.click(view.container.querySelector(".export-audio-choose")!);
+    await settle();
+    const tail = view.container.querySelector<HTMLInputElement>(".export-audio-tail input")!;
+    const confirm = view.container.querySelector<HTMLButtonElement>(".export-audio-confirm")!;
+    expect(tail.value).toBe("");
+    fireEvent.input(tail, { target: { value: "-1" } });
+    expect(confirm.disabled).toBe(true);
+    fireEvent.input(tail, { target: { value: "0" } });
+    expect(confirm.disabled).toBe(false);
+    fireEvent.click(confirm);
+    await settle();
+    expect(getLastCallArgs("render_audio")?.request).toMatchObject({ options: { tail_seconds: 0 } });
+    view.unmount();
+    const next = await mountDialog();
+    expect(next.container.querySelector<HTMLInputElement>(".export-audio-tail input")!.value).toBe("");
+  });
+
   it("renders FLAC with the chosen level and reports a FLAC failure", async () => {
     await load(snapshot());
     const FLAC_PATH = "/tmp/mix.flac";

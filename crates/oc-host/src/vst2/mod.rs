@@ -10,6 +10,7 @@
 //! published coherently to bounded, independent callback-thread records.
 
 mod authored_parameters;
+pub(crate) use authored_parameters::validate_targets;
 mod call_scratch;
 mod callback_route;
 mod callback_thunks;
@@ -2401,6 +2402,15 @@ impl Vst2Instance {
         }
     }
 
+    fn parameter_name(&self, index: i32) -> String {
+        let name = self.query_indexed_string(op::GET_PARAM_NAME, index);
+        if name.is_empty() {
+            format!("Param {index}")
+        } else {
+            name
+        }
+    }
+
     fn read_param_metadata(&mut self) {
         self.invalidate_prepared_parameters();
         self.param_names.clear();
@@ -2411,12 +2421,7 @@ impl Vst2Instance {
             if self.is_owned() && self.host.failure.failed() {
                 return;
             }
-            let name = self.query_indexed_string(op::GET_PARAM_NAME, index);
-            self.param_names.push(if name.is_empty() {
-                format!("Param {index}")
-            } else {
-                name
-            });
+            self.param_names.push(self.parameter_name(index));
             self.param_labels
                 .push(self.query_indexed_string(op::GET_PARAM_LABEL, index));
             let value = self.read_param(index);
@@ -2490,19 +2495,8 @@ impl Vst2Instance {
         #[cfg(test)]
         self.parameter_name_lookups
             .set(self.parameter_name_lookups.get() + 1);
-        let name = name.trim();
-        if let Some(index) = literal_parameter_index(name) {
-            return (0..self.num_params).contains(&index).then_some(index);
-        }
-        self.param_names
-            .iter()
-            .position(|candidate| candidate.eq_ignore_ascii_case(name))
-            .or_else(|| {
-                self.param_names.iter().position(|candidate| {
-                    normalized_param_chars(candidate).eq(normalized_param_chars(name))
-                })
-            })
-            .map(|index| index as i32)
+        parameter_slot(self.param_names.iter().map(String::as_str), name)
+            .and_then(|index| i32::try_from(index).ok())
     }
 
     fn dispatch(&self, opcode: i32, index: i32, value: isize, pointer: *mut c_void) -> isize {
@@ -2672,6 +2666,10 @@ impl AudioEffect for Vst2Instance {
         self.set_live_parameter_by_name(name, value);
     }
 
+    fn validate_automation_targets(&self, names: &[&str]) -> Result<(), String> {
+        validate_targets(self.param_names.iter().map(String::as_str), names)
+    }
+
     fn prepare_parameter(&mut self, name: &str) -> Option<oc_audio::PreparedParameterHandle> {
         self.prepare_parameter_binding(name)
     }
@@ -2769,6 +2767,26 @@ fn trim_c_string(buffer: &[u8]) -> String {
 /// Parse a literal `#index` address. The caller checks it against the loaded inventory.
 pub fn literal_parameter_index(name: &str) -> Option<i32> {
     name.strip_prefix('#')?.parse().ok()
+}
+
+/// The panel and live writes use native title precedence. Authored lanes
+/// separately check uniqueness once before the first write.
+pub(crate) fn parameter_slot<'a>(
+    mut titles: impl ExactSizeIterator<Item = &'a str> + Clone,
+    name: &str,
+) -> Option<usize> {
+    let name = name.trim();
+    if let Some(index) = literal_parameter_index(name) {
+        return usize::try_from(index).ok().filter(|&i| i < titles.len());
+    }
+    titles
+        .clone()
+        .position(|candidate| candidate.eq_ignore_ascii_case(name))
+        .or_else(|| {
+            titles.position(|candidate| {
+                normalized_param_chars(candidate).eq(normalized_param_chars(name))
+            })
+        })
 }
 
 fn normalized_param_chars(name: &str) -> impl Iterator<Item = char> + '_ {

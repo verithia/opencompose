@@ -347,3 +347,17 @@ fn insert_rejects_bad_overrides_without_any_static_write() {
             .is_err()
     );
 }
+
+#[test]
+fn automation_uses_the_same_unique_inventory_for_native_and_translated_inserts() {
+    let titles = ["Gain", "DC Offset", "Rate Hz", "Rate-Hz", "Depth", "Depth"];
+    for valid in ["Gain", "dc_offset", "#2", "#3", "#4"] {
+        validate_targets(titles.into_iter(), &[valid, valid]).unwrap();
+    }
+    for invalid in ["NoControl", "#6", "Depth", "Rate Hz", "rate_hz", ""] {
+        let error = validate_targets(titles.into_iter(), &["Gain", invalid]).unwrap_err();
+        assert!(error.contains(invalid));
+        assert!(error.contains("plugin-params"));
+    }
+    assert!(validate_targets(["Level", "#0"].into_iter(), &["#0"]).is_err());
+}

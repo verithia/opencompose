@@ -5165,8 +5165,11 @@ impl Vst3Instance {
             .cloned()
             .unwrap_or_else(|| PluginTransport::new(0, sample_rate, 120.0));
         stopped.playing = false;
-        // Some processors publish latency only after a nonempty process call.
-        // The stopped frame carries no project input and never reaches the mix.
+        // An insert can consume the restored controls in the first call and
+        // publish the new latency at the next block boundary. One longer block
+        // misses that boundary. Neither stopped frame enters the program.
+        self.process_effect_with_transport(&mut [0.0; 2], sample_rate, Some(stopped.clone()));
+        self.healthy().map_err(|error| error.to_string())?;
         self.process_effect_with_transport(&mut [0.0; 2], sample_rate, Some(stopped));
         self.reset_processing().map_err(|error| error.to_string())
     }

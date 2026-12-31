@@ -319,6 +319,14 @@ impl Vst2Instance {
             self.error_reported.set(false);
         }
         for index in 0..self.num_params {
+            // A program can rename controls. The bridge and the prepared
+            // setter must see the same titles as the restored native device.
+            let title = self.parameter_name(index);
+            self.check_callback_route()
+                .map_err(|error| error.to_string())?;
+            if let Some(name) = self.param_names.get_mut(index as usize) {
+                *name = title;
+            }
             self.host.store_value(index, self.read_param(index));
             self.check_callback_route()
                 .map_err(|error| error.to_string())?;

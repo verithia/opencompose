@@ -952,3 +952,52 @@ fn authored_auxiliary_insert_automation_reaches_the_real_cli_render() {
         assert!((*right - 0.625).abs() < 1e-6, "right {right}");
     }
 }
+
+#[test]
+fn vst2_insert_lanes_check_restored_targets_before_publishing_audio() {
+    let render = |target: &str, value: f64, controls: &str| {
+        let source = format!(
+            r#"@project
+  tempo: 120
+@preset voice
+  source: vst2
+  plugin: "test.fixture.vst2.tone"
+@clip held
+  - keys | preset: voice
+    @0 C4 q mf
+@track lead
+  clip: held [1:1 - 1:2]
+@master
+  effects:
+    - plugin("vst2.test.fixture.vst2.gain"): vst2_state_hex="4f4346320000003f00000000", slot/wet=1{controls}
+@clip envelope | automation: master.fx1.{target}, hold
+  @0q {value}
+  @1q {value}
+@track control
+  clip: envelope [0q - 1q]
+"#
+        );
+        component_render(&source, false)
+    };
+    for refused in [
+        render("MissingControl", 0.0, ""),
+        render("Gain", 0.0, ", MissingControl=0.2"),
+    ] {
+        let diagnostic = String::from_utf8_lossy(&refused.output.stderr);
+        assert!(!refused.output.status.success() && !refused.exists);
+        for term in ["master.fx1", "MissingControl", "plugin-params"] {
+            assert!(diagnostic.contains(term), "{diagnostic}");
+        }
+    }
+    let quiet = render("Gain", 0.0, "");
+    let audible = render("Gain", 0.5, "");
+    for result in [&quiet, &audible] {
+        assert!(
+            result.output.status.success() && !result.samples.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&result.output.stderr)
+        );
+    }
+    assert!(quiet.samples.iter().all(|v| v.abs() < 1e-6));
+    assert!(audible.samples.iter().any(|v| v.abs() > 0.001));
+}

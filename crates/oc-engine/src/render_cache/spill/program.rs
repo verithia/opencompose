@@ -56,6 +56,7 @@ pub(in crate::render_cache) struct Program<'a> {
     pub(in crate::render_cache) proofs: &'a SourceProofPlan,
     pub(in crate::render_cache) synth_assets: Option<&'a source_horizon::SynthAssets>,
     pub(in crate::render_cache) prefix_end: Option<u64>,
+    pub(in crate::render_cache) export_end: usize,
     pub(in crate::render_cache) pool: Arc<Mutex<oc_synth::sampler::SamplePool>>,
     /// Only independent dry programs may return compact, non-origin PCM.
     pub(in crate::render_cache) source_windows: Option<Vec<Option<DryWindow>>>,
@@ -96,6 +97,7 @@ impl<'a> Program<'a> {
             proofs,
             synth_assets: None,
             prefix_end: None,
+            export_end: usize::MAX,
             source_windows: None,
             spool_frames: 0,
             prove_dependencies: false,

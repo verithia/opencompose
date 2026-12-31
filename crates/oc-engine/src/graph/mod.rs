@@ -4862,10 +4862,6 @@ fn build_effect_chain_selection<'a>(
     } else {
         None
     };
-    let resources = dsp::EffectResources {
-        root: resource_root,
-        transport: transport.as_ref(),
-    };
     let mut audio_routes: HashMap<usize, &str> = HashMap::new();
     let mut control_routes: HashMap<usize, &str> = HashMap::new();
     let mut midi_routes: HashMap<usize, &str> = HashMap::new();
@@ -4910,6 +4906,11 @@ fn build_effect_chain_selection<'a>(
             .map(|(_, value)| oc_dsl::automation::slot_point_value(SlotControl::Wet, value))
             .transpose()?
             .unwrap_or(SlotControl::DEFAULT_WET);
+        let resources = dsp::EffectResources {
+            root: resource_root,
+            transport: transport.as_ref(),
+            slot: Some((owner, index)),
+        };
         let params = effect_device_params(effect);
         if effect.bypass && !slot_lanes(index, Some(SlotControl::Enabled)) {
             // A bypassed entry is absent: no device, no latency, no tail. A
@@ -4993,6 +4994,11 @@ fn build_effect_chain_selection<'a>(
             });
             match compiled {
                 Ok(compiled) => {
+                    if checked && matches!(effect.effect_type, oc_dsl::ast::EffectType::Plugin(_)) {
+                        compiled
+                            .validate_targets(&*fx)
+                            .map_err(|error| resources.at_slot(error))?;
+                    }
                     let mut automated = effect_automation::AutomatedEffect::new(
                         fx,
                         compiled.lanes,

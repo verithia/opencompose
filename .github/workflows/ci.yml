@@ -267,10 +267,11 @@ jobs:
         timeout-minutes: 10
         run: cargo test -p oc-host --test vst3_rt_alloc --features test-support --locked -- --owned-lifecycle
 
-      - name: Native VST2 insert lifecycle and binding
+      - name: Native plug-in shutdown, latency and insert binding
         run: >-
           cargo test -p oc-host -p oc-dsl --lib --locked --
           vst2::authored_parameters::tests:: vst2_insert_tests:: vst2_ambiguous_installations
+          plugin_exit_flushes_output restored_insert_publishes_latency
 
       - name: Clip cache lifecycle and insert automation
         run: >-
@@ -279,12 +280,14 @@ jobs:
           clip_pcm::tests::
           derived_cache::tests::cooperating_processes
           derived_cache::tests::a_clear_from_another_process
+          an_explicit_tail_caps_the_mix_and_stems_once offline_spill_keeps_a_downstream_echo
 
       - name: Separator runtime, process containment, preset paths and file publication
         run: >-
           cargo test -p oc-gui --lib --locked --
           separator_process::windows::tests windows_separator_path separator_runtime download_retry
           commands::tests::patch::library_patch_reuses project_ownership::publication::tests
+          commands::tests::render::the_dialog_options_reach_the_written_file
 
       - name: Clip scratch on a low-space NTFS volume
         shell: powershell

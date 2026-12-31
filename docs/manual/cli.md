@@ -148,6 +148,7 @@ ocp render song.ocp -o /tmp/song.wav --reruns 3 --require-identical
 | `--minimum-duration-seconds S` | Minimum export length (0 to 600 s); events are never trimmed. |
 | `--reruns N` | Render in N isolated plugin instances and compare the outputs. |
 | `--require-identical` | Fail unless every rerun is byte-identical. |
+| `--tail-seconds S` | Keep at most S seconds of combined release and effects after the arrangement. Omit for the full tail. Zero cuts at the end of the arrangement. |
 | `--pre-roll S` | Silent wall-clock warm-up per plugin instance (0 to 600 s, default 4). |
 | `--stems DIR` | Write pre-master files for playback channels and buses, plus `stems.json`. |
 | `--stem-bus NAME` | With `--stems`, keep only the named bus stems; repeat it for several buses. The whole graph still runs. |

@@ -118,7 +118,7 @@
   width: var(--export-label);
 }
 
-.export-dialog :is(.midi-inline-field select, .export-choice-line input, .export-audio-stem-name input) {
+.export-dialog :is(.midi-inline-field select, .export-choice-line input, .export-audio-tail input, .export-audio-stem-name input) {
   font: inherit;
   height: 29px;
   min-width: 0;

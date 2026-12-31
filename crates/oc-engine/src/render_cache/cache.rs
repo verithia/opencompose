@@ -833,6 +833,7 @@ impl RenderCache {
             self.render_horizon_samples = 0;
             return Err(ScopedRenderError::Empty);
         }
+        let mut export_end = u64::MAX;
         let total_frames = if let RenderScope::SourceBatch { frames, .. } = scope {
             frames
         } else if let Some(scope) = scope.window() {
@@ -903,7 +904,7 @@ impl RenderCache {
             if *state_files != self.vst_state_files {
                 self.mark_all_dirty();
             }
-            source_horizon::render_horizon(source_horizon::SourceHorizon {
+            let horizon = source_horizon::SourceHorizon {
                 ends: &ends,
                 tails: &tails,
                 audio_end,
@@ -911,7 +912,12 @@ impl RenderCache {
                 minimum_end: ((self.minimum_duration_seconds * f64::from(sample_rate)).ceil()
                     as u64)
                     .max(arrangement_end),
-            })?
+            };
+            if let Some(limit) = self.export_tail_frames {
+                // Source release and downstream effects share a single budget.
+                export_end = horizon.program_end().saturating_add(limit);
+            }
+            source_horizon::render_horizon(horizon)?.min(export_end)
         };
         let (total_frames, prefix_end) = if let Some(plan) = &mut self.audition_plan {
             // A terminal audition still needs the same width evidence as a
@@ -932,7 +938,7 @@ impl RenderCache {
             // An exact tap can reach into the tail beyond the source horizon.
             usize::try_from(taps.start.saturating_add(taps.frames as u64)).unwrap_or(usize::MAX)
         } else {
-            usize::MAX
+            usize::try_from(export_end).unwrap_or(usize::MAX)
         };
 
         // Source lanes and cached track PCM can coexist while their outputs
@@ -1053,6 +1059,7 @@ impl RenderCache {
                 .with_synth_assets(&inputs.synth_assets)
                 .with_sample_pool(Arc::clone(&inputs.sample_pool))
                 .with_prefix_end(prefix_end.filter(|_| requested_taps.is_none()));
+                program.export_end = usize::try_from(export_end).unwrap_or(usize::MAX);
                 program.prove_dependencies = prove_dependencies;
                 if self.eager_audition {
                     let limit = u64::from(sample_rate) * window::EAGER_HISTORY_SECONDS * 64;

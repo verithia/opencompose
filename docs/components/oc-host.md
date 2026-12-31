@@ -128,6 +128,21 @@ order matches the routable sidechain indices and omits zero-channel inputs.
 A native VST3 insert editor opened for inspection closes on the registered
 application owner before its component retires.
 
+When preparing a restored VST3 insert for mixing, the host sends two
+one-frame silent blocks with transport stopped at the same project origin.
+The first block delivers the restored controls. The second lets a processor
+publish changed latency at the next block boundary. The host resets
+processing history before project audio enters the graph.
+
+## Command-line shutdown
+
+The CLI retires instances and drains the main-thread queue before exiting.
+A failure at that boundary makes the command fail. When a native module
+has been loaded, `exit_process` flushes the streams and preserves the command
+status while skipping process-global teardown. Unix uses `_exit` and Windows
+terminates the calling process to avoid DLL detach callbacks after worker
+threads have stopped. Commands without loaded modules exit normally.
+
 ## AudioUnit process teardown
 
 An AudioUnit construction attempt can register global destructors even when
@@ -135,6 +150,12 @@ it fails. The hosting process registers an exit guard after the attempt so
 the guard runs before those destructors on framework exit.
 
 ## VST2 prepared processing
+
+After state restoration, a checked graph validates active device automation
+against the restored titles using the same ambiguity rules as explicit
+controls. Native and translated instances share the resolver. Slot mix and
+bypass remain host controls. A failed lookup reports the graph owner and
+insert before rendering starts.
 
 Block preparation initializes the input and output planes to the supported
 frame capacity. The process call borrows transport and auxiliary audio,

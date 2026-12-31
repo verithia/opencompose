@@ -63,6 +63,9 @@ Windows loads the `.dll`, Linux the `.so`.
   before it receives project audio. Explicit insert controls take precedence
   over bank settings. They apply before the probe and again after reactivation,
   including a value of zero. An unknown or ambiguous control fails preparation.
+  Active automation lanes also have to identify a unique control after
+  restoring the program. On a binding error, check the reported insert
+  and use `ocp plugin-params` to choose a unique name or zero-based `#index`.
   When two installations share a scan ID or display name, choose the full
   plug-in path to disambiguate them. Rewinding restores the explicit mixer
   controls before automation resumes.

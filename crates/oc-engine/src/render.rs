@@ -46,6 +46,9 @@ pub struct RenderOptions<'a> {
     pub output_gain_db: f32,
     pub resource_root: Option<&'a Path>,
     pub minimum_duration_seconds: f64,
+    /// Optional upper bound on the combined release and effect tail after
+    /// the last event, audio region or arrangement floor. Never pads a mix.
+    pub tail_seconds: Option<f64>,
     pub pre_roll_seconds: f64,
     pub cancel: Option<crate::render_cancel::CancelToken>,
     pub progress: Option<crate::render_cancel::ProgressCallback>,
@@ -61,6 +64,7 @@ impl RenderOptions<'_> {
             output_gain_db: 0.0,
             resource_root: None,
             minimum_duration_seconds: 0.0,
+            tail_seconds: None,
             pre_roll_seconds: 0.0,
             cancel: None,
             progress: None,
@@ -448,6 +452,25 @@ pub fn render_to_wav_per_track_with_plugins_at_minimum_duration_with_pre_roll(
     options.resource_root = resource_root;
     options.minimum_duration_seconds = minimum_duration_seconds;
     options.pre_roll_seconds = pre_roll_seconds;
+    render_to_wav_with_options(
+        project,
+        soundfont_path,
+        output_path,
+        plugin_instances,
+        options,
+        spec,
+    )
+}
+
+/// Render and publish a mix with the same options used by a stem export.
+pub fn render_to_wav_with_options(
+    project: &Project,
+    soundfont_path: &Path,
+    output_path: &Path,
+    plugin_instances: &mut HashMap<String, ClapInstance>,
+    options: RenderOptions<'_>,
+    spec: EncodeSpec,
+) -> Result<EncodeReport, String> {
     render_to_wav_with_options_and_cache(
         project,
         soundfont_path,
@@ -544,6 +567,7 @@ pub fn render_full_for_export_with_cancel(
             output_gain_db,
             resource_root,
             minimum_duration_seconds,
+            tail_seconds: None,
             pre_roll_seconds,
             cancel,
             progress,
@@ -587,6 +611,7 @@ pub fn render_full_for_export_with_options_and_cache(
         output_gain_db,
         resource_root,
         minimum_duration_seconds,
+        tail_seconds,
         pre_roll_seconds,
         cancel,
         progress,
@@ -603,6 +628,9 @@ pub fn render_full_for_export_with_options_and_cache(
     cache.set_pattern_previews(false);
     cache
         .set_minimum_duration(minimum_duration_seconds)
+        .map_err(RenderError::Message)?;
+    cache
+        .set_export_tail_limit(tail_seconds, sample_rate)
         .map_err(RenderError::Message)?;
     cache.set_resource_root(resource_root.map(Path::to_path_buf));
     cache
@@ -627,6 +655,12 @@ pub fn render_full_for_export_with_options_and_cache(
         }
     };
     cache.clear_render_controls();
+    // A trimmed export must never serve as the next unrestricted preview.
+    if tail_seconds.is_some() {
+        cache
+            .set_export_tail_limit(None, sample_rate)
+            .map_err(RenderError::Message)?;
+    }
     let output_gain = 10.0_f32.powf(output_gain_db / 20.0);
     let export_start = std::time::Instant::now();
     for sample in &mut audio {
@@ -985,6 +1019,7 @@ pub fn render_to_buffer_with_plugins_at(
         output_gain_db: 0.0,
         resource_root,
         minimum_duration_seconds: 0.0,
+        tail_seconds: None,
         pre_roll_seconds: 0.0,
         cancel: None,
         progress: None,
@@ -1343,6 +1378,7 @@ pub fn render_with_stems_with_cancel(
             output_gain_db: 0.0,
             resource_root,
             minimum_duration_seconds,
+            tail_seconds: None,
             pre_roll_seconds,
             cancel,
             progress,
@@ -1428,6 +1464,7 @@ fn render_stems_core(
         output_gain_db: _,
         resource_root,
         minimum_duration_seconds,
+        tail_seconds,
         pre_roll_seconds,
         cancel,
         progress,
@@ -1440,6 +1477,9 @@ fn render_stems_core(
     cache.set_pattern_previews(false);
     cache
         .set_minimum_duration(minimum_duration_seconds)
+        .map_err(RenderError::Message)?;
+    cache
+        .set_export_tail_limit(tail_seconds, sample_rate)
         .map_err(RenderError::Message)?;
     cache.set_resource_root(resource_root.map(Path::to_path_buf));
     cache
@@ -1961,6 +2001,49 @@ mod tests {
     use md5::{Digest, Md5};
     use std::collections::HashMap;
     use std::path::Path;
+
+    #[test]
+    fn an_explicit_tail_caps_the_mix_and_stems_once_without_changing_the_next_render() {
+        let project = builtin_project(330);
+        let options = |tail_seconds| super::RenderOptions {
+            tail_seconds,
+            ..super::RenderOptions::new(12_000, Default::default())
+        };
+        let render = |tail| {
+            super::render_full_for_export_with_options(
+                &project,
+                Path::new(""),
+                &mut HashMap::new(),
+                options(tail),
+            )
+        };
+        let (full, _) = render(None).unwrap();
+        let (short, mut cache) = render(Some(0.25)).unwrap();
+        assert_eq!(short.len(), 2 * 27_000);
+        assert!(full.len() > short.len());
+        assert_eq!(short, full[..short.len()]);
+        assert_eq!(render(Some(0.0)).unwrap().0.len(), 2 * 24_000);
+        assert_eq!(render(Some(60.0)).unwrap().0, full);
+        assert!(render(Some(-1.0)).is_err());
+        assert!(render(Some(f64::NAN)).is_err());
+        assert_eq!(
+            cache
+                .render_incremental(&project, Path::new(""), 12_000, &mut HashMap::new())
+                .unwrap(),
+            full
+        );
+        let mut floor = options(Some(0.125));
+        floor.minimum_duration_seconds = 3.0;
+        let export = super::render_with_stems_with_options(
+            &project,
+            Path::new(""),
+            &mut HashMap::new(),
+            floor,
+        )
+        .unwrap();
+        assert_eq!(export.mix.len(), 2 * 37_500);
+        assert_eq!(export.stems[0].samples.len(), export.mix.len());
+    }
 
     #[test]
     fn prepared_metadata_cache_uses_identical_export_options_and_audio_pipeline() {
@@ -2845,6 +2928,7 @@ mod tests {
                 output_gain_db: 0.0,
                 resource_root: None,
                 minimum_duration_seconds: 0.0,
+                tail_seconds: None,
                 pre_roll_seconds: 0.0,
                 cancel: None,
                 progress: None,

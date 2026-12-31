@@ -24,6 +24,20 @@ unknown export container 'ogg': this build writes wav, flac, mp3
 extension. A path whose extension names a different container is refused, so a
 file never carries an extension that misdescribes its bytes.
 
+## Release and effect tails
+
+By default a mix or stem export keeps the full automatic tail. A processor
+that reports an unlimited tail can leave a long quiet ending. To cap the
+tail, enter **Tail limit (s)** in the audio export dialog or pass
+`--tail-seconds` to `ocp render`. The limit applies only to this export.
+
+For example, if the arrangement ends at 20 seconds, `--tail-seconds 0.5`
+keeps up to another half second across instrument releases and effects
+together. It adds no padding. Zero cuts at the arrangement end and can
+interrupt a ringing note or echo. A longer declared section or explicit
+minimum duration moves that end forward. The mix and stems use the same
+boundary before encoding.
+
 ## WAV depth
 
 | Flag | File | What it carries |

@@ -33,8 +33,7 @@ impl Hash for Vst2AuthoredParameterKey {
 pub struct Vst2AuthoredParameterOwner<'a> {
     instance: &'a mut Vst2Instance,
     identity: Arc<()>,
-    names: HashMap<String, Vec<i32>>,
-    compact_names: HashMap<String, Vec<i32>>,
+    names: ParameterNames,
     inventory: ParameterInventory,
     insert_overrides: Option<PreparedInsertOverrides>,
 }
@@ -149,12 +148,12 @@ impl Vst2Instance {
         let result = (|| {
             if probe {
                 self.apply_insert_assignments(&assignments, false)
-                    .map_err(|error| error.to_string())?;
+                    .map_err(insert_control_error)?;
                 self.prepare_restored_insert(transport)?;
             }
             self.insert_overrides = self
                 .apply_insert_assignments(&assignments, true)
-                .map_err(|error| error.to_string())?;
+                .map_err(insert_control_error)?;
             Ok(())
         })();
         if result.is_err() {
@@ -299,8 +298,7 @@ impl<'a> Vst2AuthoredParameterOwner<'a> {
         let mut owner = Self {
             instance,
             identity: Arc::new(()),
-            names: HashMap::new(),
-            compact_names: HashMap::new(),
+            names: ParameterNames::default(),
             inventory: ParameterInventory {
                 count,
                 setter,
@@ -311,31 +309,9 @@ impl<'a> Vst2AuthoredParameterOwner<'a> {
         };
         owner.check_parameter_authority()?;
         for index in 0..count {
-            let name = owner
-                .instance
-                .query_indexed_string(op::GET_PARAM_NAME, index);
+            let name = owner.instance.parameter_name(index);
             owner.check_parameter_authority()?;
-            let name = if name.is_empty() {
-                format!("Param {index}")
-            } else {
-                name
-            };
-            for (names, key) in [
-                (&mut owner.names, name.trim().to_ascii_lowercase()),
-                (
-                    &mut owner.compact_names,
-                    normalized_param_chars(&name).collect::<String>(),
-                ),
-            ] {
-                // Empty legacy compaction must not alias unrelated Unicode names.
-                if key.is_empty() {
-                    continue;
-                }
-                let ids = names.entry(key).or_default();
-                if !ids.contains(&index) {
-                    ids.push(index);
-                }
-            }
+            owner.names.add(index, &name);
         }
         owner.check_parameter_authority()?;
         Ok(owner)
@@ -399,27 +375,89 @@ impl<'a> Vst2AuthoredParameterOwner<'a> {
         Ok(key.index)
     }
     fn resolve(&self, name: &str) -> Result<i32, ParameterErrorKind> {
+        self.names.resolve(name, self.inventory.count)
+    }
+}
+
+/// Static controls and automation share the same collision rules. Record
+/// only uniqueness, so even an inventory full of duplicate titles is linear.
+#[derive(Default)]
+struct ParameterNames {
+    names: HashMap<String, Option<i32>>,
+    compact_names: HashMap<String, Option<i32>>,
+}
+impl ParameterNames {
+    fn add(&mut self, index: i32, name: &str) {
+        for (names, key) in [
+            (&mut self.names, name.trim().to_ascii_lowercase()),
+            (
+                &mut self.compact_names,
+                normalized_param_chars(name).collect::<String>(),
+            ),
+        ] {
+            if !key.is_empty() {
+                names
+                    .entry(key)
+                    .and_modify(|id| *id = None)
+                    .or_insert(Some(index));
+            }
+        }
+    }
+    fn resolve(&self, name: &str, count: i32) -> Result<i32, ParameterErrorKind> {
         // Union explicit #index with exact and existing compacted-name aliases.
         // Neither index spelling nor an exact match may override a collision.
-        let mut candidate = literal_parameter_index(name.trim())
-            .filter(|index| (0..self.inventory.count).contains(index));
+        let mut candidate =
+            literal_parameter_index(name.trim()).filter(|index| (0..count).contains(index));
         let exact = name.trim().to_ascii_lowercase();
         let compact = normalized_param_chars(name).collect::<String>();
         for (names, key) in [(&self.names, &exact), (&self.compact_names, &compact)] {
             if key.is_empty() {
                 continue;
             }
-            if let Some(ids) = names.get(key) {
-                for index in ids {
-                    if candidate.is_some_and(|existing| existing != *index) {
-                        return Err(ParameterErrorKind::Ambiguous);
-                    }
-                    candidate = Some(*index);
+            if let Some(found) = names.get(key) {
+                let index = found.ok_or(ParameterErrorKind::Ambiguous)?;
+                if candidate.is_some_and(|existing| existing != index) {
+                    return Err(ParameterErrorKind::Ambiguous);
                 }
+                candidate = Some(index);
             }
         }
         candidate.ok_or(ParameterErrorKind::Unknown)
     }
+}
+
+fn insert_control_error(error: ParameterApplyError) -> String {
+    match error.kind {
+        ParameterErrorKind::Unknown | ParameterErrorKind::Ambiguous => {
+            format!("{error}. Use ocp plugin-params to choose a unique name or #index.")
+        }
+        _ => error.to_string(),
+    }
+}
+
+pub(crate) fn validate_targets<'a>(
+    titles: impl ExactSizeIterator<Item = &'a str>,
+    targets: &[&str],
+) -> Result<(), String> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let count = i32::try_from(titles.len()).map_err(|_| "Invalid VST2 parameter count")?;
+    let mut inventory = ParameterNames::default();
+    for (index, title) in titles.enumerate() {
+        inventory.add(index as i32, title);
+    }
+    for &target in targets {
+        inventory.resolve(target, count).map_err(|kind| {
+            let error = ParameterApplyError {
+                format: crate::PluginFormat::Vst2,
+                parameter: target.into(),
+                kind,
+            };
+            insert_control_error(error)
+        })?;
+    }
+    Ok(())
 }
 impl AuthoredParameterOwner for Vst2AuthoredParameterOwner<'_> {
     type Key = Vst2AuthoredParameterKey;

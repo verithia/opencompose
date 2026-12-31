@@ -309,8 +309,8 @@ pub fn plugin_module_loaded() -> bool {
 /// process-global UI state the module created — state that belongs to the
 /// thread that instantiated the module, not necessarily the thread that runs
 /// the exit. A host cannot repair a third-party destructor, so once a module is
-/// loaded the process leaves through `_exit` after flushing: the module's
-/// teardown must not run.
+/// loaded the process flushes its output and skips global module destructors
+/// with `_exit` on Unix or self-termination on Windows.
 ///
 /// With no module loaded this is an ordinary exit, so plugin-free runs keep
 /// their usual shutdown. Audio Unit discovery does not set the flag.
@@ -329,8 +329,15 @@ pub fn exit_process(code: i32) -> ! {
         unsafe {
             libc::_exit(code)
         }
-        #[cfg(not(unix))]
-        std::process::exit(code)
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+            // Windows ExitProcess still runs DLL detach callbacks after other
+            // threads stop. A pinned module can no longer use its worker there.
+            // SAFETY: the pseudo-handle refers only to this process. Native
+            // owners have retired and output has been flushed at this boundary.
+            unsafe { TerminateProcess(GetCurrentProcess(), code as u32) };
+        }
     }
     std::process::exit(code)
 }
@@ -1196,6 +1203,33 @@ pub(crate) fn mapped_transport_fixture() -> PluginTransport {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn plugin_exit_flushes_output_and_preserves_status_without_running_destructors() {
+        use std::io::Write;
+        const CHILD: &str = "OCP_TEST_EXPLICIT_PLUGIN_EXIT";
+        if let Ok(code) = std::env::var(CHILD) {
+            extern "C" fn unexpected_cleanup() {
+                // This code distinguishes an unwanted normal exit from a signal.
+                // SAFETY: the isolated child terminates without re-entering atexit.
+                unsafe { libc::_exit(91) }
+            }
+            // SAFETY: the child owns the process and the function has static lifetime.
+            assert_eq!(unsafe { libc::atexit(unexpected_cleanup) }, 0);
+            super::mark_plugin_module_loaded();
+            std::io::stdout().write_all(b"ready").unwrap();
+            super::exit_process(code.parse().unwrap());
+        }
+        for code in [0, 17] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::plugin_exit_flushes_output_and_preserves_status_without_running_destructors", "--nocapture", "--test-threads=1"])
+                .env(CHILD, code.to_string())
+                .output().unwrap();
+            assert_eq!(output.status.code(), Some(code));
+            assert!(output.stdout.ends_with(b"ready"));
+        }
+    }
+
     /// A failing test binary exits with 101 through `std::process::exit`; the
     /// teardown guard must not turn that into a success.
     #[cfg(unix)]
