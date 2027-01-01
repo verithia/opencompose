@@ -277,6 +277,8 @@ independent routes remain active.
 
 Import diagnostics flag the additive macro response as an approximation.
 They report omitted rows with per-voice sources or cyclic dependencies.
+Imported bipolar routes from unipolar sources center the input at half travel
+while keeping the same depth across the full sweep.
 
 ## 5. Envelope minimum attack
 

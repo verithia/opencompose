@@ -1218,7 +1218,8 @@ impl ForeignPreset {
                 destination,
                 amount: if bipolar
                     && !mod_source_is_bipolar(source)
-                    && (input_curves[0].is_some()
+                    && (macro_value_route
+                        || input_curves[0].is_some()
                         || matches!(
                             destination,
                             ModDestination::OscillatorALevel
@@ -4220,13 +4221,30 @@ fn import_fx_mod_routes(
         if amount == 0.0 {
             continue;
         }
+        let bipolar = flag(Some(module), "kParamBipolar", false);
+        // Center a unipolar input without doubling the gain sweep. The
+        // engine's bipolar coordinate has twice the centered input's span.
+        let amount = if bipolar
+            && !mod_source_is_bipolar(source)
+            && matches!(
+                parameter,
+                FxParam::Gain1
+                    | FxParam::Gain2
+                    | FxParam::Band1Makeup
+                    | FxParam::Band2Makeup
+                    | FxParam::Band3Makeup
+            ) {
+            amount * 0.5
+        } else {
+            amount
+        };
         routes.push(FxModRoute {
             auxiliary,
             source,
             fx_index,
             parameter,
             amount,
-            bipolar: plain_num(Some(module), "kParamBipolar").unwrap_or(0.0) >= 0.5,
+            bipolar,
         });
     }
     routes
@@ -7351,6 +7369,56 @@ mod tests {
     }
 
     #[test]
+    fn imported_gain_routes_center_bipolar_inputs_without_doubling_the_sweep() {
+        let render = |data| {
+            let patch = synthetic_preset(data).to_synth_patch(None);
+            let mut synth = oc_synth_core::synth::OpenSynth::new(patch);
+            synth.note_on(0, 77, 96);
+            (0..4_800)
+                .map(|_| synth.next_stereo(48_000))
+                .collect::<Vec<_>>()
+        };
+        for (effect, parameter, settings) in [
+            (
+                "FXEQ",
+                "kParamGain2",
+                json!({"kParamType2": 1.0, "kParamFreq2": 698.46}),
+            ),
+            (
+                "FXComp",
+                "kParamGain1",
+                json!({"kParamMultiband": 1.0, "kParamRatio": 1.0}),
+            ),
+        ] {
+            for (source, bipolar, gain) in [
+                (0.0, true, -6.0),
+                (50.0, true, 0.0),
+                (100.0, true, 6.0),
+                (100.0, false, 12.0),
+            ] {
+                let mut data = json!({
+                    "Macro0": {"plainParams": {"kParamValue": source}},
+                    "ModSlot0": {
+                        "source": [25, 0], "destModuleTypeString": effect,
+                        "destModuleID": 0, "destModuleParamName": parameter,
+                        "plainParams": {
+                            "kParamAmount": 25.0,
+                            "kParamBipolar": if bipolar { 1.0 } else { 0.0 }
+                        }
+                    }
+                });
+                data["FXRack0"] = json!({"FX": [{(effect): {"plainParams": settings.clone()}}]});
+                let routed = render(data.clone());
+                data.as_object_mut().unwrap().remove("ModSlot0");
+                data["FXRack0"]["FX"][0][effect]["plainParams"][parameter] = json!(gain);
+                let authored = render(data);
+                assert!(authored.iter().any(|[left, _]| left.abs() > 0.01));
+                assert_eq!(routed, authored, "{effect}, source {source}, gain {gain}");
+            }
+        }
+    }
+
+    #[test]
     fn peak_filter_classes_keep_their_outer_passbands_in_the_rack() {
         for id in ["P12", "P24"] {
             let patch = synthetic_preset(json!({
@@ -8085,7 +8153,7 @@ mod tests {
         let first = patch.mod_routes[0];
         assert_eq!(first.destination, ModDestination::Macro2Value);
         assert_eq!(first.source, ModSource::Macro1);
-        assert_eq!(first.amount, -0.125);
+        assert_eq!(first.amount, -0.0625);
         assert_eq!(first.auxiliary, Some(ModSource::ModWheel));
         assert!(first.auxiliary_inverted && first.bipolar);
         assert_eq!(patch.mod_routes[1].destination, ModDestination::Macro8Value);
@@ -8114,6 +8182,42 @@ mod tests {
                 }),
                 "{class}"
             );
+        }
+    }
+
+    #[test]
+    fn bipolar_macro_routes_center_the_input_before_auxiliary_scaling() {
+        let render = |data: Value| {
+            let mut synth =
+                oc_synth_core::synth::OpenSynth::new(synthetic_preset(data).to_synth_patch(None));
+            synth.note_on(0, 60, 96);
+            (0..1024)
+                .map(|_| synth.next_stereo(48_000))
+                .collect::<Vec<_>>()
+        };
+        for (source, expected) in [(0.0, 18.75), (50.0, 25.0), (100.0, 31.25)] {
+            let mut data = json!({
+                "Oscillator0": {"plainParams": {"kParamVolume": 0.0}},
+                "Macro0": {"plainParams": {"kParamValue": source}},
+                "Macro1": {"plainParams": {"kParamValue": 25.0}},
+                "Macro2": {"plainParams": {"kParamValue": 50.0}},
+                "ModSlot0": {
+                    "source": [25, 27], "destModuleTypeString": "Macro", "destModuleID": 1,
+                    "destModuleParamName": "kParamValue",
+                    "plainParams": {"kParamAmount": 25.0, "kParamBipolar": 1.0}
+                },
+                "ModSlot1": {
+                    "source": [26, 0], "destModuleTypeString": "Oscillator", "destModuleID": 0,
+                    "destModuleParamName": "kParamVolume",
+                    "plainParams": {"kParamAmount": 100.0}
+                }
+            });
+            let routed = render(data.clone());
+            data.as_object_mut().unwrap().remove("ModSlot0");
+            data["Macro1"]["plainParams"]["kParamValue"] = json!(expected);
+            let authored = render(data);
+            assert!(authored.iter().any(|[left, _]| left.abs() > 0.001));
+            assert_eq!(routed, authored, "source {source}");
         }
     }
 
