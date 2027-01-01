@@ -572,6 +572,40 @@ impl ImpulseTiming {
     }
 }
 
+/// Cutoff range and modulation law prepared with a rack filter.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RackFilterCutoff {
+    #[default]
+    Native,
+    FullRange,
+}
+
+impl RackFilterCutoff {
+    const MIN_HZ: f64 = 8.175_798_915_643_707;
+    const MAX_HZ: f64 = 22_050.0;
+
+    fn is_native(&self) -> bool {
+        *self == Self::Native
+    }
+
+    fn bounds(self) -> (f64, f64) {
+        match self {
+            Self::Native => (20.0, 20_000.0),
+            Self::FullRange => (Self::MIN_HZ, Self::MAX_HZ),
+        }
+    }
+
+    /// Modulate in logarithmic fader coordinates and clamp the final sum.
+    pub fn modulated_cutoff(self, base: f64, offset: f64) -> f64 {
+        let (min, max) = self.bounds();
+        let ratio = match self {
+            Self::Native => 16.0,
+            Self::FullRange => max / min,
+        };
+        (base.clamp(min, max) * ratio.powf(offset)).clamp(min, max)
+    }
+}
+
 /// One configured module in a patch's FX tree.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -583,6 +617,8 @@ pub struct SynthFx {
     pub params: Vec<(String, f64)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub impulse: Option<std::sync::Arc<ConvolutionImpulse>>,
+    #[serde(default, skip_serializing_if = "RackFilterCutoff::is_native")]
+    pub filter_cutoff: RackFilterCutoff,
 }
 
 impl SynthFx {
@@ -592,6 +628,7 @@ impl SynthFx {
             fx_type,
             enabled: true,
             impulse: None,
+            filter_cutoff: RackFilterCutoff::Native,
             params: fx_type
                 .default_params()
                 .iter()
@@ -637,6 +674,7 @@ struct FxModule {
     /// Slot of the post-mix imported output trim; [`usize::MAX`] means unity.
     level_out_slot: usize,
     impulse_timing: Option<ImpulseTiming>,
+    filter_cutoff: RackFilterCutoff,
 }
 
 impl FxModule {
@@ -667,6 +705,7 @@ impl FxModule {
             seconds_per_quarter: 60.0 / DEFAULT_DELAY_TEMPO,
             level_out_slot: fx_param_slot(fx.fx_type, "level_out").unwrap_or(usize::MAX),
             impulse_timing: fx.impulse.as_deref().map(ConvolutionImpulse::timing),
+            filter_cutoff: fx.filter_cutoff,
         }
     }
 
@@ -719,6 +758,7 @@ impl Default for FxModule {
             seconds_per_quarter: 60.0 / DEFAULT_DELAY_TEMPO,
             level_out_slot: usize::MAX,
             impulse_timing: None,
+            filter_cutoff: RackFilterCutoff::Native,
         }
     }
 }
@@ -1380,8 +1420,10 @@ impl FilterState {
         right: f64,
         values: &[f64; MAX_FX_VALUE_SLOTS],
         sr: f64,
+        cutoff_range: RackFilterCutoff,
     ) -> (f64, f64) {
-        let cutoff = values[0].clamp(20.0, 20_000.0).min(sr * 0.45);
+        let (min, max) = cutoff_range.bounds();
+        let cutoff = values[0].clamp(min, max).min(sr * 0.45);
         let resonance = values[1].clamp(0.0, 0.95);
         let mode = values[2].round() as i32;
         let mix = values[3].clamp(0.0, 1.0);
@@ -4415,7 +4457,9 @@ impl SynthFxChain {
             SynthFxType::Compressor => self.compressors[index].process(left, right, values),
             SynthFxType::Eq3 => self.equalizers[index].process(left, right, values, sr),
             SynthFxType::Phaser => self.phasers[index].process(left, right, values, sr),
-            SynthFxType::Filter => self.filters[index].process(left, right, values, sr),
+            SynthFxType::Filter => {
+                self.filters[index].process(left, right, values, sr, module.filter_cutoff)
+            }
             SynthFxType::Utils => self.utils[index].process(left, right, values, sr),
             SynthFxType::Delay => self.delays[module.time_slot].process(left, right, &module, sr),
             SynthFxType::Reverb => self.reverbs[module.time_slot].process(left, right, values, sr),

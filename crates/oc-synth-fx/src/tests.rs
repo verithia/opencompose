@@ -1422,6 +1422,7 @@ fn level_out_scales_the_whole_module_output() {
 fn omitted_params_use_the_module_defaults() {
     let fx = SynthFx {
         impulse: None,
+        filter_cutoff: Default::default(),
         fx_type: SynthFxType::Eq3,
         enabled: true,
         params: Vec::new(),

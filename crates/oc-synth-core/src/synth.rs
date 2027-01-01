@@ -2449,13 +2449,15 @@ impl SynthPatch {
                 continue;
             };
             let mut module = SynthFx::new(fx_type);
-            if fx_type == SynthFxType::Conv
-                && let Some(source) = self
-                    .fx
-                    .get(index)
-                    .filter(|source| source.fx_type == fx_type)
+            if let Some(source) = self
+                .fx
+                .get(index)
+                .filter(|source| source.fx_type == fx_type)
             {
-                module.impulse = source.impulse.clone();
+                if fx_type == SynthFxType::Conv {
+                    module.impulse = source.impulse.clone();
+                }
+                module.filter_cutoff = source.filter_cutoff;
             }
             module.enabled = enabled[index].unwrap_or(true);
             for (name, value) in std::mem::take(&mut values[index]) {
@@ -2524,6 +2526,7 @@ impl SynthPatch {
                 }
                 let defaults = fx_type.default_params();
                 module.fx_type = fx_type;
+                module.filter_cutoff = fx::RackFilterCutoff::Native;
                 // Reuse entries where possible. A type change can grow or retire storage.
                 for (slot, (name, default)) in defaults.iter().enumerate() {
                     if let Some(entry) = module.params.get_mut(slot) {
@@ -6465,6 +6468,7 @@ impl OpenSynth {
                 parameter: FxParam::Wet,
                 amount: 0.0,
                 bipolar: false,
+                full_filter_cutoff: false,
             }),
             compiled_fx_mod_route_count: 0,
             fx_mod_source_mask: 0,
@@ -8097,6 +8101,8 @@ impl OpenSynth {
                 parameter: route.parameter,
                 amount: route.amount,
                 bipolar: route.bipolar,
+                full_filter_cutoff: route.parameter == FxParam::Cutoff
+                    && module.filter_cutoff == fx::RackFilterCutoff::FullRange,
             };
             self.compiled_fx_mod_route_count += 1;
             self.fx_mod_source_mask |= 1 << (route.source as u32);
@@ -8189,6 +8195,7 @@ impl OpenSynth {
         self.fx_chain.reset_modulation();
         let sources = self.fx_modulation_sources();
         let mut output_offsets = [None; fx::MAX_SYNTH_FX];
+        let mut cutoff_offsets = [None; fx::MAX_SYNTH_FX];
         for route_index in 0..self.compiled_fx_mod_route_count {
             let route = self.compiled_fx_mod_routes[route_index];
             let source_enum = MOD_SOURCE_TABLE[route.source as usize];
@@ -8198,7 +8205,9 @@ impl OpenSynth {
             }
             let fx_index = route.fx_index as usize;
             let offset = source * route.amount;
-            if route.parameter == FxParam::LevelOut {
+            if route.full_filter_cutoff {
+                *cutoff_offsets[fx_index].get_or_insert(0.0) += offset;
+            } else if route.parameter == FxParam::LevelOut {
                 // Add every route in the fader coordinate before clamping or squaring.
                 *output_offsets[fx_index].get_or_insert(0.0) += offset;
             } else {
@@ -8210,6 +8219,18 @@ impl OpenSynth {
                         route.parameter.apply(base, offset),
                     );
                 }
+            }
+        }
+        let name = FxParam::Cutoff.native_name();
+        for (index, offset) in cutoff_offsets.into_iter().enumerate() {
+            if let Some(offset) = offset
+                && let Some(base) = self.fx_chain.module_value(index, name)
+            {
+                self.fx_chain.set_module_param(
+                    index,
+                    name,
+                    fx::RackFilterCutoff::FullRange.modulated_cutoff(base, offset),
+                );
             }
         }
         let name = FxParam::LevelOut.native_name();
@@ -11163,6 +11184,7 @@ struct CompiledFxModRoute {
     parameter: FxParam,
     amount: f64,
     bipolar: bool,
+    full_filter_cutoff: bool,
 }
 
 /// A consecutive run of routes that produce the same value every sample.

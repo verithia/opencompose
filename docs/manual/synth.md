@@ -566,9 +566,11 @@ How the mapping behaves:
   Each filter send taps its wet/dry output.
 - The rack filter applies drive to the wet input. Peak mode shapes the region around
   cutoff and passes both outer bands. Variation sets the peak response's passband trim.
-  Different filter models
-  may share an OpenSynth implementation. Review the reported approximations
-  before relying on a particular resonance or distortion character.
+  Imported rack cutoff routes add offsets across the full logarithmic cutoff
+  range before clamping. Retain the source-backed preset or native patch to
+  preserve that range. Different filter models may share an OpenSynth
+  implementation. Review the reported approximations before relying on a
+  particular resonance or distortion character.
 - Imported LFO point routes with global sources can move the X and Y
   coordinates of geometric paths and the timing, value or outgoing bend
   of curve points. Timing changes preserve the order of adjacent points.

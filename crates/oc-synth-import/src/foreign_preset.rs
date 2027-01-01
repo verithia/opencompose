@@ -51,7 +51,7 @@ use oc_synth_core::synth::{
     VoiceFxRoute, VoiceFxRouting, VoiceOutput, VoiceSendTarget, WarpMode, Waveform,
     macro_mod_source, mod_source_is_bipolar, modulation_auxiliary_depth,
 };
-use oc_synth_fx::MAX_SYNTH_FX;
+use oc_synth_fx::{MAX_SYNTH_FX, RackFilterCutoff};
 
 /// Container marker that identifies a foreign preset file.
 pub const MAGIC: &[u8] = b"XferJson\0";
@@ -1249,6 +1249,14 @@ impl ForeignPreset {
         patch.fx_mod_routes =
             import_fx_mod_routes(data, &imported_fx, &available_path_outputs, diagnostics);
         patch.fx = imported_fx.modules;
+        for route in &patch.fx_mod_routes {
+            if route.parameter == FxParam::Cutoff
+                && let Some(module) = patch.fx.get_mut(route.fx_index)
+                && module.fx_type == SynthFxType::Filter
+            {
+                module.filter_cutoff = RackFilterCutoff::FullRange;
+            }
+        }
 
         // ---- optional wavetable assets -----------------------------------
         // A keeps the legacy `custom_wavetable` slot; B and C get their own
@@ -3393,6 +3401,7 @@ fn collect_rack_modules(
             enabled,
             params: preset_fx_params(fx_type, module, diagnostics, context),
             impulse: None,
+            filter_cutoff: RackFilterCutoff::Native,
         };
         // Splitter counts address the preset modules; skipped children shift the
         // branches, so rewrite the counts in imported units.
@@ -6745,6 +6754,37 @@ mod tests {
             .to_synth_patch(None);
             assert_eq!(patch.fx[0].param("mode"), Some(3.0));
         }
+    }
+
+    #[test]
+    fn source_backed_rack_filter_keeps_its_full_cutoff_sweep() {
+        let preset = synthetic_preset(json!({
+            "FXRack0": {"FX": [{"type": 8, "FXFilter": {"plainParams": {
+                "kParamType": "L12",
+                "kParamFreq": 0.2
+            }}}]},
+            "ModSlot0": {
+                "source": [25, 0], "destModuleTypeString": "FXFilter",
+                "destModuleID": 0, "destModuleParamName": "kParamFreq",
+                "plainParams": {"kParamAmount": 50.0}
+            }
+        }));
+        let root = oc_test_support::temp_dir("opencompose-synth-import", "source-backed-fx-cutoff");
+        let file = "fixture.SerumPreset";
+        std::fs::write(root.join(file), preset.to_vst3_state().unwrap()).unwrap();
+        let patch = preset.to_synth_patch(Some(&root));
+        assert_eq!(patch.fx[0].filter_cutoff, RackFilterCutoff::FullRange);
+        let mut project = patch.to_project_params().unwrap();
+        project.push((
+            "serum_file".into(),
+            oc_dsl::ast::ParamValue::String(file.into()),
+        ));
+        let restored = crate::load_project_patch(&project, Some(&root)).unwrap();
+        assert_eq!(restored.fx[0].filter_cutoff, RackFilterCutoff::FullRange);
+        assert_eq!(restored.fx[0].param("cutoff"), patch.fx[0].param("cutoff"));
+        let native: SynthPatch =
+            serde_json::from_value(serde_json::to_value(&patch).unwrap()).unwrap();
+        assert_eq!(native.fx[0].filter_cutoff, RackFilterCutoff::FullRange);
     }
 
     #[test]

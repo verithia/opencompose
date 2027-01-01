@@ -124,6 +124,12 @@ impl SynthPatch {
             if p.source_filter_routes.is_some() || p.voice_fx_routing.is_some() {
                 return Err("per-source signal routes require a native state document".into());
             }
+            if p.fx
+                .iter()
+                .any(|effect| effect.filter_cutoff != super::fx::RackFilterCutoff::Native)
+            {
+                return Err("FX filter cutoff sweeps require a native state document".into());
+            }
             if p.fx.iter().any(|effect| effect.impulse.is_some()) {
                 return Err("convolution impulses require a native state document".into());
             }

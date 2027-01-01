@@ -11177,3 +11177,40 @@ fn transfer_bends_match_controlled_midpoints_and_round_trip() {
         assert!((restored.value(x) - expected).abs() < 1e-6);
     }
 }
+
+#[test]
+fn full_range_rack_cutoff_accumulates_offsets_before_clamping() {
+    use super::fx::RackFilterCutoff;
+
+    let mut effect = SynthFx::new(SynthFxType::Filter);
+    effect.filter_cutoff = RackFilterCutoff::FullRange;
+    effect.set_param("cutoff", 5_000.0);
+    let mut patch = SynthPatch {
+        fx: vec![effect],
+        ..SynthPatch::default()
+    };
+    patch.macros[0] = 1.0;
+    for amount in [0.8, -0.7] {
+        patch.fx_mod_routes.push(FxModRoute {
+            source: ModSource::Macro1,
+            fx_index: 0,
+            parameter: FxParam::Cutoff,
+            amount,
+            bipolar: false,
+        });
+    }
+    let mut synth = OpenSynth::new(patch.clone());
+    synth.note_on(0, 60, 100);
+    synth.next_stereo(48_000);
+    let cutoff = synth.fx_chain.module_value(0, "cutoff").unwrap();
+    let expected = 5_000.0 * (22_050.0f64 / 8.175_798_915_643_707).powf(0.1);
+    assert!((cutoff - expected).abs() < 1e-9);
+
+    patch.fx[0].filter_cutoff = RackFilterCutoff::Native;
+    patch.fx_mod_routes.truncate(1);
+    patch.fx_mod_routes[0].amount = 0.25;
+    let mut synth = OpenSynth::new(patch);
+    synth.note_on(0, 60, 100);
+    synth.next_stereo(48_000);
+    assert_eq!(synth.fx_chain.module_value(0, "cutoff"), Some(10_000.0));
+}
