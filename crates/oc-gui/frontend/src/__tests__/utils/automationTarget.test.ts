@@ -272,7 +272,9 @@ describe("automation target encoding", () => {
       "quality.oversampling",
       "lfo.shape",
       "mod.1.source",
+      "mod.1.aux",
       "mod.1.destination",
+      "fxmod.1.source",
       "osc.b.unison",
       "osc.c.unison",
       "unison.detune",
@@ -302,15 +304,6 @@ describe("automation target encoding", () => {
       expect(shape.decode(shape.encode(option))).toBe(option);
     }
 
-    // All twelve filter models, including the appended ladder taps.
-    const model = target("filter.model");
-    expect(model.encode(0)).toBe(0);
-    expect(model.encode(11)).toBe(1);
-    for (let option = 0; option <= 11; option += 1) {
-      expect(model.decode(option / 11)).toBe(option);
-      expect(model.decode(model.encode(option))).toBe(option);
-    }
-
     // Granular (5) and Spectral (6) are inside the widened waveform domain.
     const waveform = target("osc.a.waveform");
     expect(waveform.encode(0)).toBe(0);
@@ -319,16 +312,22 @@ describe("automation target encoding", () => {
       expect(waveform.decode(option / 6)).toBe(option);
     }
 
-    // Project destination IDs round-trip through the generated control domain.
-    const source = target("mod.1.source");
-    for (let option = 0; option <= 28; option += 1) {
-      expect(source.decode(option / 28)).toBe(option);
-    }
-    const destination = target("mod.1.destination");
-    expect(destination.domain).toEqual([0, 69]);
-    for (const { id } of SYNTH_CATALOG.modDestinations.options) {
-      expect(destination.encode(id)).toBe(id / 69);
-      expect(destination.decode(destination.encode(id))).toBe(id);
+    for (const [key, { options }] of [
+      ["filter.model", SYNTH_CATALOG.filterModels],
+      ["filter2.model", SYNTH_CATALOG.filterModels],
+      ["mod.1.source", SYNTH_CATALOG.modSources],
+      ["mod.1.aux", SYNTH_CATALOG.modAux],
+      ["mod.1.destination", SYNTH_CATALOG.modDestinations],
+      ["fxmod.1.source", SYNTH_CATALOG.modSources],
+    ] as const) {
+      const control = target(key);
+      const max = Math.max(...options.map(({ id }) => id));
+      expect(control.stepped, key).toBe(true);
+      expect(control.domain, key).toEqual([0, max]);
+      for (const { id } of options) {
+        expect(control.encode(id), key).toBe(id / max);
+        expect(control.decode(id / max), key).toBe(id);
+      }
     }
 
     for (const key of ["osc.a.detune", "unison.detune", "osc.b.detune", "osc.c.detune"]) {

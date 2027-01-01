@@ -445,6 +445,22 @@ fn matrix_targets_apply_adsr_in_each_native_envelope_coordinate() {
 }
 
 #[test]
+fn squared_sustain_modulates_the_control_before_converting_to_gain() {
+    let mut base = test_patch();
+    base.squared_sustain_controls = true;
+    base.sustain = 0.0625;
+    base.attack = 0.001;
+    base.decay = 0.005;
+    let mut modulated = base.clone();
+    modulated.mod_routes.push(route(ENVELOPE[0][2], 0.25));
+    base.sustain = 0.25;
+    assert_eq!(
+        audio(modulated, 60, RATE, 3200, 1600),
+        audio(base, 60, RATE, 3200, 1600)
+    );
+}
+
+#[test]
 fn matrix_targets_roundtrip_all_new_destinations_through_parameters_and_json() {
     let mut patch = test_patch();
     let new_destinations = &MOD_DESTINATION_TABLE[40..];

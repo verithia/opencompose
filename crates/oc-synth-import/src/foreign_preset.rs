@@ -684,6 +684,7 @@ impl ForeignPreset {
             let filter_type = plain_str(filter, "kParamType").unwrap_or("L12");
             patch.filter_mode = filter_mode(filter_type);
             patch.filter_model = filter_model(filter_type);
+            report_voice_filter_approximation(filter_type, diagnostics);
             // the preset's keytrack control is a 0/1 flag (every factory preset
             // writes exactly 1.0), and its origin is C1; the engine's legacy
             // origin is C4, so the origin is transferred explicitly.
@@ -718,6 +719,7 @@ impl ForeignPreset {
             let filter_type = plain_str(filter2, "kParamType").unwrap_or("L12");
             patch.filter2_mode = filter_mode(filter_type);
             patch.filter2_model = filter_model(filter_type);
+            report_voice_filter_approximation(filter_type, diagnostics);
         }
 
         // ---- filter routing ----------------------------------------------
@@ -729,6 +731,7 @@ impl ForeignPreset {
         patch.attack = a_attack;
         patch.decay = a_decay;
         // the preset Env 1 stores the control value; its signal is amplitude gain.
+        patch.squared_sustain_controls = true;
         patch.sustain = (a_sustain * a_sustain).clamp(0.0, 1.0);
         patch.release = a_release;
         // The amp shape is dominated by its decay stage. The engine has one
@@ -773,7 +776,7 @@ impl ForeignPreset {
         patch.lfo_division = lfo_division(lfo0);
         patch.lfo_sync_div = lfo_sync_div(lfo0);
         patch.lfo_phase = lfo_phase(lfo0);
-        patch.lfo_smooth = lfo_percent(lfo0, "kParamSmooth");
+        patch.lfo_smooth = lfo_smooth(lfo0);
         patch.lfo_rise = lfo_seconds(lfo0, "kParamRise");
         patch.lfo_delay = lfo_seconds(lfo0, "kParamDelay");
         let (shape_type, shape) = lfo_shape_diagnosed(lfo0, lfo_paths[0].as_ref(), diagnostics);
@@ -793,7 +796,7 @@ impl ForeignPreset {
                 retrigger: lfo_retrigger(module),
                 division: lfo_division(module),
                 phase: lfo_phase(module),
-                smooth: lfo_percent(module, "kParamSmooth"),
+                smooth: lfo_smooth(module),
                 rise: lfo_seconds(module, "kParamRise"),
                 delay: lfo_seconds(module, "kParamDelay"),
                 rate_x10: flag(module, "kParamRate10x", false),
@@ -989,10 +992,11 @@ impl ForeignPreset {
                     .filter(|_| {
                         family_matches
                             && oscillator_slot.is_none_or(|index| {
-                                native_oscillators[index]
+                                (native_oscillators[index] && !is_sample_mode(destination_module))
                                     || (mapped_samples[index]
-                                        && oscillator_control
-                                            .is_some_and(OscillatorRouteControl::is_slot_tuning))
+                                        && oscillator_control.is_some_and(
+                                            OscillatorRouteControl::supports_sample_layer,
+                                        ))
                             })
                             && (!wavetable_control
                                 || source_mode.is_none_or(|kind| kind == "WTOsc"))
@@ -1118,11 +1122,7 @@ impl ForeignPreset {
                     .then_some("Filter output modulation uses the full squared wet-level fader range at full depth.")
                 })
                 .or_else(|| {
-                    envelope_route_approximation(
-                        destination_module,
-                        destination_instance,
-                        destination_param,
-                    )
+                    envelope_route_approximation(destination_module, destination_param)
                 })
                 .or_else(|| lfo_rate_route.then_some(
                     "The signed LFO rate amount follows the OpenSynth octave-based rate law on a shared clock."
@@ -1168,11 +1168,13 @@ impl ForeignPreset {
         }
 
         // ---- FX racks ----------------------------------------------------
-        // the preset's Main rack is the only serial chain; Bus 1/2 are parallel
-        // sends that the flat OpenSynth rack cannot represent. Unknown modules
-        // are skipped level-neutrally (the dry path passes unchanged) with a
-        // warning instead of being guessed into an unrelated effect.
-        let imported_fx = import_fx(data, content_root, diagnostics);
+        // Parallel sends and returns feed the serial main rack.
+        let imported_fx = import_fx(
+            data,
+            patch.source_filter_routes.as_ref(),
+            content_root,
+            diagnostics,
+        );
         patch.fx_mod_routes =
             import_fx_mod_routes(data, &imported_fx, &available_path_outputs, diagnostics);
         patch.fx = imported_fx.modules;
@@ -1463,8 +1465,8 @@ fn add_sample_layer(
     let Some(mut layer) = sample_layer_patch(kind, mode, content_root, label, diagnostics) else {
         return false;
     };
-    // the preset's sample and multisample oscillators are mono layers.
-    layer.mono = true;
+    // Keep the decoded channels. Summing them here destroys stereo images
+    // and can cancel a region entirely when its channels have opposite signs.
     // the preset's `amp_veltrack` is an exponent, not linear SFZ tracking.
     layer.velocity_curve = VelocityCurve::Preset;
     let missing_dependency = ImportContext {
@@ -1495,16 +1497,19 @@ fn add_sample_layer(
         }
         return false;
     }
-    let pan = oscillator_pan(oscillator);
     let tune = oscillator_tune_cents(oscillator);
     let unison = osc_unison(oscillator);
     let unison_detune = osc_detune(oscillator);
     let unison_width = osc_width(oscillator);
     // The tagged mixer applies the oscillator level to this fixed sample gain.
+    let gain = if kind == "MultiSampleOsc" {
+        MULTISAMPLE_LEVEL_GAIN
+    } else {
+        SAMPLE_OSCILLATOR_LEVEL_GAIN
+    };
     for region in &mut layer.regions {
         region.oscillator_slot = Some(slot);
-        region.gain *= SAMPLE_OSCILLATOR_LEVEL_GAIN;
-        region.pan = (region.pan + pan).clamp(-1.0, 1.0);
+        region.gain *= gain;
         region.tune_cents += tune;
         region.unison = unison.max(1) as u32;
         region.unison_detune_cents = unison_detune;
@@ -2283,6 +2288,9 @@ fn oscillator_semitones(module: Option<&Value>) -> f64 {
 /// the preset's `Main Vol` controller default: 50 % on the UI, -9 dB of gain.
 /// the preset's sample-oscillator Level is 0 dB at 0.5, so it is 2x the wavetable Level.
 const SAMPLE_OSCILLATOR_LEVEL_GAIN: f64 = 2.0;
+// A multisample uses an additional 3.01 dB of gain per channel. Apply
+// it before the source fader, independently of channel correlation.
+const MULTISAMPLE_LEVEL_GAIN: f64 = SAMPLE_OSCILLATOR_LEVEL_GAIN * std::f64::consts::SQRT_2;
 const MASTER_CONTROL_DEFAULT: f64 = 0.25;
 const MASTER_VOLUME_DEFAULT: f64 = 0.354_813_389_233_575_47;
 
@@ -2468,8 +2476,18 @@ fn lfo_phase(module: Option<&Value>) -> f64 {
         .rem_euclid(360.0)
 }
 
-fn lfo_percent(module: Option<&Value>, key: &str) -> f64 {
-    (plain_num(module, key).unwrap_or(0.0) / 100.0).clamp(0.0, 1.0)
+fn lfo_smooth(module: Option<&Value>) -> f64 {
+    let amount = (plain_num(module, "kParamSmooth").unwrap_or(0.0) / 100.0).clamp(0.0, 1.0);
+    if plain_str(module, "kParamType") != Some("Path") || amount == 0.0 || amount == 1.0 {
+        return amount;
+    }
+    // Approximate both path coordinates with one pole. Measured time constants
+    // at 50, 65, 75 and 85 percent are about 6, 16, 35 and 96 ms respectively.
+    // OpenSynth uses a quadratic control and caps the time at half a second.
+    let seconds = 0.006 * (amount / (1.0 - amount)).powf(1.6);
+    (seconds / oc_synth_core::synth::MAX_LFO_SMOOTH_SECONDS)
+        .min(1.0)
+        .sqrt()
 }
 
 fn lfo_seconds(module: Option<&Value>, key: &str) -> f64 {
@@ -2872,10 +2890,10 @@ impl OscillatorRouteControl {
         }
     }
 
-    fn is_slot_tuning(self) -> bool {
+    fn supports_sample_layer(self) -> bool {
         matches!(
             self,
-            Self::Pitch | Self::CoarsePitch | Self::Octave | Self::FineTune
+            Self::Pitch | Self::CoarsePitch | Self::Octave | Self::FineTune | Self::Pan
         )
     }
 
@@ -2925,7 +2943,7 @@ fn oscillator_route_control(module: &str, parameter: &str) -> Option<OscillatorR
             "kParamCoarsePit" | "kParamCoarse" => Some(CoarsePitch),
             "kParamOctave" => Some(Octave),
             "kParamFine" => Some(FineTune),
-            "kParamPan" if !matches!(module, "SampleOsc" | "MultiSampleOsc") => Some(Pan),
+            "kParamPan" => Some(Pan),
             "kParamDetune" if matches!(module, "WTOsc" | "Oscillator") => Some(Detune),
             _ => None,
         },
@@ -2933,16 +2951,13 @@ fn oscillator_route_control(module: &str, parameter: &str) -> Option<OscillatorR
     }
 }
 
-fn envelope_route_approximation(module: &str, index: i64, parameter: &str) -> Option<&'static str> {
+fn envelope_route_approximation(module: &str, parameter: &str) -> Option<&'static str> {
     if !matches!(module, "Env" | "Envelope") {
         return None;
     }
     match parameter {
         "kParamAttack" | "kParamDecay" | "kParamRelease" => {
             Some("Envelope time modulation follows the OpenSynth control curve.")
-        }
-        "kParamSustain" if index < 2 => {
-            Some("Envelope sustain modulation uses a linear gain offset in OpenSynth.")
         }
         _ => None,
     }
@@ -3399,17 +3414,59 @@ fn bus_send_levels(data: &Value) -> [f64; 2] {
             .enumerate()
         {
             if let Some(value) = params.get(key).and_then(Value::as_f64) {
-                levels[index] = levels[index].max((value / 100.0).clamp(0.0, 1.0));
+                levels[index] = levels[index].max((value / 100.0).clamp(0.0, 1.0).powi(3));
             }
         }
     }
     levels
 }
 
+/// An exclusive send must not duplicate the voice on the dry branch.
+/// Trace the active sources through both filter outputs, even if the filter
+/// itself is bypassed. A mixed topology still shares one post-voice sum.
+fn has_main_path(data: &Value, routes: Option<&[SourceFilterRoute; 5]>) -> bool {
+    let Some(routes) = routes else {
+        return true;
+    };
+    let mut filters = [false; 2];
+    for (index, route) in routes.iter().enumerate() {
+        if !enabled(data.get(format!("Oscillator{index}")), index == 0) {
+            continue;
+        }
+        match route.target {
+            SourceFilterTarget::Bypass => {
+                if plain_str(data.get(format!("RoutingSlot{index}")), "kParamRoutingDest")
+                    != Some("kRoutingDestNone")
+                {
+                    return true;
+                }
+            }
+            SourceFilterTarget::Filter1 => filters[0] = true,
+            SourceFilterTarget::Filter2 => filters[1] = true,
+            SourceFilterTarget::Both => filters = [true; 2],
+        }
+    }
+    let destinations =
+        ["RoutingSlot5", "RoutingSlot6"].map(|key| plain_str(data.get(key), "kParamRoutingDest"));
+    for i in 0..2 {
+        if filters[i] && destinations[i] == Some("kRoutingDestFilter") {
+            filters[1 - i] = true;
+        }
+    }
+    (0..2).any(|i| {
+        filters[i]
+            && !matches!(
+                destinations[i],
+                Some("kRoutingDestNone" | "kRoutingDestFilter")
+            )
+    })
+}
+
 /// Build the imported rack tree. A bus rack with a live send becomes a parallel
 /// branch around the voice sum; the main chain runs after the branch sum.
 fn import_fx(
     data: &Value,
+    routes: Option<&[SourceFilterRoute; 5]>,
     content_root: Option<&Path>,
     diagnostics: &mut ImportDiagnostics,
 ) -> ImportedFx {
@@ -3451,7 +3508,8 @@ fn import_fx(
             buses[1].truncate(budget - keep);
         }
     }
-    if buses[0].is_empty() && buses[1].is_empty() {
+    // An empty bus still passes the send through its return fader.
+    if sends == [0.0; 2] || main.len() == MAX_SYNTH_FX {
         push_modules(&mut imported, main, data, content_root, diagnostics);
         return imported;
     }
@@ -3459,8 +3517,21 @@ fn import_fx(
     let mut parallel = SynthFx::new(SynthFxType::ParallelRack);
     parallel.set_param("count2", buses[0].len() as f64);
     parallel.set_param("count3", buses[1].len() as f64);
-    parallel.set_param("gain2", if buses[0].is_empty() { 0.0 } else { sends[0] });
-    parallel.set_param("gain3", if buses[1].is_empty() { 0.0 } else { sends[1] });
+    if !has_main_path(data, routes) {
+        parallel.set_param("gain1", 0.0);
+    }
+    parallel.set_param("gain2", sends[0]);
+    parallel.set_param("gain3", sends[1]);
+    let global = data.get("Global0");
+    for (parameter, key) in [
+        ("return2", "kParamFXBus1Vol"),
+        ("return3", "kParamFXBus2Vol"),
+    ] {
+        parallel.set_param(
+            parameter,
+            2.0 * plain_num(global, key).unwrap_or(0.5).clamp(0.0, 1.0),
+        );
+    }
     imported.modules.push(parallel);
     let [bus1, bus2] = buses;
     push_modules(&mut imported, bus1, data, content_root, diagnostics);
@@ -3584,7 +3655,9 @@ fn fx_mod_param(fx_type: SynthFxType, parameter: &str) -> Option<FxParam> {
         (SynthFxType::Eq3, "kParamGain2") => FxParam::Gain2,
         (SynthFxType::Eq3, "kParamFreq1") => FxParam::Freq1,
         (SynthFxType::Eq3, "kParamFreq2") => FxParam::Freq2,
-        (SynthFxType::Distortion | SynthFxType::Drive, "kParamDrive") => FxParam::Drive,
+        (SynthFxType::Distortion | SynthFxType::Drive | SynthFxType::Filter, "kParamDrive") => {
+            FxParam::Drive
+        }
         (SynthFxType::Distortion, "kParamBW") => FxParam::Bandwidth,
         (SynthFxType::Distortion | SynthFxType::Delay, "kParamFreq") => FxParam::Tone,
         (SynthFxType::Filter, "kParamFreq") => FxParam::Cutoff,
@@ -4118,7 +4191,33 @@ fn preset_fx_params(
         SynthFxType::Filter => {
             set("cutoff", number("kParamFreq").map(fx_cutoff));
             set("resonance", number("kParamReso").map(normalize_percent));
-            set("mode", preset_fx_filter_mode(module));
+            set("drive", number("kParamDrive").map(normalize_percent));
+            if let Some(id) = plain_str(Some(module), "kParamType")
+                .or_else(|| plain_str(Some(module), "kParamMode"))
+            {
+                set(
+                    "mode",
+                    Some(match filter_mode(id) {
+                        FilterMode::HighPass => 1.0,
+                        FilterMode::BandPass => 2.0,
+                        FilterMode::Notch => 3.0,
+                        FilterMode::LowPass => 0.0,
+                    }),
+                );
+                if !matches!(
+                    id.to_ascii_uppercase().as_str(),
+                    "L12" | "H12" | "B12" | "N12" | "BYPASS"
+                ) {
+                    diagnostics.record(
+                        format!("fx-filter-model:{id}"),
+                        format!("FX Filter type '{id}' uses the OpenSynth state-variable filter."),
+                        ImportContext {
+                            kind: ImportWarningKind::Approximation,
+                            ..context
+                        },
+                    );
+                }
+            }
             set("mix", number("kParamWet").map(|value| value / 100.0));
         }
         SynthFxType::Utils => {
@@ -4421,16 +4520,40 @@ fn fx_cutoff(value: f64) -> f64 {
     }
 }
 
-/// FXFilter serializes its response as a string (`kParamType`, e.g. `L12`).
-/// Numeric mode ids are not proven, so only the string form is mapped.
-fn preset_fx_filter_mode(module: &Value) -> Option<f64> {
-    let id =
-        plain_str(Some(module), "kParamType").or_else(|| plain_str(Some(module), "kParamMode"))?;
-    Some(match filter_mode(id) {
-        FilterMode::HighPass => 1.0,
-        FilterMode::BandPass => 2.0,
-        _ => 0.0,
-    })
+fn report_voice_filter_approximation(id: &str, diagnostics: &mut ImportDiagnostics) {
+    if matches!(
+        id.to_ascii_uppercase().as_str(),
+        "L6" | "L12"
+            | "L18"
+            | "L24"
+            | "H6"
+            | "H12"
+            | "H18"
+            | "H24"
+            | "B12"
+            | "B18"
+            | "B24"
+            | "N12"
+            | "N18"
+            | "N24"
+            | "MGL6"
+            | "MGL12"
+            | "MGL18"
+            | "MGL24"
+            | "LADDERMG"
+            | "DIRTYMG"
+    ) {
+        return;
+    }
+    diagnostics.record(
+        format!("voice-filter-model:{id}"),
+        format!("Voice Filter type '{id}' uses an approximate OpenSynth filter model."),
+        ImportContext {
+            kind: ImportWarningKind::Approximation,
+            scope: ImportScope::Preset,
+            activity: ImportActivity::Active,
+        },
+    );
 }
 
 /// Reverb damping is serialized as a normalized 0..1 control in some presets
@@ -4841,6 +4964,17 @@ mod tests {
         for (id, model) in svf {
             assert_eq!(filter_model(id), model, "{id}");
         }
+        for (id, model, abi_id) in [
+            ("Phase24P", FilterModel::Phase24P, 12),
+            ("phase24n", FilterModel::Phase24N, 13),
+            ("PHASE36P", FilterModel::Phase36P, 14),
+            ("Phase36N", FilterModel::Phase36N, 15),
+            ("Phase48P", FilterModel::Phase48P, 16),
+            ("Phase48N", FilterModel::Phase48N, 17),
+        ] {
+            assert_eq!(filter_model(id), model, "{id}");
+            assert_eq!(model as u8, abi_id);
+        }
         // Families the engine approximates still use the SVF, never a ladder.
         for id in [
             "Comb+",
@@ -4848,6 +4982,7 @@ mod tests {
             "FlangeP",
             "Phase",
             "Phase12P",
+            "Phase24P+L12",
             "Formant",
             "FormantONE",
             "HEQ12",
@@ -4897,6 +5032,30 @@ mod tests {
         assert!(patch.filter2_enabled);
         assert_eq!(patch.filter2_model, FilterModel::DirtyLadder);
         assert_eq!(patch.filter2_mode, FilterMode::LowPass);
+    }
+
+    #[test]
+    fn imported_phase_filter_models_report_approximation_for_both_voice_filters() {
+        let preset = synthetic_preset(serde_json::json!({
+            "VoiceFilter0": {
+                "plainParams": { "kParamEnable": 1.0, "kParamType": "Phase24P" }
+            },
+            "VoiceFilter1": {
+                "plainParams": { "kParamEnable": 1.0, "kParamType": "Phase48N" }
+            }
+        }));
+        let mut diagnostics = ImportDiagnostics::default();
+        let patch = preset.to_synth_patch_diagnosed(None, &mut diagnostics);
+        assert_eq!(patch.filter_model, FilterModel::Phase24P);
+        assert!(patch.filter2_enabled);
+        assert_eq!(patch.filter2_model, FilterModel::Phase48N);
+        for class in ["voice-filter-model:Phase24P", "voice-filter-model:Phase48N"] {
+            assert!(diagnostics.warnings().iter().any(|warning| {
+                warning.class == class
+                    && warning.context.kind == ImportWarningKind::Approximation
+                    && warning.context.activity == ImportActivity::Active
+            }));
+        }
     }
 
     #[test]
@@ -5266,6 +5425,26 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn path_smoothing_preserves_the_response_time_and_endpoints() {
+        for (percent, expected_ms) in [
+            (0, 0.0),
+            (50, 6.0),
+            (65, 16.0),
+            (75, 35.0),
+            (85, 96.0),
+            (100, 500.0),
+        ] {
+            let path = json!({"plainParams":{"kParamType":"Path", "kParamSmooth": percent}});
+            let ms = lfo_smooth(Some(&path)).powi(2)
+                * oc_synth_core::synth::MAX_LFO_SMOOTH_SECONDS
+                * 1000.0;
+            assert!((ms - expected_ms).abs() < 1.0, "{percent}%: {ms} ms");
+        }
+        let curve = json!({"plainParams":{"kParamType":"Curve", "kParamSmooth": 75}});
+        assert_eq!(lfo_smooth(Some(&curve)), 0.75);
     }
 
     #[test]
@@ -6022,6 +6201,23 @@ mod tests {
     }
 
     #[test]
+    fn exclusive_filter_send_uses_the_return_without_doubling_the_dry_signal() {
+        let mut data = serde_json::json!({
+            "Global0": {"plainParams":{"kParamFXBus1Vol":0.25}},
+            "RoutingSlot0": {"plainParams":"default"},
+            "RoutingSlot5": {"plainParams":{"kParamRoutingDest":"kRoutingDestNone","kParamFXBus1Level":50.0}}
+        });
+        let patch = synthetic_preset(data.clone()).to_synth_patch(None);
+        let parallel = &patch.fx[0];
+        assert_eq!(parallel.param("gain1"), Some(0.0));
+        assert_eq!(parallel.param("gain2"), Some(0.125));
+        assert_eq!(parallel.param("return2"), Some(0.5));
+        data["Oscillator1"] = serde_json::json!({"plainParams":{"kParamEnable":1.0}});
+        let mixed = synthetic_preset(data).to_synth_patch(None);
+        assert_eq!(mixed.fx[0].param("gain1"), Some(1.0));
+    }
+
+    #[test]
     fn sent_bus_racks_become_parallel_branches() {
         let data = serde_json::json!({
             "FXRack0": {
@@ -6051,7 +6247,7 @@ mod tests {
         assert_eq!(parallel.param("count3"), Some(1.0));
         assert_eq!(parallel.param("gain1"), Some(1.0));
         assert_eq!(parallel.param("gain2"), Some(1.0));
-        assert_eq!(parallel.param("gain3"), Some(0.5));
+        assert_eq!(parallel.param("gain3"), Some(0.125));
         assert_eq!(patch.fx[1].fx_type, SynthFxType::Delay);
         assert_eq!(patch.fx[2].fx_type, SynthFxType::Utils);
         assert_eq!(patch.fx[3].fx_type, SynthFxType::Distortion);
@@ -6102,7 +6298,7 @@ mod tests {
     }
 
     #[test]
-    fn sent_bus_with_only_unmapped_modules_adds_no_branch() {
+    fn sent_bus_bypasses_unknown_effects_but_keeps_its_return() {
         let data = serde_json::json!({
             "FXRack0": {
                 "FX": [{ "type": 0, "FXDistortion": { "plainParams": {} } }]
@@ -6112,9 +6308,20 @@ mod tests {
             },
             "RoutingSlot0": { "plainParams": { "kParamFXBus1Level": 100.0 } }
         });
-        let patch = synthetic_preset(data).to_synth_patch(None);
-        assert_eq!(patch.fx.len(), 1);
-        assert_eq!(patch.fx[0].fx_type, SynthFxType::Distortion);
+        let mut diagnostics = ImportDiagnostics::default();
+        let patch = synthetic_preset(data).to_synth_patch_diagnosed(None, &mut diagnostics);
+        assert_eq!(patch.fx.len(), 2);
+        assert_eq!(patch.fx[0].fx_type, SynthFxType::ParallelRack);
+        assert_eq!(patch.fx[0].param("count2"), Some(0.0));
+        assert_eq!(patch.fx[0].param("gain2"), Some(1.0));
+        assert_eq!(patch.fx[1].fx_type, SynthFxType::Distortion);
+        assert!(
+            diagnostics
+                .warnings()
+                .iter()
+                .any(|d| d.context.scope == ImportScope::Effect
+                    && d.context.kind == ImportWarningKind::Unsupported)
+        );
     }
 
     #[test]
@@ -6176,6 +6383,17 @@ mod tests {
     }
 
     #[test]
+    fn fx_notch_keeps_its_response_instead_of_falling_back_to_lowpass() {
+        for id in ["N12", "N24", "BandReject"] {
+            let patch = synthetic_preset(json!({
+                "FXRack0":{"FX":[{"type":8,"FXFilter":{"plainParams":{"kParamType":id}}}]}
+            }))
+            .to_synth_patch(None);
+            assert_eq!(patch.fx[0].param("mode"), Some(3.0));
+        }
+    }
+
+    #[test]
     fn fx_filter_heq_is_not_imported_as_highpass() {
         let data = serde_json::json!({
             "FXRack0": {
@@ -6195,6 +6413,48 @@ mod tests {
         // 0 = lowpass fallback (the engine has no shelf response). The old
         // leading-H rule selected 1 = highpass and removed the low end.
         assert_eq!(patch.fx[0].param("mode"), Some(0.0));
+    }
+
+    #[test]
+    fn imports_fx_filter_drive_and_routes_and_reports_approximated_models() {
+        let preset = synthetic_preset(json!({
+            "VoiceFilter0": { "plainParams": {
+                "kParamEnable": 1.0, "kParamType": "CombHL6P", "kParamVar": 49.0
+            } },
+            "VoiceFilter1": { "plainParams": {
+                "kParamEnable": 1.0, "kParamType": "LadderEMS"
+            } },
+            "FXRack0": { "FX": [{
+                "type": 8, "FXFilter": { "plainParams": {
+                    "kParamType": "DirtyMg", "kParamDrive": 20.0
+                } }
+            }] },
+            "ModSlot0": {
+                "source": [32, 0],
+                "destModuleTypeString": "FXFilter",
+                "destModuleID": 0,
+                "destModuleParamName": "kParamDrive",
+                "plainParams": { "kParamAmount": 75.0 }
+            }
+        }));
+        let mut diagnostics = ImportDiagnostics::default();
+        let patch = preset.to_synth_patch_diagnosed(None, &mut diagnostics);
+        assert_eq!(patch.fx[0].param("drive"), Some(0.2));
+        assert_eq!(patch.fx_mod_routes.len(), 1);
+        let route = patch.fx_mod_routes[0];
+        assert_eq!(route.fx_index, 0);
+        assert_eq!(route.parameter, FxParam::Drive);
+        assert_eq!(route.source, ModSource::Macro8);
+        assert_eq!(route.amount, 0.75);
+        for class in [
+            "voice-filter-model:CombHL6P",
+            "voice-filter-model:LadderEMS",
+            "fx-filter-model:DirtyMg",
+        ] {
+            assert!(diagnostics.warnings().iter().any(|warning| {
+                warning.class == class && warning.context.kind == ImportWarningKind::Approximation
+            }));
+        }
     }
 
     #[test]
@@ -6971,11 +7231,6 @@ mod tests {
                 ImportActivity::Active,
             ),
             (
-                "mod-depth:Env.kParamSustain",
-                ImportWarningKind::Approximation,
-                ImportActivity::Unknown,
-            ),
-            (
                 "mod-lfo-rate:sync",
                 ImportWarningKind::Unsupported,
                 ImportActivity::Unknown,
@@ -7351,11 +7606,11 @@ mod tests {
         assert_eq!(patch.oscillator_b_level, 0.4);
         assert_eq!(patch.oscillator_b_waveform, Waveform::Square);
         let sampler = patch.sampler.as_ref().expect("sampler layer");
-        assert!(sampler.mono, "preset sample layers are mono");
+        assert!(!sampler.mono, "retain stereo multisample regions");
         assert_eq!(sampler.regions.len(), 1);
         let region = &sampler.regions[0];
         assert_eq!(region.oscillator_slot, Some(OscillatorSlot::B));
-        assert_eq!(region.gain, SAMPLE_OSCILLATOR_LEVEL_GAIN);
+        assert_eq!(region.gain, MULTISAMPLE_LEVEL_GAIN);
         assert_eq!(sampler.velocity_curve, VelocityCurve::Preset);
         assert!((region.tune_cents - (-1150.0)).abs() < 1e-9);
         assert_eq!(region.loop_mode, LoopMode::LoopContinuous);
@@ -7549,8 +7804,10 @@ mod tests {
             ModDestination::OscillatorALevel
         );
         assert_eq!(mapped.mod_routes[0].amount, 0.25);
-        assert_eq!(sampler.regions[0].pan, -1.0);
-        assert_eq!(sampler.regions[1].pan, 1.0);
+        assert_eq!(sampler.regions[0].pan, 0.0);
+        assert_eq!(sampler.regions[1].pan, 0.0);
+        assert_eq!(mapped.oscillator_a_pan, -1.0);
+        assert_eq!(mapped.oscillator_b_pan, 1.0);
         assert!(
             !diagnostics
                 .warnings()
@@ -7566,7 +7823,7 @@ mod tests {
             .unwrap();
         assert!(error.contains("unavailable.wav"), "{error}");
 
-        let mut muted_data = data;
+        let mut muted_data = data.clone();
         muted_data["ModSlot0"]["plainParams"]["kParamAmount"] = json!(-25.0);
         let mut diagnostics = ImportDiagnostics::default();
         let muted = synthetic_preset(muted_data)
@@ -7590,8 +7847,23 @@ mod tests {
                 .map(|_| synth.next_stereo(44_100))
                 .collect::<Vec<_>>()
         };
+        let mut swept = data.clone();
+        swept["ModSlot1"] = json!({
+            "source":[25,0], "destModuleTypeString":"SampleOsc",
+            "destModuleID":0, "destModuleParamName":"kParamPan",
+            "plainParams":{"kParamAmount":100.0}
+        });
+        let swept = synthetic_preset(swept).to_synth_patch(Some(&directory));
+        assert!(
+            swept
+                .mod_routes
+                .iter()
+                .any(|m| m.destination == ModDestination::OscillatorAPan)
+        );
+        let sweep = render(swept);
         let original = render(muted);
         let modulated = render(mapped);
+        assert_ne!(sweep, modulated);
         assert!(modulated.iter().any(|&[left, _]| left.abs() > 1e-4));
         assert!(original.iter().all(|&[left, _]| left == 0.0));
         assert!(original.iter().any(|&[_, right]| right.abs() > 1e-4));

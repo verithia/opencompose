@@ -451,7 +451,7 @@ fn stepped_patch_slip_chases_previous_value_only_up_to_the_next_anchor() {
         assert_eq!(got.len(), expected.len(), "{got:?}");
         for ((sample, value), (at, model)) in got.into_iter().zip(expected) {
             assert_eq!(sample, at);
-            assert!((value - model / 11.).abs() < 1e-10, "{value}");
+            assert!((value - model / 17.).abs() < 1e-10, "{value}");
         }
     }
 }
@@ -557,7 +557,7 @@ fn native_patch_values_percentages_and_resets_reach_the_receiver() {
             })
             .unwrap()
     };
-    for (i, expected) in [1. / 11., 2. / 11., 1., 1. / 11.].into_iter().enumerate() {
+    for (i, expected) in [1. / 17., 2. / 17., 1., 1. / 17.].into_iter().enumerate() {
         let value = value_at("filter.model", i as u64);
         assert!((expected - value).abs() < 1e-10, "{i} {value}");
     }
@@ -612,8 +612,8 @@ fn a_held_enum_writes_its_terminal_value_unless_another_lane_takes_over() {
             .collect::<Vec<_>>();
         assert_eq!(writes.len(), 2, "{writes:?}");
         assert_eq!((writes[0].0, writes[1].0), (0, 48000));
-        assert!((writes[0].1 - 1. / 11.).abs() < 1e-10);
-        assert!((writes[1].1 - model / 11.).abs() < 1e-10);
+        assert!((writes[0].1 - 1. / 17.).abs() < 1e-10);
+        assert!((writes[1].1 - model / 17.).abs() < 1e-10);
     }
 }
 

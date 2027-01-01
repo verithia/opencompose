@@ -1405,7 +1405,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "group": "filter",
       "unit": "none",
       "min": 0.0,
-      "max": 11.0,
+      "max": 17.0,
       "step": 1.0,
       "default": 0.0,
       "curve": "linear",
@@ -1601,7 +1601,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "group": "filter",
       "unit": "none",
       "min": 0.0,
-      "max": 11.0,
+      "max": 17.0,
       "step": 1.0,
       "default": 0.0,
       "curve": "linear",
@@ -4104,6 +4104,36 @@ export const SYNTH_CATALOG: SynthCatalog = {
         "id": 11,
         "label": "Moog 24 dB",
         "status": "working"
+      },
+      {
+        "id": 12,
+        "label": "Phaser 4-stage +",
+        "status": "working"
+      },
+      {
+        "id": 13,
+        "label": "Phaser 4-stage -",
+        "status": "working"
+      },
+      {
+        "id": 14,
+        "label": "Phaser 6-stage +",
+        "status": "working"
+      },
+      {
+        "id": 15,
+        "label": "Phaser 6-stage -",
+        "status": "working"
+      },
+      {
+        "id": 16,
+        "label": "Phaser 8-stage +",
+        "status": "working"
+      },
+      {
+        "id": 17,
+        "label": "Phaser 8-stage -",
+        "status": "working"
       }
     ]
   },
@@ -5514,7 +5544,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "label": "synth.param.mode",
           "unit": "none",
           "min": 0.0,
-          "max": 2.0,
+          "max": 3.0,
           "step": 1.0,
           "default": 0.0,
           "kind": "enum",
@@ -5533,6 +5563,11 @@ export const SYNTH_CATALOG: SynthCatalog = {
             {
               "id": 2,
               "label": "Band-pass",
+              "status": "working"
+            },
+            {
+              "id": 3,
+              "label": "Notch",
               "status": "working"
             }
           ]
@@ -5559,6 +5594,18 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "default": 1.0,
           "kind": "continuous",
           "control": "none",
+          "options": []
+        },
+        {
+          "key": "drive",
+          "label": "synth.param.drive",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
           "options": []
         }
       ]

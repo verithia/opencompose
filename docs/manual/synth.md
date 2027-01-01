@@ -288,8 +288,16 @@ Filter models (`filter.model`):
 - `5` first-order tap
 - `6`/`7` three-pole and four-pole state-variable cascades
 - `8`–`11` ladder taps at 6, 12, 18 and 24 dB per octave
+- `12`/`13` Phase 24 P/N, four all-pass stages
+- `14`/`15` Phase 36 P/N, six all-pass stages
+- `16`/`17` Phase 48 P/N, eight all-pass stages
 
-The editor offers all twelve models on both filters. The resonance law, passband
+Phase models move several notches with one cutoff control. P adds the shifted
+signal and N subtracts it. Changing polarity exchanges the peaks and nulls.
+Resonance feeds back the shifted signal. The low-pass, high-pass, band-pass
+and notch selector has no effect on these models.
+
+The editor offers all eighteen models on both filters. The resonance law, passband
 trim and measured slope of each family are in
 [Filter character](../filter-character.md).
 
@@ -509,12 +517,14 @@ How the mapping behaves:
 - The importer can route pitch, fine tuning, and pan to oscillator A, B, or C
   independently for native wavetable, granular, and spectral sources. Pitch
   uses semitones, fine tuning uses cents, and pan uses balance. The imported
-  modulation depth uses the reported OpenSynth scale. These routes omit
-  sample-layer pitch and pan, the wide coarse-tuning control, and octave
-  modulation.
+  depth uses the scale shown in the import review. Coarse tuning spans
+  24 semitones at full depth. Octave modulation is continuous and spans
+  four octaves at full depth.
 - An imported geometric LFO path runs its X and Y coordinates on one clock.
   Use the normal LFO source for X and the corresponding **LFO Y** source
-  for Y. The Y source produces zero without a geometric path. The importer
+  for Y. Both coordinates start at the selected phase. Path smoothing
+  approximates the original response with a time constant capped at 500 ms.
+  The Y source produces zero without a geometric path. The importer
   approximates path segments with a spline and modulation input curves with
   up to eight points and individual segment bends. Review the findings for unsupported
   shapes and routing controls.
@@ -530,10 +540,19 @@ How the mapping behaves:
   or C slot. Their level route can modulate that layer, including one that
   starts at zero. Level changes reach the layer before the owning voice's
   envelope and filter. Ordinary sampler regions keep their stored gain.
-  Sample-layer pitch, fine tuning, pan, and unison detune routes remain
-  unsupported, and missing media is reported in the import review.
-- Envelope time routes follow the OpenSynth time curve. Sustain modulation
-  uses a linear gain offset for the amplitude and filter envelopes.
+  Stereo layers retain both channels. Pitch, fine tuning and balance follow
+  the owning oscillator. Sample unison detune routes remain unsupported.
+  The review lists missing media.
+- Envelope time routes follow the OpenSynth time curve. For the imported
+  amplitude and filter envelopes, sustain modulation moves the fader before
+  its position is squared to obtain linear gain.
+- A send set to 50% feeds one eighth of the signal into its effects.
+  The return fader adjusts the level after processing. An exclusive send
+  omits the dry branch. Sends from different oscillators still share one
+  voice sum, so the loudest send on each bus can affect other sources.
+- The rack filter applies drive to the wet input. Different filter models
+  may share an OpenSynth implementation. Review the reported approximations
+  before relying on a particular resonance or distortion character.
 - Free-rate LFO routes with global sources retain the original signed
   normalized amount and use OpenSynth's octave-based rate law. Import
   diagnostics mark this mapping as an approximation and report omitted

@@ -250,16 +250,16 @@ fn sourced_waveform_can_be_reaffirmed_by_automation_without_changing_its_audio()
 fn filter_models_3_and_11_are_reachable_and_render_differently() {
     let control_3 = render(&project(None, 3, 1));
     let control_11 = render(&project(None, 11, 1));
-    let lane_3 = render(&project(Some(("filter.model", 3.0 / 11.0)), 0, 1));
-    let lane_11 = render(&project(Some(("filter.model", 1.0)), 0, 1));
+    let lane_3 = render(&project(Some(("filter.model", 3.0 / 17.0)), 0, 1));
+    let lane_11 = render(&project(Some(("filter.model", 11.0 / 17.0)), 0, 1));
 
     assert!(
         max_difference(&control_3, &lane_3) < 1e-7,
-        "lane 3/11 does not select model 3"
+        "lane 3/17 does not select model 3"
     );
     assert!(
         max_difference(&control_11, &lane_11) < 1e-7,
-        "lane 11/11 does not select model 11"
+        "lane 11/17 does not select model 11"
     );
     let delta = rms_difference(&lane_3, &lane_11);
     assert!(
@@ -276,6 +276,7 @@ fn lanes_emit_every_normalized_enum_position() {
         ("osc.a.waveform", catalog.waveforms.options.len() - 1),
         ("filter.model", catalog.filter_models.options.len() - 1),
         ("mod.1.source", catalog.mod_sources.options.len() - 1),
+        ("fxmod.1.source", catalog.mod_sources.options.len() - 1),
         ("mod.1.aux", catalog.mod_aux.options.len() - 1),
         (
             "mod.1.destination",
@@ -305,13 +306,11 @@ fn lanes_emit_every_normalized_enum_position() {
                 (emitted - normalized).abs() < 1e-12,
                 "{key}={value}: emitted {emitted}, expected {normalized}"
             );
-            if key == "osc.a.waveform" {
-                assert!(
-                    (oc_synth::synth::normalized_param_to_physical(key, emitted) - value as f64)
-                        .abs()
-                        < 1e-12
-                );
-            }
+            let physical = oc_synth::synth::normalized_param_to_physical(key, emitted);
+            assert!(
+                (physical - value as f64).abs() < 1e-12,
+                "{key}={value}: decoded {physical}"
+            );
         }
     }
 }

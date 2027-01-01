@@ -213,8 +213,7 @@ pub struct SamplerPatch {
     pub regions: Vec<SampleRegion>,
     #[serde(default = "gain_default")]
     pub gain: f64,
-    /// Downmix every region to mono before panning. Imported sample and
-    /// multisample oscillators are single mono layers.
+    /// Sum both channels to mono before panning when explicitly requested.
     #[serde(default)]
     pub mono: bool,
     /// Velocity response law for `amp_veltrack`; imports use [`VelocityCurve::Preset`].

@@ -173,3 +173,22 @@ The unit tests assert the properties, not the numbers: passband level stays
 flat across resonance, the peak is cutoff-independent and under its ceiling,
 cascades steepen by 6 dB/oct per pole, Moog taps are slope-correct and
 peak-matched, and ladders decay from a zero state and from an impulse.
+
+## Phase filters
+
+Models 12 through 17 use four, six or eight first-order all-pass sections.
+The pivot is half the displayed cutoff. The positive variant averages the
+input and the shifted signal. The negative variant takes half their
+difference. At zero feedback the two magnitude responses are complementary
+in power. These filters have multiple nulls, so one roll-off slope does not
+describe their sound.
+
+Each section stores one state sample per channel. Its normalized lattice
+uses reflection coefficient `k = (g - 1) / (g + 1)` and transmission
+`sqrt(1 - k²)`, where `g` is the tangent prewarp at the pivot. The
+orthogonal update avoids injecting energy when the cutoff moves.
+The signed phased output feeds back with one sample of delay. Resonance
+is capped at 0.95 and the input trim is `1 / (1 + resonance)`. The trim
+does not limit resonant peaks. The response tests check alternating nulls
+and peaks and a decay under abrupt cutoff changes. Hybrid phase and comb
+filters remain approximations.

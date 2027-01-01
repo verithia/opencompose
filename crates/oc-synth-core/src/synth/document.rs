@@ -115,6 +115,9 @@ impl SynthPatch {
             {
                 return Err("modulation input curves require a native state document".into());
             }
+            if p.squared_sustain_controls {
+                return Err("squared sustain controls require a native state document".into());
+            }
             if p.source_filter_routes.is_some() {
                 return Err("per-source filter routes require a native state document".into());
             }

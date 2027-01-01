@@ -55,6 +55,16 @@ const MOOG_FILTER_IDS: [(&str, FilterModel); 4] = [
     ("MGL24", FilterModel::Moog24),
 ];
 
+/// The phaser family has three stage counts and two polarities.
+const PHASE_FILTER_IDS: [(&str, FilterModel); 6] = [
+    ("PHASE24P", FilterModel::Phase24P),
+    ("PHASE24N", FilterModel::Phase24N),
+    ("PHASE36P", FilterModel::Phase36P),
+    ("PHASE36N", FilterModel::Phase36N),
+    ("PHASE48P", FilterModel::Phase48P),
+    ("PHASE48N", FilterModel::Phase48N),
+];
+
 /// The three one-off ladder ids; `DirtyMg` is the same loop with saturating
 /// stages. No other filter id uses a ladder topology.
 const LADDER_FILTER_IDS: [&str; 3] = ["LADDERMG", "LADDERACID", "LADDEREMS"];
@@ -62,7 +72,11 @@ const LADDER_FILTER_IDS: [&str; 3] = ["LADDERMG", "LADDERACID", "LADDEREMS"];
 /// Map a filter id to its engine class and slope, by explicit class table.
 pub fn model(id: &str) -> FilterModel {
     let upper = id.to_ascii_uppercase();
-    if let Some((_, model)) = MOOG_FILTER_IDS.iter().find(|(name, _)| *name == upper) {
+    if let Some((_, model)) = MOOG_FILTER_IDS
+        .iter()
+        .chain(&PHASE_FILTER_IDS)
+        .find(|(name, _)| *name == upper)
+    {
         return *model;
     }
     if LADDER_FILTER_IDS.contains(&upper.as_str()) {
@@ -79,7 +93,7 @@ pub fn model(id: &str) -> FilterModel {
 }
 
 /// Slope variant of the state-variable response; also the fallback for the
-/// classes the engine approximates with an SVF (EQ shelves, comb and phase).
+/// classes the engine approximates with an SVF (such as EQ shelves and comb).
 fn svf_slope_model(id: &str) -> FilterModel {
     if id.ends_with('6') && matches!(mode(id), FilterMode::LowPass | FilterMode::HighPass) {
         FilterModel::Svf1

@@ -311,6 +311,7 @@ impl SynthFxType {
                 ("mode", 0.0),
                 ("mix", 1.0),
                 ("level_out", 1.0),
+                ("drive", 0.0),
             ],
             // HPF is 24 dB/oct (LR4), LPF 12 dB/oct (Butterworth); see
             // docs/fx-utils-split-bode.md. Width is a percentage, 100 = neutral.
@@ -371,6 +372,8 @@ impl SynthFxType {
                 ("gain2", 0.0),
                 ("gain3", 0.0),
                 ("level_out", 1.0),
+                ("return2", 1.0),
+                ("return3", 1.0),
             ],
             // `shift` is a percentage of `range`; both sidebands are summed at
             // output mix 0 and output width spreads them across the stereo field.
@@ -1333,6 +1336,7 @@ impl FilterState {
         match mode {
             1 => input - k * v1 - v2,
             2 => v1,
+            3 => input - k * v1,
             _ => v2,
         }
     }
@@ -1348,13 +1352,26 @@ impl FilterState {
         let resonance = values[1].clamp(0.0, 0.95);
         let mode = values[2].round() as i32;
         let mix = values[3].clamp(0.0, 1.0);
+        let drive = values[5].clamp(0.0, 1.0);
+        // Match the voice filter's bounded cubic input stage. Apply it only to
+        // the wet path and keep legacy zero-drive patches transparent here.
+        let (driven_left, driven_right) = if drive > f64::EPSILON {
+            let gain = (1.0 + drive).powi(4);
+            let shape = |input: f64| {
+                let x = (input * gain).clamp(-1.5, 1.5);
+                x - (4.0 / 27.0) * x * x * x
+            };
+            (shape(left), shape(right))
+        } else {
+            (left, right)
+        };
         let g = (PI * cutoff / sr).tan();
         let k = 2.0 - 1.9 * resonance;
         let a1 = 1.0 / (1.0 + g * (g + k));
         let a2 = g * a1;
         let a3 = g * a2;
-        let wet_left = self.process_channel(0, left, a1, a2, a3, k, mode);
-        let wet_right = self.process_channel(1, right, a1, a2, a3, k, mode);
+        let wet_left = self.process_channel(0, driven_left, a1, a2, a3, k, mode);
+        let wet_right = self.process_channel(1, driven_right, a1, a2, a3, k, mode);
         mix_stereo(left, right, wet_left, wet_right, mix)
     }
 }
@@ -3176,6 +3193,7 @@ const PARALLEL_COUNT1: usize = 0;
 const PARALLEL_COUNT2: usize = 1;
 const PARALLEL_COUNT3: usize = 2;
 const PARALLEL_GAINS: [usize; 3] = [3, 4, 5];
+const PARALLEL_RETURNS: [usize; 2] = [7, 8];
 const PARALLEL_BRANCHES: usize = 3;
 const MAX_FX_BRANCHES: usize = 3;
 
@@ -4401,8 +4419,15 @@ impl SynthFxChain {
         let mut out = (0.0, 0.0);
         for band in 0..PARALLEL_BRANCHES {
             let branch = self.process_branch(index, band, (left, right), sr);
-            out.0 += branch.0;
-            out.1 += branch.1;
+            // Trim the return after the effects. Moving this gain to the
+            // send would change the drive into nonlinear processors.
+            let trim = if band == 0 {
+                1.0
+            } else {
+                self.modules[index].values[PARALLEL_RETURNS[band - 1]]
+            };
+            out.0 += branch.0 * trim;
+            out.1 += branch.1 * trim;
         }
         let level_out = Self::level_out(&self.modules[index]);
         (out.0 * level_out, out.1 * level_out)

@@ -6,7 +6,7 @@ import { createSignal } from "solid-js";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { OpenSynthEditor } from "../../components/OpenSynthEditor";
 import { i18n } from "../../stores/i18n";
-import { paramLabel, specForConcreteKey } from "../../data/synthCatalog";
+import { enumOptions, paramLabel, specForConcreteKey } from "../../data/synthCatalog";
 import { synthOptionLabel } from "../../utils/synthOptionLabel";
 import { openDialogMock } from "../setup";
 import { uiScaleStore } from "../../stores/uiScale";
@@ -303,11 +303,40 @@ describe("catalog-driven synth controls", () => {
     }
   });
 
-  it("offers all twelve filter models", () => {
-    setup();
+  it("selects phase filter models and previews their complementary responses", async () => {
+    const cutoff = 40 * Math.sqrt(1000);
+    const calls = setup(true, [
+      ["filter.cutoff", { Number: cutoff }],
+      ["filter2.cutoff", { Number: cutoff }],
+      ["filter.resonance", { Number: 0 }],
+      ["filter2.resonance", { Number: 0 }],
+    ]);
     openFilterPage();
-    fireEvent.click(control("filter.model")!.querySelector("button")!);
-    expect(document.querySelectorAll('[role="option"]')).toHaveLength(12);
+
+    for (const [prefix, id, centerY, edgeY] of [["filter", 12, 10, 10], ["filter2", 13, 44, 40]] as const) {
+      const model = enumOptions("filterModel").find(({ value }) => value === id)!;
+      const trigger = control(`${prefix}.model`)!.querySelector("button")!;
+      fireEvent.click(trigger);
+      expect(await screen.findAllByRole("option")).toHaveLength(enumOptions("filterModel").length);
+      fireEvent.click(screen.getByRole("option", { name: model.label }));
+      await waitFor(() => expect(calls).toContainEqual([`${prefix}.model`, String(id)]));
+
+      const preview = screen.getByRole("img", {
+        name: i18n.t("synth.ui.modelFilterResponse", {
+          name: prefix === "filter2" ? i18n.t("synth.ui.secondFilter") : "",
+          model: model.label,
+        }).trim(),
+      });
+      const curve = preview.querySelector(".synth-graph-line")!;
+      const points = curve.getAttribute("d")!;
+      expect(points).toContain(`L50 ${centerY.toFixed(2)}`);
+      expect(Number(/^M0 ([\d.]+)/.exec(points)?.[1])).toBeCloseTo(edgeY, 0);
+
+      fireEvent.click(control(`${prefix}.mode`)!.querySelector("button")!);
+      fireEvent.click(await screen.findByRole("option", { name: enumOptions("filterMode")[1].label }));
+      await waitFor(() => expect(calls).toContainEqual([`${prefix}.mode`, "1"]));
+      expect(curve.getAttribute("d")).toBe(points);
+    }
   });
 });
 

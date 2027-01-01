@@ -484,3 +484,49 @@ fn moog_range_is_stable_at_full_resonance() {
         }
     }
 }
+
+#[test]
+fn phase_cascades_have_complementary_peaks_and_nulls() {
+    use FilterModel::*;
+    for (positive, negative, n) in [
+        (Phase24P, Phase24N, 4),
+        (Phase36P, Phase36N, 6),
+        (Phase48P, Phase48N, 8),
+    ] {
+        let cutoff = 1200.0;
+        let pivot = (std::f64::consts::PI * cutoff * 0.5 / PROBE_RATE).tan();
+        let frequencies = (0..n)
+            .map(|i| {
+                let angle = i as f64 * std::f64::consts::PI / (2 * n) as f64;
+                PROBE_RATE / std::f64::consts::PI * (pivot * angle.tan()).atan()
+            })
+            .collect::<Vec<_>>();
+        for (model, parity) in [(positive, 0), (negative, 1)] {
+            let response = impulse_response(model, FilterMode::LowPass, cutoff, 0.0, 4096);
+            for (i, db) in magnitude_db(&response, &frequencies)
+                .into_iter()
+                .enumerate()
+            {
+                if i % 2 == parity {
+                    assert!(db.abs() < 0.001, "{model:?} {i} {db}");
+                } else {
+                    assert!(db < -90.0, "{model:?} {i} {db}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn changing_phase_cutoff_preserves_a_bounded_decaying_tail() {
+    let mut phase = PhaseCascade::default();
+    for frame in 0..48000 {
+        let cutoff = if frame % 7 < 3 { 25.0 } else { 16000.0 };
+        let c = FilterCoefficients::new(FilterModel::Phase48N, cutoff, 1.0, 48000.0);
+        let level = phase.process(if frame == 0 { 1.0 } else { 0.0 }, c.phase, 8, -1.0);
+        assert!(level.abs() <= 1.0);
+        if frame > 47000 {
+            assert!(level.abs() < 1e-8);
+        }
+    }
+}

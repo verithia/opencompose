@@ -2,6 +2,37 @@ use super::*;
 use std::f64::consts::SQRT_2;
 
 #[test]
+fn filter_drive_is_live_and_leaves_legacy_and_dry_signals_unchanged() {
+    let mut filter = SynthFx::new(SynthFxType::Filter);
+    assert_eq!(filter.param("drive"), Some(0.0));
+    filter.set_param("cutoff", 12_000.0);
+    let mut legacy = filter.clone();
+    legacy.params.retain(|(name, _)| name != "drive");
+    let mut chain = SynthFxChain::new();
+    chain.sync_from_patch(std::slice::from_ref(&filter));
+    let mut legacy_chain = SynthFxChain::new();
+    legacy_chain.sync_from_patch(&[legacy]);
+
+    let input = (0.15, -0.15);
+    let render = |chain: &mut SynthFxChain| chain.process(input.0, input.1, 48_000.0);
+    assert_eq!(render(&mut chain), render(&mut legacy_chain));
+
+    assert!(SynthFxChain::supports_live_parameter(
+        SynthFxType::Filter,
+        "drive"
+    ));
+    chain.set_module_param(0, "drive", 0.8);
+    let driven = render(&mut chain);
+    let linear = render(&mut legacy_chain);
+    assert!(driven[0] > linear[0]);
+    assert_eq!(driven[0], -driven[1]);
+    chain.set_module_param(0, "mix", 0.0);
+    assert_eq!(render(&mut chain), [input.0, input.1]);
+    chain.reset_modulation();
+    assert_eq!(chain.module_value(0, "drive"), Some(0.0));
+}
+
+#[test]
 fn compressor_reports_its_lookahead_latency() {
     let latency = lookahead_samples(48_000.0);
     assert_eq!(latency, 96);
@@ -1577,6 +1608,29 @@ fn a_splitter_only_processes_its_branch_children() {
 }
 
 #[test]
+fn notch_rejects_the_center_and_passes_both_sides() {
+    let amplitude = |frequency: f64| {
+        let mut filter = SynthFx::new(SynthFxType::Filter);
+        filter.set_param("mode", 3.0);
+        filter.set_param("cutoff", 1000.0);
+        let mut chain = SynthFxChain::new();
+        chain.sync_from_patch(&[filter]);
+        let mut peak = 0.0_f64;
+        for i in 0..4800 {
+            let x = (std::f64::consts::TAU * frequency * i as f64 / 48000.0).sin();
+            let [left, _] = chain.process(x, x, 48000.0);
+            if i >= 2400 {
+                peak = peak.max(left.abs());
+            }
+        }
+        peak
+    };
+    assert!(amplitude(1000.0) < 1e-8);
+    assert!(amplitude(100.0) > 0.9);
+    assert!(amplitude(10000.0) > 0.9);
+}
+
+#[test]
 fn parallel_rack_sums_branches_with_their_gains() {
     // Branch 1 is dry; branch 2 is a pass-through filter scaled by one half.
     let mut parallel = SynthFx::new(SynthFxType::ParallelRack);
@@ -1589,6 +1643,12 @@ fn parallel_rack_sums_branches_with_their_gains() {
     let [left, right] = chain.process(0.2, -0.4, 48_000.0);
     assert!((left - 0.3).abs() < 1e-12, "{left}");
     assert!((right + 0.6).abs() < 1e-12, "{right}");
+
+    parallel.set_param("return2", 0.25);
+    chain.sync_from_patch(&[parallel.clone(), filter.clone()]);
+    let [left, right] = chain.process(0.2, -0.4, 48_000.0);
+    assert!((left - 0.225).abs() < 1e-12);
+    assert!((right + 0.45).abs() < 1e-12);
 
     // A muted branch contributes exactly zero and leaves the dry path.
     parallel.set_param("gain2", 0.0);

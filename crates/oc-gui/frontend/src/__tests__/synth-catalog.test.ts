@@ -54,7 +54,9 @@ describe("OpenSynth parameter catalog", () => {
     expect(SYNTH_CATALOG.modAux.options).toHaveLength(46);
     expect(SYNTH_CATALOG.modLearnTargets).toHaveLength(73);
     expect(SYNTH_CATALOG.unmappedModDestinations).toHaveLength(0);
-    expect(SYNTH_CATALOG.filterModels.options).toHaveLength(12);
+    expect(SYNTH_CATALOG.filterModels.options.map(option => option.id)).toEqual(
+      Array.from({ length: 18 }, (_, id) => id),
+    );
     expect(SYNTH_CATALOG.warpModes.options).toHaveLength(70);
     expect(SYNTH_CATALOG.waveforms.options).toHaveLength(7);
     expect(SYNTH_CATALOG.lfoShapes.options).toHaveLength(5);
@@ -98,7 +100,6 @@ describe("OpenSynth parameter catalog", () => {
     expect(plain.filter((option) => option.label.includes("(no effect)"))).toHaveLength(0);
     expect(marked.filter((option) => option.label.includes("(no effect)"))).toHaveLength(31);
     expect(SYNTH_CATALOG.warpModes.options.filter((option) => option.status === "noOp")).toHaveLength(31);
-    expect(enumOptions("filterModel")).toHaveLength(12);
     expect(enumOptions("modDestination").slice(65, 70)).toEqual([
       { value: 65, label: "Oscillator A Detune" },
       { value: 66, label: "Oscillator B Detune" },

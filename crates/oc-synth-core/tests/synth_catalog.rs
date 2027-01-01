@@ -124,6 +124,9 @@ fn catalog_enums_match_the_engine_numeric_abi() {
     assert_enum_ids("filter.model", &catalog.filter_models, |json| {
         json["filter_model"].clone()
     });
+    assert_enum_ids("filter2.model", &catalog.filter_models, |json| {
+        json["filter2_model"].clone()
+    });
     assert_enum_ids("filter.mode", &catalog.filter_modes, |json| {
         json["filter_mode"].clone()
     });

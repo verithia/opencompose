@@ -208,8 +208,35 @@ function EnvelopeDisplay(props: { attack: number; decay: number; sustain: number
   );
 }
 
+const PHASE_FILTER_PREVIEWS = new Map<number, { stages: number; subtract: boolean }>([
+  [12, { stages: 4, subtract: false }],
+  [13, { stages: 4, subtract: true }],
+  [14, { stages: 6, subtract: false }],
+  [15, { stages: 6, subtract: true }],
+  [16, { stages: 8, subtract: false }],
+  [17, { stages: 8, subtract: true }],
+]);
+
 function FilterDisplay(props: { cutoff: number; resonance: number; mode: number; model?: number; label?: string }) {
+  const phaseModel = () => PHASE_FILTER_PREVIEWS.get(props.model ?? 0);
   const path = createMemo(() => {
+    const phase = phaseModel();
+    if (phase) {
+      // Approximate the magnitude of the dry signal mixed with the all-pass
+      // cascade. Its pole frequency is an octave below the cutoff control.
+      const pole = props.cutoff / 2;
+      const feedback = Math.min(0.95, props.resonance);
+      const sign = phase.subtract ? -1 : 1;
+      return Array.from({ length: 101 }, (_, x) => {
+        const frequency = 20 * 1000 ** (x / 100);
+        const halfPhase = phase.stages * Math.atan(frequency / pole);
+        const dryWet = Math.abs(phase.subtract ? Math.sin(halfPhase) : Math.cos(halfPhase));
+        const loop = Math.sqrt(1 + feedback ** 2 - 2 * feedback * sign * Math.cos(2 * halfPhase));
+        const magnitude = dryWet / ((1 + feedback) * loop);
+        const y = Math.max(2, 44 - 34 * magnitude).toFixed(2);
+        return `${x === 0 ? "M" : "L"}${x} ${y}`;
+      }).join(" ");
+    }
     const x = Math.max(5, Math.min(94, Math.log(props.cutoff / 20) / Math.log(1000) * 100));
     const bump = 4 + props.resonance * 18;
     if ((props.model ?? 0) > 0) return `M0 10 L${Math.max(0, x - 20)} 10 Q${x - 3} ${10 - bump} ${x + 4} 16 L100 46`;
@@ -218,8 +245,14 @@ function FilterDisplay(props: { cutoff: number; resonance: number; mode: number;
     if (props.mode === 3) return `M0 10 L${Math.max(0, x - 11)} 10 Q${x} ${44 + bump * 0.25} ${Math.min(100, x + 11)} 10 L100 10`;
     return `M0 10 L${Math.max(0, x - 14)} 10 Q${x - 3} ${10 - bump} ${x} 10 Q${x + 8} 38 100 44`;
   });
+  const responseLabel = () => {
+    const name = props.label ?? "";
+    const model = synthOptionLabel(FILTER_MODELS[props.model ?? 0] ?? FILTER_MODELS[0]);
+    const mode = synthOptionLabel(FILTER_MODES[props.mode] ?? FILTER_MODES[0]);
+    return i18n.t(phaseModel() ? "synth.ui.modelFilterResponse" : "synth.ui.filterResponse", { name, model, mode }).trim();
+  };
   return (
-    <svg class="synth-filter-display" viewBox="0 0 100 52" role="img" aria-label={i18n.t("synth.ui.filterResponse", { name: props.label ?? "", model: synthOptionLabel(FILTER_MODELS[props.model ?? 0] ?? FILTER_MODELS[0]), mode: synthOptionLabel(FILTER_MODES[props.mode] ?? FILTER_MODES[0]) }).trim()}>
+    <svg class="synth-filter-display" viewBox="0 0 100 52" role="img" aria-label={responseLabel()}>
       <path class="synth-graph-grid" d="M0 10H100 M0 26H100 M0 44H100 M25 0V52 M50 0V52 M75 0V52" />
       <path class="synth-graph-line" d={path()} />
     </svg>

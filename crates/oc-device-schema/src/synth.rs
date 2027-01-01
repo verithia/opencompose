@@ -2082,7 +2082,7 @@ const PARAMS: &[SynthParam] = &[
         group: "filter",
         unit: SynthUnit::None,
         min: 0.0,
-        max: 11.0,
+        max: 17.0,
         step: 1.0,
         default: 0.0,
         curve: LIN,
@@ -2313,7 +2313,7 @@ const PARAMS: &[SynthParam] = &[
         group: "filter",
         unit: SynthUnit::None,
         min: 0.0,
-        max: 11.0,
+        max: 17.0,
         step: 1.0,
         default: 0.0,
         curve: LIN,
@@ -4400,6 +4400,12 @@ const FILTER_MODELS: SynthEnum = SynthEnum {
         opt(9, "Moog 12 dB", WORK),
         opt(10, "Moog 18 dB", WORK),
         opt(11, "Moog 24 dB", WORK),
+        opt(12, "Phaser 4-stage +", WORK),
+        opt(13, "Phaser 4-stage -", WORK),
+        opt(14, "Phaser 6-stage +", WORK),
+        opt(15, "Phaser 6-stage -", WORK),
+        opt(16, "Phaser 8-stage +", WORK),
+        opt(17, "Phaser 8-stage -", WORK),
     ],
 };
 
@@ -4787,6 +4793,7 @@ const FX_FILTER_MODES: &[SynthEnumOption] = &[
     opt(0, "Low-pass", WORK),
     opt(1, "High-pass", WORK),
     opt(2, "Band-pass", WORK),
+    opt(3, "Notch", WORK),
 ];
 
 const DRIVE_PARAMS: &[FxParamSpec] = &[
@@ -5452,6 +5459,18 @@ const FILTER_FX_PARAMS: &[FxParamSpec] = &[
         default: 1.0,
         kind: CONT,
         control: NONE,
+        options: &[],
+    },
+    FxParamSpec {
+        key: "drive",
+        label: "synth.param.drive",
+        unit: SynthUnit::Fraction,
+        min: 0.0,
+        max: 1.0,
+        step: 0.01,
+        default: 0.0,
+        kind: CONT,
+        control: SLIDER,
         options: &[],
     },
 ];
@@ -6298,6 +6317,22 @@ mod tests {
     }
 
     #[test]
+    fn both_voice_filters_expose_all_phaser_ids_in_the_numeric_domain() {
+        for key in ["filter.model", "filter2.model"] {
+            let param = find_param(key).unwrap();
+            let models = find_enum(param.enum_id.unwrap()).unwrap();
+            let domain = numeric_domain(key).unwrap();
+            assert_eq!((domain.min, domain.max, domain.default), (0.0, 17.0, 0.0));
+            assert_eq!(param.step, 1.0);
+            for (index, model) in models.options.iter().enumerate() {
+                assert_eq!(model.id, index);
+                let normalized = domain.normalize_linear(model.id as f64).unwrap();
+                assert_eq!(normalized, model.id as f64 / 17.0);
+            }
+        }
+    }
+
+    #[test]
     fn identity_amplitude_law_preserves_bits_and_rejects_unreachable_inverses() {
         use super::*;
         for key in [
@@ -6403,7 +6438,7 @@ mod tests {
         assert_eq!(catalog.mod_aux.options.len(), 46);
         assert_eq!(catalog.mod_learn_targets.len(), 73);
         assert_eq!(catalog.unmapped_mod_destinations.len(), 0);
-        assert_eq!(catalog.filter_models.options.len(), 12);
+        assert_eq!(catalog.filter_models.options.len(), 18);
         assert_eq!(catalog.filter_modes.options.len(), 4);
         assert_eq!(catalog.warp_modes.options.len(), 70);
         assert_eq!(catalog.waveforms.options.len(), 7);

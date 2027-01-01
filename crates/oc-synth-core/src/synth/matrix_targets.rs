@@ -207,10 +207,18 @@ pub(super) struct EnvelopeRouteGroup {
 #[derive(Default)]
 pub(super) struct EnvelopeModulation {
     normalized: EnvelopeOffsets,
+    squared_sustain_controls: bool,
 }
 
 impl EnvelopeModulation {
     pub(super) fn new(patch: &SynthPatch) -> Self {
+        let sustain_control = |gain: f64| {
+            if patch.squared_sustain_controls {
+                gain.max(0.0).sqrt()
+            } else {
+                gain
+            }
+        };
         let envelope = |attack, decay, sustain, release| {
             [
                 ENVELOPE_STAGE_SECONDS.normalize(attack).unwrap_or(0.0),
@@ -220,12 +228,18 @@ impl EnvelopeModulation {
             ]
         };
         Self {
+            squared_sustain_controls: patch.squared_sustain_controls,
             normalized: [
-                envelope(patch.attack, patch.decay, patch.sustain, patch.release),
+                envelope(
+                    patch.attack,
+                    patch.decay,
+                    sustain_control(patch.sustain),
+                    patch.release,
+                ),
                 envelope(
                     patch.filter_attack,
                     patch.filter_decay,
-                    patch.filter_sustain,
+                    sustain_control(patch.filter_sustain),
                     patch.filter_release,
                 ),
                 envelope(
@@ -283,8 +297,13 @@ impl EnvelopeModulation {
                         step.decay = EnvelopeStageSteps::advance(duration, sample_rate);
                     }
                     if sustain != 0.0 {
-                        step.sustain = (base[2] + sustain)
+                        let control = (base[2] + sustain)
                             .clamp(AMPLITUDE_FRACTION.min, AMPLITUDE_FRACTION.max);
+                        step.sustain = if self.squared_sustain_controls && index < 2 {
+                            control * control
+                        } else {
+                            control
+                        };
                     }
                 }
                 EnvStage::Release if release != 0.0 => {

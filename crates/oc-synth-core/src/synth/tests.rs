@@ -855,8 +855,8 @@ fn normalized_discrete_controls_reach_full_domain() {
     assert_eq!(patch.oscillator_c_warp_mode, super::WarpMode::RmFilt2);
     assert_eq!(patch.lfo_shape_type, super::LfoShapeType::RandomHold);
     assert_eq!(patch.filter_mode, super::FilterMode::Notch);
-    assert_eq!(patch.filter_model, super::FilterModel::Moog24);
-    assert_eq!(patch.filter2_model, super::FilterModel::Moog24);
+    assert_eq!(patch.filter_model, super::FilterModel::Phase48N);
+    assert_eq!(patch.filter2_model, super::FilterModel::Phase48N);
     assert_eq!(patch.oscillator_quality, 2);
     assert_eq!(patch.unison_voices, MAX_UNISON_VOICES);
     assert_eq!((patch.step_division, patch.lfo_division), (5, 5));
@@ -1343,19 +1343,11 @@ fn filter_model_params_round_trip_through_physical_and_normalized_values() {
     assert_eq!(patch.filter_model, FilterModel::Ladder);
     assert_eq!(patch.filter2_model, FilterModel::DirtyLadder);
     // Every physical model id is reachable at its normalized position.
-    for model in 0..=11 {
-        patch.set_normalized_param("filter.model", model as f64 / 11.0);
-        assert_eq!(
-            patch.filter_model,
-            super::FilterModel::from_value(model as f64),
-            "model {model}"
-        );
-        patch.set_normalized_param("filter2.model", model as f64 / 11.0);
-        assert_eq!(
-            patch.filter2_model,
-            super::FilterModel::from_value(model as f64),
-            "filter 2 model {model}"
-        );
+    for model in 0..=17 {
+        patch.set_normalized_param("filter.model", f64::from(model) / 17.0);
+        assert_eq!(patch.filter_model as u8, model, "model {model}");
+        patch.set_normalized_param("filter2.model", f64::from(model) / 17.0);
+        assert_eq!(patch.filter2_model as u8, model, "filter 2 model {model}");
     }
     patch.set_param("filter.model", 99.0);
     assert_eq!(patch.filter_model, FilterModel::Svf);
@@ -6844,8 +6836,9 @@ fn tagged_sampler_oscillators_use_the_live_level_once_and_stay_silent_without_a_
     ] {
         let mut tagged = legacy.clone();
         tagged.sampler.as_mut().unwrap().regions[0].oscillator_slot = Some(slot);
-        // The region already holds the pan. A second pan would attenuate one channel.
-        assert!(tagged.set_param(pan, 1.0));
+        // The region retains its balance. The slot pan starts at the centre
+        // and is applied once, after the regions assigned to that slot sum.
+        assert!(tagged.set_param(pan, 0.0));
         assert!(tagged.set_param(level, 0.25));
         let static_level = render(tagged.clone());
         assert!(
@@ -6856,6 +6849,14 @@ fn tagged_sampler_oscillators_use_the_live_level_once_and_stay_silent_without_a_
                 .all(|(tagged, direct)| (tagged - direct * 0.25).abs() < 1e-12)
         );
 
+        let mut right = tagged.clone();
+        assert!(right.set_param(pan, 1.0));
+        assert!(
+            render(right)
+                .iter()
+                .zip(&static_level)
+                .all(|(panned, original)| panned[0] == 0.0 && panned[1] == original[1])
+        );
         let mut live = tagged.clone();
         assert!(live.set_param(level, 0.0));
         assert!(
@@ -8004,8 +8005,10 @@ fn curve_bend_half_is_straight_and_bends_are_monotonic() {
     assert!((curve_shape_value(&shape, 0.25) - 0.25).abs() < 1e-12);
     shape.curve[0] = 0.25;
     let early = curve_shape_value(&shape, 0.25);
+    assert!((curve_shape_value(&shape, 0.5) - 0.9375).abs() < 1e-10);
     shape.curve[0] = 0.75;
     let late = curve_shape_value(&shape, 0.25);
+    assert!((curve_shape_value(&shape, 0.5) - 0.0625).abs() < 1e-10);
     assert!(early > 0.25 && late < 0.25, "early={early} late={late}");
     shape.curve[0] = 0.5;
     assert!((curve_shape_value(&shape, 0.25) - 0.25).abs() < 1e-12);
@@ -9288,7 +9291,7 @@ fn discrete_schema_keeps_exact_rendered_audio_for_existing_numeric_laws() {
     for position in [0.0, 0.25, 0.5, 0.75, 1.0] {
         let mut expected = SynthPatch::default();
         expected.set_param("osc.a.waveform", position * 6.0);
-        expected.set_param("filter.model", position * 11.0);
+        expected.set_param("filter.model", position * 17.0);
         expected.set_param("unison.voices", 1.0 + position * 15.0);
         expected.set_param("quality.oversampling", position * 2.0);
         let mut actual = SynthPatch::default();
@@ -10889,6 +10892,7 @@ fn lfo_path_y_only_route_keeps_last_lane_running_across_reset() {
         &[0.1, 0.9, 0.9, 0.1],
         &bends,
     ));
+    patch.extra_lfos[8].smooth = 0.25;
     patch.lfo_path_y[9] = Some(Arc::new(LfoShape::from_points(
         &phases,
         &[0.1, 0.1, 0.9, 0.9],

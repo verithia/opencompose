@@ -120,7 +120,7 @@ pub const LFO_SYNC_DIVISIONS: [f64; 43] = sync_division_table();
 /// A zero-length attack still ramps for this long, so notes start from silence.
 const MIN_ENVELOPE_ATTACK_SECONDS: f64 = 0.001;
 /// Longest one-pole time constant for a per-LFO `Smooth` setting, in seconds.
-const MAX_LFO_SMOOTH_SECONDS: f64 = 0.5;
+pub const MAX_LFO_SMOOTH_SECONDS: f64 = 0.5;
 /// Longest one-pole rise/fall time for a modulation route's slew, in seconds.
 const MAX_ROUTE_SLEW_SECONDS: f64 = oc_device_schema::synth::MOD_ROUTE_SLEW.max;
 /// Key whose decay is the preset's `amp.decay`; damping is measured from here.
@@ -178,6 +178,12 @@ pub enum FilterModel {
     Moog12 = 9,
     Moog18 = 10,
     Moog24 = 11,
+    Phase24P = 12,
+    Phase24N = 13,
+    Phase36P = 14,
+    Phase36N = 15,
+    Phase48P = 16,
+    Phase48N = 17,
 }
 
 /// How the two filters are connected. `Serial` is Osc -> Filter 1 -> Filter 2;
@@ -680,7 +686,8 @@ impl WarpMode {
 impl FilterModel {
     /// Numeric ABI: 0 = SVF (legacy), 1 = 4-pole ladder, 2 = dirty ladder,
     /// 3/4 = legacy ladders, 5 = 1-pole SVF tap, 6/7 = 3/4-pole SVF
-    /// cascades, 8-11 = ladder taps at 6/12/18/24 dB/oct.
+    /// cascades, 8-11 = ladder taps at 6/12/18/24 dB/oct, 12-17 = phasers
+    /// with 4/6/8 all-pass stages and positive or negative polarity.
     fn from_value(value: f64) -> Self {
         match value.round() as i32 {
             1 => Self::Ladder,
@@ -694,18 +701,41 @@ impl FilterModel {
             9 => Self::Moog12,
             10 => Self::Moog18,
             11 => Self::Moog24,
+            12 => Self::Phase24P,
+            13 => Self::Phase24N,
+            14 => Self::Phase36P,
+            15 => Self::Phase36N,
+            16 => Self::Phase48P,
+            17 => Self::Phase48N,
             _ => Self::Svf,
         }
     }
 
-    /// Ladder stage count; the SVF is always two poles.
+    /// Number of poles or first-order all-pass stages.
     fn poles(self) -> usize {
         match self {
             Self::Ladder1 | Self::Svf1 | Self::Moog6 => 1,
             Self::Ladder3 | Self::Svf3 | Self::Moog18 => 3,
-            Self::Ladder | Self::DirtyLadder | Self::Svf4 | Self::Moog24 => 4,
+            Self::Ladder
+            | Self::DirtyLadder
+            | Self::Svf4
+            | Self::Moog24
+            | Self::Phase24P
+            | Self::Phase24N => 4,
             Self::Svf | Self::Moog12 => 2,
+            Self::Phase36P | Self::Phase36N => 6,
+            Self::Phase48P | Self::Phase48N => 8,
         }
+    }
+
+    /// The all-pass stage count and the polarity of the phased signal.
+    fn phase_parameters(self) -> Option<(usize, f64)> {
+        let sign = match self {
+            Self::Phase24P | Self::Phase36P | Self::Phase48P => 1.0,
+            Self::Phase24N | Self::Phase36N | Self::Phase48N => -1.0,
+            _ => return None,
+        };
+        Some((self.poles(), sign))
     }
 
     /// Feedback at resonance 1.0, scaled from the four-pole oscillation
@@ -1725,6 +1755,10 @@ pub struct SynthPatch {
     pub arpeggiator: Option<arpeggiator::ArpSettings>,
     pub attack: f64,
     pub decay: f64,
+    /// Apply amplitude and filter sustain offsets in the fader domain.
+    /// Stored sustain values remain linear gains.
+    #[serde(default)]
+    pub squared_sustain_controls: bool,
     pub sustain: f64,
     pub release: f64,
     pub amp_curve: f64,
@@ -1957,6 +1991,7 @@ impl Default for SynthPatch {
             sub_contiguous_phase: schema_discrete_default("sub.contiguous_phase") >= 0.5,
             noise_level: schema_dsp_default("noise.level"),
             voice_amp: default_voice_amp(),
+            squared_sustain_controls: false,
             gain: schema_dsp_default("output.gain"),
             loudness_gain: 1.0,
             velocity_to_amp: schema_dsp_default("velocity.to_amp"),
@@ -4756,7 +4791,7 @@ struct EnvelopeCurve {
 /// The envelope curve and the eased value clamp at `1 - 18014/2^53` and `1e-12`.
 const CURVE_CLAMP: f64 = 1.0 - 18_014.0 / 9_007_199_254_740_992.0;
 
-// The same eased segment shape is used by envelopes and matrix transfer curves.
+// The same eased segment shape is used by envelopes, LFOs and matrix transfer curves.
 fn curve_ratio(q: f64) -> f64 {
     if (q - 0.5).abs() < 2e-6 {
         1.0
@@ -5440,6 +5475,36 @@ struct StateVariableFilter {
     /// Fixed Butterworth section used by the 24 dB/oct cascade.
     skirt_one: f64,
     skirt_two: f64,
+    phase: PhaseCascade,
+}
+
+/// A normalized lattice preserves energy even as the cutoff moves. Each
+/// section retains one sample of state and the feedback loop retains one.
+#[derive(Debug, Clone, Default)]
+struct PhaseCascade {
+    states: [f64; 8],
+    feedback: f64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct PhaseCoefficients {
+    reflection: f64,
+    transmission: f64,
+    resonance: f64,
+}
+
+impl PhaseCascade {
+    fn process(&mut self, input: f64, c: PhaseCoefficients, stages: usize, sign: f64) -> f64 {
+        let dry = input + c.resonance * self.feedback;
+        let mut wet = dry;
+        for state in &mut self.states[..stages] {
+            let next = c.reflection * wet + c.transmission * *state;
+            *state = c.transmission * wet - c.reflection * *state;
+            wet = next;
+        }
+        self.feedback = sign * wet;
+        0.5 * (dry + self.feedback)
+    }
 }
 
 impl StateVariableFilter {
@@ -5558,6 +5623,7 @@ struct FilterCoefficients {
     moog_g: f64,
     moog_k: f64,
     moog_feedback: f64,
+    phase: PhaseCoefficients,
     input_gain: f64,
 }
 
@@ -5574,6 +5640,7 @@ impl Default for FilterCoefficients {
             moog_g: 0.0,
             moog_k: 0.0,
             moog_feedback: 0.0,
+            phase: PhaseCoefficients::default(),
             input_gain: 1.0,
         }
     }
@@ -5586,7 +5653,19 @@ impl FilterCoefficients {
             model,
             ..Self::default()
         };
-        if model.is_moog() {
+        if model.phase_parameters().is_some() {
+            // The phase pivot is half the cutoff. Convert its bilinear
+            // prewarp to a normalized two-port scattering coefficient.
+            let g = (angle * 0.5).tan();
+            let reflection = (g - 1.0) / (g + 1.0);
+            let resonance = resonance.clamp(0.0, 0.95);
+            coefficients.phase = PhaseCoefficients {
+                reflection,
+                transmission: (1.0 - reflection * reflection).max(0.0).sqrt(),
+                resonance,
+            };
+            coefficients.input_gain = (1.0 + resonance).recip();
+        } else if model.is_moog() {
             let tan_g = angle.tan();
             // The Moog stage is `G = f2/(1+f2)` with `f2` the tangent prewarp;
             // its fixed zero is `0.29G`.
@@ -8252,6 +8331,7 @@ impl OpenSynth {
             // Straight triangles still advance all state. A live edit can
             // enable a fade or smoothing on the following frame.
             let runtime = &mut self.lfo_runtime[index];
+            let first_frame = runtime.age == 0.0;
             runtime.age += inv_sample_rate;
             if runtime.direct_triangle {
                 let phase = if index == 0 {
@@ -8312,9 +8392,16 @@ impl OpenSynth {
             let runtime = &mut self.lfo_runtime[index];
             // Fade around the midpoint, so a starting LFO sits at neutral 0.5.
             let fade = lfo_fade(runtime.age, delay, rise);
+            // Start both coordinates at the authored point. Smoothing the
+            // reset sentinel would introduce a glide from the centre.
+            let smooth = if first_frame && second.is_some() {
+                1.0
+            } else {
+                runtime.smooth_coeff
+            };
             if let Some(second) = second {
                 let target = 0.5 + (path_shape_value(second, phase) - 0.5) * fade;
-                runtime.path_y += (target - runtime.path_y) * runtime.smooth_coeff;
+                runtime.path_y += (target - runtime.path_y) * smooth;
             } else {
                 runtime.path_y = 0.0;
             }
@@ -8325,11 +8412,11 @@ impl OpenSynth {
             } else {
                 0.5 + (shaped - 0.5) * fade
             };
-            if runtime.smooth_coeff >= 1.0 {
+            if smooth >= 1.0 {
                 runtime.smooth_state = faded;
                 runtime.output = faded;
             } else {
-                runtime.smooth_state += (faded - runtime.smooth_state) * runtime.smooth_coeff;
+                runtime.smooth_state += (faded - runtime.smooth_state) * smooth;
                 runtime.output = runtime.smooth_state;
             }
         }
@@ -9037,21 +9124,9 @@ impl OpenSynth {
                 wavetable_c,
                 self.default_wavetable_reads[2].as_ref(),
             );
-            let pan_a = if sampled[0] {
-                0.0
-            } else {
-                oscillator_modulation.pan(0, self.patch.oscillator_a_pan)
-            };
-            let pan_b = if sampled[1] {
-                0.0
-            } else {
-                oscillator_modulation.pan(1, self.patch.oscillator_b_pan)
-            };
-            let pan_c = if sampled[2] {
-                0.0
-            } else {
-                oscillator_modulation.pan(2, self.patch.oscillator_c_pan)
-            };
+            let pan_a = oscillator_modulation.pan(0, self.patch.oscillator_a_pan);
+            let pan_b = oscillator_modulation.pan(1, self.patch.oscillator_b_pan);
+            let pan_c = oscillator_modulation.pan(2, self.patch.oscillator_c_pan);
             let mut unison_left = 0.0;
             let mut unison_right = 0.0;
             let mut unison_mono = 0.0;
@@ -9734,10 +9809,11 @@ fn shape_segment(shape: &LfoShape, phase: f64) -> (usize, usize, f64) {
 fn curve_shape_value(shape: &LfoShape, phase: f64) -> f64 {
     let (low, high, u) = shape_segment(shape, phase);
     let bend = shape.curve[low].clamp(0.0, 1.0) as f64;
-    let u = if bend == 0.5 {
+    let ratio = curve_ratio(bend);
+    let u = if ratio == 1.0 {
         u
     } else {
-        u.powf(4f64.powf(2.0 * bend - 1.0))
+        (ratio.powf(u) - 1.0) / (ratio - 1.0)
     };
     let y0 = shape.y[low] as f64;
     let y1 = shape.y[high] as f64;
@@ -11344,6 +11420,15 @@ fn process_voice_filter(
         drive_signal(input, drive) * coefficients.input_gain
     };
     match model {
+        FilterModel::Phase24P
+        | FilterModel::Phase24N
+        | FilterModel::Phase36P
+        | FilterModel::Phase36N
+        | FilterModel::Phase48P
+        | FilterModel::Phase48N => {
+            let (stages, sign) = model.phase_parameters().expect("phase filter family");
+            svf.phase.process(input, coefficients.phase, stages, sign)
+        }
         FilterModel::Svf => svf.process_mode_cached(
             input,
             coefficients.g,
