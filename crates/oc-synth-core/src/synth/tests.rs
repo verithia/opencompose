@@ -6904,12 +6904,13 @@ fn fx_modulation_routes_roundtrip_through_params_and_json() {
 
 #[test]
 fn fx_param_numeric_abi_is_append_only() {
-    assert_eq!(FxParam::ALL.len(), 31);
+    assert_eq!(FxParam::ALL.len(), 32);
     assert_eq!(fx_param_from_value(26.0), FxParam::DelayTime);
     assert_eq!(fx_param_from_value(27.0), FxParam::ReverbSize);
     assert_eq!(fx_param_from_value(28.0), FxParam::Band1Makeup);
     assert_eq!(fx_param_from_value(29.0), FxParam::Band2Makeup);
     assert_eq!(fx_param_from_value(30.0), FxParam::Band3Makeup);
+    assert_eq!(fx_param_from_value(31.0), FxParam::MultibandThreshold);
     for (index, parameter) in FxParam::ALL.iter().enumerate() {
         assert_eq!(fx_param_from_value(index as f64), *parameter);
         assert!(!parameter.native_name().is_empty());
