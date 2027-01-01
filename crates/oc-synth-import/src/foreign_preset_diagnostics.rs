@@ -53,9 +53,9 @@ pub struct ImportDiagnostics {
     #[serde(skip)]
     pub(super) asset_slot: usize,
     #[serde(skip)]
-    pub(super) asset_failures: [Option<String>; 3],
+    pub(super) asset_failures: [Option<String>; 4],
     #[serde(skip)]
-    pub(super) required_assets: [bool; 3],
+    pub(super) required_assets: [bool; 4],
     warnings: Vec<ImportWarning>,
     omitted: usize,
     #[serde(skip)]

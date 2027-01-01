@@ -40,6 +40,7 @@ use oc_synth_core::sampler::{
     AmpEnvelope, LoopMode, OscillatorSlot, SampleRegion, SamplerPatch, VelocityCurve,
     patch_from_sfz_file, patch_from_sfz_text, resolve_sample_path,
 };
+use oc_synth_core::synth::NoiseSample;
 use oc_synth_core::synth::filter_id::{mode as filter_mode, model as filter_model};
 use oc_synth_core::synth::granular::{GrainWindow, GranularPatch};
 use oc_synth_core::synth::spectral::{SpectralPatch, SpectralWarp};
@@ -945,10 +946,12 @@ impl ForeignPreset {
             (mode_b, osc_b, b_level),
             (mode_c, osc_c, c_level),
         ];
-        diagnostics.required_assets = std::array::from_fn(|index| {
+        let layer_assets: [bool; 3] = std::array::from_fn(|index| {
             let (mode, osc, level) = layers[index];
             wants_sample(index, mode.map_or("WTOsc", |m| m.0), osc, level)
         });
+
+        diagnostics.required_assets[..3].copy_from_slice(&layer_assets);
 
         let mut macro_graph = MacroRouteGraph::default();
         for route in voice_modulations {
@@ -1280,27 +1283,57 @@ impl ForeignPreset {
         // slew (`kParamSmoothRise/Fall`), and `kParamDelayOffset`. The preset
         // file retains these controls when the patch uses neutral defaults.
 
-        if noise
-            .and_then(|module| module.get("NoiseOsc3"))
-            .and_then(|module| module.get("relativePathToNoiseSample"))
-            .and_then(Value::as_str)
-            .is_some_and(|path| !path.trim().is_empty())
-            && enabled(noise, false)
-            && (patch.noise_level > 0.0
-                || patch
-                    .mod_routes
-                    .iter()
-                    .any(|route| route.destination == ModDestination::NoiseLevel))
+        if enabled(noise, false)
+            && let Some(oscillator) = noise
+            && let Some(mode) = oscillator.get("NoiseOsc3")
+            && let Some(raw) = mode
+                .get("relativePathToNoiseSample")
+                .and_then(Value::as_str)
+            && !raw.trim().is_empty()
         {
-            diagnostics.record(
-                "noise-sample",
-                "Imported noise uses the built-in generator in place of the referenced noise sample.",
-                ImportContext {
-                    kind: ImportWarningKind::Approximation,
-                    activity: ImportActivity::Active,
-                    scope: ImportScope::Oscillator,
+            const NOISE_ASSET_SLOT: usize = 3;
+            diagnostics.asset_slot = NOISE_ASSET_SLOT;
+            let noise_routed = patch
+                .mod_routes
+                .iter()
+                .any(|route| route.destination == ModDestination::NoiseLevel);
+            diagnostics.required_assets[NOISE_ASSET_SLOT] =
+                patch.noise_level != 0.0 || noise_routed;
+            let context = ImportContext {
+                kind: ImportWarningKind::MissingDependency,
+                activity: if diagnostics.required_assets[NOISE_ASSET_SLOT] {
+                    ImportActivity::Active
+                } else {
+                    ImportActivity::Inactive
                 },
-            );
+                scope: ImportScope::Oscillator,
+            };
+            if let Some(sample) = noise_sample_path(raw, content_root) {
+                patch.noise_sample = Some(noise_sample_settings(sample, oscillator, mode));
+                if plain_num(Some(mode), "kParamColor").is_some_and(|color| color != 0.5)
+                    || plain_num(Some(mode), "kParamRandomPhase")
+                        .is_some_and(|amount| amount != 0.0)
+                {
+                    diagnostics.record(
+                        "noise-sample:playback-controls",
+                        "Noise sample color and random start use approximate playback mappings.",
+                        ImportContext {
+                            kind: ImportWarningKind::Approximation,
+                            ..context
+                        },
+                    );
+                }
+            } else {
+                diagnostics.asset_failure(
+                    "noise-sample:media",
+                    format!("Noise sample '{raw}' is missing or outside the content folder; the noise source is silent."),
+                    context,
+                );
+                patch.noise_level = 0.0;
+                patch
+                    .mod_routes
+                    .retain(|route| route.destination != ModDestination::NoiseLevel);
+            }
         }
 
         // ---- FX racks ----------------------------------------------------
@@ -2154,6 +2187,80 @@ fn log_unsupported_oscillator(
         format!("oscillator:{kind}"),
         format!("{kind}{slot} has no sampler mapping; oscillator level set to 0 (was {level:.3})"),
     );
+}
+
+fn noise_sample_path(raw: &str, content_root: Option<&Path>) -> Option<PathBuf> {
+    use std::path::Component;
+
+    let normalized = raw.trim().replace('\\', "/");
+    let relative = normalized.strip_prefix('/').unwrap_or(&normalized);
+    let path = Path::new(relative);
+    if relative.is_empty()
+        || relative.contains(':')
+        || !path
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+    {
+        return None;
+    }
+    let content = content_root?.canonicalize().ok()?;
+    let library = if content.file_name().is_some_and(|name| name == "Tables") {
+        content.parent()?
+    } else {
+        &content
+    };
+    for root in [
+        library
+            .join("Samples")
+            .join("Factory Non-Tonal")
+            .join("Noises"),
+        library.join("Noises"),
+        content.clone(),
+    ] {
+        let Ok(root) = root.canonicalize() else {
+            continue;
+        };
+        if !root.starts_with(library) {
+            continue;
+        }
+        if let Ok(file) = root.join(path).canonicalize()
+            && file.starts_with(&root)
+            && file.is_file()
+        {
+            return Some(file);
+        }
+    }
+    None
+}
+
+fn noise_sample_settings(sample: PathBuf, oscillator: &Value, mode: &Value) -> NoiseSample {
+    let color = plain_num(Some(mode), "kParamColor")
+        .unwrap_or(0.5)
+        .clamp(0.0, 1.0);
+    let key = |name, default| {
+        plain_num(Some(oscillator), name)
+            .unwrap_or(default)
+            .round()
+            .clamp(0.0, 127.0) as u8
+    };
+    let start = |name| (plain_num(Some(mode), name).unwrap_or(0.0) / 100.0).clamp(0.0, 1.0);
+    let fine = plain_num(Some(mode), "kParamFine")
+        .or_else(|| plain_num(Some(oscillator), "kParamFine"))
+        .unwrap_or(0.0)
+        .clamp(-1.0, 1.0);
+    let offset = color - 0.5;
+    let octaves = offset * if offset < 0.0 { 32.0 } else { 8.0 };
+    NoiseSample {
+        sample,
+        one_shot: flag(Some(mode), "kParamOneShot", false),
+        track_pitch: flag(Some(oscillator), "kParamPitchTrack", false),
+        root_note: 72,
+        tune_cents: (octaves * 1200.0 + fine * 100.0).clamp(-19_200.0, 19_200.0),
+        start: start("kParamInitialPhase"),
+        random_start: start("kParamRandomPhase"),
+        lowest_note: key("kParamKeyZoneMin", 0.0),
+        highest_note: key("kParamKeyZoneMax", 127.0),
+    }
 }
 
 /// Candidate roots for the preset sample files. Embedded SFZ paths are relative to
@@ -8529,6 +8636,70 @@ mod tests {
         let quiet = assert_gain(&patch, 64, ((0.75f64 - 0.5) * 64.0 / 127.0).powi(2));
         let ratio = rms(&quiet[480..800]) / rms(&loud[480..800]);
         assert!((ratio - (64.0f64 / 127.0).powi(2)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn import_noise_sample_resolves_scoped_media_and_rejects_escape_paths() {
+        let folder = oc_test_support::temp_dir("opencompose-synth-import", "noise-media");
+        let tables = folder.join("Tables");
+        let sample_dir = folder.join("Samples/Factory Non-Tonal/Noises/Attacks");
+        std::fs::create_dir_all(&tables).unwrap();
+        std::fs::create_dir_all(&sample_dir).unwrap();
+        let sample = sample_dir.join("hit.wav");
+        write_test_wav(&sample, |_| 0.5);
+        let mut data = json!({
+            "Oscillator3": {
+                "plainParams": {"kParamEnable": 1.0, "kParamVolume": 0.0, "kParamPitchTrack": 1.0},
+                "NoiseOsc3": {
+                    "plainParams": {"kParamOneShot": 1.0, "kParamColor": 0.625},
+                    "relativePathToNoiseSample": "/Attacks/hit.wav"
+                }
+            },
+            "Macro0": {"plainParams": {"kParamValue": 100.0}},
+            "ModSlot0": {
+                "source": [25, 0], "destModuleTypeString": "NoiseOsc",
+                "destModuleID": 3, "destModuleParamName": "kParamVolume",
+                "plainParams": {"kParamAmount": 100.0}
+            }
+        });
+        let loaded = synthetic_preset(data.clone())
+            .to_playable_synth_patch(Some(&tables))
+            .unwrap();
+        let settings = loaded.noise_sample.unwrap();
+        assert_eq!(settings.sample, sample.canonicalize().unwrap());
+        assert!(settings.one_shot && settings.track_pitch);
+        assert_eq!(settings.tune_cents, 1200.0);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&sample, tables.join("alias.wav")).unwrap();
+        }
+        for path in [
+            "../Samples/Factory Non-Tonal/Noises/Attacks/hit.wav",
+            "//Attacks/hit.wav",
+            "alias.wav",
+        ] {
+            data["Oscillator3"]["NoiseOsc3"]["relativePathToNoiseSample"] = json!(path);
+            let preset = synthetic_preset(data.clone());
+            assert!(
+                preset.to_playable_synth_patch(Some(&tables)).is_err(),
+                "{path}"
+            );
+            let mut diagnostics = ImportDiagnostics::default();
+            let patch = preset.to_synth_patch_diagnosed(Some(&tables), &mut diagnostics);
+            assert!(patch.noise_sample.is_none());
+            assert!(
+                !patch
+                    .mod_routes
+                    .iter()
+                    .any(|route| route.destination == ModDestination::NoiseLevel)
+            );
+            assert!(
+                diagnostics
+                    .warnings()
+                    .iter()
+                    .any(|warning| warning.class == "noise-sample:media")
+            );
+        }
     }
 
     #[test]

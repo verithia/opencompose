@@ -57,6 +57,9 @@ mod filter_response;
 #[cfg(test)]
 mod levels;
 mod lfo_point_modulation;
+mod noise_sample;
+pub use self::noise_sample::NoiseSample;
+use self::noise_sample::NoiseSampleCursor;
 mod lfo_rate_modulation;
 pub use self::lfo_point_modulation::{LFO_POINT_BUSES, LfoPointAssignment, LfoPointAxis};
 use self::lfo_point_modulation::{LfoPointModulation, PointOffsets};
@@ -1815,6 +1818,8 @@ pub struct SynthPatch {
     #[serde(default)]
     pub sub_contiguous_phase: bool,
     pub noise_level: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noise_sample: Option<NoiseSample>,
     #[serde(default)]
     pub noise_pan: f64,
     /// Initial voice fader position, before matrix offsets and the FX rack.
@@ -2084,6 +2089,7 @@ impl Default for SynthPatch {
             sub_initial_phase: 0.0,
             sub_contiguous_phase: schema_discrete_default("sub.contiguous_phase") >= 0.5,
             noise_level: schema_dsp_default("noise.level"),
+            noise_sample: None,
             noise_pan: schema_discrete_default("noise.pan"),
             voice_amp: default_voice_amp(),
             squared_sustain_controls: false,
@@ -4496,6 +4502,7 @@ struct Voice {
     filter_moog: [MoogLadder; 2],
     filter2_moog: [MoogLadder; 2],
     noise_state: u64,
+    noise_cursor: NoiseSampleCursor,
     /// Two cascaded one-pole high-passes remove the noise oscillator's rumble.
     noise_hp: [f64; 2],
     /// Coefficients for both filters; refreshed at control rate.
@@ -4676,6 +4683,7 @@ impl Voice {
             filter2_ladder: [LadderFilter::default(), LadderFilter::default()],
             filter_moog: [MoogLadder::default(), MoogLadder::default()],
             filter2_moog: [MoogLadder::default(), MoogLadder::default()],
+            noise_cursor: NoiseSampleCursor::default(),
             noise_state: 0x9e37_79b9_7f4a_7c15
                 ^ ((channel as u64) << 40)
                 ^ ((note as u64) << 24)
@@ -4923,6 +4931,17 @@ impl Voice {
             steps,
             curve,
         )
+    }
+
+    fn start_noise_sample(
+        &mut self,
+        settings: Option<&NoiseSample>,
+        sample: Option<&crate::sampler::DecodedSample>,
+    ) {
+        if let (Some(settings), Some(sample)) = (settings, sample) {
+            self.noise_cursor
+                .start(sample, settings, self.note, self.note_random[0]);
+        }
     }
 
     fn next_noise(&mut self) -> f64 {
@@ -6146,6 +6165,7 @@ pub enum SynthSourcePreparationError {
         cause: SynthSourceError,
     },
     Sampler(String),
+    NoiseSample(String),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -6159,6 +6179,7 @@ impl std::fmt::Display for SynthSourcePreparationError {
         let (slot, cause) = match self {
             Self::Oscillator { slot, cause } => (oscillator_slot_label(*slot), cause),
             Self::Sampler(error) => return write!(f, "OpenSynth sample layer: {error}"),
+            Self::NoiseSample(error) => return write!(f, "OpenSynth noise sample: {error}"),
         };
         let cause: &dyn std::fmt::Display = match cause {
             SynthSourceError::Granular(error) => error,
@@ -6179,7 +6200,7 @@ impl std::error::Error for SynthSourcePreparationError {
                 cause: SynthSourceError::Spectral(error),
                 ..
             } => Some(error),
-            Self::Sampler(_) => None,
+            Self::Sampler(_) | Self::NoiseSample(_) => None,
         }
     }
 }
@@ -6189,6 +6210,7 @@ struct PreparedSources {
     granular: [Option<Arc<granular::SourceSample>>; 3],
     spectral: spectral::PreparedSpectral,
     sampler: Option<PreparedSampler>,
+    noise_sample: Option<Arc<crate::sampler::DecodedSample>>,
 }
 
 impl PreparedSources {
@@ -6225,10 +6247,22 @@ impl PreparedSources {
                 Err(error) => on_error(SynthSourcePreparationError::Sampler(error))?,
             }
         }
+        let mut noise_sample = None;
+        if let Some(settings) = &patch.noise_sample {
+            match settings
+                .validate()
+                .map_err(str::to_owned)
+                .and_then(|()| pool.kit_layer(&settings.sample, false))
+            {
+                Ok(sample) => noise_sample = Some(sample),
+                Err(error) => on_error(SynthSourcePreparationError::NoiseSample(error))?,
+            }
+        }
         Ok(Self {
             granular,
             spectral,
             sampler,
+            noise_sample,
         })
     }
 
@@ -6954,6 +6988,10 @@ impl OpenSynth {
                     voice.reset_sources(&self.patch);
                 }
                 voice.select_held_note(held, expression, self.patch.amp_damping);
+                voice.start_noise_sample(
+                    self.patch.noise_sample.as_ref(),
+                    self.sources.noise_sample.as_deref(),
+                );
                 voice.pitch_note = if self.patch.glide_time > 0.0 {
                     previous_pitch
                 } else {
@@ -6973,6 +7011,10 @@ impl OpenSynth {
                     c_count,
                 );
                 voice.select_held_note(held, expression, self.patch.amp_damping);
+                voice.start_noise_sample(
+                    self.patch.noise_sample.as_ref(),
+                    self.sources.noise_sample.as_deref(),
+                );
                 self.voices.push(voice);
             }
             while self.voices.len() > 1 {
@@ -7010,6 +7052,10 @@ impl OpenSynth {
             c_count,
         );
         voice.select_held_note(held, expression, self.patch.amp_damping);
+        voice.start_noise_sample(
+            self.patch.noise_sample.as_ref(),
+            self.sources.noise_sample.as_deref(),
+        );
         self.voices.push(voice);
     }
 
@@ -9929,13 +9975,25 @@ impl OpenSynth {
                     0.5 * (c_left + c_right),
                 ]);
             }
-            let noise = if FIXED && noise_level == 0.0 {
-                0.0
+            let noise = if let Some(settings) = &self.patch.noise_sample {
+                self.sources
+                    .noise_sample
+                    .as_deref()
+                    .map_or([0.0; 2], |sample| {
+                        voice.noise_cursor.next(
+                            sample,
+                            settings,
+                            voice.pitch_note + pitch_semitones + global_tuning,
+                            inv_sr,
+                        )
+                    })
+            } else if FIXED && noise_level == 0.0 {
+                [0.0; 2]
             } else {
                 let noise_raw = voice.next_noise();
                 voice.noise_hp[0] += noise_hp_coeff * (noise_raw - voice.noise_hp[0]);
                 voice.noise_hp[1] += noise_hp_coeff * (voice.noise_hp[0] - voice.noise_hp[1]);
-                (noise_raw - voice.noise_hp[1]) * NOISE_RMS_SCALE
+                [(noise_raw - voice.noise_hp[1]) * NOISE_RMS_SCALE; 2]
             };
             let ring = unison_mono * sample_b;
             // Matrix level offsets are in the square-root domain. This
@@ -9954,12 +10012,12 @@ impl OpenSynth {
             let c_gain = oscillator_c_level * oscillator_c_level;
             let signal_c_left = c_left * c_gain * (1.0 - pan_c.max(0.0));
             let signal_c_right = c_right * c_gain * (1.0 + pan_c.min(0.0));
-            let signal_noise = noise * (noise_level * noise_level);
+            let signal_noise = noise.map(|value| value * (noise_level * noise_level));
             let signal_noise = if noise_pan == 0.0 {
-                [signal_noise; 2]
+                signal_noise
             } else {
                 let (left, right) = mono_source_pan_gains(noise_pan);
-                [signal_noise * left, signal_noise * right]
+                [signal_noise[0] * left, signal_noise[1] * right]
             };
             let signal_ring = ring * ring_mod_level;
             let sample = sample_frame

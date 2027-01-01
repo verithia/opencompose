@@ -576,6 +576,11 @@ How the mapping behaves:
   of curve points. Timing changes preserve the order of adjacent points.
   Keep the source-backed preset or a native patch document to retain point
   assignments. Import diagnostics identify unsupported assignments.
+- File-backed noise sources play their stereo sample through the noise
+  level, pan and filter routing. The sample can play once or loop, with pitch
+  tracking and a per-note start position. Keep the source asset accessible
+  when you move the preset. Import diagnostics identify missing assets and
+  approximated playback controls.
 - LFO rate routes with global sources retain their signed normalized depth.
   Synced routes shift position on the imported rhythmic grid, including its
   dotted and triplet settings. Free-rate routes shift the normalized control

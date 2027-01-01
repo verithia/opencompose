@@ -789,7 +789,9 @@ fn render_builtin_project_with_symmetry(
             .as_ref()
             .map(|finish| finish as &dyn Fn() -> f64);
         let prepare = |patch: SynthPatch| {
-            let result = if let Some(pool) = sample_pool.filter(|_| patch.sampler.is_some()) {
+            let result = if let Some(pool) =
+                sample_pool.filter(|_| patch.sampler.is_some() || patch.noise_sample.is_some())
+            {
                 let mut pool = pool.lock().unwrap_or_else(|error| error.into_inner());
                 let result = oc_synth::synth::PreparedSynthPatch::try_new_in(patch, &mut pool);
                 finish_sample_preparation(&mut pool);

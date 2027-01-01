@@ -99,6 +99,7 @@ impl SynthPatch {
                 );
             }
             if p.sampler.is_some()
+                || p.noise_sample.is_some()
                 || p.granular.iter().any(Option::is_some)
                 || p.spectral.iter().any(Option::is_some)
             {
@@ -424,6 +425,7 @@ impl PatchDocument {
                     // Unassigned oscillator sources have no file to package.
                     .filter(|path| !path.as_os_str().is_empty()),
             )
+            .chain(patch.noise_sample.iter().map(|settings| &settings.sample))
             .map(PathBuf::as_path)
     }
 
@@ -449,6 +451,12 @@ impl PatchDocument {
                     .flatten()
                     .map(|source| &mut source.sample)
                     .filter(|path| !path.as_os_str().is_empty()),
+            )
+            .chain(
+                patch
+                    .noise_sample
+                    .iter_mut()
+                    .map(|settings| &mut settings.sample),
             )
     }
 
@@ -718,6 +726,9 @@ pub(super) fn validate_signal_patch(p: &SynthPatch) -> Result<(), String> {
             .any(|route| matches!(route.destination, super::ModDestination::VoiceSend(_)))
     {
         return Err("voice send route needs voice effects routing".into());
+    }
+    if let Some(settings) = &p.noise_sample {
+        settings.validate().map_err(str::to_owned)?;
     }
     if p.mod_routes.len() > super::MAX_MOD_ROUTES {
         return Err("invalid modulation matrix size".into());

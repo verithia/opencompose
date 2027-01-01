@@ -150,6 +150,10 @@ pub fn try_render_note_window(
         || !patch.has_dry_note_sources()
         || patch.has_dynamic_amp_envelope()
         || patch.sub_contiguous_phase
+        || patch
+            .noise_sample
+            .as_ref()
+            .is_some_and(|source| source.random_start != 0.0)
         || !amplitude.contains(&patch.sustain)
         || !amplitude.contains(&patch.amp_damping)
         || !patch.amp_curve.is_finite()
