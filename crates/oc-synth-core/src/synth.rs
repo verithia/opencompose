@@ -1536,6 +1536,9 @@ pub struct FxModRoute {
     /// Sources that are already bipolar are left unchanged.
     #[serde(default)]
     pub bipolar: bool,
+    /// Shapes the primary source before bipolar centering and auxiliary scaling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_curve: Option<ModInputCurve>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auxiliary: Option<FxAuxiliary>,
 }
@@ -1548,6 +1551,7 @@ impl Default for FxModRoute {
             parameter: fx_param_from_value(schema_discrete_default("fxmod.1.parameter")),
             amount: schema_dsp_default("fxmod.1.amount"),
             bipolar: schema_discrete_default("fxmod.1.bipolar") >= 0.5,
+            input_curve: None,
             auxiliary: None,
         }
     }
@@ -6710,7 +6714,7 @@ impl OpenSynth {
                 amount: 0.0,
                 bipolar: false,
                 full_sweep_index: None,
-                auxiliary_row: None,
+                shaped_row: None,
             }),
             compiled_fx_mod_route_count: 0,
             fx_mod_source_mask: 0,
@@ -8355,7 +8359,8 @@ impl OpenSynth {
                 parameter: route.parameter,
                 amount: route.amount,
                 bipolar: route.bipolar,
-                auxiliary_row: route.auxiliary.as_ref().map(|_| route_index as u8),
+                shaped_row: (route.input_curve.is_some() || route.auxiliary.is_some())
+                    .then_some(route_index as u8),
                 full_sweep_index: FULL_SWEEP_FX_PARAMS
                     .iter()
                     .position(|parameter| {
@@ -8463,14 +8468,18 @@ impl OpenSynth {
         for route_index in 0..self.compiled_fx_mod_route_count {
             let route = self.compiled_fx_mod_routes[route_index];
             let source_enum = MOD_SOURCE_TABLE[route.source as usize];
-            let mut source = sources[route.source as usize];
-            if route.bipolar && !mod_source_is_bipolar(source_enum) {
-                source = source * 2.0 - 1.0;
-            }
+            let inputs = route
+                .shaped_row
+                .map(|row| &self.patch.fx_mod_routes[row as usize]);
+            let source = modulation_primary_value(
+                source_enum,
+                sources[route.source as usize],
+                inputs.and_then(|row| row.input_curve.as_ref()),
+                route.bipolar,
+            );
             let fx_index = route.fx_index as usize;
-            let depth = route
-                .auxiliary_row
-                .and_then(|row| self.patch.fx_mod_routes[row as usize].auxiliary.as_ref())
+            let depth = inputs
+                .and_then(|row| row.auxiliary.as_ref())
                 .map_or(1.0, |auxiliary| {
                     modulation_auxiliary_depth(
                         auxiliary.source,
@@ -11510,8 +11519,8 @@ struct CompiledFxModRoute {
     amount: f64,
     bipolar: bool,
     full_sweep_index: Option<u8>,
-    // The authored route owns its curve. Keep only a bounded row index here.
-    auxiliary_row: Option<u8>,
+    // The authored route owns its input shaping. Keep only a bounded row index here.
+    shaped_row: Option<u8>,
 }
 
 // FX input curves live in the patch rather than expanding the fixed rack table.
@@ -11575,15 +11584,12 @@ impl CompiledModRoute {
     #[inline]
     fn value(&self, sources: &[f64; MOD_SOURCE_TABLE.len()]) -> f64 {
         let source = MOD_SOURCE_TABLE[self.source as usize];
-        let mut value = sources[self.source as usize];
-        if let Some(curve) = &self.input_curves[0] {
-            value = curve_mod_input(curve, source, value);
-        }
-        // Bipolar mode centres a unipolar source on zero. Sources that
-        // already swing around zero are left as they are.
-        if self.bipolar && !mod_source_is_bipolar(source) {
-            value = value * 2.0 - 1.0;
-        }
+        let mut value = modulation_primary_value(
+            source,
+            sources[self.source as usize],
+            self.input_curves[0].as_ref(),
+            self.bipolar,
+        );
         if let Some(auxiliary) = self.auxiliary {
             let index = auxiliary as usize;
             value *= modulation_auxiliary_depth(
@@ -11594,6 +11600,21 @@ impl CompiledModRoute {
             );
         }
         value * self.amount
+    }
+}
+
+#[inline]
+fn modulation_primary_value(
+    source: ModSource,
+    value: f64,
+    curve: Option<&ModInputCurve>,
+    bipolar: bool,
+) -> f64 {
+    let value = curve.map_or(value, |curve| curve_mod_input(curve, source, value));
+    if bipolar && !mod_source_is_bipolar(source) {
+        2.0 * value - 1.0
+    } else {
+        value
     }
 }
 

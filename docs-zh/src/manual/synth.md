@@ -251,7 +251,7 @@ LFO 速率目标调节共享时钟。两个输入均可使用 LFO、步进调制
 
 宏为 `macro.1` … `macro.8`。步进音序器有 `step.rate`、`step.sync`、`step.division` 和 `step.smoothing`。
 
-效果架有自己的调制槽 `fxmod.N.*`，字段为 `source`、`parameter`、`fx_index` 和 `amount`。
+效果架有自己的调制槽 `fxmod.N.*`，字段为 `source`、`parameter`、`fx_index`、`amount` 和 `bipolar`。导入的主输入曲线会先塑造调制源，再进行双极性居中和辅助缩放。保留源预设或原生音色文档即可保留这些曲线。
 
 音符随机源为每个音符分别生成独立数值，持续至该音符结束。两个交替源在相邻起音时输出互补的 0 和 1。重播同一序列会产生相同的源值。音符编号源把 MIDI 音符 0–127 映射到 0–1。常量源输出 1。
 

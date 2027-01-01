@@ -113,6 +113,12 @@ impl SynthPatch {
             {
                 return Err("FX auxiliary modulation requires a native state document".into());
             }
+            if p.fx_mod_routes
+                .iter()
+                .any(|route| route.input_curve.is_some())
+            {
+                return Err("FX modulation input curves require a native state document".into());
+            }
             if p.note_ratio_pitch.iter().any(Option::is_some) {
                 return Err("note-source ratio pitch requires a native state document".into());
             }
@@ -1724,6 +1730,7 @@ mod tests {
             super::super::SynthFxType::Distortion,
         )];
         d.patch.fx_mod_routes = vec![super::super::FxModRoute {
+            input_curve: None,
             auxiliary: None,
             source: super::super::ModSource::Macro2,
             fx_index: 0,
@@ -1763,6 +1770,14 @@ mod tests {
             serde_json::to_value(&d.patch).unwrap(),
             serde_json::to_value(&restored).unwrap()
         );
+
+        d.patch.fx_mod_routes[0].input_curve =
+            super::super::ModInputCurve::from_points(&[[0.0, 1.0], [1.0, 0.0]]);
+        assert!(d.to_ocp_params().is_err());
+        let encoded = serde_json::to_value(&d).unwrap();
+        let decoded: PatchDocument = serde_json::from_value(encoded.clone()).unwrap();
+        assert!(decoded.validate().is_ok());
+        assert_eq!(serde_json::to_value(decoded).unwrap(), encoded);
 
         let mut too_many = document();
         too_many.patch.fx_mod_routes =

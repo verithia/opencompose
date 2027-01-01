@@ -527,6 +527,7 @@ fn offline_lfo_selection_matches_full_runtime_with_routes_and_automation() {
         release: 0.5,
         fx: vec![SynthFx::new(SynthFxType::Flanger)],
         fx_mod_routes: vec![FxModRoute {
+            input_curve: None,
             auxiliary: None,
             source: ModSource::Lfo4,
             fx_index: 0,
@@ -6427,6 +6428,7 @@ fn fixed_offline_voices_keep_fx_and_routed_envelopes_sample_exact() {
         }
         if fx_route {
             patch.fx_mod_routes.push(FxModRoute {
+                input_curve: None,
                 auxiliary: None,
                 source: ModSource::Env4,
                 fx_index: 0,
@@ -6486,6 +6488,7 @@ fn fx_parameter_modulation_changes_rendered_output() {
         patch.fx = vec![distortion];
         if with_route {
             patch.fx_mod_routes = vec![FxModRoute {
+                input_curve: None,
                 auxiliary: None,
                 source: ModSource::Macro2,
                 fx_index: 0,
@@ -6523,7 +6526,7 @@ fn fx_parameter_modulation_changes_rendered_output() {
 }
 
 #[test]
-fn inverted_fx_auxiliary_opens_and_closes_the_eq_without_allocating() {
+fn shaped_fx_primary_and_inverted_auxiliary_sweep_the_eq_without_allocating() {
     const RATE: u32 = 48_000;
     let mut eq = SynthFx::new(SynthFxType::Eq3);
     eq.set_param("high_freq", 71.0);
@@ -6537,6 +6540,7 @@ fn inverted_fx_auxiliary_opens_and_closes_the_eq_without_allocating() {
         unison_voices: 1,
         fx: vec![eq],
         fx_mod_routes: vec![FxModRoute {
+            input_curve: ModInputCurve::from_points(&[[0.0, 1.0], [1.0, 0.0]]),
             source: ModSource::Macro6,
             auxiliary: Some(FxAuxiliary {
                 source: ModSource::ModWheel,
@@ -6550,7 +6554,7 @@ fn inverted_fx_auxiliary_opens_and_closes_the_eq_without_allocating() {
         }],
         ..SynthPatch::default()
     };
-    patch.set_param("macro.6", 1.0);
+    patch.set_param("macro.6", 0.0);
     let mut synth = OpenSynth::new(patch);
     synth.prepare_live_parameters(RATE);
     let mut rms = [0.0; 3];
@@ -6586,6 +6590,7 @@ fn reverb_size_route_matches_a_static_size_and_bounds_the_decay() {
     let mut routed = dry_setting.clone();
     routed.macros[0] = 1.0;
     routed.fx_mod_routes = vec![FxModRoute {
+        input_curve: None,
         auxiliary: None,
         source: ModSource::Macro1,
         fx_index: 0,
@@ -6639,6 +6644,7 @@ fn amp_envelope_opens_rack_output_and_trim_offsets_sum_before_squaring() {
             fx_mod_routes: offsets
                 .iter()
                 .map(|&amount| FxModRoute {
+                    input_curve: None,
                     auxiliary: None,
                     source: ModSource::AmpEnvelope,
                     fx_index: 0,
@@ -6686,6 +6692,7 @@ fn sweet_bass_style_fx_routes_stay_finite_and_in_range() {
     patch.fx = vec![distortion, eq, flanger];
     patch.fx_mod_routes = vec![
         FxModRoute {
+            input_curve: None,
             auxiliary: None,
             source: ModSource::Macro2,
             fx_index: 0,
@@ -6694,6 +6701,7 @@ fn sweet_bass_style_fx_routes_stay_finite_and_in_range() {
             bipolar: false,
         },
         FxModRoute {
+            input_curve: None,
             auxiliary: None,
             source: ModSource::Macro4,
             fx_index: 1,
@@ -6702,6 +6710,7 @@ fn sweet_bass_style_fx_routes_stay_finite_and_in_range() {
             bipolar: false,
         },
         FxModRoute {
+            input_curve: None,
             auxiliary: None,
             source: ModSource::Macro7,
             fx_index: 1,
@@ -6710,6 +6719,7 @@ fn sweet_bass_style_fx_routes_stay_finite_and_in_range() {
             bipolar: false,
         },
         FxModRoute {
+            input_curve: None,
             auxiliary: None,
             source: ModSource::Lfo3,
             fx_index: 2,
@@ -6718,6 +6728,7 @@ fn sweet_bass_style_fx_routes_stay_finite_and_in_range() {
             bipolar: false,
         },
         FxModRoute {
+            input_curve: None,
             auxiliary: None,
             source: ModSource::Lfo4,
             fx_index: 2,
@@ -6726,6 +6737,7 @@ fn sweet_bass_style_fx_routes_stay_finite_and_in_range() {
             bipolar: false,
         },
         FxModRoute {
+            input_curve: None,
             auxiliary: None,
             source: ModSource::Macro8,
             fx_index: 2,
@@ -6777,6 +6789,7 @@ fn bipolar_fx_routes_centre_a_unipolar_macro() {
         distortion.set_param("mix", 0.5);
         patch.fx = vec![distortion];
         patch.fx_mod_routes = vec![FxModRoute {
+            input_curve: None,
             auxiliary: None,
             source: ModSource::Macro2,
             fx_index: 0,
@@ -6801,6 +6814,7 @@ fn fx_modulation_routes_roundtrip_through_params_and_json() {
     let patch = SynthPatch {
         fx: vec![SynthFx::new(SynthFxType::Distortion)],
         fx_mod_routes: vec![FxModRoute {
+            input_curve: None,
             auxiliary: None,
             source: ModSource::Macro2,
             fx_index: 0,
@@ -10444,6 +10458,7 @@ fn signed_modulation_schema_preserves_exact_envelope_route_and_fx_audio() {
         };
         expected.fx = vec![SynthFx::new(SynthFxType::Distortion)];
         expected.fx_mod_routes = vec![FxModRoute {
+            input_curve: None,
             auxiliary: None,
             source: ModSource::Macro2,
             fx_index: 0,
@@ -11461,6 +11476,7 @@ fn full_range_rack_cutoff_accumulates_offsets_before_clamping() {
     patch.macros[0] = 1.0;
     for amount in [0.8, -0.7] {
         patch.fx_mod_routes.push(FxModRoute {
+            input_curve: None,
             auxiliary: None,
             source: ModSource::Macro1,
             fx_index: 0,

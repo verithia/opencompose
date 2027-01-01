@@ -4231,6 +4231,29 @@ fn import_fx_mod_routes(
         if amount == 0.0 {
             continue;
         }
+        let input_curve = if flag(Some(module), "kParamMainCurveData", false) {
+            let curve = module
+                .get("flex")
+                .and_then(|curves| curves.get(0))
+                .and_then(mod_input_curve);
+            let (kind, class, message) = if curve.is_some() {
+                (
+                    ImportWarningKind::Approximation,
+                    "fx-route-input-curve-segments",
+                    "FX modulation input uses the stored points with the native envelope bend law.",
+                )
+            } else {
+                (
+                    ImportWarningKind::Unsupported,
+                    "fx-route-input-curve-unavailable",
+                    "The FX input curve is malformed or too large; the route uses an unshaped input.",
+                )
+            };
+            diagnostics.record(class, message, ImportContext { kind, ..context });
+            curve
+        } else {
+            None
+        };
         let bipolar = flag(Some(module), "kParamBipolar", false);
         // Center a unipolar input without doubling the fader sweep. The
         // engine's bipolar coordinate has twice the centered input's span.
@@ -4269,6 +4292,7 @@ fn import_fx_mod_routes(
             );
         }
         routes.push(FxModRoute {
+            input_curve,
             auxiliary,
             source,
             fx_index,
@@ -7436,11 +7460,13 @@ mod tests {
                 json!({"kParamMultiband": 1.0, "kParamRatio": 1.0}),
             ),
         ] {
-            for (source, bipolar, gain) in [
-                (0.0, true, -6.0),
-                (50.0, true, 0.0),
-                (100.0, true, 6.0),
-                (100.0, false, 12.0),
+            for (source, bipolar, curved, gain) in [
+                (0.0, true, false, -6.0),
+                (50.0, true, false, 0.0),
+                (100.0, true, false, 6.0),
+                (100.0, false, false, 12.0),
+                (25.0, true, true, 3.0),
+                (75.0, true, true, -3.0),
             ] {
                 let mut data = json!({
                     "Macro0": {"plainParams": {"kParamValue": source}},
@@ -7453,6 +7479,12 @@ mod tests {
                         }
                     }
                 });
+                if curved {
+                    data["ModSlot0"]["plainParams"]["kParamMainCurveData"] = json!(1.0);
+                    data["ModSlot0"]["flex"] = json!([{
+                        "numPoints": 1, "xVals": [0.0, 1.0], "yVals": [0.0, 1.0]
+                    }]);
+                }
                 data["FXRack0"] = json!({"FX": [{(effect): {"plainParams": settings.clone()}}]});
                 let routed = render(data.clone());
                 data.as_object_mut().unwrap().remove("ModSlot0");

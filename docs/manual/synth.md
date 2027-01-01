@@ -427,7 +427,9 @@ The macros are `macro.1` … `macro.8`. The step sequencer has `step.rate`,
 `step.sync`, `step.division` and `step.smoothing`.
 
 The FX rack has its own modulation slots, `fxmod.N.*`, with the fields `source`,
-`parameter`, `fx_index` and `amount`.
+`parameter`, `fx_index`, `amount` and `bipolar`. Imported primary transfer
+curves shape the source before bipolar centering and auxiliary scaling.
+Keep the original preset or a native patch document to preserve the curves.
 
 Note random sources hold independent values for the duration of each note.
 The alternate sources return complementary 0 and 1 values on successive
