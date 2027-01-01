@@ -1423,6 +1423,7 @@ fn omitted_params_use_the_module_defaults() {
     let fx = SynthFx {
         impulse: None,
         filter_cutoff: Default::default(),
+        filter_slope: None,
         fx_type: SynthFxType::Eq3,
         enabled: true,
         params: Vec::new(),
@@ -3374,4 +3375,40 @@ fn peak_filter_shapes_its_center_and_passes_both_outer_bands() {
     assert!((center - 0.5).abs() < 0.01, "{center}");
     assert!((high - 1.0).abs() < 0.04, "{high}");
     assert!(measure(800.0, 0.5) > 1.9);
+}
+
+#[test]
+fn imported_rack_filter_adds_the_requested_poles_only_to_the_wet_path() {
+    fn level(mode: f64, slope: RackFilterSlope) -> f64 {
+        let mut fx = SynthFx::new(SynthFxType::Filter);
+        fx.filter_slope = Some(slope);
+        let module = FxModule::from_patch(&fx, 0);
+        let mut values = [0.0; MAX_FX_VALUE_SLOTS];
+        values[0] = 1000.0;
+        values[2] = mode;
+        let mut filter = FilterState::default();
+        assert_eq!(
+            filter.process(0.2, -0.4, &values, 48000., &module),
+            (0.2, -0.4)
+        );
+        values[3] = 1.0;
+        let freq = if mode == 0.0 { 4000.0 } else { 250.0 };
+        let mut power = 0.0;
+        for i in 0..4800 {
+            let x = (2.0 * PI * freq * i as f64 / 48000.).sin();
+            let (l, r) = filter.process(x, 0., &values, 48000., &module);
+            if i >= 2400 {
+                assert!(r.abs() < 1e-10);
+                power += l * l;
+            }
+        }
+        10.0 * (power / 1200.0).log10()
+    }
+    use RackFilterSlope::*;
+    for mode in [0., 1.] {
+        let gains = [Db6, Db12, Db18, Db24].map(|s| level(mode, s));
+        for pair in gains.windows(2) {
+            assert!((11.0..14.0).contains(&(pair[0] - pair[1])), "{gains:?}");
+        }
+    }
 }

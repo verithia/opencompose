@@ -807,12 +807,7 @@ impl FilterModel {
     }
 }
 
-/// Loop feedback at the knob position. Four times resonance is the oscillation
-/// threshold; the margin keeps even the full-resonance loop strictly decaying.
-#[inline]
-fn moog_feedback(resonance: f64) -> f64 {
-    4.0 * resonance.clamp(0.0, 1.0) * MOOG_FEEDBACK_MARGIN
-}
+use fx::{FILTER_HEADROOM, moog_feedback};
 
 /// Passband trim for the state-variable family: removes the shelf that grows
 /// below the corner with resonance, normalised to the resonance-free setting.
@@ -2515,6 +2510,7 @@ impl SynthPatch {
                     module.impulse = source.impulse.clone();
                 }
                 module.filter_cutoff = source.filter_cutoff;
+                module.filter_slope = source.filter_slope;
             }
             module.enabled = enabled[index].unwrap_or(true);
             for (name, value) in std::mem::take(&mut values[index]) {
@@ -2584,6 +2580,7 @@ impl SynthPatch {
                 let defaults = fx_type.default_params();
                 module.fx_type = fx_type;
                 module.filter_cutoff = fx::RackFilterCutoff::Native;
+                module.filter_slope = None;
                 // Reuse entries where possible. A type change can grow or retire storage.
                 for (slot, (name, default)) in defaults.iter().enumerate() {
                     if let Some(entry) = module.params.get_mut(slot) {
@@ -6103,18 +6100,18 @@ impl FilterCoefficients {
                 // models the same passband loss without altering their Q.
                 // Leave 10 dB before the cubic and undo precisely that trim
                 // after it. This moves the knee without boosting quiet notes.
-                const HEADROOM: f64 = 3.162_277_660_168_379_5;
-                coefficients.drive_input = HEADROOM.recip();
+
+                coefficients.drive_input = FILTER_HEADROOM.recip();
                 coefficients.input_gain = if model.is_moog() {
                     // The numerator taps share the stage weight. Otherwise
                     // the fixed zero shifts the pole as well as the phase.
                     coefficients.moog_g /= 1.0 + MOOG_STAGE_ZERO;
                     coefficients.moog_k = MOOG_STAGE_ZERO * coefficients.moog_g;
                     // Restore level after the feedback loop's own limiter.
-                    coefficients.loop_output = HEADROOM;
+                    coefficients.loop_output = FILTER_HEADROOM;
                     1.0
                 } else {
-                    HEADROOM / (1.0 + moog_feedback(resonance))
+                    FILTER_HEADROOM / (1.0 + moog_feedback(resonance))
                 };
             }
             coefficients
@@ -6236,10 +6233,6 @@ const BUTTERWORTH_DAMPING: f64 = std::f64::consts::SQRT_2;
 
 /// Fixed per-stage zero of the Moog model.
 const MOOG_STAGE_ZERO: f64 = 0.29;
-
-/// Fraction of the four-times-resonance oscillation threshold we allow; the
-/// same margin as the TPT ladder, so the full-resonance loop strictly decays.
-const MOOG_FEEDBACK_MARGIN: f64 = 0.875;
 
 /// State-variable damping (reciprocal Q): `min(2 - 2*res^0.25, 1/g - g)`,
 /// clamped to [0, 2], where `g` is the sine prewarp of the corner.

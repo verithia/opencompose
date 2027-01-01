@@ -606,6 +606,29 @@ impl RackFilterCutoff {
     }
 }
 
+/// Loop feedback at the knob position. Four times resonance is the oscillation
+/// threshold; the margin keeps even the full-resonance loop strictly decaying.
+#[inline]
+pub fn moog_feedback(resonance: f64) -> f64 {
+    4.0 * resonance.clamp(0.0, 1.0) * MOOG_FEEDBACK_MARGIN
+}
+
+/// Fraction of the four-times-resonance oscillation threshold we allow; the
+/// same margin as the TPT ladder, so the full-resonance loop strictly decays.
+const MOOG_FEEDBACK_MARGIN: f64 = 0.875;
+
+/// Linear amplitude ratio for the wide-headroom voice and rack drive stages.
+pub const FILTER_HEADROOM: f64 = 3.162_277_660_168_379_5;
+
+/// Imported low/high pass roll-off in dB/octave. Native modules keep their own Q law.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RackFilterSlope {
+    Db6,
+    Db12,
+    Db18,
+    Db24,
+}
+
 /// One configured module in a patch's FX tree.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -619,6 +642,8 @@ pub struct SynthFx {
     pub impulse: Option<std::sync::Arc<ConvolutionImpulse>>,
     #[serde(default, skip_serializing_if = "RackFilterCutoff::is_native")]
     pub filter_cutoff: RackFilterCutoff,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_slope: Option<RackFilterSlope>,
 }
 
 impl SynthFx {
@@ -629,6 +654,7 @@ impl SynthFx {
             enabled: true,
             impulse: None,
             filter_cutoff: RackFilterCutoff::Native,
+            filter_slope: None,
             params: fx_type
                 .default_params()
                 .iter()
@@ -675,6 +701,7 @@ struct FxModule {
     level_out_slot: usize,
     impulse_timing: Option<ImpulseTiming>,
     filter_cutoff: RackFilterCutoff,
+    filter_slope: Option<RackFilterSlope>,
 }
 
 impl FxModule {
@@ -706,6 +733,7 @@ impl FxModule {
             level_out_slot: fx_param_slot(fx.fx_type, "level_out").unwrap_or(usize::MAX),
             impulse_timing: fx.impulse.as_deref().map(ConvolutionImpulse::timing),
             filter_cutoff: fx.filter_cutoff,
+            filter_slope: fx.filter_slope,
         }
     }
 
@@ -759,6 +787,7 @@ impl Default for FxModule {
             level_out_slot: usize::MAX,
             impulse_timing: None,
             filter_cutoff: RackFilterCutoff::Native,
+            filter_slope: None,
         }
     }
 }
@@ -1389,6 +1418,7 @@ pub fn peak_band_gain(resonance: f64) -> f64 {
 
 #[derive(Debug, Clone, Copy, Default)]
 struct FilterState {
+    extra: [[f64; 2]; 2],
     ic1: [f64; 2],
     ic2: [f64; 2],
 }
@@ -1425,28 +1455,36 @@ impl FilterState {
         right: f64,
         values: &[f64; MAX_FX_VALUE_SLOTS],
         sr: f64,
-        cutoff_range: RackFilterCutoff,
+        module: &FxModule,
     ) -> (f64, f64) {
-        let (min, max) = cutoff_range.bounds();
+        let (min, max) = module.filter_cutoff.bounds();
         let cutoff = values[0].clamp(min, max).min(sr * 0.45);
         let resonance = values[1].clamp(0.0, 0.95);
         let mode = values[2].round() as i32;
         let mix = values[3].clamp(0.0, 1.0);
         let drive = values[5].clamp(0.0, 1.0);
+        let slope = module.filter_slope.filter(|_| matches!(mode, 0 | 1));
+        let headroom = if slope.is_some() {
+            FILTER_HEADROOM
+        } else {
+            1.0
+        };
         // Match the voice filter's bounded cubic input stage. Apply it only to
         // the wet path and keep legacy zero-drive patches transparent here.
         let (driven_left, driven_right) = if drive > f64::EPSILON {
             let gain = (1.0 + drive).powi(4);
             let shape = |input: f64| {
-                let x = (input * gain).clamp(-1.5, 1.5);
-                x - (4.0 / 27.0) * x * x * x
+                let x = (input * gain / headroom).clamp(-1.5, 1.5);
+                headroom * (x - (4.0 / 27.0) * x * x * x)
             };
             (shape(left), shape(right))
         } else {
             (left, right)
         };
         let g = (PI * cutoff / sr).tan();
-        let k = if mode == 4 {
+        let k = if slope.is_some() {
+            (2.0 - 2.0 * resonance.sqrt().sqrt()).max(0.1)
+        } else if mode == 4 {
             (2.0 * (1.0 - resonance).powi(2)).max(0.10)
         } else {
             2.0 - 1.9 * resonance
@@ -1454,8 +1492,33 @@ impl FilterState {
         let a1 = 1.0 / (1.0 + g * (g + k));
         let a2 = g * a1;
         let a3 = g * a2;
-        let wet_left = self.process_channel(0, driven_left, a1, a2, a3, k, mode);
-        let wet_right = self.process_channel(1, driven_right, a1, a2, a3, k, mode);
+        // One first-order section for 6 dB, a resonant pair for 12 dB,
+        // then one or two additional real poles for the steeper slopes.
+        let extra = match slope {
+            Some(RackFilterSlope::Db6 | RackFilterSlope::Db18) => 1,
+            Some(RackFilterSlope::Db24) => 2,
+            _ => 0,
+        };
+        let trim = if slope.is_some() && slope != Some(RackFilterSlope::Db6) {
+            (1.0 + moog_feedback(resonance)).recip()
+        } else {
+            1.0
+        };
+        let mut channel = |ch: usize, input: f64| {
+            let mut wet = if slope == Some(RackFilterSlope::Db6) {
+                input
+            } else {
+                self.process_channel(ch, input, a1, a2, a3, k, mode)
+            };
+            for state in &mut self.extra[ch][..extra] {
+                let delta = (wet - *state) * (g / (1.0 + g));
+                let low = *state + delta;
+                *state = low + delta;
+                wet = if mode == 1 { wet - low } else { low };
+            }
+            wet * trim
+        };
+        let (wet_left, wet_right) = (channel(0, driven_left), channel(1, driven_right));
         let (wet_left, wet_right) = if mode == 4 {
             // Combine the normalized band with the input. Negative band gain
             // cuts the center; positive band gain raises it while both
@@ -4458,9 +4521,7 @@ impl SynthFxChain {
             SynthFxType::Compressor => self.compressors[index].process(left, right, values),
             SynthFxType::Eq3 => self.equalizers[index].process(left, right, values, sr),
             SynthFxType::Phaser => self.phasers[index].process(left, right, values, sr),
-            SynthFxType::Filter => {
-                self.filters[index].process(left, right, values, sr, module.filter_cutoff)
-            }
+            SynthFxType::Filter => self.filters[index].process(left, right, values, sr, &module),
             SynthFxType::Utils => self.utils[index].process(left, right, values, sr),
             SynthFxType::Delay => self.delays[module.time_slot].process(left, right, &module, sr),
             SynthFxType::Reverb => self.reverbs[module.time_slot].process(left, right, values, sr),

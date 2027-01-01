@@ -52,7 +52,7 @@ use oc_synth_core::synth::{
     SynthFxType, SynthPatch, VoiceFxRoute, VoiceFxRouting, VoiceOutput, VoiceSendTarget, WarpMode,
     Waveform, mod_source_is_bipolar, modulation_auxiliary_depth,
 };
-use oc_synth_fx::{MAX_SYNTH_FX, RackFilterCutoff};
+use oc_synth_fx::{MAX_SYNTH_FX, RackFilterCutoff, RackFilterSlope};
 
 /// Container marker that identifies a foreign preset file.
 pub const MAGIC: &[u8] = b"XferJson\0";
@@ -3638,6 +3638,20 @@ fn collect_rack_modules(
             params: preset_fx_params(fx_type, module, diagnostics, context),
             impulse: None,
             filter_cutoff: RackFilterCutoff::Native,
+            filter_slope: if fx_type == SynthFxType::Filter {
+                let id = plain_str(Some(module), "kParamType")
+                    .or_else(|| plain_str(Some(module), "kParamMode"))
+                    .unwrap_or_default();
+                match id.to_ascii_uppercase().as_str() {
+                    "L6" | "H6" => Some(RackFilterSlope::Db6),
+                    "L12" | "H12" => Some(RackFilterSlope::Db12),
+                    "L18" | "H18" => Some(RackFilterSlope::Db18),
+                    "L24" | "H24" => Some(RackFilterSlope::Db24),
+                    _ => None,
+                }
+            } else {
+                None
+            },
         };
         // Splitter counts address the preset modules; skipped children shift the
         // branches, so rewrite the counts in imported units.
@@ -4577,7 +4591,10 @@ fn preset_fx_params(
         }
         SynthFxType::Filter => {
             set("cutoff", number("kParamFreq").map(fx_cutoff));
-            set("resonance", number("kParamReso").map(normalize_percent));
+            set(
+                "resonance",
+                Some(normalize_percent(number("kParamReso").unwrap_or_default())),
+            );
             set("drive", number("kParamDrive").map(normalize_percent));
             if let Some(id) = plain_str(Some(module), "kParamType")
                 .or_else(|| plain_str(Some(module), "kParamMode"))
@@ -5293,6 +5310,29 @@ mod tests {
         let patch = synthetic_preset(data).to_synth_patch(None);
         assert!(patch.filter2_enabled);
         assert_eq!(patch.filter_routing, FilterRouting::Serial);
+    }
+
+    #[test]
+    fn rack_filter_preserves_order_and_omitted_resonance_across_patch_reload() {
+        for (name, slope) in [
+            ("H6", RackFilterSlope::Db6),
+            ("L12", RackFilterSlope::Db12),
+            ("L18", RackFilterSlope::Db18),
+            ("H24", RackFilterSlope::Db24),
+        ] {
+            let patch = synthetic_preset(
+                json!({"FXRack0":{"FX":[{"FXFilter":{"plainParams":{"kParamType":name}}}]}}),
+            )
+            .to_synth_patch(None);
+            let restored: SynthPatch =
+                serde_json::from_value(serde_json::to_value(&patch).unwrap()).unwrap();
+            assert_eq!(restored.fx[0].filter_slope, Some(slope));
+            assert!(
+                restored.fx[0]
+                    .params
+                    .contains(&("resonance".to_string(), 0.0))
+            );
+        }
     }
 
     #[test]
