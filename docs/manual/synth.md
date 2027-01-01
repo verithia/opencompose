@@ -549,6 +549,8 @@ How the mapping behaves:
 - With no source destination specified, oscillator A feeds filter 1 and
   the other sources bypass the voice filters. Explicit routes select the
   destination for their source.
+- Level modulation can open an enabled source whose fader starts at zero.
+  A disabled source remains silent.
 - Successfully imported sample and multisample oscillators keep their A, B,
   or C slot. Their level route can modulate that layer, including one that
   starts at zero. Level changes reach the layer before the owning voice's

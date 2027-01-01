@@ -935,7 +935,7 @@ impl ForeignPreset {
         patch.mod_routes.clear();
         patch.mod_routes.reserve(MOD_SLOT_COUNT);
         let native_oscillators = [!a_sample, !b_sample, !c_sample];
-        let oscillators = [osc_a, osc_b, osc_c];
+        let oscillators = [osc_a, osc_b, osc_c, noise, sub];
         let oscillator_modes = [mode_a, mode_b, mode_c].map(|mode| mode.map(|(kind, _)| kind));
         let oscillator_levels = [a_level, b_level, c_level];
         let mut reported_silent_samples = [false; 3];
@@ -965,6 +965,16 @@ impl ForeignPreset {
                 ..
             } = route;
             let destination_instance = route.destination_instance.unwrap_or(0);
+            // An off source and an enabled source at zero both have a zero
+            // base level. Only the enabled source can be opened by its fader.
+            if destination_param == "kParamVolume"
+                && is_oscillator_route_module(destination_module)
+                && let Ok(slot) = usize::try_from(destination_instance)
+                && let Some(&oscillator) = oscillators.get(slot)
+                && !enabled(oscillator, slot == 0)
+            {
+                continue;
+            }
             let oscillator_slot = usize::try_from(destination_instance).ok().filter(|&index| {
                 index < oscillator_modes.len() && is_oscillator_route_module(destination_module)
             });
@@ -8818,6 +8828,42 @@ mod tests {
                 let scaled = render(patch, 64);
                 assert_eq!(scaled, expected);
                 assert!(scaled.iter().any(|[left, _]| left.abs() > 0.001));
+            }
+        }
+    }
+
+    #[test]
+    fn source_volume_routes_raise_zero_faders_only_on_enabled_sources() {
+        for slot in 0..5 {
+            for state in [None, Some(false), Some(true)] {
+                let mut data = json!({
+                    "Macro0": { "plainParams": { "kParamValue": 100.0 } },
+                    "ModSlot0": {
+                        "source": [25, 0], "destModuleTypeString": "Oscillator",
+                        "destModuleID": slot, "destModuleParamName": "kParamVolume",
+                        "plainParams": { "kParamAmount": 50.0 }
+                    }
+                });
+                for other in 0..5 {
+                    if other != slot {
+                        data[format!("Oscillator{other}")] =
+                            json!({ "plainParams": { "kParamEnable": 0.0 } });
+                    }
+                }
+                let mut params = json!({ "kParamVolume": 0.0 });
+                if let Some(on) = state {
+                    params["kParamEnable"] = json!(if on { 1.0 } else { 0.0 });
+                }
+                data[format!("Oscillator{slot}")] = json!({ "plainParams": params });
+                let patch = synthetic_preset(data).to_synth_patch(None);
+                let enabled = state.unwrap_or(slot == 0);
+                assert_eq!(patch.mod_routes.len(), usize::from(enabled), "slot {slot}");
+                let mut synth = oc_synth_core::synth::OpenSynth::new(patch);
+                synth.note_on(0, 60, 96);
+                let audible = (0..1024)
+                    .map(|_| synth.next_stereo(48_000))
+                    .any(|[left, right]| left.abs().max(right.abs()) > 1e-5);
+                assert_eq!(audible, enabled, "slot {slot}, enable {state:?}");
             }
         }
     }
