@@ -81,7 +81,7 @@ fn lfo_rate_polarity_and_auxiliary_match_audio_from_the_effective_hz() {
     let reference = render(patch.clone());
     for (source, invert_aux, bipolar, expected_rate) in [
         (1.0, false, false, 10.0),
-        (1.0, true, false, 2.5),
+        (1.0, true, false, 5.0),
         (0.0, false, true, 2.5),
         (0.5, false, true, 5.0),
         (0.0, false, false, 5.0),

@@ -1161,7 +1161,7 @@ pub struct ModRoute {
     /// dynamic source as per-voice depth. `None` means unity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auxiliary: Option<ModSource>,
-    /// Negates the auxiliary source.
+    /// Complements unipolar auxiliary values and negates bipolar values.
     #[serde(default, skip_serializing_if = "is_false")]
     pub auxiliary_inverted: bool,
     /// Transfer curves for the primary and auxiliary inputs, before polarity.
@@ -4079,6 +4079,23 @@ pub fn mod_source_is_bipolar(source: ModSource) -> bool {
         source,
         ModSource::Step | ModSource::Keytrack | ModSource::PitchBend | ModSource::Timbre
     )
+}
+
+/// Compute an auxiliary depth multiplier in the source's native range.
+pub fn modulation_auxiliary_depth(
+    source: ModSource,
+    value: f64,
+    curve: Option<&ModInputCurve>,
+    inverted: bool,
+) -> f64 {
+    let value = curve.map_or(value, |curve| curve_mod_input(curve, source, value));
+    if !inverted {
+        value
+    } else if mod_source_is_bipolar(source) {
+        -value
+    } else {
+        1.0 - value
+    }
 }
 
 /// Numeric `mod.*.source` id of a source: the inverse of `mod_source_from_value`.
@@ -10913,14 +10930,12 @@ impl CompiledModRoute {
         }
         if let Some(auxiliary) = self.auxiliary {
             let index = auxiliary as usize;
-            let mut auxiliary = sources[index];
-            if let Some(curve) = &self.input_curves[1] {
-                auxiliary = curve_mod_input(curve, MOD_SOURCE_TABLE[index], auxiliary);
-            }
-            if self.auxiliary_inverted {
-                auxiliary = -auxiliary;
-            }
-            value *= auxiliary;
+            value *= modulation_auxiliary_depth(
+                MOD_SOURCE_TABLE[index],
+                sources[index],
+                self.input_curves[1].as_ref(),
+                self.auxiliary_inverted,
+            );
         }
         value * self.amount
     }

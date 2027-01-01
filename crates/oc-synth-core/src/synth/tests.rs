@@ -5291,7 +5291,28 @@ fn auxiliary_source_scales_and_inverts_the_route() {
         auxiliary_inverted: true,
         ..route
     };
-    assert!((inverted.value(&sources) + 0.6).abs() < 1e-12);
+    for (value, expected) in [(0.0, 0.6), (0.5, 0.3), (1.0, 0.0)] {
+        sources[ModSource::Macro6 as usize] = value;
+        assert!((inverted.value(&sources) - expected).abs() < 1e-12);
+    }
+    let shaped = CompiledModRoute {
+        input_curves: [
+            None,
+            ModInputCurve::from_points(&[[0.0, 0.0], [0.5, 0.25], [1.0, 1.0]]),
+        ],
+        ..inverted
+    };
+    sources[ModSource::Macro6 as usize] = 0.5;
+    assert!((shaped.value(&sources) - 0.45).abs() < 1e-12);
+
+    let signed = CompiledModRoute {
+        auxiliary: Some(ModSource::Keytrack as u8),
+        ..inverted
+    };
+    sources[ModSource::Keytrack as usize] = -0.5;
+    assert!((signed.value(&sources) - 0.3).abs() < 1e-12);
+    sources[ModSource::Keytrack as usize] = 0.5;
+    assert!((signed.value(&sources) + 0.3).abs() < 1e-12);
 }
 
 #[test]
@@ -8437,9 +8458,15 @@ fn route_bipolar_and_aux_params_change_the_rendered_cutoff() {
     assert!(open > closed, "aux gate did not open the route");
     gated.set_param("mod.1.aux_invert", 1.0);
     let inverted = render(&gated);
-    assert!(
-        inverted < closed,
-        "inverted aux did not flip the route direction"
+    assert_eq!(
+        inverted, closed,
+        "the maximum aux value closes the inverted gate"
+    );
+    gated.set_param("macro.2", 0.0);
+    assert_eq!(
+        render(&gated),
+        open,
+        "the minimum aux value opens the inverted gate"
     );
 
     // A bipolar route re-centres a unipolar macro, so macro 0 pushes down.

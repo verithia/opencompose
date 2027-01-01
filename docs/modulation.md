@@ -96,7 +96,10 @@ timing with equal segment durations and interpolates each coordinate with a
 spline. Each matrix input can carry up to eight transfer points. A bend
 of 0.5 gives a straight segment. Other bends reuse the envelope shape law
 before polarity and auxiliary scaling. A rising segment with bend 0.25
-reaches 0.9375 at the midpoint. Bend 0.75 gives 0.0625.
+reaches 0.9375 at the midpoint. Bend 0.75 gives 0.0625. Auxiliary inversion
+follows the input curve. It complements a unipolar depth and reverses the sign
+of a bipolar depth. An inverted macro therefore opens the route at zero and
+closes it at one.
 
 ## 2. LFO parameters
 

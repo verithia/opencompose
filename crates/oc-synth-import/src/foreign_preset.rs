@@ -47,7 +47,8 @@ use oc_synth_core::synth::{
     CustomWavetable, FilterMode, FilterRouting, FxModRoute, FxParam, LfoRateState, LfoSettings,
     LfoShape, LfoShapeType, LfoSyncGrid, MacroRouteError, MacroRouteGraph, ModDestination,
     ModRoute, ModSource, SourceFilterRoute, SourceFilterTarget, SubShape, SynthFx, SynthFxType,
-    SynthPatch, WarpMode, Waveform, mod_source_is_bipolar,
+    SynthPatch, WarpMode, Waveform, macro_mod_source, mod_source_is_bipolar,
+    modulation_auxiliary_depth,
 };
 use oc_synth_fx::MAX_SYNTH_FX;
 
@@ -936,8 +937,8 @@ impl ForeignPreset {
             }
             // `source[1]` is the preset's auxiliary scaling source (for example
             // LFO 5 x Macro 6). It is kept as a live source rather than folded
-            // into the amount, so a macro at 0 gates the route now and a later
-            // macro change brings it back without re-importing.
+            // into the amount, so a macro can open and close the route after
+            // import.
             let auxiliary = match route.auxiliary(&available_path_outputs) {
                 Ok(source) => source,
                 Err(id) => {
@@ -1036,13 +1037,12 @@ impl ForeignPreset {
             };
             let auxiliary_inverted = auxiliary.is_some() && inverted_auxiliary;
             let amount = if matches!(oscillator_control, Some(OscillatorRouteControl::Detune)) {
-                let direction = if auxiliary_inverted { -1.0 } else { 1.0 };
                 let two_sided = bipolar
                     || mod_source_is_bipolar(source)
                     || auxiliary.is_some_and(mod_source_is_bipolar);
-                let Some(depth) = oscillator_slot.and_then(|index| {
-                    detune_route_amount(oscillators[index], direction * amount, two_sided)
-                }) else {
+                let Some(depth) = oscillator_slot
+                    .and_then(|index| detune_route_amount(oscillators[index], amount, two_sided))
+                else {
                     diagnostics.record(
                         format!("mod-depth-unsupported:{destination_module}.{destination_param}"),
                         "The stored unison detune has no usable modulation range in OpenSynth; the route is omitted.",
@@ -1050,7 +1050,7 @@ impl ForeignPreset {
                     );
                     continue;
                 };
-                direction * depth
+                depth
             } else {
                 amount.clamp(-1.0, 1.0)
             };
@@ -2831,14 +2831,15 @@ impl<'a> VoiceModulation<'a> {
         ) else {
             return false;
         };
+        if auxiliary == Some(ModSource::Constant)
+            && static_auxiliary_depth(self.row, ModSource::Constant, 1.0) == 0.0
+        {
+            return false;
+        }
         self.bipolar
             || mod_source_is_bipolar(source)
             || auxiliary.is_some_and(mod_source_is_bipolar)
-            || if auxiliary.is_some() && self.inverted_auxiliary {
-                self.amount < 0.0
-            } else {
-                self.amount > 0.0
-            }
+            || self.amount > 0.0
     }
 }
 
@@ -3794,19 +3795,9 @@ fn import_fx_mod_routes(
         let auxiliary_scale = match auxiliary_id {
             None if auxiliary.is_none_or(Value::is_null) => 1.0,
             Some(0) => 1.0,
-            // Fixed is a constant unity depth.
-            Some(FIXED_MOD_SOURCE) => {
-                if flag(Some(module), "kParamAuxInverted", false) {
-                    diagnostics.record(
-                        "fx-route-aux-inversion:fixed",
-                        "Fixed auxiliary depth remains at unity because FX routes do not support auxiliary inversion.",
-                        ImportContext { kind: ImportWarningKind::Approximation, ..context },
-                    );
-                }
-                1.0
-            }
+            Some(FIXED_MOD_SOURCE) => static_auxiliary_depth(module, ModSource::Constant, 1.0),
             id => {
-                let Some(scale) = id.and_then(|id| macro_source_value(data, id)) else {
+                let Some((source, value)) = id.and_then(|id| macro_auxiliary(data, id)) else {
                     let id = id.map_or_else(|| "invalid".to_owned(), |id| id.to_string());
                     diagnostics.record(
                         format!("fx-route-aux-source:{id}"),
@@ -3817,10 +3808,10 @@ fn import_fx_mod_routes(
                 };
                 diagnostics.record(
                     "fx-route-aux-macro",
-                    "This FX route uses the macro's saved value as a fixed depth. Live auxiliary changes and auxiliary inversion are unavailable.",
+                    "This FX route uses the macro's saved value as a fixed depth. Live auxiliary changes are unavailable.",
                     ImportContext { kind: ImportWarningKind::Approximation, ..context },
                 );
-                scale
+                static_auxiliary_depth(module, source, value)
             }
         };
         let amount = (amount * auxiliary_scale).clamp(-1.0, 1.0);
@@ -4499,14 +4490,29 @@ fn preset_output_fader(value: Option<f64>) -> f64 {
     oc_device_schema::synth::OUTPUT_FADER.max * value.unwrap_or(0.5).clamp(0.0, 1.0)
 }
 
+fn static_auxiliary_depth(row: &Value, source: ModSource, value: f64) -> f64 {
+    let curve = flag(Some(row), "kParamAuxCurveData", false)
+        .then(|| {
+            row.get("flex")
+                .and_then(|curves| curves.get(1))
+                .and_then(mod_input_curve)
+        })
+        .flatten();
+    modulation_auxiliary_depth(
+        source,
+        value,
+        curve.as_ref(),
+        flag(Some(row), "kParamAuxInverted", false),
+    )
+}
+
 /// Macro 1..8 are source ids 25..32 and store 0..100.
-fn macro_source_value(data: &Value, source: i64) -> Option<f64> {
-    let index = source.checked_sub(25)?;
-    if !(0..8).contains(&index) {
-        return None;
-    }
-    let module = data.get(format!("Macro{index}"))?;
-    Some((plain_num(Some(module), "kParamValue").unwrap_or(0.0) / 100.0).clamp(0.0, 1.0))
+fn macro_auxiliary(data: &Value, id: i64) -> Option<(ModSource, f64)> {
+    let index = usize::try_from(id.checked_sub(25)?).ok()?;
+    let source = macro_mod_source(index)?;
+    let module = data.get(format!("Macro{index}"));
+    let value = (plain_num(module, "kParamValue").unwrap_or(0.0) / 100.0).clamp(0.0, 1.0);
+    Some((source, value))
 }
 
 fn frequency_to_tone(value: f64) -> f64 {
@@ -5242,7 +5248,7 @@ mod tests {
                 "plainParams": { "kParamAmount": amount, "kParamBipolar": bipolar },
             })
         };
-        let data = json!({
+        let mut data = json!({
             "Oscillator0": oscillator(0, 0.16),
             "Oscillator1": oscillator(1, 0.25),
             "Oscillator2": oscillator(2, 0.25),
@@ -5252,6 +5258,8 @@ mod tests {
             "ModSlot3": route("GranularOsc", 0, 40.0, 0.0),
             "ModSlot4": route("SampleOsc", 2, 40.0, 0.0),
         });
+        data["ModSlot0"]["source"][1] = json!(26);
+        data["ModSlot0"]["plainParams"]["kParamAuxInverted"] = json!(1.0);
         let mut diagnostics = ImportDiagnostics::default();
         let patch = synthetic_preset(data).to_synth_patch_diagnosed(None, &mut diagnostics);
         assert_eq!(patch.mod_routes.len(), 3);
@@ -5612,6 +5620,41 @@ mod tests {
                 && warning.context.kind == ImportWarningKind::Approximation
         }));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn imported_fx_auxiliary_folds_the_saved_curve_and_polarity() {
+        for (auxiliary, value, expected) in [
+            (25, None, Some(0.8)),
+            (25, Some(50.0), Some(0.6)),
+            (25, Some(100.0), None),
+            (FIXED_MOD_SOURCE, None, None),
+        ] {
+            let mut data = json!({
+                "FXRack0": {"FX": [{"type": 4, "FXDelay": {"plainParams": {}}}]},
+                "ModSlot0": {
+                    "source": [38, auxiliary], "destModuleTypeString": "FXDelay",
+                    "destModuleID": 0, "destModuleParamName": "kParamWet",
+                    "plainParams": {
+                        "kParamAmount": 80.0, "kParamAuxInverted": 1.0, "kParamAuxCurveData": 1.0
+                    },
+                    "flex": [
+                        {},
+                        {"numPoints": 2, "xVals": [0.0, 0.5, 1.0], "yVals": [1.0, 0.75, 0.0]}
+                    ]
+                }
+            });
+            if let Some(value) = value {
+                data["Macro0"] = json!({"plainParams": {"kParamValue": value}});
+            }
+            let patch = synthetic_preset(data).to_synth_patch(None);
+            if let Some(expected) = expected {
+                assert_eq!(patch.fx_mod_routes.len(), 1);
+                assert!((patch.fx_mod_routes[0].amount - expected).abs() < 1e-12);
+            } else {
+                assert!(patch.fx_mod_routes.is_empty());
+            }
+        }
     }
 
     #[test]
@@ -7904,9 +7947,9 @@ mod tests {
             },
             "Macro0": { "plainParams": { "kParamValue": 100.0 } },
             "ModSlot0": {
-                "source": [25, 0], "destModuleTypeString": "SampleOsc",
+                "source": [25, 26], "destModuleTypeString": "SampleOsc",
                 "destModuleID": 0, "destModuleParamName": "kParamVolume",
-                "plainParams": { "kParamAmount": 25.0 },
+                "plainParams": { "kParamAmount": 25.0, "kParamAuxInverted": 1.0 },
             },
         });
         let mut diagnostics = ImportDiagnostics::default();

@@ -367,7 +367,7 @@ The routes are `mod.1` … `mod.64`. Each one has these fields:
 | `mod.N.bipolar` | recenter a unipolar source on zero |
 | `mod.N.curve` | −1…1 shaping exponent around identity |
 | `mod.N.slew_up`, `mod.N.slew_down` | one-pole rise/fall in seconds |
-| `mod.N.aux`, `mod.N.aux_invert` | second source that multiplies the route depth: `0` none, `1`–`45` the source ids above plus one; `aux_invert` negates it |
+| `mod.N.aux`, `mod.N.aux_invert` | second source that multiplies the route depth: `0` none, `1`–`45` the source ids above plus one; `aux_invert` applies `1 − x` to unipolar values and `−x` to bipolar values |
 
 Filter output modulation adds up to two fader units at full depth before
 clamping the fader to 0–2.
