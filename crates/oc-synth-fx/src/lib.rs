@@ -2539,16 +2539,26 @@ impl MultibandState {
         let imported = uses_imported_gain_range(SynthFxType::Multiband, values);
         let threshold_slot = fx_param_slot(SynthFxType::Multiband, "global_threshold")
             .expect("multiband defines a global threshold");
-        // Scale the distance from BOTH down and up knees to the detector ceiling
-        // symmetrically so the deadband ratio stays invariant across the fader.
+        // Scale downward knees across the full fader range. Scale upward knees
+        // downward alongside them only above midpoint (threshold_scale > 1.0);
+        // below midpoint, keep upward knees at their authored thresholds so
+        // backing off global threshold toward zero never lifts upward expansion
+        // above 0 dBFS.
         let threshold_scale =
             (values[threshold_slot].clamp(0.0, 1.0) / MULTIBAND_THRESHOLD_MIDPOINT).powi(2);
         let threshold_ceiling = oc_dsp::multiband::MAX_THRESHOLD_DB;
-        let scale_knee = |knee: f64| {
+        let scale_down_knee = |knee: f64| {
             if threshold_scale == 1.0 {
                 knee
             } else {
                 threshold_ceiling - (threshold_ceiling - knee) * threshold_scale
+            }
+        };
+        let scale_up_knee = |knee: f64| {
+            if threshold_scale > 1.0 {
+                threshold_ceiling - (threshold_ceiling - knee) * threshold_scale
+            } else {
+                knee
             }
         };
         for (slot, (name, _)) in SynthFxType::Multiband.default_params().iter().enumerate() {
@@ -2583,7 +2593,7 @@ impl MultibandState {
             }
         }
         // Apply per-band thresholds (and imported extended ratios/makeups) after
-        // general params so symmetric global scaling and extended bounds win.
+        // general params so global scaling and extended bounds win.
         const BAND_SLOTS: [(usize, usize, usize, usize, usize); 3] = [
             (10, 11, 13, 14, 18),
             (20, 21, 23, 24, 28),
@@ -2597,8 +2607,8 @@ impl MultibandState {
         for (band, (down_slot, up_slot, ratio_slot, ratio_below_slot, makeup_slot)) in
             BAND_SLOTS.into_iter().enumerate()
         {
-            let down = scale_knee(values[down_slot]);
-            let up = scale_knee(values[up_slot]);
+            let down = scale_down_knee(values[down_slot]);
+            let up = scale_up_knee(values[up_slot]).min(down);
             if imported {
                 compressor.set_synth_band_thresholds_db(band, down, up);
                 compressor.set_synth_band_ratio(band, values[ratio_slot], values[ratio_below_slot]);

@@ -12197,7 +12197,7 @@ fn mod_route_curves_quantized_octave_and_fx_slew_behave_accurately() {
         input_curves: Default::default(),
         bipolar: false,
         destination: ModDestination::OscillatorAPitch,
-        amount: 0.3029 * 96.0,
+        amount: 48.0,
         curve: 0.0,
         curve_in: 0.0,
         aux_curve: 0.0,
@@ -12208,7 +12208,10 @@ fn mod_route_curves_quantized_octave_and_fx_slew_behave_accurately() {
         slew_down: 1.0,
         pitch_step_semitones: 12.0,
     };
+    // 0.4103 * 48 = 19.69 st -> truncates to +12 st; 0.15 * 48 = 7.2 st -> 0 st.
     assert_eq!(octave.value(&sources), 12.0);
+    sources[ModSource::Macro7 as usize] = 0.15;
+    assert_eq!(octave.value(&sources), 0.0);
 
     // Asymmetric FX slew rises smoothly on upward step and drops immediately on fall.
     let mut dist = SynthFx::new(SynthFxType::Distortion);
@@ -12474,13 +12477,21 @@ fn voice_formant_comb_h6n_dj_mixer_scream_and_wasp_process_without_allocating() 
         "DJ center: {dj_lo}, {dj_hi}"
     );
 
-    // Scream & Wasp nonlinear SVFs stay finite and pass passband cleanly.
+    // Scream & Wasp nonlinear SVFs stay finite and hold passband unity even at
+    // low cutoffs (no integrator-state capacitor leak).
     for model in [FilterModel::Scream, FilterModel::Wasp] {
         let pass = measure_voice(model, FilterMode::LowPass, 2_000.0, 0.85, 0.7, 200.0);
         let stop = measure_voice(model, FilterMode::LowPass, 2_000.0, 0.85, 0.7, 10_000.0);
         assert!(
             pass > 0.5 && stop < pass * 0.2,
             "{model:?}: pass={pass} stop={stop}"
+        );
+        // Critically damped 2-pole LP at 120 Hz has theoretical magnitude
+        // 1 / (1 + (20/120)^2) = 0.973 at 20 Hz; lossless integrators hold it.
+        let low_pass = measure_voice(model, FilterMode::LowPass, 120.0, 0.0, 0.0, 20.0);
+        assert!(
+            low_pass > 0.93,
+            "{model:?} low-cutoff passband must not leak: {low_pass}"
         );
     }
 }

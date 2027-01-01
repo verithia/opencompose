@@ -288,9 +288,9 @@ impl SpectralSource {
             FrameLimitedDecodeError::Decode(error) => SpectralSourceError::Decode(error),
         })?;
         let channels = sample.channels();
-        // Equal-power channel fold (1 / sqrt(C)) preserves broadband stereo RMS
-        // instead of dropping uncorrelated stereo content by 3 dB.
-        let inv_scale = 1.0 / (channels.max(1) as f64).sqrt();
+        // Arithmetic channel average preserves unity gain on coherent stereo
+        // and mono-in-stereo assets without adding +3 dB broadband inflation.
+        let inv_scale = 1.0 / channels.max(1) as f64;
         let source = Self::analyze(
             sample.frame_count(),
             f64::from(sample.rate()),

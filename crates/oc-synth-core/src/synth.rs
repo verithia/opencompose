@@ -6430,12 +6430,12 @@ impl StateVariableFilter {
             self.integrator_one = 2.0 * band_sat - self.integrator_one;
             self.integrator_two = 2.0 * low - self.integrator_two;
         } else {
-            // Gentle CMOS odd-order saturation on both integrators with exact
-            // unity slope around zero.
-            let next_one = 2.0 * band - self.integrator_one;
-            let next_two = 2.0 * low - self.integrator_two;
-            self.integrator_one = fast_tanh(next_one * 1.5) * (1.0 / 1.5);
-            self.integrator_two = fast_tanh(next_two * 1.5) * (1.0 / 1.5);
+            // Keep both TPT integrators lossless so low-cutoff passbands hold
+            // exact unity gain, and apply CMOS odd-order soft saturation only
+            // on the bandpass damping feedback signal.
+            let band_sat = fast_tanh(band * 1.5) * (1.0 / 1.5);
+            self.integrator_one = 2.0 * band_sat - self.integrator_one;
+            self.integrator_two = 2.0 * low - self.integrator_two;
         }
         let hp = high_raw - damping * band - g * band;
         match mode {
@@ -7054,11 +7054,11 @@ impl FilterCoefficients {
             return coefficients;
         }
         if wide_headroom && (model.is_moog() || model.has_resonance() || model.is_ladder()) {
-            // Leave 10 dB before input saturation and restore it post-loop
-            // so drive knees stay aligned without boosting small signals.
-            coefficients.drive_input = FILTER_HEADROOM.recip();
             match &mut coefficients.kind {
                 FilterCoeffKind::Moog { g, k, feedback } => {
+                    // Leave 10 dB before input saturation and restore it post-loop
+                    // so drive knees stay aligned without boosting small signals.
+                    coefficients.drive_input = FILTER_HEADROOM.recip();
                     *g /= 1.0 + MOOG_STAGE_ZERO;
                     *k = MOOG_STAGE_ZERO * *g;
                     // Closed-loop DC gain is 1/(1 + k_fb); scaling post-loop by
@@ -7068,10 +7068,10 @@ impl FilterCoefficients {
                     coefficients.input_gain = 1.0;
                 }
                 FilterCoeffKind::Ladder { k, .. } => {
-                    // Preserve +10 dB headroom before input drive and apply linear
-                    // passband compensation post-loop so internal ladder stage
-                    // saturation thresholds remain invariant across resonance.
-                    coefficients.loop_output = FILTER_HEADROOM * (1.0 + variation * *k);
+                    // Keep the ladder's native input saturation knee (`drive_input = 1`)
+                    // and apply only linear passband compensation post-loop so subtle
+                    // drive harmonics and heavy-drive output ceilings stay calibrated.
+                    coefficients.loop_output = 1.0 + variation * *k;
                     coefficients.input_gain = 1.0;
                 }
                 FilterCoeffKind::Svf {
@@ -7084,6 +7084,7 @@ impl FilterCoefficients {
                     variation: svf_var,
                     ..
                 } => {
+                    coefficients.drive_input = FILTER_HEADROOM.recip();
                     // Bilinear tangent prewarp and bounded-Q damping k = max(2 - 2*r^0.25, 0.1)
                     // align the voice SVF corner, resonant peak and 24 dB/oct skirt with the rack TPT SVF.
                     let tan_g = (std::f64::consts::PI * cutoff / sample_rate).tan();
@@ -12817,7 +12818,9 @@ impl CompiledModRoute {
         }
         let mut out = shape_mod_value(value, self.curve_out) * self.amount;
         if self.pitch_step_semitones > 0.0 {
-            out = (out / self.pitch_step_semitones).round() * self.pitch_step_semitones;
+            // Discrete octave selectors step toward zero (`trunc`) so fractional
+            // travel below one step holds the current octave rather than jumping early.
+            out = (out / self.pitch_step_semitones).trunc() * self.pitch_step_semitones;
         }
         out
     }

@@ -1297,18 +1297,9 @@ impl ForeignPreset {
             let slew_down = plain_num(Some(route.row), "kParamSmoothFall")
                 .map(mod_route_slew_seconds)
                 .unwrap_or(0.0);
-            let two_sided_pitch = bipolar || mod_source_is_bipolar(source);
-            let pitch_range = match oscillator_control {
-                Some(OscillatorRouteControl::Octave) => {
-                    // An octave selector spans -4..+4 (8 octaves = 96 st). Unipolar
-                    // routes traverse the full 8-octave range while two-sided routes
-                    // span +/-4 octaves around the base octave.
-                    if two_sided_pitch { 48.0 } else { 96.0 }
-                }
-                other => other
-                    .and_then(OscillatorRouteControl::semitone_range)
-                    .unwrap_or_else(|| ModRoute::default().pitch_range),
-            };
+            let pitch_range = oscillator_control
+                .and_then(OscillatorRouteControl::semitone_range)
+                .unwrap_or_else(|| ModRoute::default().pitch_range);
             let pitch_step_semitones =
                 if matches!(oscillator_control, Some(OscillatorRouteControl::Octave)) {
                     12.0
@@ -2017,7 +2008,8 @@ fn source_playhead_settings(
 }
 
 /// Source gain calibration: combine the sample-oscillator level factor (+6.02 dB
-/// relative to wavetable RMS) with any per-source dB trim stored in `mode.gain`.
+/// Per-source dB trim stored in `mode.gain` (Granular and Spectral oscillators
+/// already render at unity reference level without `SAMPLE_OSCILLATOR_LEVEL_GAIN`).
 fn source_calibration_gain(mode: &Value) -> f64 {
     let db = mode
         .get("gain")
@@ -2025,7 +2017,7 @@ fn source_calibration_gain(mode: &Value) -> f64 {
         .filter(|value| value.is_finite())
         .unwrap_or(0.0)
         .clamp(-48.0, 18.0);
-    (SAMPLE_OSCILLATOR_LEVEL_GAIN * 10.0_f64.powf(db / 20.0)).clamp(0.0, 16.0)
+    10.0_f64.powf(db / 20.0).clamp(0.0, 16.0)
 }
 
 fn grain_window(name: Option<&str>) -> GrainWindow {
@@ -5478,7 +5470,7 @@ fn imported_rack_filter_mode(id: &str) -> (f64, f64, &'static str) {
             "the OpenSynth three-formant vocal-tract resonator",
         );
     }
-    if matches!(upper.as_str(), "ALLPASSES" | "REVERB1" | "DIFFUSER" | "RM") {
+    if matches!(upper.as_str(), "ALLPASSES" | "REVERB1" | "DIFFUSER") {
         return (14.0, 0.0, "the OpenSynth unity-magnitude all-pass filter");
     }
     if upper.starts_with("PHASE") {
@@ -11244,8 +11236,8 @@ mod tests {
         let zones = patch.oscillator_key_zones.expect("key zones imported");
         assert_eq!((zones[0].min, zones[0].max), (48, 72));
         assert_eq!((zones[4].min, zones[4].max), (85, 108));
-        // Unipolar octave route spans 8 octaves (96 st) quantized to 12 st steps.
-        assert_eq!(patch.mod_routes[0].pitch_range, 96.0);
+        // Octave route spans 4 octaves (48 st) quantized to 12 st steps.
+        assert_eq!(patch.mod_routes[0].pitch_range, 48.0);
         assert_eq!(patch.mod_routes[0].pitch_step_semitones, 12.0);
         // Bipolar unipolar-source FilterOutputLevel and FX LevelOut halve to +/-0.5.
         assert_eq!(patch.mod_routes[1].amount, 0.5);
@@ -11325,7 +11317,7 @@ mod tests {
         assert!((g.loop_start - 0.2).abs() < 1e-6);
         assert!((g.loop_end - 1.8).abs() < 1e-6);
         assert!(!g.pitch_track);
-        assert!((g.gain - SAMPLE_OSCILLATOR_LEVEL_GAIN).abs() < 1e-9);
+        assert!((g.gain - 1.0).abs() < 1e-9);
 
         assert_eq!(patch.oscillator_b_warp_mode, WarpMode::FilterHpf);
         assert_eq!(patch.oscillator_c_warp_mode, WarpMode::FilterLpf);

@@ -259,11 +259,13 @@ crossover's group delay.
   `import_gain_range = 1`, and unlinked per-band detectors. Global makeup
   applies to the wet signal before the mix in both modules. Each multiband
   makeup route moves one band's gain in dB, and offsets to the same band add
-  before clamping. The multiband `global_threshold` fader scales both each
-  band's downward knee and its upward knee symmetrically around the detector
-  ceiling (`+14.2 dBFS`), preserving the deadband proportion across the fader
-  travel; fixed settings and modulation share the same normalized fader, with
-  midpoint `0.5` preserving each band's authored knees.
+  before clamping. The multiband `global_threshold` fader scales each band's
+  downward knee around the detector ceiling (`+14.2 dBFS`) across the full
+  travel, and scales upward knees downward alongside them above midpoint (`0.5`)
+  while holding upward knees at their authored thresholds below midpoint so
+  backing off threshold toward zero never lifts upward expansion above 0 dBFS.
+  Fixed settings and modulation share the same normalized fader, with midpoint
+  `0.5` preserving each band's authored knees.
 - No per-band threshold, ratio or timing, and no sidechain filter or external
   key.
 - No true-peak detection, auto release or user ceiling in the output limiter.

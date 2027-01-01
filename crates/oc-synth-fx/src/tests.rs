@@ -3007,6 +3007,36 @@ fn multiband_global_threshold_updates_down_knees_in_place() {
         }
     });
     assert_eq!(operations, 0);
+
+    // Below midpoint (global_threshold < 0.5), downward knees rise toward the
+    // ceiling while upward knees stay at their authored thresholds instead of
+    // lifting above 0 dBFS.
+    let mut low_routed = SynthFx::new(SynthFxType::Multiband);
+    low_routed.set_param("import_gain_range", 1.0);
+    low_routed.set_param("global_threshold", 0.085);
+    low_routed.set_param("band2_threshold", -15.0);
+    low_routed.set_param("band2_threshold_below", -28.0);
+    low_routed.set_param("band2_ratio", 4.0);
+    low_routed.set_param("band2_ratio_below", 4.0);
+    low_routed.set_param("band2_range", 60.0);
+    low_routed.set_param("band2_knee", 0.0);
+    let mut low_fixed = low_routed.clone();
+    low_fixed
+        .params
+        .retain(|(name, _)| name != "global_threshold");
+    let low_scale = (0.085 / MULTIBAND_THRESHOLD_MIDPOINT).powi(2);
+    low_fixed.set_param("band2_threshold", ceiling - low_scale * (ceiling - (-15.0)));
+    let mut low_live = SynthFxChain::new();
+    low_live.sync_from_patch(&[low_routed]);
+    let mut low_authored = SynthFxChain::new();
+    low_authored.sync_from_patch(&[low_fixed]);
+    for frame in 0..4_096 {
+        let x = 0.08 * (TAU * 800.0 * frame as f64 / 48_000.0).sin();
+        assert_eq!(
+            low_live.process(x, x, 48_000.0),
+            low_authored.process(x, x, 48_000.0)
+        );
+    }
 }
 
 #[test]
