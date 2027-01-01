@@ -67,7 +67,11 @@ pub(super) fn load_translated(
         })
         .collect::<Result<Vec<_>, _>>()?;
     oc_host::vst2_bridge::BridgedVst2::load_instrument(
-        &plan.path,
+        oc_host::vst2::Vst2Target {
+            path: &plan.path,
+            child: plan.child,
+            offline: plan.offline,
+        },
         plan.sample_rate,
         plan.state.as_deref(),
         params,
@@ -180,6 +184,8 @@ pub(super) fn instrument_request(
         Some(state_files),
     )?;
     Ok(Vst2OwnedAuthoredPlan {
+        child: oc_host::vst2::Vst2Target::from_info(&info).child,
+        offline: true,
         path: PathBuf::from(info.path),
         sample_rate,
         max_frames: 512,

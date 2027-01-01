@@ -24,13 +24,13 @@ const PLUGIN = {
   state_abi: null,
 };
 
-function backend(trackCount: number, refusal: string | null = null) {
+function backend(trackCount: number, refusal: string | null = null, entry = PLUGIN) {
   let snapshot = makeSnapshot({
     tracks: Array.from({ length: trackCount }, (_, index) =>
       makeTrack(index === 0 ? "Lead" : `Track ${index}`, index)),
   });
   invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
-    if (cmd === "scan_plugins") return [PLUGIN];
+    if (cmd === "scan_plugins") return [entry];
     if (cmd === "soundfonts_list") return { dir: "/fonts", items: [] };
     if (cmd === "list_sampler_assets") return [];
     if (cmd === "project_compatibility_report") {
@@ -78,6 +78,18 @@ it("adds a scanned effect to the selected track's FX chain", async () => {
     expect(store.project.tracks[0]?.effects[0]?.effect_type)
       .toEqual({ Plugin: "com.example.verb" });
   });
+});
+
+it("keeps the shell child ID and separates the two possible destinations", async () => {
+  const id = "vst2:shell:41424344";
+  backend(2, null, { ...PLUGIN, id, format: "Vst2", category: "ShellChild" });
+  await store.initProject();
+  const view = render(() => <PluginBrowser />);
+  const insert = await effectRow(view);
+  fireEvent.click(insert);
+  await waitFor(() => expect(store.project.tracks[0]?.effects[0]?.effect_type)
+    .toEqual({ Plugin: id }));
+  expect(store.project.tracks).toHaveLength(2);
 });
 
 it("disables the effect action and says why when no track is selected", async () => {

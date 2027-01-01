@@ -107,6 +107,14 @@ impl NativeFixture {
         }
     }
     pub(super) fn load_with_fault(point: u32, kind: u32) -> (Self, Result<(), String>) {
+        Self::load_with_factory(point, kind, |_| None)
+    }
+
+    pub(super) fn load_with_factory(
+        point: u32,
+        kind: u32,
+        acquire: impl FnOnce(&Arc<Vst3Failure>) -> Option<Vst3ForeignRef<IPluginFactory>>,
+    ) -> (Self, Result<(), String>) {
         let mut component = ptr::null_mut();
         let mut processor = ptr::null_mut();
         let mut controller = ptr::null_mut();
@@ -161,7 +169,7 @@ impl NativeFixture {
                 controller_is_separate: point == 22 || (23..=28).contains(&point),
                 owned_host: None,
                 component_handler: ptr::null_mut(),
-                factory: None,
+                factory: acquire(&failure),
                 factory2: None,
                 failure,
                 component_initialized: ![21, 22].contains(&point),
@@ -253,6 +261,8 @@ impl NativeFixture {
         let handler = host.to_com_ptr::<IComponentHandler>().unwrap();
         let instance = self.instance_mut();
         let backing = Arc::new(HostBacking {
+            #[cfg(any(windows, test))]
+            module_exit: None,
             host: ManuallyDrop::new(Some(host.clone())),
             failure: instance.failure(),
         });

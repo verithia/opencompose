@@ -1586,6 +1586,9 @@ impl Vst3Failure {
 /// A live VST3 plugin instance.
 pub struct Vst3Instance {
     _lib_handle: *mut std::ffi::c_void,
+    // A module handle only keeps code mapped. Its factory may own shared
+    // resources needed by terminate(). Release it after the component.
+    _factory: Option<Vst3ForeignRef<IPluginFactory>>,
     class_info: Box<Vst3ClassInfo>,
     component: ManuallyDrop<Vst3ForeignRef<IComponent>>,
     processor: ManuallyDrop<Vst3ForeignRef<IAudioProcessor>>,
@@ -2750,7 +2753,7 @@ impl Vst3Instance {
     /// Scan a VST3 bundle and return class info with subcategories.
     pub fn scan_bundle(path: &Path) -> Vec<Vst3ClassInfo> {
         let failure = Arc::new(Vst3Failure::default());
-        let (factory, _handle) = match Self::load_factory(path, &failure) {
+        let (factory, _handle) = match Self::load_factory(path, &failure, None) {
             Ok(loaded) => loaded,
             Err(error) => {
                 oc_diag::diag_warn!("plugin: could not scan '{}': {error}", path.display());
@@ -3021,13 +3024,8 @@ impl Vst3Instance {
             (host_context, component_handler)
         };
 
-        let backing = Arc::new(HostBacking {
-            host: ManuallyDrop::new(owned_host.clone()),
-            failure: Arc::clone(&failure),
-        });
-        let (factory, lib_handle) = Self::load_factory(vst3_path, &backing.failure)
+        let (factory, lib_handle) = Self::load_factory(vst3_path, &failure, owned_host.clone())
             .map_err(|error| format!("Failed to load VST3 {}: {error}", vst3_path.display()))?;
-        let factory = factory.with_backing(Arc::clone(&backing));
         let factory2 = factory
             .try_query::<IPluginFactory2>()
             .map_err(|error| error.to_string())?;
@@ -3416,6 +3414,7 @@ impl Vst3Instance {
         initialization.armed = false;
         Ok(Self {
             _lib_handle: lib_handle,
+            _factory: factory,
             class_info: Box::new(class_info),
             component: ManuallyDrop::new(component),
             processor: ManuallyDrop::new(processor),
@@ -3481,6 +3480,7 @@ impl Vst3Instance {
         );
         Self {
             _lib_handle: ptr::null_mut(),
+            _factory: None,
             class_info: Box::new(Vst3ClassInfo {
                 name: "test".into(),
                 category: "Audio Module Class".into(),
@@ -3567,6 +3567,8 @@ impl Vst3Instance {
             unsafe { host.edit_sink().bind_controller(controller.as_ptr()) };
         }
         let backing = Arc::new(HostBacking {
+            #[cfg(any(windows, test))]
+            module_exit: None,
             host: ManuallyDrop::new(Some(host.clone())),
             failure: Arc::clone(&instance.failure),
         });
@@ -5358,8 +5360,9 @@ impl Vst3Instance {
     fn load_factory(
         path: &Path,
         failure: &Arc<Vst3Failure>,
+        host: Option<ComWrapper<Vst3Host>>,
     ) -> Result<(Vst3ForeignRef<IPluginFactory>, *mut c_void), String> {
-        module_loader::load_factory(path, failure)
+        module_loader::load_factory(path, failure, host)
     }
 }
 

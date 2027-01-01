@@ -751,12 +751,11 @@ fn render_to_buffer_per_track_raw(
             .try_into()
             .map_err(|_| "arrangement length exceeds platform size".to_string())?,
     );
-    let mut graph = AudioGraph::try_from_project_with_resources(
-        project,
+    let mut graph = AudioGraph::try_from_offline_view(
+        crate::graph::GraphProject::mixer(project),
         sample_rate,
         &[],
         resource_root,
-        None,
     )?;
     // Render the master chain's latency as extra frames, then shift it back.
     let master_latency = graph.master_chain.latency_samples() as usize;

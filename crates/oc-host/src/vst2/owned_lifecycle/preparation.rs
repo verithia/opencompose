@@ -38,6 +38,8 @@ impl From<OwnedAuthoredParameter> for Vst2AuthoredInput {
 /// Plan to load a VST2 instance with state and parameters.
 pub struct Vst2OwnedAuthoredPlan {
     pub path: PathBuf,
+    pub child: Option<ShellId>,
+    pub offline: bool,
     pub sample_rate: u32,
     pub max_frames: u32,
     pub state: Option<Vec<u8>>,
@@ -111,7 +113,11 @@ impl Vst2OwnedAuthoredPlan {
     ) -> Result<candidate::OwnedCandidate, Vst2OwnedError> {
         let mut native = Vst2Instance::load_owned_mode(
             token,
-            &self.path,
+            Vst2Target {
+                path: &self.path,
+                child: self.child,
+                offline: self.offline,
+            },
             self.sample_rate,
             self.max_frames,
             LoadActivation::Inactive,
@@ -282,6 +288,8 @@ mod tests {
     use crate::preset_parameters::ParameterWriteDomain;
     fn plan() -> Vst2OwnedAuthoredPlan {
         Vst2OwnedAuthoredPlan {
+            child: None,
+            offline: false,
             path: PathBuf::from("must-not-be-loaded"),
             sample_rate: 48_000,
             max_frames: 64,

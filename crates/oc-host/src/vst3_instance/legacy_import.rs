@@ -69,7 +69,9 @@ pub(super) fn import_vst2_bank(
     };
     let mut instance = open()?;
     let default = instance.state_bytes()?;
-    instance.set_state_bytes(bank)?;
+    instance
+        .set_state_bytes(bank)
+        .map_err(|error| format!("VST3 import of the VST2 bank failed: {error}"))?;
     let component = instance.state_bytes()?;
     if component.is_empty() || component == default {
         return Err(
@@ -80,7 +82,9 @@ pub(super) fn import_vst2_bank(
     let parameters = normalized_parameters(&instance);
     drop(instance);
     let mut fresh = open()?;
-    fresh.set_state_bytes(&preset)?;
+    fresh
+        .set_state_bytes(&preset)
+        .map_err(|error| format!("VST3 reopen of the migrated native preset failed: {error}"))?;
 
     let reopened = fresh.state_bytes()?;
     let canonical = export_preset(&fresh, &reopened)?;
@@ -106,7 +110,9 @@ pub(super) fn import_vst2_bank(
     }
     drop(fresh);
     let mut stable = open()?;
-    stable.set_state_bytes(&canonical)?;
+    stable
+        .set_state_bytes(&canonical)
+        .map_err(|error| format!("VST3 reopen of the rewritten native preset failed: {error}"))?;
     if export_preset(&stable, &stable.state_bytes()?)? != canonical {
         return Err("the VST3 processor did not recall the exported state on reopen".into());
     }

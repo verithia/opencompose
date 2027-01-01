@@ -48,6 +48,8 @@ pub(super) fn audit(fixture: &Fixture, case: &str) -> Result<Vst2NativeGuardAudi
         .flat_map(f32::to_ne_bytes)
         .collect();
     let plan = Vst2OwnedAuthoredPlan {
+        child: None,
+        offline: false,
         path: fixture.path.clone(),
         sample_rate: 48_000,
         max_frames: 64,

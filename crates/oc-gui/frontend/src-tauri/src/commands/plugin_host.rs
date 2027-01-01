@@ -453,7 +453,11 @@ fn instantiate_plugin(plan: &PluginLoadPlan) -> Result<LoadedPlugin, String> {
         path.exists()
     );
     if plan.format == oc_host::PluginFormat::Vst2 {
-        let mut instance = oc_host::vst2::Vst2Instance::load(path, plan.sample_rate, 512)?;
+        let mut instance = oc_host::vst2::Vst2Instance::load_target(
+            oc_host::vst2::Vst2Target::from_info(&plugin_info),
+            plan.sample_rate,
+            512,
+        )?;
         let context = oc_host::PluginStateContext::new(
             oc_host::PluginFormat::Vst2,
             Some(plugin_info.id.as_str()),
@@ -1707,8 +1711,8 @@ fn capture_plugin_state_bytes(
                 .ok_or_else(|| format!("VST2 preset '{}' has no plugin id", preset_name))?;
             let info = oc_host::find_plugin_info(plugin_id, oc_host::PluginFormat::Vst2)
                 .ok_or_else(|| format!("VST2 plugin '{}' not found on system", plugin_id))?;
-            let mut instance = oc_host::vst2::Vst2Instance::load(
-                std::path::Path::new(&info.path),
+            let mut instance = oc_host::vst2::Vst2Instance::load_target(
+                oc_host::vst2::Vst2Target::from_info(&info),
                 sample_rate,
                 512,
             )?;

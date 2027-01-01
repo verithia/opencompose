@@ -15,7 +15,7 @@ use oc_audio::{
 };
 use serde::{Deserialize, Serialize};
 
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 const VST3_VERSION: u32 = 4;
 const FRAMES: usize = 512;
 const MAX_OUTPUT_PAIRS: usize = crate::vst2::MAX_OUTPUT_PAIRS;
@@ -123,6 +123,10 @@ struct Init {
     version: u32,
     role: Role,
     plugin: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    child: Option<crate::vst2::ShellId>,
+    #[serde(default)]
+    offline: bool,
     sample_rate: u32,
     state_bytes: usize,
     parameters: Vec<(String, f64)>,
@@ -399,11 +403,11 @@ impl BridgedVst2 {
         state: Option<&[u8]>,
         parameters: Vec<(String, f64)>,
     ) -> Result<Self, String> {
-        Self::load_insert(plugin, sample_rate, state, parameters, None)
+        Self::load_insert(plugin.into(), sample_rate, state, parameters, None)
     }
 
     pub fn load_insert(
-        plugin: &Path,
+        target: crate::vst2::Vst2Target<'_>,
         sample_rate: u32,
         state: Option<&[u8]>,
         parameters: Vec<(String, f64)>,
@@ -411,7 +415,7 @@ impl BridgedVst2 {
     ) -> Result<Self, String> {
         let mode = bridge_mode().ok_or("Intel VST2 inserts require a background render worker")?;
         Self::start(
-            plugin,
+            target,
             sample_rate,
             state,
             parameters,
@@ -422,14 +426,14 @@ impl BridgedVst2 {
     }
 
     pub fn load_instrument(
-        plugin: &Path,
+        target: crate::vst2::Vst2Target<'_>,
         sample_rate: u32,
         state: Option<&[u8]>,
         parameters: Vec<(String, f64)>,
         mode: BridgeMode,
     ) -> Result<Self, String> {
         let mut instrument = Self::start(
-            plugin,
+            target,
             sample_rate,
             state,
             parameters,
@@ -444,7 +448,7 @@ impl BridgedVst2 {
     }
 
     fn start(
-        plugin: &Path,
+        target: crate::vst2::Vst2Target<'_>,
         sample_rate: u32,
         state: Option<&[u8]>,
         parameters: Vec<(String, f64)>,
@@ -456,7 +460,12 @@ impl BridgedVst2 {
         let request = Init {
             version: VERSION,
             role,
-            plugin: plugin.canonicalize().map_err(|error| error.to_string())?,
+            child: target.child,
+            offline: mode == BridgeMode::Offline,
+            plugin: target
+                .path
+                .canonicalize()
+                .map_err(|error| error.to_string())?,
             sample_rate,
             state_bytes: state.len(),
             parameters,
@@ -862,8 +871,15 @@ fn load_plugin(
     stream
         .read_exact(&mut state)
         .map_err(|error| error.to_string())?;
-    let mut plugin =
-        crate::vst2::Vst2Instance::load(&init.plugin, init.sample_rate, FRAMES as u32)?;
+    let mut plugin = crate::vst2::Vst2Instance::load_target(
+        crate::vst2::Vst2Target {
+            path: &init.plugin,
+            child: init.child,
+            offline: init.offline,
+        },
+        init.sample_rate,
+        FRAMES as u32,
+    )?;
     if !state.is_empty() {
         plugin.set_state_bytes(&state)?;
     }
@@ -1127,7 +1143,7 @@ mod tests {
     fn translated_vst2_returns_requested_pairs_from_one_processing_call() {
         let fixture = std::env::var_os("OPENCOMPOSE_TEST_INTEL_VST2_MULTI").unwrap();
         let mut instrument = BridgedVst2::load_instrument(
-            Path::new(&fixture),
+            Path::new(&fixture).into(),
             48_000,
             None,
             Vec::new(),
@@ -1233,6 +1249,8 @@ mod tests {
             .expect("controlled VST2 gain fixture must build");
         let init = Init {
             version: VERSION,
+            child: None,
+            offline: false,
             role: Role::Insert,
             plugin,
             sample_rate: 48000,
@@ -1312,7 +1330,7 @@ mod tests {
         let state_path = std::env::var_os("OPENCOMPOSE_TEST_INTEL_VST2_SAMPLER_STATE").unwrap();
         let state = std::fs::read(state_path).unwrap();
         let mut instrument = BridgedVst2::load_instrument(
-            Path::new(&plugin),
+            Path::new(&plugin).into(),
             44_100,
             Some(&state),
             Vec::new(),

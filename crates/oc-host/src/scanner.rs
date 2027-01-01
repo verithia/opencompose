@@ -360,6 +360,15 @@ fn select_plugin(
     if let Some(info) = matched {
         return Some(info.clone());
     }
+    // Never fall back to the first child, even in a single-child shell.
+    if format == PluginFormat::Vst2
+        && (query.raw().starts_with(crate::vst2::shell::PREFIX)
+            || candidates
+                .clone()
+                .any(|p| crate::vst2::shell::parse(&p.id).is_some()))
+    {
+        return None;
+    }
     // A path or bundle id identifies the bundle; pick its default class.
     if !allow_default_class && !resolution::path_matches_query(Path::new(path), query) {
         return None;
@@ -502,6 +511,8 @@ fn scan_files_with_outcomes<R: Into<dispatch::Attempt>>(
 fn receipt_version(format: PluginFormat) -> &'static str {
     if format == PluginFormat::Vst3 {
         VST3_CLASS_RECEIPT_VERSION
+    } else if format == PluginFormat::Vst2 {
+        concat!(env!("CARGO_PKG_VERSION"), "/vst2-shell")
     } else {
         HOST_VERSION
     }

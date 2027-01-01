@@ -22,7 +22,10 @@ impl PluginQuery {
         if raw.is_empty() || normalized.is_empty() {
             return None;
         }
-        let path = (raw.contains('/') || raw.contains('\\')).then(|| PathBuf::from(raw));
+        let bundle = crate::vst2::shell::parse(raw)
+            .and_then(|(_, path)| path)
+            .unwrap_or(raw);
+        let path = (bundle.contains('/') || bundle.contains('\\')).then(|| PathBuf::from(bundle));
         let canonical_path = path
             .as_deref()
             .and_then(|path| std::fs::canonicalize(path).ok());
@@ -88,6 +91,26 @@ pub(super) fn resolve_candidates<'a>(
     {
         return resolve_vst3(candidates, query).ok().flatten();
     }
+    if candidates.clone().next()?.format == PluginFormat::Vst2 {
+        use crate::vst2::shell;
+        if query.raw.starts_with(shell::PREFIX) {
+            let (id, path) = shell::parse(&query.raw)?;
+            return same_installation(candidates.filter(|plugin| {
+                shell::parse(&plugin.id).is_some_and(|(other, _)| other == id)
+                    && path.is_none_or(|path| {
+                        path == plugin.path
+                            || canonical_path_matches(Path::new(&plugin.path), query)
+                    })
+            }))
+            .ok()?;
+        }
+        if query.is_explicit_path() {
+            return same_installation(candidates.filter(|p| {
+                shell::parse(&p.id).is_none() && path_matches_query(Path::new(&p.path), query)
+            }))
+            .ok()?;
+        }
+    }
     // A saved path is an explicit identity, even when its bundle is missing.
     if query.is_explicit_path() {
         return preferred(candidates.clone().filter(|plugin| plugin.path == query.raw)).or_else(
@@ -117,6 +140,7 @@ pub(super) fn resolve_candidates<'a>(
     if let Some(found) = exact(&|p| p.name == query.raw).ok()? {
         return Some(found);
     }
+    let candidates = candidates.filter(|p| !strict || crate::vst2::shell::parse(&p.id).is_none());
     let bundles = candidates.clone().filter(|p| {
         let path = Path::new(&p.path);
         path.file_name().and_then(|n| n.to_str()) == Some(query.raw())
@@ -432,7 +456,7 @@ mod tests {
         let second = desc("/two/Keys.vst3", 2);
         let duplicate = desc("/three/Keys.vst3", 1);
         let mut entries = [first.clone(), second.clone(), duplicate];
-        crate::plugin_identity::qualify_vst3_installations(&mut entries);
+        crate::plugin_identity::qualify_installations(&mut entries);
         let resolve =
             |selector| resolve_vst3(entries.iter(), &PluginQuery::parse(selector).unwrap());
         for selector in ["Shared Name", "vst3:shared_name", first.id.as_str()] {

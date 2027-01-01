@@ -1,3 +1,4 @@
+import { pluginMatchesRole } from "../stores/pluginRole";
 /**
  * The resource browser: one in-app overlay with the plugin catalogue, the
  * sample markets and the built-in effect catalogue.
@@ -125,7 +126,7 @@ function EffectsTab() {
   onMount(() => {
     void loadDevicesCatalog().then(setDevices);
     void scanPlugins(false)
-      .then((found) => setPlugins(found.filter((plugin) => plugin.category === "Effect")))
+      .then((found) => setPlugins(found.filter((plugin) => pluginMatchesRole(plugin, "Effect"))))
       // A failed scan leaves the built-in devices; the plugin tab reports it.
       .catch(() => setPlugins([]));
   });

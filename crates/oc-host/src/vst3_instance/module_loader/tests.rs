@@ -113,3 +113,49 @@ fn module_paths_preserve_non_utf8_os_bytes_and_refuse_nul() {
     );
     assert!(path_cstring(Path::new(std::ffi::OsStr::from_bytes(b"plugin\0.vst3"))).is_err());
 }
+
+#[test]
+fn published_instance_keeps_the_factory_alive_until_retirement() {
+    let fixture = FactoryFixture::new();
+    fixture.configure(0, 0, 1, false, false);
+    let before = fixture.refs();
+    let (mut loaded, result) =
+        super::super::native_fixture::NativeFixture::load_with_factory(0, 0, |failure| {
+            Some(acquire_factory(fixture.symbol(7), failure).unwrap())
+        });
+    result.unwrap();
+    assert_eq!(fixture.refs(), before + 1);
+    loaded.retire();
+    assert_eq!(fixture.refs(), before);
+}
+
+#[test]
+fn module_session_ends_once_after_the_last_healthy_reference() {
+    for poisoned in [false, true] {
+        let fixture = FactoryFixture::new();
+        fixture.configure(0, 0, 1, false, false);
+        let failure = Arc::new(Vst3Failure::default());
+        let backing = Arc::new(HostBacking {
+            host: ManuallyDrop::new(None),
+            failure: Arc::clone(&failure),
+            // SAFETY: symbol 6 is the fixture's static bool(void) exit.
+            module_exit: unsafe { module_exit_callback(fixture.symbol(6)) },
+        });
+        let factory = acquire_factory(fixture.symbol(7), &failure)
+            .unwrap()
+            .with_backing(backing);
+        let sibling = factory.try_clone().unwrap();
+        let before = fixture.calls(6);
+        drop(factory);
+        assert_eq!(fixture.calls(6), before);
+        if poisoned {
+            record(
+                &failure,
+                Operation::Release,
+                Fault::host_contract("fixture failure"),
+            );
+        }
+        drop(sibling);
+        assert_eq!(fixture.calls(6), before + if poisoned { 0 } else { 1 });
+    }
+}

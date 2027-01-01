@@ -215,6 +215,8 @@ pub mod plugin_op {
     pub const GET_PARAMETER_PROPERTIES: i32 = 56;
     /// report the VST version
     pub const GET_VST_VERSION: i32 = 58;
+    /// Return the next child ID and write its display name. Zero ends the list.
+    pub const SHELL_GET_NEXT_PLUGIN: i32 = 70;
 }
 
 /// Host-side opcodes (the `audioMaster` callback) used by this host.
@@ -223,7 +225,7 @@ pub mod plugin_op {
 /// |---|---|---|
 /// | 0 | automate | parameter changed by the plugin |
 /// | 1 | version | 2400 |
-/// | 2 | current id | 0 (shell plugins unsupported) |
+/// | 2 | current id | selected child ID, or zero for discovery |
 /// | 3 | idle | 0 |
 /// | 6 | want midi | 1 |
 /// | 7 | get time | [`VstTimeInfo`] pointer |

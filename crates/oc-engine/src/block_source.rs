@@ -601,7 +601,7 @@ impl BlockSource {
                     use oc_host::vst2_bridge::{BridgeMode, BridgedVst2, bridge_mode};
                     let state = materialize_vst2_preset_state_at(params, &context, root)?;
                     let instance = BridgedVst2::load_instrument(
-                        Path::new(&info.path),
+                        oc_host::vst2::Vst2Target::from_info(&info),
                         sample_rate,
                         state.as_deref(),
                         vst2_bridge_parameters(params)?,
@@ -610,7 +610,7 @@ impl BlockSource {
                     return Ok(Self::TranslatedVst2(Box::new(instance)));
                 }
                 let plan = streaming_vst2_request(
-                    Path::new(&info.path),
+                    oc_host::vst2::Vst2Target::from_info(&info),
                     params,
                     &context,
                     root,
@@ -2215,6 +2215,8 @@ mod prepared_vst2_tests {
         let path = oc_host::vst2::test_support::fixture_path("OpenCompose Tone Fixture")
             .expect("the host build must provide its native VST2 fixture");
         let plan = oc_host::vst2::Vst2OwnedAuthoredPlan {
+            child: None,
+            offline: false,
             path,
             sample_rate: RATE,
             max_frames: 128,
@@ -2286,6 +2288,8 @@ mod prepared_vst2_tests {
         let path =
             oc_host::vst2::test_support::fixture_path("OpenCompose Multi Out Fixture").unwrap();
         let plan = oc_host::vst2::Vst2OwnedAuthoredPlan {
+            child: None,
+            offline: false,
             path,
             sample_rate: RATE,
             max_frames: 128,

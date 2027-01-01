@@ -106,25 +106,74 @@ pub fn is_plugin_path(path: &Path) -> bool {
     }
 }
 
-/// Load `path` and describe the single plugin it contains.
-///
-/// Returns an error when the bundle cannot be loaded; the scan helper turns
-/// that into a failed receipt so the bundle gets quarantined instead of being
-/// retried on every scan.
+/// Enumerate one library. A shell root is a directory, never a playable device.
 pub fn scan_bundle(path: &Path) -> Result<Vec<PluginInfo>, String> {
-    let instance = Vst2Instance::load(path, 44_100, 512)?;
-    Ok(vec![plugin_info(path, &instance)])
+    scan(path, false, false)
 }
 
-/// Inspect a module in a one-bundle helper that exits immediately afterward.
 pub(crate) fn scan_in_disposable_process(
     path: &Path,
     translated: bool,
 ) -> Result<Vec<PluginInfo>, String> {
-    // Keep the instance and callback state alive through process exit. A
-    // plugin can block or crash in effClose after returning valid metadata.
-    let instance = std::mem::ManuallyDrop::new(Vst2Instance::load(path, 44_100, 512)?);
-    Ok(vec![describe_for_runtime(path, &instance, translated)?])
+    scan(path, translated, true)
+}
+
+fn scan(path: &Path, translated: bool, disposable: bool) -> Result<Vec<PluginInfo>, String> {
+    let instance = Vst2Instance::load_domain(
+        path.into(),
+        44_100,
+        512,
+        super::CallbackDomain::Legacy,
+        super::LoadActivation::Discover,
+    )?
+    .into_legacy();
+    let result = if instance.category() == crate::PluginCategory::Other {
+        enumerate_children(&instance, path)
+    } else {
+        describe_for_runtime(path, &instance, translated).map(|info| vec![info])
+    };
+    if disposable {
+        // Some devices block on CLOSE. Keep the only instance alive until
+        // the one-bundle helper exits with its completed receipt.
+        std::mem::forget(instance);
+    }
+    result
+}
+
+fn enumerate_children(root: &Vst2Instance, path: &Path) -> Result<Vec<PluginInfo>, String> {
+    // The directory only supplies IDs and names. Instantiating every child
+    // would also launch hundreds of unrelated initialization and license checks.
+    let mut children = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    const MAX_CHILDREN: usize = 4096;
+    loop {
+        let mut name = [0u8; 256];
+        let id = root.dispatch(
+            super::op::SHELL_GET_NEXT_PLUGIN,
+            0,
+            0,
+            name.as_mut_ptr().cast(),
+        ) as i32;
+        let Some(id) = super::ShellId::new(id) else {
+            break;
+        };
+        if children.len() == MAX_CHILDREN || !seen.insert(id) {
+            return Err("Invalid or oversized VST2 shell directory".into());
+        }
+        let mut info = plugin_info(path, root);
+        info.id = super::shell::selector(id);
+        info.category = crate::PluginCategory::ShellChild;
+        info.name = super::trim_c_string(&name);
+        if info.name.is_empty() {
+            info.name = info.id.clone();
+        }
+        info.num_params = 0;
+        children.push(info);
+    }
+    if children.is_empty() {
+        return Err("Empty VST2 shell directory".into());
+    }
+    Ok(children)
 }
 
 fn describe_for_runtime(

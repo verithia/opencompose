@@ -1725,6 +1725,7 @@ enum PluginEffectError {
 #[derive(Clone, Copy, Default)]
 #[cfg_attr(not(feature = "plugin-host"), allow(dead_code))]
 pub(crate) struct EffectResources<'a> {
+    pub offline: bool,
     pub root: Option<&'a Path>,
     pub transport: Option<&'a oc_audio::PluginTransport>,
     pub slot: Option<(&'a str, usize)>,
@@ -2820,8 +2821,11 @@ fn restore_hosted_insert(
                 .iter()
                 .map(|(name, value)| ((*name).to_owned(), *value))
                 .collect();
-            let instance = oc_host::vst2::Vst2Instance::load_prepared_insert(
-                std::path::Path::new(&info.path),
+            let instance = oc_host::vst2::Vst2Instance::load_prepared_target(
+                oc_host::vst2::Vst2Target {
+                    offline: resources.offline,
+                    ..oc_host::vst2::Vst2Target::from_info(&info)
+                },
                 sample_rate,
                 512,
                 move |instance| {
@@ -2873,7 +2877,7 @@ fn create_bridged_vst2_insert(
         .map(|(name, value)| (name.into(), value))
         .collect();
     let effect = oc_host::vst2_bridge::BridgedVst2::load_insert(
-        std::path::Path::new(path),
+        oc_host::vst2::Vst2Target::new(std::path::Path::new(path), identity),
         sample_rate,
         inputs.state.as_deref(),
         parameters,

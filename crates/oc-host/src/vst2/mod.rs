@@ -32,6 +32,8 @@ pub use authored_parameters::{Vst2AuthoredParameterKey, Vst2AuthoredParameterOwn
 
 pub mod abi;
 pub mod scan;
+pub(crate) mod shell;
+pub use shell::{ShellId, Vst2Target};
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_void};
@@ -172,6 +174,8 @@ struct PendingMidi {
 /// callbacks use atomics; time publication never overwrites a record borrowed
 /// by another callback thread.
 struct HostContext {
+    child: Option<ShellId>,
+    offline: bool,
     sample_rate: AtomicU32,
     block_size: AtomicU32,
     process_level: AtomicI32,
@@ -220,6 +224,8 @@ impl HostContext {
             .collect::<Vec<_>>()
             .into_boxed_slice();
         Self {
+            child: None,
+            offline: false,
             sample_rate: AtomicU32::new(sample_rate),
             block_size: AtomicU32::new(block_size),
             process_level: AtomicI32::new(abi::process_level::USER),
@@ -428,8 +434,7 @@ fn host_opcode(
             0
         }
         host::VERSION => abi::HOST_VST_VERSION as isize,
-        // Shell plugins are not supported: one bundle is one plugin.
-        host::CURRENT_ID => 0,
+        host::CURRENT_ID => context.child.map_or(0, |id| id.get() as isize),
         host::IDLE => {
             context.idle_count.fetch_add(1, Ordering::Relaxed);
             0
@@ -465,6 +470,10 @@ fn host_opcode(
             context.latency.load(Ordering::Relaxed) as isize
         }
         host::WILL_REPLACE_OR_ACCUMULATE => 1,
+        // Offline processors may commit controls synchronously on activation.
+        // The render purpose is fixed before entry and follows the instance
+        // across control, worker and reset calls, independent of thread identity.
+        host::GET_CURRENT_PROCESS_LEVEL if context.offline => abi::process_level::OFFLINE as isize,
         host::GET_CURRENT_PROCESS_LEVEL => context.process_level.load(Ordering::Relaxed) as isize,
         host::GET_AUTOMATION_STATE => 1,
         host::GET_VENDOR_STRING => {
@@ -523,6 +532,8 @@ unsafe fn supported_host_feature(ptr: *const u8) -> bool {
                     | b"reportConnectionChanges"
                     | b"acceptIOChanges"
                     | b"startStopProcess"
+                    | b"shellCategory"
+                    | b"supportShell"
             );
         }
         bytes[index] = byte;
@@ -612,6 +623,7 @@ enum CallbackDomain {
 
 #[derive(Clone, Copy)]
 enum LoadActivation {
+    Discover,
     Active,
     Inactive,
 }
@@ -708,8 +720,17 @@ impl Vst2Instance {
     ///
     /// `path` is a macOS `.vst` bundle, a Windows `.dll`, or a Linux `.so`.
     pub fn load(path: &Path, sample_rate: u32, max_frames: u32) -> Result<Self, String> {
+        Self::load_target(path.into(), sample_rate, max_frames)
+    }
+
+    /// Load a resolved device, retaining its child identity through native entry.
+    pub fn load_target(
+        target: Vst2Target<'_>,
+        sample_rate: u32,
+        max_frames: u32,
+    ) -> Result<Self, String> {
         Self::load_domain(
-            path,
+            target,
             sample_rate,
             max_frames,
             CallbackDomain::Legacy,
@@ -727,9 +748,28 @@ impl Vst2Instance {
         max_frames: u32,
         prepare: impl FnOnce(&mut Self) -> Result<(), String> + Send + 'static,
     ) -> Result<Self, String> {
-        let path = path.to_path_buf();
+        Self::load_prepared_target(path.into(), sample_rate, max_frames, prepare)
+    }
+
+    /// Prepare one resolved insert on the same thread as native initialization.
+    pub fn load_prepared_target(
+        target: Vst2Target<'_>,
+        sample_rate: u32,
+        max_frames: u32,
+        prepare: impl FnOnce(&mut Self) -> Result<(), String> + Send + 'static,
+    ) -> Result<Self, String> {
+        let path = target.path.to_path_buf();
+        let Vst2Target { child, offline, .. } = target;
         let load = move || {
-            let mut insert = Self::load(&path, sample_rate, max_frames)?;
+            let mut insert = Self::load_target(
+                Vst2Target {
+                    path: &path,
+                    child,
+                    offline,
+                },
+                sample_rate,
+                max_frames,
+            )?;
             prepare(&mut insert)?;
             Ok(insert)
         };
@@ -755,12 +795,18 @@ impl Vst2Instance {
         sample_rate: u32,
         max_frames: u32,
     ) -> Result<candidate::OwnedCandidate, Vst2OwnedError> {
-        Self::load_owned_mode(token, path, sample_rate, max_frames, LoadActivation::Active)
+        Self::load_owned_mode(
+            token,
+            path.into(),
+            sample_rate,
+            max_frames,
+            LoadActivation::Active,
+        )
     }
 
     fn load_owned_mode(
         token: &crate::application_main::UiThreadToken<'_>,
-        path: &Path,
+        target: Vst2Target<'_>,
         sample_rate: u32,
         max_frames: u32,
         activation: LoadActivation,
@@ -774,7 +820,7 @@ impl Vst2Instance {
         checked_block_frames(max_frames as usize).map_err(|error| {
             Vst2OwnedError::Native(format!("VST2 block preparation refused: {error:?}"))
         })?;
-        let executable = resolve_executable(path).map_err(Vst2OwnedError::Native)?;
+        let executable = resolve_executable(target.path).map_err(Vst2OwnedError::Native)?;
         let module =
             module_authority::acquire(token, &executable).map_err(|error| match error {
                 module_authority::ModuleError::Faulted(module) => {
@@ -785,7 +831,7 @@ impl Vst2Instance {
             })?;
         let failure = Arc::new(Vst2Failure::with_module(module.failure()));
         Self::load_domain(
-            path,
+            target,
             sample_rate,
             max_frames,
             CallbackDomain::Owned {
@@ -804,7 +850,7 @@ impl Vst2Instance {
     }
 
     fn load_domain(
-        path: &Path,
+        target: Vst2Target<'_>,
         sample_rate: u32,
         max_frames: u32,
         domain: CallbackDomain,
@@ -815,6 +861,7 @@ impl Vst2Instance {
         }
         let max_frames = checked_block_frames(max_frames as usize)
             .map_err(|error| format!("VST2 block preparation refused: {error:?}"))?;
+        let path = target.path;
         let executable = resolve_executable(path)?;
         let (entry, module, failure, _legacy_pin) = match domain {
             CallbackDomain::Legacy => {
@@ -835,12 +882,10 @@ impl Vst2Instance {
 
         // The plugin may call back while the entry point runs; park the host
         // context where the callback can find it before the AEffect exists.
-        let host = Arc::new(HostContext::with_failure(
-            sample_rate,
-            max_frames,
-            0,
-            failure.clone(),
-        ));
+        let mut context = HostContext::with_failure(sample_rate, max_frames, 0, failure.clone());
+        context.child = target.child;
+        context.offline = target.offline;
+        let host = Arc::new(context);
         let mut binding = if owned {
             CallbackBinding::Owned(
                 callback_route::RouteOwner::reserve(&host).map_err(|error| error.to_string())?,
@@ -1013,6 +1058,17 @@ impl Vst2Instance {
         }));
 
         instance.dispatch(op::OPEN, 0, 0, std::ptr::null_mut());
+        instance.check_callback_route().map_err(|e| e.to_string())?;
+        // Some factories publish only a placeholder until the selected child
+        // opens. Use its final capability mask and inventory for all consumers.
+        // SAFETY: effOpen returned with the retained descriptor and a live route.
+        let (opened_params, opened_flags) = unsafe { ((*effect).num_params, (*effect).flags) };
+        instance.num_params = opened_params.clamp(0, MAX_REPORTED_PARAMS);
+        instance
+            .host
+            .num_params
+            .store(instance.num_params, Ordering::Release);
+        instance.flags = opened_flags;
         // The identity handshake is optional, but 2.0-era plugins expect it.
         instance.dispatch(
             op::IDENTIFY,
@@ -1037,13 +1093,27 @@ impl Vst2Instance {
         instance.product = instance.query_string(op::GET_PRODUCT_STRING);
         instance.version =
             instance.dispatch(op::GET_VENDOR_VERSION, 0, 0, std::ptr::null_mut()) as i32;
-        instance.category = category_from_plug_category(instance.dispatch(
-            op::GET_PLUG_CATEGORY,
-            0,
-            0,
-            std::ptr::null_mut(),
-        ) as i32);
-        if flags & abi::FLAG_IS_SYNTH != 0 {
+        let category = instance.dispatch(op::GET_PLUG_CATEGORY, 0, 0, std::ptr::null_mut()) as i32;
+        instance.check_callback_route().map_err(|e| e.to_string())?;
+        if category == abi::plug_category::SHELL {
+            if matches!(activation, LoadActivation::Discover) {
+                instance.category = PluginCategory::Other;
+                return Ok(instance);
+            }
+            return Err("VST2 shell requires a child selector from the plugin scan".into());
+        }
+        if let Some(child) = target.child {
+            // SAFETY: The live, opened descriptor stays owned by this candidate
+            // through the identity check, before any state or controls are applied.
+            let actual = unsafe { (*instance.effect).unique_id };
+            if actual != child.get() {
+                return Err(format!(
+                    "VST2 child mismatch: requested {child:08x}, got {actual:08x}"
+                ));
+            }
+        }
+        instance.category = category_from_plug_category(category);
+        if instance.flags & abi::FLAG_IS_SYNTH != 0 {
             instance.category = PluginCategory::Instrument;
         }
         instance.refresh_midi_capabilities();
@@ -1062,7 +1132,7 @@ impl Vst2Instance {
         instance
             .check_callback_route()
             .map_err(|error| error.to_string())?;
-        if matches!(activation, LoadActivation::Active) {
+        if !matches!(activation, LoadActivation::Inactive) {
             instance.activate();
         }
         instance

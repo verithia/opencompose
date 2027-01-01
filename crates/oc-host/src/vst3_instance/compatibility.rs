@@ -33,7 +33,7 @@ pub(super) fn resolve_legacy_class(
     source: [u8; 16],
 ) -> Result<Vst3ClassInfo, String> {
     let failure = Arc::new(Vst3Failure::default());
-    let (factory, _) = Vst3Instance::load_factory(bundle, &failure)?;
+    let (factory, _) = Vst3Instance::load_factory(bundle, &failure, None)?;
     let factory2 = factory
         .try_query::<IPluginFactory2>()
         .map_err(|error| error.to_string())?;

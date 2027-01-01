@@ -94,6 +94,8 @@ impl BridgedVst3 {
         let state = plan.component_state.as_deref().unwrap_or_default();
         let init = Init {
             version: VST3_VERSION,
+            child: None,
+            offline: false,
             role: Role::Instrument,
             plugin: plan
                 .path

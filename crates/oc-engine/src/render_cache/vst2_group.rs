@@ -270,6 +270,8 @@ fn require_shared_initialization(
                     && left.claim == right.claim
             });
     if left.path != right.path
+        || left.child != right.child
+        || left.offline != right.offline
         || left.sample_rate != right.sample_rate
         || left.max_frames != right.max_frames
         || left.state != right.state

@@ -309,6 +309,8 @@ mod tests {
         let load = |state: &[u8], timeout| {
             let header = encode_header(&Init {
                 version: VERSION,
+                child: None,
+                offline: false,
                 role: Role::Insert,
                 plugin: binary.clone(),
                 sample_rate: 48_000,

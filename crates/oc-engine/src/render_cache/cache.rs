@@ -419,11 +419,12 @@ impl RenderCache {
                 .tracks
                 .iter()
                 .map(|lane| {
-                    crate::source_lanes::effect_chain_with_resources(
+                    crate::source_lanes::build_effect_chain(
                         project,
                         lane,
                         sample_rate,
                         self.resource_root.as_deref(),
+                        true,
                     )
                 })
                 .collect::<Result<Vec<_>, _>>()?;
@@ -2663,12 +2664,11 @@ impl RenderCache {
                 }
             })
             .collect();
-        AudioGraph::try_from_view_with_live_inputs(
+        AudioGraph::try_from_offline_view(
             crate::graph::GraphProject::streaming(project),
             sample_rate,
             &latencies,
             self.resource_root.as_deref(),
-            Default::default(),
         )
     }
 
