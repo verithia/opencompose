@@ -44,6 +44,5 @@ For `source: soundfont`, verify the program and available bank. Resolve any expl
 For a missing `preset '…'` check its exact name. If a render needs a SoundFont, select an available file or choose an appropriate built-in preset.
 
 ## Check the result
-Validate the proposed DSL before applying it. Check `authored.playback_gap` and hosted features separately.
 Check mute, placement range and events. For silence inspect the output and every downstream route.
 When playable, compare the same short `audition_range` before and after, using a `placement_id` in a clip project to isolate the intended part. For stereo width, request stereo and inspect `inline_audio_format` to confirm delivery. Terminal clients retrieve the WAV with `ocp session artifact` and the audition request ID. Use `render_range` with `stems: true` plus `audio_analyze` for levels.
