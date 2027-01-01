@@ -3704,3 +3704,82 @@ fn formant_filter_produces_vowel_resonances_that_move_with_cutoff_and_variation(
         "formant filter must remain vocal at low normalized cutoff: {low_cutoff_f1}"
     );
 }
+
+#[test]
+fn fx_schema_matches_default_params_exactly() {
+    use oc_dsp::schema::synth::{self, SupportStatus, SynthValueKind};
+    use std::collections::BTreeMap;
+
+    let catalog = synth::synth_catalog();
+    assert_eq!(SynthFxType::ALL.len(), catalog.fx_types.len());
+    for fx_type in SynthFxType::ALL {
+        let spec = &catalog.fx_types[fx_type.index()];
+        assert_eq!(spec.index, fx_type.index(), "{fx_type:?}");
+        assert_eq!(spec.id, fx_type.label(), "{fx_type:?}");
+        assert_eq!(spec.status, SupportStatus::Working, "{fx_type:?}");
+        assert!(spec.note.is_none(), "{fx_type:?} unexpected note");
+
+        let mut schema_map = BTreeMap::new();
+        for param in spec.params {
+            assert!(
+                schema_map.insert(param.key, param).is_none(),
+                "duplicate schema key {}.{}",
+                spec.id,
+                param.key
+            );
+        }
+        let mut dsp_map = BTreeMap::new();
+        for &(key, default) in fx_type.default_params() {
+            assert!(
+                dsp_map.insert(key, default).is_none(),
+                "duplicate dsp default key {}.{}",
+                spec.id,
+                key
+            );
+        }
+        assert!(
+            schema_map.keys().eq(dsp_map.keys()),
+            "{} schema keys {:?} != dsp keys {:?}",
+            spec.id,
+            schema_map.keys().collect::<Vec<_>>(),
+            dsp_map.keys().collect::<Vec<_>>()
+        );
+        for (key, dsp_default) in dsp_map {
+            let param = schema_map[key];
+            assert_eq!(param.default, dsp_default, "{}.{key} default", spec.id);
+            assert!(
+                param.min.is_finite()
+                    && param.max.is_finite()
+                    && param.min < param.max
+                    && param.step > 0.0,
+                "{}.{key} bounds",
+                spec.id
+            );
+            assert!(
+                (param.min..=param.max).contains(&param.default),
+                "{}.{key} default outside bounds",
+                spec.id
+            );
+            if param.kind == SynthValueKind::Enum {
+                assert!(!param.options.is_empty(), "{}.{key} enum options", spec.id);
+                assert_eq!(param.min, 0.0, "{}.{key} enum min", spec.id);
+                assert_eq!(
+                    param.max,
+                    (param.options.len() - 1) as f64,
+                    "{}.{key} enum max",
+                    spec.id
+                );
+                assert_eq!(param.step, 1.0, "{}.{key} enum step", spec.id);
+                assert!(
+                    param.options.iter().any(|o| o.id as f64 == param.default),
+                    "{}.{key} enum default",
+                    spec.id
+                );
+            }
+            if param.kind == SynthValueKind::Bool {
+                assert_eq!((param.min, param.max, param.step), (0.0, 1.0, 1.0));
+                assert!(param.default == 0.0 || param.default == 1.0);
+            }
+        }
+    }
+}

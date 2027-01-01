@@ -114,6 +114,8 @@ struct Control {
     #[serde(skip_serializing_if = "Option::is_none")]
     options: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    omitted_no_op_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     requires: Option<Requirement>,
     #[serde(skip_serializing_if = "Option::is_none")]
     note: Option<&'static str>,
@@ -167,6 +169,15 @@ pub(super) fn query(q: &Query, state: Option<&AppState>) -> Result<Value, String
         };
         rows.retain(|row| row.key == canonical);
         if rows.is_empty() {
+            if device_id == synth::SYNTH_PLUGIN_ID
+                && q.preset.is_none()
+                && let Some((_, field)) = synth::parse_fx_key(key)
+                && synth::is_known_fx_field(field)
+            {
+                return Err(format!(
+                    "Parameter '{key}' belongs to an FX rack slot whose module type is only known on a preset. Pass preset, or query {{\"instrument\": \"builtin.open_synth\", \"group\": \"fx\", \"query\": \"<fx_type>\"}}."
+                ));
+            }
             return Err(format!("Unknown parameter '{key}' for '{device_id}'"));
         }
     } else {
@@ -507,6 +518,7 @@ fn mixer_rows(
                 status: None,
                 selected_option: value.and_then(|value| param.options.get(value as usize).copied()),
                 options: (options && !param.options.is_empty()).then(|| json!(param.options)),
+                omitted_no_op_count: None,
                 note: state.bypass.then_some("The insert is bypassed."),
                 relevance: intent.map_or(0, |intent| intent.mixer_relevance(device.id, param.id)),
                 primary: schema::primary_params(device.id).contains(&param.id),
@@ -541,6 +553,15 @@ fn number(value: &ParamValue) -> Option<f64> {
         _ => value.as_f64(),
     }
     .filter(|number| number.is_finite())
+}
+
+fn number_for_unit(value: &ParamValue, unit: schema::ParamUnit) -> Option<f64> {
+    match (unit, value) {
+        (schema::ParamUnit::Ms, ParamValue::Time(seconds)) if seconds.is_finite() => {
+            Some(*seconds * 1000.0)
+        }
+        _ => number(value),
+    }
 }
 
 fn effect_type(value: &ParamValue) -> Option<&'static synth::FxTypeSpec> {
@@ -683,12 +704,20 @@ fn synth_rows(
             relevance = relevance.max(related.saturating_sub(1));
         }
         let stored = state.values.get(key);
-        let value = state.synth_number(key).or_else(|| {
-            stored
-                .is_none()
-                .then_some(spec.default)
-                .filter(|_| !state.external_state)
-        });
+        let value = stored
+            .and_then(|value| {
+                if key.starts_with("fx.") && key.ends_with(".type") {
+                    effect_type(value).map(|effect| effect.index as f64)
+                } else {
+                    number_for_unit(value, spec.unit)
+                }
+            })
+            .or_else(|| {
+                stored
+                    .is_none()
+                    .then_some(spec.default)
+                    .filter(|_| !state.external_state)
+            });
         let selected =
             value.and_then(|value| spec.options.iter().find(|choice| value == choice.id as f64));
         let mut activity = if matches!(spec.status, SupportStatus::NoOp | SupportStatus::Unmapped) {
@@ -785,6 +814,17 @@ fn synth_rows(
                 activity = Activity::Unknown;
             }
         }
+        let (filtered_options, omitted_no_op_count) = if options && !spec.options.is_empty() {
+            let visible: Vec<_> = spec
+                .options
+                .iter()
+                .filter(|choice| choice.status != SupportStatus::NoOp)
+                .collect();
+            let omitted = spec.options.len().saturating_sub(visible.len());
+            (Some(json!(visible)), (omitted > 0).then_some(omitted))
+        } else {
+            (None, None)
+        };
         rows.push(Control {
             key: key.into(),
             label: spec.label,
@@ -812,7 +852,8 @@ fn synth_rows(
             activity,
             status: Some(spec.status),
             selected_option: selected.map(|choice| choice.label),
-            options: (options && !spec.options.is_empty()).then(|| json!(spec.options)),
+            options: filtered_options,
+            omitted_no_op_count,
             note,
             relevance,
             primary: catalog.primary.contains(&key),

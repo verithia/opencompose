@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createSignal } from "solid-js";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { OpenSynthEditor } from "../../components/OpenSynthEditor";
+import { SynthFxEditor } from "../../components/SynthFxEditor";
 import { i18n } from "../../stores/i18n";
 import { enumOptions, paramLabel, specForConcreteKey } from "../../data/synthCatalog";
 import { synthOptionLabel } from "../../utils/synthOptionLabel";
@@ -433,5 +434,46 @@ describe("localized OpenSynth controls", () => {
     fireEvent.click(screen.getByRole("button", { name: "VOICE" }));
     expect(control("voice.polyphony")?.textContent).toContain("16 voices");
     expect(control("unison.voices")?.textContent).toContain("4 layers");
+  });
+
+  it("renders FX toggle controls as checkboxes and scales ms Time values", async () => {
+    const writes: [string, string | null][][] = [];
+    const preset: PresetDef = {
+      ...PRESET,
+      params: [
+        ["fx.count", { Number: 2 }],
+        ["fx.1.type", { String: "compressor" }],
+        ["fx.1.attack", { Time: 0.015 }],
+        ["fx.1.limiter", { Number: 1 }],
+        ["fx.2.type", { String: "utils" }],
+        ["fx.2.lf_mono", { Number: 0 }],
+      ],
+    };
+    render(() => (
+      <SynthFxEditor
+        preset={preset}
+        setParams={async (params) => {
+          writes.push(params);
+          return null;
+        }}
+      />
+    ));
+    const attackRange = document.querySelector(
+      '[data-param="fx.1.attack"] input[type="range"]',
+    ) as HTMLInputElement;
+    expect(Number(attackRange.value)).toBeCloseTo(15, 6);
+    const limiterToggle = document.querySelector(
+      '[data-param="fx.1.limiter"] input[type="checkbox"]',
+    ) as HTMLInputElement;
+    expect(limiterToggle.checked).toBe(true);
+    fireEvent.click(limiterToggle);
+    await waitFor(() => expect(writes).toContainEqual([["fx.1.limiter", "0"]]));
+
+    const lfMonoToggle = document.querySelector(
+      '[data-param="fx.2.lf_mono"] input[type="checkbox"]',
+    ) as HTMLInputElement;
+    expect(lfMonoToggle.checked).toBe(false);
+    fireEvent.click(lfMonoToggle);
+    await waitFor(() => expect(writes).toContainEqual([["fx.2.lf_mono", "1"]]));
   });
 });

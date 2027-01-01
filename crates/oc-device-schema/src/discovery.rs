@@ -283,6 +283,22 @@ pub fn synth_requirement(key: &str) -> Option<Requirement> {
         ("lfo.sync".into(), Comparison::LessThan, 0.5)
     } else if matches!(key, "lfo.division" | "lfo.sync_div") {
         ("lfo.sync".into(), Comparison::AtLeast, 0.5)
+    } else if let Some((prefix, field)) = key
+        .split_once('.')
+        .filter(|(prefix, _)| prefix.starts_with("lfo") && prefix.len() > 3)
+        && prefix[3..]
+            .parse::<u8>()
+            .is_ok_and(|n| (2..=10).contains(&n))
+    {
+        match field {
+            "rate" => (format!("{prefix}.sync"), Comparison::LessThan, 0.5),
+            "division" | "sync_div" => (format!("{prefix}.sync"), Comparison::AtLeast, 0.5),
+            _ => return None,
+        }
+    } else if key == "step.rate" {
+        ("step.sync".into(), Comparison::LessThan, 0.5)
+    } else if key == "step.division" {
+        ("step.sync".into(), Comparison::AtLeast, 0.5)
     } else {
         return None;
     };

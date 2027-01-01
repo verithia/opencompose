@@ -136,6 +136,15 @@ fn catalog_enums_match_the_engine_numeric_abi() {
     assert_enum_ids("lfo.shape", &catalog.lfo_shapes, |json| {
         json["lfo_shape_type"].clone()
     });
+    assert_enum_ids("lfo.division", &catalog.sync_divisions, |json| {
+        json["lfo_division"].clone()
+    });
+    assert_enum_ids("lfo.sync_div", &catalog.lfo_sync_divisions, |json| {
+        json["lfo_sync_div"].clone()
+    });
+    assert_enum_ids("step.division", &catalog.sync_divisions, |json| {
+        json["step_division"].clone()
+    });
     assert_enum_ids("sub.waveform", &catalog.sub_shapes, |json| {
         json["sub_waveform"].clone()
     });
@@ -155,10 +164,14 @@ fn catalog_enums_match_the_engine_numeric_abi() {
 
 #[test]
 fn fx_type_labels_match_their_numeric_ids() {
-    for fx in synth::synth_catalog().fx_types {
+    let catalog = synth::synth_catalog();
+    assert_eq!(catalog.fx_type_enum.options.len(), catalog.fx_types.len());
+    for (fx, option) in catalog.fx_types.iter().zip(catalog.fx_type_enum.options) {
         let resolved = oc_synth_core::synth::SynthFxType::from_label(fx.id)
             .unwrap_or_else(|| panic!("{} is not an engine FX label", fx.id));
         assert_eq!(resolved.index(), fx.index, "{} index", fx.id);
+        assert_eq!(option.id, fx.index, "{} enum id", fx.id);
+        assert_eq!(option.label, fx.label, "{} enum label", fx.id);
     }
 }
 

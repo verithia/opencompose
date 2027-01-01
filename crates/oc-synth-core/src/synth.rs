@@ -2411,21 +2411,20 @@ impl SynthPatch {
         self.apply_fx_params(params);
         self.apply_lfo_shape_params(params);
         for (name, value) in params {
-            let Some(value) = param_as_f64(value) else {
+            // `apply_fx_params` already owns `fx.count` and `fx.N.*` with
+            // last-write-wins count and module-aware unit conversion.
+            if name == "fx.count" || parse_fx_param_name(name).is_some() {
+                continue;
+            }
+            let unit = oc_dsp::schema::synth::find_param(name)
+                .map(|param| param.unit)
+                .or_else(|| {
+                    oc_dsp::schema::synth::find_family_field(name).map(|(_, field)| field.unit)
+                });
+            let Some(value) = param_as_f64_for_unit(value, unit) else {
                 continue;
             };
             self.set_signal_param(name, value);
-        }
-        // The engine's loudness law rides in the parameter list, so every path
-        // that builds a patch applies the same trim.
-        if let Some((_, value)) = params
-            .iter()
-            .rev()
-            .find(|(name, _)| name == LOUDNESS_TRIM_PARAM)
-            && let Some(db) = param_as_f64(value)
-            && db.is_finite()
-        {
-            self.loudness_gain = 10.0_f64.powf(db / 20.0);
         }
         self.normalize_shapes();
         Ok(())
@@ -2516,12 +2515,13 @@ impl SynthPatch {
         let mut present = false;
         let declared_count = params
             .iter()
+            .rev()
             .find(|(name, _)| name == "fx.count")
             .and_then(|(_, value)| param_as_f64(value))
             .map(|value| (value.round().max(0.0) as usize).min(fx::MAX_SYNTH_FX));
         let mut types: [Option<SynthFxType>; fx::MAX_SYNTH_FX] = [None; fx::MAX_SYNTH_FX];
         let mut enabled: [Option<bool>; fx::MAX_SYNTH_FX] = [None; fx::MAX_SYNTH_FX];
-        let mut values: [Vec<(String, f64)>; fx::MAX_SYNTH_FX] =
+        let mut values: [Vec<(&str, &ParamValue)>; fx::MAX_SYNTH_FX] =
             std::array::from_fn(|_| Vec::new());
         for (name, value) in params {
             let Some((slot, field)) = parse_fx_param_name(name) else {
@@ -2538,11 +2538,7 @@ impl SynthPatch {
             match field {
                 "type" => types[index] = fx_type_from_param(value),
                 "enabled" => enabled[index] = param_as_f64(value).map(|value| value >= 0.5),
-                _ => {
-                    if let Some(value) = param_as_f64(value) {
-                        values[index].push((field.to_string(), value));
-                    }
-                }
+                _ => values[index].push((field, value)),
             }
         }
         if !present && declared_count.is_none() {
@@ -2567,11 +2563,16 @@ impl SynthPatch {
                 module.filter_slope = source.filter_slope;
             }
             module.enabled = enabled[index].unwrap_or(true);
-            for (name, value) in std::mem::take(&mut values[index]) {
-                if module.param(&name).is_some() {
-                    module.set_param(&name, value);
+            for (name, raw_value) in std::mem::take(&mut values[index]) {
+                let unit = oc_dsp::schema::synth::find_fx_param(fx_type.label(), name)
+                    .map(|spec| spec.unit);
+                let Some(value) = param_as_f64_for_unit(raw_value, unit) else {
+                    continue;
+                };
+                if module.param(name).is_some() {
+                    module.set_param(name, value);
                 } else {
-                    module.params.push((name, value));
+                    module.params.push((name.to_string(), value));
                 }
             }
             chain.push(module);
@@ -2701,6 +2702,12 @@ impl SynthPatch {
             return true;
         }
         if let Some((index, field)) = parse_fx_param_name(name) {
+            if !(1..=fx::MAX_SYNTH_FX).contains(&index)
+                || !(oc_dsp::schema::synth::is_known_fx_field(field)
+                    || oc_dsp::schema::synth::is_raw_imported_fx_field(field))
+            {
+                return false;
+            }
             self.set_fx_param(index, field, value);
             return true;
         }
@@ -2764,6 +2771,10 @@ impl SynthPatch {
             "noise.level" => self.noise_level = schema_dsp_clamp(name, value),
             "noise.pan" => self.noise_pan = value.clamp(-1.0, 1.0),
             "output.gain" | "gain" => self.gain = schema_dsp_clamp(name, value),
+            "output.loudness_trim_db" => {
+                let db = value.clamp(-60.0, 24.0);
+                self.loudness_gain = 10.0_f64.powf(db / 20.0);
+            }
             "amp.attack" | "attack" => self.attack = schema_dsp_clamp(name, value),
             "amp.decay" | "decay" => self.decay = schema_dsp_clamp(name, value),
             "amp.sustain" | "sustain" => self.sustain = schema_dsp_clamp(name, value),
@@ -12440,6 +12451,21 @@ fn param_as_f64(value: &ParamValue) -> Option<f64> {
         ParamValue::Bool(flag) => Some(if *flag { 1.0 } else { 0.0 }),
         ParamValue::String(text) => text.parse().ok(),
         other => other.as_f64(),
+    }
+}
+
+/// Convert a score `ParamValue` into the physical unit the DSP engine reads.
+/// `.ocp` parses `ms` suffixes into `ParamValue::Time(seconds)`, so millisecond
+/// controls multiply by 1000 here to stay aligned with schema validation.
+fn param_as_f64_for_unit(
+    value: &ParamValue,
+    unit: Option<oc_dsp::schema::synth::SynthUnit>,
+) -> Option<f64> {
+    match (unit, value) {
+        (Some(oc_dsp::schema::synth::SynthUnit::Ms), ParamValue::Time(seconds)) => {
+            Some(*seconds * 1000.0)
+        }
+        _ => param_as_f64(value),
     }
 }
 

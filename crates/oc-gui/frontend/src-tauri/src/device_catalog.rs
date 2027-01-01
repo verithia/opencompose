@@ -254,6 +254,7 @@ pub(crate) fn catalog_request(
     let enums: Vec<_> = enum_ids
         .iter()
         .filter_map(|id| synth::find_enum(id))
+        .map(compact_enum_json)
         .collect();
     Ok(
         json!({"instrument":instrument, "version":catalog.version, "groups":catalog.groups,
@@ -290,7 +291,29 @@ pub(crate) fn builtin_parameter_hint(project: &oc_dsl::ast::Project, name: &str)
     ))
 }
 
-pub(crate) use oc_engine::preset::{unknown_synth_params, validate_synth_value};
+pub(crate) use oc_engine::preset::{
+    unknown_synth_params, validate_synth_value, validate_synth_value_in_context,
+};
+
+/// Project an enum for agent tool output, omitting `NoOp` choices so large
+/// tables like `warpMode` stay inside the response wire budget.
+fn compact_enum_json(spec: &oc_device_schema::synth::SynthEnum) -> Value {
+    let options: Vec<_> = spec
+        .options
+        .iter()
+        .filter(|option| option.status != oc_device_schema::synth::SupportStatus::NoOp)
+        .collect();
+    let omitted = spec.options.len().saturating_sub(options.len());
+    let mut value = json!({
+        "id": spec.id,
+        "label": spec.label,
+        "options": options,
+    });
+    if omitted > 0 {
+        value["omitted_no_op_count"] = json!(omitted);
+    }
+    value
+}
 
 /// Validate changed effective parameters without blocking repair of old opaque keys.
 pub(crate) fn validate_synth_changes(
@@ -321,7 +344,7 @@ pub(crate) fn validate_synth_changes(
             }) {
                 continue;
             }
-            validate_synth_value(key, value)
+            validate_synth_value_in_context(key, value, &effective.params)
                 .map_err(|error| format!("Preset '{}': {error}", preset.name))?;
         }
     }
@@ -537,5 +560,59 @@ mod tests {
         )
         .unwrap();
         assert!(!saw["entries"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn fx_validation_rejects_typos_and_checks_active_module_and_units() {
+        use oc_dsl::ast::ParamValue as V;
+        // Unknown FX fields and out-of-range slots are rejected.
+        assert!(validate_synth_value("fx.1.bogus", &V::Number(0.5)).is_err());
+        assert!(validate_synth_value("fx.0.mix", &V::Number(0.5)).is_err());
+        assert!(validate_synth_value("fx.17.mix", &V::Number(0.5)).is_err());
+        // Raw imported foreign keys stay accepted for round-trip compatibility.
+        validate_synth_value("fx.1.kParamWet", &V::Number(50.0)).unwrap();
+        // Percent suffix works on SynthUnit::Percent FX controls while Fraction still rejects it.
+        validate_synth_value("fx.1.width", &V::Percentage(120.0)).unwrap();
+        assert!(validate_synth_value("output.gain", &V::Percentage(85.0)).is_err());
+        // Millisecond controls accept ParamValue::Time(seconds) converted to ms.
+        let comp_ctx = vec![("fx.1.type".into(), V::String("compressor".into()))];
+        validate_synth_value_in_context("fx.1.attack", &V::Time(0.010), &comp_ctx).unwrap();
+        assert!(
+            validate_synth_value_in_context("fx.1.attack", &V::Time(0.500), &comp_ctx).is_err()
+        );
+        // Context-aware check rejects parameters that belong to another FX type.
+        let drive_ctx = vec![("fx.1.type".into(), V::String("drive".into()))];
+        assert!(
+            validate_synth_value_in_context("fx.1.cutoff", &V::Frequency(1000.0), &drive_ctx)
+                .is_err()
+        );
+        validate_synth_value_in_context("fx.1.drive", &V::Number(0.5), &drive_ctx).unwrap();
+        // Loudness trim lives in the schema and accepts dB or bare numbers in range.
+        validate_synth_value("output.loudness_trim_db", &V::Db(-3.5)).unwrap();
+        assert!(validate_synth_value("output.loudness_trim_db", &V::Db(30.0)).is_err());
+    }
+
+    #[test]
+    fn warp_mode_catalog_omits_no_op_options_and_fx_key_hint_is_actionable() {
+        let value = catalog(&json!({"instrument":"builtin.open_synth","prefix":"osc.a.warp_mode"}))
+            .unwrap();
+        let warp_enum = value["enums"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == "warpMode")
+            .unwrap();
+        assert_eq!(warp_enum["omitted_no_op_count"], 29);
+        assert!(
+            warp_enum["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|opt| opt["status"] != "noOp")
+        );
+        // Discovery query for an FX slot field without a preset gives an actionable hint.
+        let err =
+            catalog(&json!({"instrument":"builtin.open_synth","key":"fx.1.mix"})).unwrap_err();
+        assert!(err.contains("preset"), "{err}");
     }
 }

@@ -652,9 +652,24 @@ fn apply_preset_params_with_mpe_check(
     // preset prevent repairing the requested one. Check each parameter before staging the edit.
     let open_synth = crate::device_catalog::is_open_synth_preset(project, name);
     if open_synth {
+        let mut staged = oc_dsl::preset::resolve_preset(&project.presets, name)
+            .map(|preset| preset.params)
+            .unwrap_or_default();
+        for (key, parsed) in &parsed_params {
+            match parsed {
+                Some(value) => {
+                    if let Some(pos) = staged.iter().position(|(k, _)| k == key) {
+                        staged[pos].1 = value.clone();
+                    } else {
+                        staged.push((key.clone(), value.clone()));
+                    }
+                }
+                None => staged.retain(|(k, _)| k != key),
+            }
+        }
         for (key, value) in &parsed_params {
             if let Some(value) = value {
-                crate::device_catalog::validate_synth_value(key, value)?;
+                crate::device_catalog::validate_synth_value_in_context(key, value, &staged)?;
             }
         }
     }

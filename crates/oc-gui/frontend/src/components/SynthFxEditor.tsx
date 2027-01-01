@@ -4,6 +4,7 @@ import { For, Show, createMemo, createSignal } from "solid-js";
 import type { ParamValue, PresetDef } from "../types/project";
 import { Dropdown } from "./Dropdown";
 import { SYNTH_CATALOG } from "../data/synthCatalog";
+import type { SynthControl } from "../data/synthCatalog.gen";
 import { synthOptionLabel } from "../utils/synthOptionLabel";
 import { i18n, type I18nKey } from "../stores/i18n";
 
@@ -17,6 +18,7 @@ interface ParamSpec {
   step: number;
   fallback: number;
   unit: UnitId;
+  control: SynthControl;
   /** Discrete choices render a select instead of a range slider. */
   choices?: { value: number; label: string }[];
 }
@@ -50,6 +52,7 @@ function catalogSpecs(kind: FxKind): ParamSpec[] {
       step: param.step,
       fallback: param.default,
       unit: param.unit,
+      control: param.control,
       choices: param.options.length > 0
         ? param.options.map((option) => ({ value: option.id, label: synthOptionLabel(option.label) }))
         : undefined,
@@ -69,8 +72,11 @@ function paramText(value: ParamValue): string {
   return "";
 }
 
-function numberFromParam(value: ParamValue | undefined, fallback: number): number {
+function numberFromParam(value: ParamValue | undefined, fallback: number, unit?: UnitId): number {
   if (!value) return fallback;
+  if ("Time" in value && unit === "ms") {
+    return Number.isFinite(value.Time) ? value.Time * 1000 : fallback;
+  }
   if ("String" in value) {
     const parsed = Number.parseFloat(value.String);
     return Number.isFinite(parsed) ? parsed : fallback;
@@ -171,14 +177,15 @@ export function SynthFxEditor(props: {
   const [newType, setNewType] = createSignal<FxKind>("drive");
   const [drafts, setDrafts] = createSignal<Record<string, number>>({});
   const modules = createMemo(() => readModules(props.preset));
-  const values = createMemo(() => {
-    const map = new Map<string, number>();
+  const rawValues = createMemo(() => {
+    const map = new Map<string, ParamValue>();
     for (const [key, value] of props.preset.params) {
-      if (key.startsWith("fx.")) map.set(key, numberFromParam(value, 0));
+      if (key.startsWith("fx.")) map.set(key, value);
     }
     return map;
   });
-  const value = (key: string, fallback: number) => drafts()[key] ?? values().get(key) ?? fallback;
+  const value = (key: string, spec: ParamSpec) =>
+    drafts()[key] ?? numberFromParam(rawValues().get(key), spec.fallback, spec.unit);
   const commitRack = async (next: FxModule[]) => {
     await props.setParams(rackParams(modules(), next));
     setDrafts({});
@@ -290,27 +297,43 @@ export function SynthFxEditor(props: {
                   <For each={catalogSpecs(module.kind)}>
                     {(spec) => {
                       const key = `${module.index}.${spec.key}`;
-                      const current = () => value(`fx.${key}`, spec.fallback);
+                      const current = () => value(`fx.${key}`, spec);
                       return (
                         <div class="synth-fx-param" data-param={`fx.${key}`}>
                           <span>
                             <em>{spec.label}</em>
-                            <output>{displayParam(spec, current())}</output>
+                            <output>
+                              {spec.control === "toggle"
+                                ? (current() >= 0.5 ? i18n.t("synth.ui.fxEnabled") : i18n.t("synth.ui.off"))
+                                : displayParam(spec, current())}
+                            </output>
                           </span>
                           <Show
                             when={spec.choices}
                             fallback={
-                              <input
-                                type="range"
-                                aria-label={i18n.t("synth.ui.fxParam", { effect: effectLabel(module.kind), param: spec.label })}
-                                min={spec.min}
-                                max={spec.max}
-                                step={spec.step}
-                                value={current()}
-                                onInput={(event) => setDraft(`fx.${key}`, Number(event.currentTarget.value))}
-                                onChange={(event) => void setParam(module, spec.key, Number(event.currentTarget.value))}
-                                onDblClick={() => void setParam(module, spec.key, spec.fallback)}
-                              />
+                              <Show
+                                when={spec.control === "toggle"}
+                                fallback={
+                                  <input
+                                    type="range"
+                                    aria-label={i18n.t("synth.ui.fxParam", { effect: effectLabel(module.kind), param: spec.label })}
+                                    min={spec.min}
+                                    max={spec.max}
+                                    step={spec.step}
+                                    value={current()}
+                                    onInput={(event) => setDraft(`fx.${key}`, Number(event.currentTarget.value))}
+                                    onChange={(event) => void setParam(module, spec.key, Number(event.currentTarget.value))}
+                                    onDblClick={() => void setParam(module, spec.key, spec.fallback)}
+                                  />
+                                }
+                              >
+                                <input
+                                  type="checkbox"
+                                  aria-label={i18n.t("synth.ui.fxParam", { effect: effectLabel(module.kind), param: spec.label })}
+                                  checked={current() >= 0.5}
+                                  onChange={(event) => void setParam(module, spec.key, event.currentTarget.checked ? 1 : 0)}
+                                />
+                              </Show>
                             }
                           >
                             <Dropdown

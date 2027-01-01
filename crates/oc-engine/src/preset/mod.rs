@@ -30,7 +30,9 @@ use serde::{Deserialize, Serialize};
 
 pub use library::{LibraryEntry, LibraryScan, PresetLibrary, SaveOutcome};
 pub use portability::validate_portable_inserts;
-pub use synth_value::{unknown_synth_params, validate_synth_value};
+pub use synth_value::{
+    unknown_synth_params, validate_fx_param, validate_synth_value, validate_synth_value_in_context,
+};
 
 /// Fixed sample rate for preset probes, independent of the playback device.
 /// Comparing insert settings must also work in builds without a plugin host.

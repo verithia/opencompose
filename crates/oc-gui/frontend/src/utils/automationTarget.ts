@@ -157,7 +157,12 @@ const LFO_FIELDS: Record<string, AutomationCurveSpec> = {
 
 /** Host automation laws come from the generated DSP authority, not UI travel. */
 function schemaCurve(spec: SynthParamSpec | undefined): AutomationCurveSpec | undefined {
-  if (spec?.enumId === "modSource" || spec?.enumId === "modAux" || spec?.enumId === "filterModel") {
+  if (
+    spec?.enumId === "modSource" ||
+    spec?.enumId === "modAux" ||
+    spec?.enumId === "filterModel" ||
+    spec?.enumId === "filterRouting"
+  ) {
     return linear(spec.min, spec.max, true);
   }
   if (!spec?.dspNormalization) return undefined;

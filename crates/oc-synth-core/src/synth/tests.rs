@@ -11859,3 +11859,27 @@ fn multiband_makeup_routes_run_independently_and_sum_before_clamping() {
     }
     assert!(peak > 0.01);
 }
+
+#[test]
+fn apply_fx_params_last_fx_count_wins_and_converts_ms_time_values() {
+    use oc_dsl::ast::ParamValue;
+    let mut patch = SynthPatch::default();
+    let params = vec![
+        ("fx.count".into(), ParamValue::Number(2.0)),
+        ("fx.1.type".into(), ParamValue::String("compressor".into())),
+        ("fx.1.attack".into(), ParamValue::Time(0.015)),
+        ("fx.2.type".into(), ParamValue::String("reverb".into())),
+        ("fx.count".into(), ParamValue::Number(1.0)),
+        ("output.loudness_trim_db".into(), ParamValue::Db(-6.0)),
+    ];
+    patch.try_apply_params(&params).unwrap();
+    assert_eq!(patch.fx.len(), 1);
+    assert_eq!(patch.fx[0].fx_type, SynthFxType::Compressor);
+    assert_eq!(patch.fx[0].param("attack"), Some(15.0));
+    assert!((patch.loudness_gain - 10.0_f64.powf(-6.0 / 20.0)).abs() < 1e-12);
+    // Reject unknown FX fields and out-of-range slots in set_param.
+    assert!(!patch.set_param("fx.1.bogus", 0.5));
+    assert!(!patch.set_param("fx.0.mix", 0.5));
+    assert!(!patch.set_param("fx.17.mix", 0.5));
+    assert!(patch.set_param("fx.1.kParamWet", 50.0));
+}

@@ -33,11 +33,11 @@ function editorFactoryKeys(): string[] {
 
 describe("OpenSynth parameter catalog", () => {
   it("pins the catalog shape so deleting entries fails", () => {
-    expect(SYNTH_CATALOG.version).toBe(5);
+    expect(SYNTH_CATALOG.version).toBe(6);
     expect(SYNTH_CATALOG.pluginId).toBe("builtin.open_synth");
     expect(SYNTH_CATALOG.waveforms.options.filter(option => option.requiresSource).map(option => option.id))
       .toEqual([5, 6]);
-    expect(SYNTH_CATALOG.params).toHaveLength(131);
+    expect(SYNTH_CATALOG.params).toHaveLength(132);
     for (const [key, value] of [["osc.a.waveform", 1], ["osc.b.waveform", 2], ["osc.c.waveform", 0],
       ["osc.a.level", 0.78], ["osc.b.level", 0], ["osc.c.level", 0]] as const) {
       expect(specForConcreteKey(key)?.ids).toEqual([key]);
@@ -45,8 +45,8 @@ describe("OpenSynth parameter catalog", () => {
     }
     expect(SYNTH_CATALOG.families).toHaveLength(7);
     expect(SYNTH_CATALOG.groups).toHaveLength(12);
-    expect(expandedKeys()).toHaveLength(1595);
-    expect(new Set(expandedKeys()).size).toBe(1595);
+    expect(expandedKeys()).toHaveLength(1596);
+    expect(new Set(expandedKeys()).size).toBe(1596);
     expect(SYNTH_CATALOG.modSources.options).toHaveLength(45);
     expect(SYNTH_CATALOG.modDestinations.options.map(option => option.id)).toEqual(
       Array.from({ length: 94 }, (_, id) => id),
@@ -195,8 +195,12 @@ describe("OpenSynth parameter catalog", () => {
           SYNTH_CATALOG.waveforms,
           SYNTH_CATALOG.subShapes,
           SYNTH_CATALOG.lfoShapes,
+          SYNTH_CATALOG.lfoWaveforms,
+          SYNTH_CATALOG.syncDivisions,
+          SYNTH_CATALOG.lfoSyncDivisions,
           SYNTH_CATALOG.qualityModes,
           SYNTH_CATALOG.fxParamKinds,
+          SYNTH_CATALOG.fxTypeEnum,
         ].find((entry) => entry.id === param.enumId);
         expect(enumSpec, param.ids[0]).toBeDefined();
         expect(param.max, param.ids[0]).toBe((enumSpec?.options.length ?? 0) - 1);

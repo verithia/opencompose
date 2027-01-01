@@ -33,8 +33,12 @@ export function findEnum(id: string): SynthEnum | undefined {
     catalog.waveforms,
     catalog.subShapes,
     catalog.lfoShapes,
+    catalog.lfoWaveforms,
+    catalog.syncDivisions,
+    catalog.lfoSyncDivisions,
     catalog.qualityModes,
     catalog.fxParamKinds,
+    catalog.fxTypeEnum,
   ].find((entry) => entry.id === id);
 }
 

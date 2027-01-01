@@ -3,15 +3,15 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
-use crate::dsp::schema::synth::{self, SynthValueKind};
+use crate::dsp::schema::synth;
 use oc_dsl::ast::ParamValue;
 use oc_synth::synth::{
     LFO_SHAPE_POINTS, PROJECT_ASSET_KEYS, SynthFx, SynthFxType, SynthPatch,
     anchor_project_patch_assets, load_project_patch,
 };
 
-use super::synth_value::physical_number;
-use super::{SoundPreset, validate_synth_value};
+use super::synth_value::validate_fx_param;
+use super::{SoundPreset, validate_synth_value_in_context};
 
 pub(super) fn capture(
     preset: &mut SoundPreset,
@@ -48,7 +48,7 @@ fn validate_controls(params: &[(String, ParamValue)]) -> Result<(), String> {
         if !oc_dsl::parser::is_parameter_key(key) || !seen.insert(key.as_str()) {
             return Err(format!("Invalid or duplicate OpenSynth parameter '{key}'"));
         }
-        validate_synth_value(key, value)?;
+        validate_synth_value_in_context(key, value, params)?;
         if oc_synth::synth::is_array_param(key)
             && !matches!(value, ParamValue::Array(values) if !values.is_empty()
                 && values.len() <= LFO_SHAPE_POINTS
@@ -118,30 +118,7 @@ fn validate_rack(params: &[(String, ParamValue)], rack: &[SynthFx]) -> Result<Ve
                 ("type", _) => matches_type(value) == Some(module.fx_type),
                 ("enabled", ParamValue::Bool(_)) => true,
                 ("enabled", ParamValue::Number(value)) => *value == 0.0 || *value == 1.0,
-                _ => match schema
-                    .params
-                    .iter()
-                    .find(|parameter| parameter.key == field)
-                {
-                    Some(parameter) => physical_number(value, parameter.unit, parameter.kind)
-                        .is_some_and(|number| {
-                            (parameter.min..=parameter.max).contains(&number)
-                                && (parameter.kind != SynthValueKind::Enum
-                                    || parameter
-                                        .options
-                                        .iter()
-                                        .any(|option| option.id as f64 == number))
-                        }),
-                    None => {
-                        (value.as_f64().is_some_and(f64::is_finite)
-                            || matches!(value, ParamValue::Bool(_)))
-                            && module
-                                .fx_type
-                                .default_params()
-                                .iter()
-                                .any(|(name, _)| *name == field)
-                    }
-                },
+                _ => validate_fx_param(schema, field, value).is_ok(),
             };
             if !valid {
                 return Err(format!(
