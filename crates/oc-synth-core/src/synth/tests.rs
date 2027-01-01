@@ -1346,10 +1346,16 @@ fn filter_model_params_round_trip_through_physical_and_normalized_values() {
     assert_eq!(patch.filter_model, FilterModel::Ladder);
     assert_eq!(patch.filter2_model, FilterModel::DirtyLadder);
     // Every physical model id is reachable at its normalized position.
-    for model in 0..=21 {
-        patch.set_normalized_param("filter.model", f64::from(model) / 21.0);
+    let highest_model = (oc_device_schema::synth::synth_catalog()
+        .filter_models
+        .options
+        .len()
+        - 1) as u8;
+    for model in 0..=highest_model {
+        let normalized = f64::from(model) / f64::from(highest_model);
+        patch.set_normalized_param("filter.model", normalized);
         assert_eq!(patch.filter_model as u8, model, "model {model}");
-        patch.set_normalized_param("filter2.model", f64::from(model) / 21.0);
+        patch.set_normalized_param("filter2.model", normalized);
         assert_eq!(patch.filter2_model as u8, model, "filter 2 model {model}");
     }
     patch.set_param("filter.model", 99.0);
@@ -5572,12 +5578,14 @@ fn filter_refresh_uses_current_expression_and_continuous_route_slew() {
 #[test]
 fn normalized_comb_automation_requires_and_reuses_declared_history() {
     let mut synth = OpenSynth::new(SynthPatch::default());
+    let model = FilterModel::DampedCombNegative as u8 as f64;
+    let position = super::physical_param_to_normalized("filter.model", model).unwrap();
     let comb = MidiMessage::PluginParam {
         name: "filter.model".to_owned(),
-        value: 1.0,
+        value: position,
     };
     assert!(matches!(
-        synth.set_normalized_param("filter.model", 1.0),
+        synth.set_normalized_param("filter.model", position),
         Err(SynthParameterEditError::CombHistoryUnavailable(0))
     ));
     assert!(synth.send_midi(&comb).unwrap_err().contains("filter 1"));
@@ -5607,7 +5615,7 @@ fn normalized_comb_automation_requires_and_reuses_declared_history() {
         0
     );
     assert!(matches!(
-        synth.set_normalized_param("filter2.model", 1.0),
+        synth.set_normalized_param("filter2.model", position),
         Err(SynthParameterEditError::CombHistoryUnavailable(1))
     ));
 }
