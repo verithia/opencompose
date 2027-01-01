@@ -6,6 +6,7 @@
 //! Threading: [`OpenSynth`] is single-threaded; track parallelism lives in the
 //! renderer, not in the audio callback.
 
+use self::lfo_rate_modulation::LfoRateModulation;
 use self::matrix_targets::{
     EnvelopeModulation, EnvelopeRouteGroup, OscillatorModulation, UnisonDetune,
 };
@@ -51,6 +52,7 @@ pub use oc_synth_fx::{SynthFx, SynthFxType};
 mod filter_response;
 #[cfg(test)]
 mod levels;
+mod lfo_rate_modulation;
 mod matrix_targets;
 mod note_window;
 mod preview;
@@ -862,6 +864,16 @@ pub enum ModDestination {
     OscillatorCDetune,
     SubPitch,
     SubFineTune,
+    Lfo1Rate,
+    Lfo2Rate,
+    Lfo3Rate,
+    Lfo4Rate,
+    Lfo5Rate,
+    Lfo6Rate,
+    Lfo7Rate,
+    Lfo8Rate,
+    Lfo9Rate,
+    Lfo10Rate,
 }
 
 impl ModDestination {
@@ -3764,7 +3776,7 @@ fn mod_source_from_value(value: f64) -> ModSource {
 }
 
 /// Project-parameter destination order. Append entries to preserve stored ids.
-const MOD_DESTINATION_TABLE: [ModDestination; 70] = [
+const MOD_DESTINATION_TABLE: [ModDestination; 80] = [
     ModDestination::FilterCutoff,
     ModDestination::Pitch,
     ModDestination::OscillatorMix,
@@ -3835,6 +3847,16 @@ const MOD_DESTINATION_TABLE: [ModDestination; 70] = [
     ModDestination::OscillatorCDetune,
     ModDestination::SubPitch,
     ModDestination::SubFineTune,
+    ModDestination::Lfo1Rate,
+    ModDestination::Lfo2Rate,
+    ModDestination::Lfo3Rate,
+    ModDestination::Lfo4Rate,
+    ModDestination::Lfo5Rate,
+    ModDestination::Lfo6Rate,
+    ModDestination::Lfo7Rate,
+    ModDestination::Lfo8Rate,
+    ModDestination::Lfo9Rate,
+    ModDestination::Lfo10Rate,
 ];
 
 fn mod_destination_value(destination: ModDestination) -> Option<u8> {
@@ -5026,6 +5048,7 @@ pub struct OpenSynth {
     envelope_route_groups: [EnvelopeRouteGroup; MAX_MOD_ROUTES],
     envelope_route_group_count: usize,
     envelope_modulation: EnvelopeModulation,
+    lfo_rate_modulation: LfoRateModulation,
     dynamic_voice_controls: bool,
     /// Patch-rate warp parameters; the voice loop reuses them unless a route
     /// can move a warp amount.
@@ -5759,6 +5782,7 @@ impl OpenSynth {
             envelope_route_groups: [EnvelopeRouteGroup::default(); MAX_MOD_ROUTES],
             envelope_route_group_count: 0,
             envelope_modulation: EnvelopeModulation::default(),
+            lfo_rate_modulation: LfoRateModulation::default(),
             dynamic_voice_controls: false,
             warp_a_base: WarpParams::new(WarpMode::Off, 0.0, 0.0, WarpMode::Off, 0.0, 0.0),
             warp_b_base: WarpParams::new(WarpMode::Off, 0.0, 0.0, WarpMode::Off, 0.0, 0.0),
@@ -6582,6 +6606,7 @@ impl OpenSynth {
                 .wrapping_add((index as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15))
         });
         self.lfo_runtime.fill(LfoRuntime::default());
+        self.lfo_rate_modulation.reset();
         for index in 0..10 {
             self.reset_lfo_runtime(index);
         }
@@ -6697,7 +6722,7 @@ impl OpenSynth {
         self.pitch_bend[channel as usize] = 0.0;
         self.channel_pressure[channel as usize] = 0.0;
         self.timbre[channel as usize] = 0.5;
-        self.mod_wheel[channel as usize] = 0.0;
+        self.set_mod_wheel(channel, 0);
         self.set_channel_sustain(channel, false);
         for held in self
             .held_notes
@@ -6736,6 +6761,9 @@ impl OpenSynth {
 
     pub fn set_mod_wheel(&mut self, channel: u8, value: u8) {
         self.mod_wheel[channel.min(15) as usize] = value as f64 / 127.0;
+        if self.lfo_rate_modulation.cached_mod_wheel() {
+            self.modulator_increments_sample_rate = 0;
+        }
     }
 
     pub fn set_poly_pressure(&mut self, channel: u8, note: u8, pressure: u8) {
@@ -7018,7 +7046,7 @@ impl OpenSynth {
     }
 
     /// Render an interleaved stereo block without allocation. Entirely idle
-    /// spans advance global modulators in O(number of wraps), not O(frames).
+    /// spans batch fixed-rate clocks and tick time-varying LFO rate routes.
     pub fn render_interleaved(&mut self, output: &mut [f32], sample_rate: u32) {
         let frames = output.len() / 2;
         if self.is_idle() {
@@ -7099,6 +7127,7 @@ impl OpenSynth {
         self.stereo_width_modulated = false;
         self.dynamic_voice_controls = false;
         self.compiled_mod_route_count = 0;
+        self.lfo_rate_modulation.clear_routes();
         for (index, route) in self
             .patch
             .mod_routes
@@ -7106,7 +7135,8 @@ impl OpenSynth {
             .take(MAX_MOD_ROUTES)
             .enumerate()
         {
-            if route.amount == 0.0 {
+            let lfo_rate = route.destination.lfo_rate_slot().is_some();
+            if route.amount == 0.0 || (lfo_rate && !route.supports_lfo_rate_sources()) {
                 continue;
             }
             // Pre-scale units so the voice loop is a plain multiply-add.
@@ -7160,12 +7190,19 @@ impl OpenSynth {
                 slew_up: 1.0,
                 slew_down: 1.0,
             };
+            if let Some(slot) = route.destination.lfo_rate_slot() {
+                self.lfo_rate_modulation
+                    .add_route(self.compiled_mod_route_count, index, slot);
+            }
             self.compiled_mod_route_count += 1;
             let mut sources = 1 << (route.source as usize);
             if let Some(auxiliary) = route.auxiliary {
                 sources |= 1 << (auxiliary as usize);
             }
             self.active_source_mask |= sources;
+            if lfo_rate {
+                continue;
+            }
             self.oscillator_b_tuning_modulated |=
                 route.destination == ModDestination::OscillatorBTuning;
             self.oscillator_pitch_modulated |= route.destination.controls_oscillator_pitch();
@@ -7183,6 +7220,14 @@ impl OpenSynth {
         self.route_group_count = 0;
         let mut first = 0;
         while first < self.compiled_mod_route_count {
+            if self.compiled_mod_routes[first]
+                .destination
+                .lfo_rate_slot()
+                .is_some()
+            {
+                first += 1;
+                continue;
+            }
             let mut end = first + 1;
             if self.compiled_mod_routes[first].immediate_slew() {
                 while end < self.compiled_mod_route_count
@@ -7295,21 +7340,20 @@ impl OpenSynth {
         self.fx_chain.reset_modulation();
     }
 
-    /// Sample every modulation source once for the global FX rack. The rack is
-    /// post-voice-sum, so per-voice sources are approximated from the newest
-    /// active voice (velocity, keytrack) or the maximum across voices
-    /// (envelopes, pressure). Macros/LFOs/step/mod-wheel are exact globals.
-    fn fx_modulation_sources(&self) -> [f64; MOD_SOURCE_TABLE.len()] {
+    /// Shared source snapshot for the global matrix and FX rack.
+    fn global_modulation_sources(&self, mask: u32) -> [f64; MOD_SOURCE_TABLE.len()] {
         let mut values = [0.0; MOD_SOURCE_TABLE.len()];
         values[ModSource::Lfo as usize] = self.lfo_runtime[0].output;
         for index in 0..9 {
             values[ModSource::Lfo2 as usize + index] = self.lfo_runtime[index + 1].output;
         }
-        values[ModSource::Step as usize] = step_value_at(
-            &self.patch.step_values,
-            self.step_phase,
-            self.patch.step_smoothing,
-        );
+        if mask & (1 << ModSource::Step as u32) != 0 {
+            values[ModSource::Step as usize] = step_value_at(
+                &self.patch.step_values,
+                self.step_phase,
+                self.patch.step_smoothing,
+            );
+        }
         values[ModSource::Macro1 as usize] = self.patch.macros[0];
         values[ModSource::Macro2 as usize] = self.patch.macros[1];
         values[ModSource::Macro3 as usize] = self.patch.macros[2];
@@ -7318,7 +7362,18 @@ impl OpenSynth {
         values[ModSource::Macro6 as usize] = self.patch.extra_macros[1];
         values[ModSource::Macro7 as usize] = self.patch.extra_macros[2];
         values[ModSource::Macro8 as usize] = self.patch.extra_macros[3];
-        values[ModSource::ModWheel as usize] = self.mod_wheel.iter().copied().fold(0.0, f64::max);
+        if mask & (1 << ModSource::ModWheel as u32) != 0 {
+            values[ModSource::ModWheel as usize] =
+                self.mod_wheel.iter().copied().fold(0.0, f64::max);
+        }
+        values
+    }
+
+    /// The post-voice-sum rack approximates per-voice sources from the newest
+    /// active voice (velocity, keytrack) or the maximum across voices
+    /// (envelopes, pressure).
+    fn fx_modulation_sources(&self) -> [f64; MOD_SOURCE_TABLE.len()] {
+        let mut values = self.global_modulation_sources(self.fx_mod_source_mask);
         let mut newest: Option<&Voice> = None;
         let mut aftertouch = self.channel_pressure.iter().copied().fold(0.0, f64::max);
         for voice in &self.voices {
@@ -7433,6 +7488,11 @@ impl OpenSynth {
         for route in &mut self.compiled_mod_routes[..self.compiled_mod_route_count] {
             route.slew_up = slew_coefficient(route.slew_up_seconds, sr);
             route.slew_down = slew_coefficient(route.slew_down_seconds, sr);
+        }
+        self.lfo_rate_modulation
+            .prepare(&self.patch, &self.compiled_mod_routes);
+        if self.lfo_rate_modulation.is_active() && !self.lfo_rate_modulation.needs_ticks() {
+            self.modulator_increments = self.modulated_increments(inv_sr);
         }
         self.rebuild_lfo_runtime(sample_rate);
         self.modulator_increments_sample_rate = sample_rate;
@@ -7634,15 +7694,15 @@ impl OpenSynth {
 
     /// Integer clocks advance by exactly the same phase as individual ticks.
     /// The caller handles wraps when a random or chaotic source observes them.
-    fn advance_modulator_clocks(&mut self, frames: usize) -> [usize; 10] {
-        let lfo_increment = self.modulator_increments[0];
+    fn advance_modulator_clocks(&mut self, increments: [u64; 11], frames: usize) -> [usize; 10] {
+        let lfo_increment = increments[0];
         let total_lfo = self.lfo_phase_accumulator as u128 + lfo_increment as u128 * frames as u128;
         let mut wraps = [0usize; 10];
         wraps[0] = (total_lfo >> 64) as usize;
         self.lfo_phase_accumulator = total_lfo as u64;
         self.lfo_phase = phase_from_accumulator(self.lfo_phase_accumulator);
         for index in 0..9 {
-            let increment = self.modulator_increments[index + 1];
+            let increment = increments[index + 1];
             let total = self.extra_lfo_phase_accumulators[index] as u128
                 + increment as u128 * frames as u128;
             wraps[index + 1] = (total >> 64) as usize;
@@ -7650,12 +7710,37 @@ impl OpenSynth {
             self.extra_lfo_phases[index] =
                 phase_from_accumulator(self.extra_lfo_phase_accumulators[index]);
         }
-        let step_increment = self.modulator_increments[10];
+        let step_increment = increments[10];
         let total_step =
             self.step_phase_accumulator as u128 + step_increment as u128 * frames as u128;
         self.step_phase_accumulator = total_step as u64;
         self.step_phase = phase_from_accumulator(self.step_phase_accumulator);
         wraps
+    }
+
+    fn tick_modulator_clocks(&mut self, increments: &[u64; 11], lanes: u16) {
+        if lanes & 1 != 0 {
+            let (next_phase, wrapped) = self.lfo_phase_accumulator.overflowing_add(increments[0]);
+            if wrapped {
+                self.advance_lfo_random();
+            }
+            self.lfo_phase_accumulator = next_phase;
+            self.lfo_phase = phase_from_accumulator(next_phase);
+        }
+        let mut extra_lanes = lanes >> 1;
+        while extra_lanes != 0 {
+            let index = extra_lanes.trailing_zeros() as usize;
+            extra_lanes &= extra_lanes - 1;
+            let (next_phase, wrapped) =
+                self.extra_lfo_phase_accumulators[index].overflowing_add(increments[index + 1]);
+            if wrapped {
+                self.advance_extra_lfo_random(index);
+            }
+            self.extra_lfo_phase_accumulators[index] = next_phase;
+            self.extra_lfo_phases[index] = phase_from_accumulator(next_phase);
+        }
+        self.step_phase_accumulator = self.step_phase_accumulator.wrapping_add(increments[10]);
+        self.step_phase = phase_from_accumulator(self.step_phase_accumulator);
     }
 
     fn advance_idle(&mut self, frames: usize, sample_rate: u32) {
@@ -7665,7 +7750,24 @@ impl OpenSynth {
         if self.modulator_increments_sample_rate != sample_rate {
             self.rebuild_modulator_increments(sample_rate);
         }
-        let wraps = self.advance_modulator_clocks(frames);
+        let inv_sr = 1.0 / sample_rate.max(1) as f64;
+        if self.lfo_rate_modulation.needs_ticks() {
+            // Route sources need the same phase, fade and slew history during
+            // silence as they do when voices are producing audio.
+            for _ in 0..frames {
+                let increments = self.current_modulator_increments(inv_sr);
+                self.update_lfo_runtime(inv_sr, &increments, ALL_LFO_LANES);
+                self.tick_modulator_clocks(&increments, ALL_LFO_LANES);
+            }
+        } else {
+            self.skip_idle_modulators(self.modulator_increments, frames, sample_rate);
+        }
+        let sub_phase = self.sub_free_phase + self.last_sub_increment * frames as f64;
+        self.sub_free_phase = sub_phase.fract();
+    }
+
+    fn skip_idle_modulators(&mut self, increments: [u64; 11], frames: usize, sample_rate: u32) {
+        let wraps = self.advance_modulator_clocks(increments, frames);
         for _ in 0..wraps[0] {
             self.advance_lfo_random();
         }
@@ -7674,21 +7776,15 @@ impl OpenSynth {
                 self.advance_extra_lfo_random(index);
             }
         }
-        let sub_phase = self.sub_free_phase + self.last_sub_increment * frames as f64;
-        self.sub_free_phase = sub_phase.fract();
         let age_step = frames as f64 / sample_rate.max(1) as f64;
         for runtime in &mut self.lfo_runtime {
             runtime.age += age_step;
         }
         // Keep the chaotic maps and the LFO phases on the same timeline.
-        for index in 0..10 {
+        for (index, increment) in increments[..10].iter().copied().enumerate() {
             let shape_type = self.lfo_shape_type(index);
             if matches!(shape_type, LfoShapeType::ChaosA | LfoShapeType::ChaosB) {
-                self.lfo_runtime[index].advance_chaos(
-                    shape_type,
-                    self.modulator_increments[index],
-                    frames,
-                );
+                self.lfo_runtime[index].advance_chaos(shape_type, increment, frames);
             }
         }
     }
@@ -7812,8 +7908,7 @@ impl OpenSynth {
     }
 
     /// Shape each running LFO for the current sample.
-    fn update_lfo_runtime(&mut self, inv_sample_rate: f64) {
-        let mut lanes = self.lfo_lanes;
+    fn update_lfo_runtime(&mut self, inv_sample_rate: f64, increments: &[u64; 11], mut lanes: u16) {
         while lanes != 0 {
             let index = lanes.trailing_zeros() as usize;
             lanes &= lanes - 1;
@@ -7867,7 +7962,7 @@ impl OpenSynth {
                 LfoShapeType::Path => path_shape_value(shape, phase),
                 LfoShapeType::ChaosA | LfoShapeType::ChaosB => {
                     let runtime = &mut self.lfo_runtime[index];
-                    runtime.advance_chaos(shape_type, self.modulator_increments[index], 1);
+                    runtime.advance_chaos(shape_type, increments[index], 1);
                     runtime.chaos_output()
                 }
                 LfoShapeType::RandomHold => hold.clamp(0.0, 1.0),
@@ -7950,7 +8045,8 @@ impl OpenSynth {
         if self.modulator_increments_sample_rate != sample_rate {
             self.rebuild_modulator_increments(sample_rate);
         }
-        self.update_lfo_runtime(inv_sr);
+        let increments = self.current_modulator_increments(inv_sr);
+        self.update_lfo_runtime(inv_sr, &increments, self.lfo_lanes);
         // FX parameters are global and evaluated at control rate. The rack
         // itself still runs per sample; only its parameter values step.
         if !FIXED && self.compiled_fx_mod_route_count > 0 && self.fx_chain.is_active() {
@@ -7966,7 +8062,10 @@ impl OpenSynth {
         // Routes read a unipolar source. Direct vibrato uses its centred value.
         let lfo_pitch =
             (2.0 * self.lfo_runtime[0].output - 1.0) * self.patch.lfo_pitch_cents / 100.0;
-        let step = if self.active_source_mask & (1 << 10) != 0 {
+        let step = if (self.audio_source_mask | self.envelope_source_mask)
+            & (1 << ModSource::Step as u32)
+            != 0
+        {
             step_value_at(
                 &self.patch.step_values,
                 self.step_phase,
@@ -8184,6 +8283,19 @@ impl OpenSynth {
                             }
                             ModDestination::OscillatorCDetune => {
                                 oscillator_modulation.detune[2] += value
+                            }
+                            // Rate routes run once for the instrument clock.
+                            ModDestination::Lfo1Rate
+                            | ModDestination::Lfo2Rate
+                            | ModDestination::Lfo3Rate
+                            | ModDestination::Lfo4Rate
+                            | ModDestination::Lfo5Rate
+                            | ModDestination::Lfo6Rate
+                            | ModDestination::Lfo7Rate
+                            | ModDestination::Lfo8Rate
+                            | ModDestination::Lfo9Rate
+                            | ModDestination::Lfo10Rate => {
+                                debug_assert!(false, "LFO rate route in the voice matrix");
                             }
                             // Envelope routes run before their stages advance.
                             ModDestination::Env1Attack
@@ -9099,32 +9211,7 @@ impl OpenSynth {
             left += voice_left * amplitude;
             right += voice_right * amplitude;
         }
-        if self.lfo_lanes & 1 != 0 {
-            let (next_phase, wrapped) = self
-                .lfo_phase_accumulator
-                .overflowing_add(self.modulator_increments[0]);
-            if wrapped {
-                self.advance_lfo_random();
-            }
-            self.lfo_phase_accumulator = next_phase;
-            self.lfo_phase = phase_from_accumulator(next_phase);
-        }
-        let mut extra_lanes = self.lfo_lanes >> 1;
-        while extra_lanes != 0 {
-            let index = extra_lanes.trailing_zeros() as usize;
-            extra_lanes &= extra_lanes - 1;
-            let (next_phase, wrapped) = self.extra_lfo_phase_accumulators[index]
-                .overflowing_add(self.modulator_increments[index + 1]);
-            if wrapped {
-                self.advance_extra_lfo_random(index);
-            }
-            self.extra_lfo_phase_accumulators[index] = next_phase;
-            self.extra_lfo_phases[index] = phase_from_accumulator(next_phase);
-        }
-        self.step_phase_accumulator = self
-            .step_phase_accumulator
-            .wrapping_add(self.modulator_increments[10]);
-        self.step_phase = phase_from_accumulator(self.step_phase_accumulator);
+        self.tick_modulator_clocks(&increments, self.lfo_lanes);
         self.sub_free_phase = (self.sub_free_phase + self.last_sub_increment).fract();
         // A late-jump attack can sit at exactly 0 for many samples; only a
         // finished release ends the voice.

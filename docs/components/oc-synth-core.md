@@ -134,8 +134,12 @@ Both bends track during release.
 
 Rendering a silent span advances the same fixed-point LFO clock used for
 active samples. Each cycle of a Chaos LFO advances its map by 32 steps.
-The fractional step carries across block and tempo boundaries. Offline
-rendering polls cancellation at least once per 16,384 skipped frames.
+The fractional step carries across block and tempo boundaries. An LFO rate
+route changes each clock increment without resetting the accumulated phase.
+Routes with steady inputs and immediate response keep the clock eligible for
+bulk advancement. Time-varying routes replay their LFO source and slew history
+through silence and when seeking from an earlier state. Offline rendering
+polls cancellation at least once per 16,384 skipped frames.
 
 An offline patch with fixed controls advances auxiliary envelopes only
 when a voice or rack route reads them. A static rack still processes the

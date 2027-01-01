@@ -234,17 +234,18 @@ impl OpenSynth {
     // Stateful modulation, including a restart by a discarded note, needs
     // its original history.
     fn can_seek_note_clock(&self) -> bool {
-        self.lfo_runtime.iter().enumerate().all(|(lane, runtime)| {
-            if self.lfo_lanes & (1 << lane) == 0 {
-                return true;
-            }
-            let retrigger = if lane == 0 {
-                self.patch.lfo_retrigger
-            } else {
-                self.patch.extra_lfos[lane - 1].retrigger
-            };
-            runtime.direct_triangle && !retrigger
-        })
+        !self.lfo_rate_modulation.needs_ticks()
+            && self.lfo_runtime.iter().enumerate().all(|(lane, runtime)| {
+                if self.lfo_lanes & (1 << lane) == 0 {
+                    return true;
+                }
+                let retrigger = if lane == 0 {
+                    self.patch.lfo_retrigger
+                } else {
+                    self.patch.extra_lfos[lane - 1].retrigger
+                };
+                runtime.direct_triangle && !retrigger
+            })
     }
 
     fn prepare_note_window(
@@ -321,7 +322,7 @@ impl OpenSynth {
                 } else {
                     // Voice ages exclude idle gaps. The modulation clock includes
                     // them, so jump to the absolute onset of the oldest survivor.
-                    self.advance_modulator_clocks(time);
+                    self.advance_modulator_clocks(self.modulator_increments, time);
                 }
                 self.send_midi(&event.event)?;
                 frame = Some(time);
@@ -332,7 +333,7 @@ impl OpenSynth {
                 cancel,
             )?;
         } else {
-            self.advance_modulator_clocks(start);
+            self.advance_modulator_clocks(self.modulator_increments, start);
             if rendered_at_start > 0 {
                 self.rebuild_envelope_steps(sample_rate);
             }

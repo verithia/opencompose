@@ -331,7 +331,7 @@ The routes are `mod.1` … `mod.64`. Each one has these fields:
 | Field | Meaning |
 |---|---|
 | `mod.N.source` | `0` LFO 1, `1` filter envelope, `2` velocity, `3`–`6` macro 1–4, `7` keytrack, `8` aftertouch, `9` mod wheel, `10` step sequencer, `11`–`19` LFO 2–10, `20` env 3, `21` env 4, `22`–`25` macro 5–8, `26` amp envelope, `27` pitch bend, `28` timbre (CC74) |
-| `mod.N.destination` | `0` filter cutoff, `1` global pitch, `2` oscillator mix, `3` resonance, `4` stereo width, `5` pulse width A, `6` ring mod level, `7` wavetable position A, `8` oscillator B tuning, `9` filter drive, `10` oscillator C level, `11` wavetable position C, `12`–`14` filter 2 cutoff/resonance/drive, `15` voice amp, `16`–`21` warp and warp-2 amounts A/B/C, `22` wavetable position B, `23`–`34` source density/position/morph/bend A/B/C, `35` oscillator A level, `36` noise level, `37` sub level, `38` filter wet, `39` filter 2 wet, `40`–`42` oscillator pitch A/B/C, `43`–`45` oscillator fine tune A/B/C, `46`–`48` oscillator pan A/B/C, `49`–`64` Env 1–4 attack/decay/sustain/release in groups of four, `65`–`67` oscillator A/B/C unison detune, `68` sub pitch, `69` sub fine tune |
+| `mod.N.destination` | `0` filter cutoff, `1` global pitch, `2` oscillator mix, `3` resonance, `4` stereo width, `5` pulse width A, `6` ring mod level, `7` wavetable position A, `8` oscillator B tuning, `9` filter drive, `10` oscillator C level, `11` wavetable position C, `12`–`14` filter 2 cutoff/resonance/drive, `15` voice amp, `16`–`21` warp and warp-2 amounts A/B/C, `22` wavetable position B, `23`–`34` source density/position/morph/bend A/B/C, `35` oscillator A level, `36` noise level, `37` sub level, `38` filter wet, `39` filter 2 wet, `40`–`42` oscillator pitch A/B/C, `43`–`45` oscillator fine tune A/B/C, `46`–`48` oscillator pan A/B/C, `49`–`64` Env 1–4 attack/decay/sustain/release in groups of four, `65`–`67` oscillator A/B/C unison detune, `68` sub pitch, `69` sub fine tune, `70`–`79` LFO 1–10 free rates |
 | `mod.N.amount` | −1…1 |
 | `mod.N.pitch_range` | 0…96 semitones (default `12`; full-scale depth for global pitch, oscillator pitch A/B/C and sub pitch) |
 | `mod.N.bipolar` | recenter a unipolar source on zero |
@@ -339,7 +339,7 @@ The routes are `mod.1` … `mod.64`. Each one has these fields:
 | `mod.N.slew_up`, `mod.N.slew_down` | one-pole rise/fall in seconds |
 | `mod.N.aux`, `mod.N.aux_invert` | second source that multiplies the route depth: `0` none, `1`–`29` the source ids above plus one; `aux_invert` negates it |
 
-Every voice destination (`0`–`69`) has a stable numeric id shared by `.ocp`
+Every modulation destination (`0`–`79`) has a stable numeric id shared by `.ocp`
 project routes, macro learn, and the editor's destination menu.
 
 Choose the oscillator A, B or C pitch target to tune that oscillator within
@@ -355,15 +355,18 @@ A route signal of +1 adds 100 cents to the distance from the center pitch to
 the outermost voice. OpenSynth clamps that distance to 0–100 cents. Use at
 least two unison voices to hear the change. Granular and spectral sources use
 separate engines without this unison control. For the destination selector's
-normalized automation, the current full range maps ID 0 to 0 and ID 69 to 1.
+normalized automation, the current full range maps ID 0 to 0 and ID 79 to 1.
 
 You can modulate attack, decay, sustain and release independently on all four
 envelopes. Depth adds to the knob position in its 0–1 range. Sustain maps
 linearly to level. Attack and decay map cubically to 0–10 seconds, and release
 maps cubically to 0–20 seconds. An envelope that modulates itself or another
-envelope uses the preceding sample's output. Set LFO speed through its free
-rate or its synced division. Import diagnostics identify unsupported LFO
-rate routes.
+envelope uses the preceding sample's output.
+
+LFO rate destinations change the shared free-rate clock. Use an LFO, step
+modulator, macro or mod wheel as either input. A route signal of +1 doubles
+the Hz rate and −1 halves it. Rate changes retain the current phase. A
+stopped LFO stays stopped, and synced LFOs use their transport divisions.
 
 The macros are `macro.1` … `macro.8`. The step sequencer has `step.rate`,
 `step.sync`, `step.division` and `step.smoothing`.
@@ -491,9 +494,11 @@ How the mapping behaves:
   Sample-layer pitch, fine tuning, pan, and unison detune routes remain
   unsupported, and missing media is reported in the import review.
 - Envelope time routes follow the OpenSynth time curve. Sustain modulation
-  uses a linear gain offset for the amplitude and filter envelopes. LFO-rate
-  modulation remains unsupported. The LFO's stored rate and sync settings
-  still transfer.
+  uses a linear gain offset for the amplitude and filter envelopes.
+- Free-rate LFO routes with global sources retain the original signed
+  normalized amount and use OpenSynth's octave-based rate law. Import
+  diagnostics mark this mapping as an approximation and report omitted
+  routes for tempo-synced or stopped LFOs and per-voice sources.
 - Some controls are deliberately not mapped: the Bode **Blur** and
   **Delay Balance** controls, **Retrig** (a rack after the voices receives no note
   events), **Beat Sync** (the rack does not receive the transport tempo) and some

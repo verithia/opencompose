@@ -2691,7 +2691,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "label": "synth.param.mod_destination",
           "unit": "none",
           "min": 0.0,
-          "max": 69.0,
+          "max": 79.0,
           "step": 1.0,
           "default": 0.0,
           "curve": "linear",
@@ -3509,6 +3509,56 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 69,
         "label": "Sub Fine Tune",
+        "status": "working"
+      },
+      {
+        "id": 70,
+        "label": "LFO 1 Rate",
+        "status": "working"
+      },
+      {
+        "id": 71,
+        "label": "LFO 2 Rate",
+        "status": "working"
+      },
+      {
+        "id": 72,
+        "label": "LFO 3 Rate",
+        "status": "working"
+      },
+      {
+        "id": 73,
+        "label": "LFO 4 Rate",
+        "status": "working"
+      },
+      {
+        "id": 74,
+        "label": "LFO 5 Rate",
+        "status": "working"
+      },
+      {
+        "id": 75,
+        "label": "LFO 6 Rate",
+        "status": "working"
+      },
+      {
+        "id": 76,
+        "label": "LFO 7 Rate",
+        "status": "working"
+      },
+      {
+        "id": 77,
+        "label": "LFO 8 Rate",
+        "status": "working"
+      },
+      {
+        "id": 78,
+        "label": "LFO 9 Rate",
+        "status": "working"
+      },
+      {
+        "id": 79,
+        "label": "LFO 10 Rate",
         "status": "working"
       }
     ]
@@ -5460,6 +5510,46 @@ export const SYNTH_CATALOG: SynthCatalog = {
     {
       "control": "osc.c.detune",
       "destination": 67
+    },
+    {
+      "control": "lfo.rate",
+      "destination": 70
+    },
+    {
+      "control": "lfo2.rate",
+      "destination": 71
+    },
+    {
+      "control": "lfo3.rate",
+      "destination": 72
+    },
+    {
+      "control": "lfo4.rate",
+      "destination": 73
+    },
+    {
+      "control": "lfo5.rate",
+      "destination": 74
+    },
+    {
+      "control": "lfo6.rate",
+      "destination": 75
+    },
+    {
+      "control": "lfo7.rate",
+      "destination": 76
+    },
+    {
+      "control": "lfo8.rate",
+      "destination": 77
+    },
+    {
+      "control": "lfo9.rate",
+      "destination": 78
+    },
+    {
+      "control": "lfo10.rate",
+      "destination": 79
     }
   ],
   "unmappedModDestinations": []

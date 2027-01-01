@@ -4090,9 +4090,19 @@ const MOD_LEARN_TARGETS: &[ModLearnTarget] = &[
     ModLearnTarget::new("osc.a.detune", 65),
     ModLearnTarget::new("osc.b.detune", 66),
     ModLearnTarget::new("osc.c.detune", 67),
+    ModLearnTarget::new("lfo.rate", 70),
+    ModLearnTarget::new("lfo2.rate", 71),
+    ModLearnTarget::new("lfo3.rate", 72),
+    ModLearnTarget::new("lfo4.rate", 73),
+    ModLearnTarget::new("lfo5.rate", 74),
+    ModLearnTarget::new("lfo6.rate", 75),
+    ModLearnTarget::new("lfo7.rate", 76),
+    ModLearnTarget::new("lfo8.rate", 77),
+    ModLearnTarget::new("lfo9.rate", 78),
+    ModLearnTarget::new("lfo10.rate", 79),
 ];
 
-/// Numeric ids follow `mod_destination_from_value`; every voice destination has
+/// Numeric ids follow `mod_destination_from_value`; every matrix destination has
 /// a stable numeric id so project routes, macro learn, and the UI match.
 const MOD_DESTINATIONS: SynthEnum = SynthEnum {
     id: "modDestination",
@@ -4168,6 +4178,16 @@ const MOD_DESTINATIONS: SynthEnum = SynthEnum {
         opt(67, "Oscillator C Detune", WORK),
         pitch_destination(68, "Sub Pitch"),
         opt(69, "Sub Fine Tune", WORK),
+        opt(70, "LFO 1 Rate", WORK),
+        opt(71, "LFO 2 Rate", WORK),
+        opt(72, "LFO 3 Rate", WORK),
+        opt(73, "LFO 4 Rate", WORK),
+        opt(74, "LFO 5 Rate", WORK),
+        opt(75, "LFO 6 Rate", WORK),
+        opt(76, "LFO 7 Rate", WORK),
+        opt(77, "LFO 8 Rate", WORK),
+        opt(78, "LFO 9 Rate", WORK),
+        opt(79, "LFO 10 Rate", WORK),
     ],
 };
 
@@ -6176,9 +6196,9 @@ mod tests {
         assert_eq!(catalog.families.len(), 7);
         assert_eq!(catalog.groups.len(), 12);
         assert_eq!(catalog.mod_sources.options.len(), 29);
-        assert_eq!(catalog.mod_destinations.options.len(), 70);
+        assert_eq!(catalog.mod_destinations.options.len(), 80);
         assert_eq!(catalog.mod_aux.options.len(), 30);
-        assert_eq!(catalog.mod_learn_targets.len(), 52);
+        assert_eq!(catalog.mod_learn_targets.len(), 62);
         assert_eq!(catalog.unmapped_mod_destinations.len(), 0);
         assert_eq!(catalog.filter_models.options.len(), 12);
         assert_eq!(catalog.filter_modes.options.len(), 4);

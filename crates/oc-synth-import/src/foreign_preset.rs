@@ -897,6 +897,21 @@ impl ForeignPreset {
                 );
                 continue;
             };
+            let lfo_rate_route = matches!(
+                (destination_module, destination_param),
+                ("LFO", "kParamRate")
+            );
+            if lfo_rate_route
+                && let Some(slot) = route
+                    .destination_instance
+                    .and_then(|slot| usize::try_from(slot).ok())
+                    .filter(|&slot| ModDestination::lfo_rate(slot).is_some())
+                && let Some((code, message)) =
+                    lfo_rate_route_warning(&patch, slot, source, auxiliary)
+            {
+                diagnostics.record(code, message, context);
+                continue;
+            }
             let oscillator_control =
                 oscillator_route_control(destination_module, destination_param);
             let wavetable_control = destination_module == "Oscillator"
@@ -911,8 +926,13 @@ impl ForeignPreset {
             let destination = if let Some(index) = sample_level {
                 oscillator_level_destination(index as i64)
             } else {
-                mod_destination(destination_module, destination_instance, destination_param).filter(
-                    |_| {
+                route
+                    .destination_instance
+                    .or_else(|| (!lfo_rate_route).then_some(destination_instance))
+                    .and_then(|instance| {
+                        mod_destination(destination_module, instance, destination_param)
+                    })
+                    .filter(|_| {
                         family_matches
                             && oscillator_slot.is_none_or(|index| {
                                 native_oscillators[index]
@@ -924,8 +944,7 @@ impl ForeignPreset {
                                 || source_mode.is_none_or(|kind| kind == "WTOsc"))
                             && (!matches!(oscillator_control, Some(OscillatorRouteControl::Detune))
                                 || source_mode == Some("WTOsc"))
-                    },
-                )
+                    })
             };
             let Some(destination) = destination else {
                 diagnostics.record(
@@ -966,6 +985,9 @@ impl ForeignPreset {
                         destination_param,
                     )
                 })
+                .or_else(|| lfo_rate_route.then_some(
+                    "The signed LFO rate amount follows the OpenSynth octave-based rate law on a shared clock."
+                ))
             {
                 context.kind = ImportWarningKind::Approximation;
                 diagnostics.record(
@@ -2649,6 +2671,40 @@ fn envelope_route_approximation(module: &str, index: i64, parameter: &str) -> Op
     }
 }
 
+fn lfo_rate_route_warning(
+    patch: &SynthPatch,
+    slot: usize,
+    source: ModSource,
+    auxiliary: Option<ModSource>,
+) -> Option<(&'static str, &'static str)> {
+    let (sync, rate) = if slot == 0 {
+        (patch.lfo_sync, patch.lfo_rate)
+    } else {
+        let lfo = &patch.extra_lfos[slot - 1];
+        (lfo.sync, lfo.rate)
+    };
+    if sync {
+        Some((
+            "mod-lfo-rate:sync",
+            "A tempo-synced LFO keeps its division; the rate route is omitted.",
+        ))
+    } else if !source.can_modulate_lfo_rate()
+        || auxiliary.is_some_and(|source| !source.can_modulate_lfo_rate())
+    {
+        Some((
+            "mod-lfo-rate:source-scope",
+            "An LFO clock needs global modulation sources; the per-voice route is omitted.",
+        ))
+    } else if rate == 0.0 {
+        Some((
+            "mod-lfo-rate:stopped",
+            "A stopped LFO keeps its zero rate; the route is omitted.",
+        ))
+    } else {
+        None
+    }
+}
+
 fn oscillator_level_destination(instance: i64) -> Option<ModDestination> {
     match instance {
         0 => Some(ModDestination::OscillatorALevel),
@@ -2736,6 +2792,9 @@ fn mod_destination(module: &str, instance: i64, parameter: &str) -> Option<ModDe
             (0, "kParamDrive") => Some(ModDestination::FilterDrive),
             _ => None,
         },
+        "LFO" if parameter == "kParamRate" => {
+            ModDestination::lfo_rate(usize::try_from(instance).ok()?)
+        }
         "Global" => match parameter {
             "kParamVoiceAmp" => Some(ModDestination::VoiceAmp),
             _ => None,
@@ -5797,6 +5856,74 @@ mod tests {
     }
 
     #[test]
+    fn import_lfo_rate_keeps_global_rows_and_discloses_unsupported_clock_scopes() {
+        let route = |slot, sources, amount| {
+            json!({
+                "source": sources,
+                "destModuleTypeString": "LFO",
+                "destModuleID": slot,
+                "destModuleParamName": "kParamRate",
+                "plainParams": {
+                    "kParamAmount": amount, "kParamBipolar": 1.0, "kParamAuxInverted": 1.0
+                },
+            })
+        };
+        let mut missing_slot = route(0, [25, 0], 50.0);
+        missing_slot.as_object_mut().unwrap().remove("destModuleID");
+        let data = json!({
+            "LFO0": { "plainParams": { "kParamRate": 6.25, "kParamBeatSync": 0.0 } },
+            "LFO1": { "plainParams": { "kParamRate": 6.25, "kParamBeatSync": 1.0 } },
+            "LFO2": { "plainParams": { "kParamRate": 0.0, "kParamBeatSync": 0.0 } },
+            "LFO9": { "plainParams": { "kParamRate": 3.5, "kParamBeatSync": 0.0 } },
+            "ModSlot0": route(0, [7, 25], -12.5),
+            "ModSlot1": route(9, [32, 0], 87.5),
+            "ModSlot2": route(1, [25, 0], 50.0),
+            "ModSlot3": route(0, [2, 0], 50.0),
+            "ModSlot4": route(0, [25, 16], 50.0),
+            "ModSlot5": route(2, [25, 0], 50.0),
+            "ModSlot6": route(10, [25, 0], 50.0),
+            "ModSlot7": missing_slot,
+        });
+        let mut diagnostics = ImportDiagnostics::default();
+        let patch = synthetic_preset(data).to_synth_patch_diagnosed(None, &mut diagnostics);
+        assert_eq!(patch.mod_routes.len(), 2);
+        let first = patch.mod_routes[0];
+        assert_eq!(first.destination, ModDestination::Lfo1Rate);
+        assert_eq!(first.source, ModSource::Lfo2);
+        assert_eq!(first.amount, -0.125);
+        assert!(first.bipolar && first.auxiliary_inverted);
+        assert_eq!(first.auxiliary, Some(ModSource::Macro1));
+        let last = patch.mod_routes[1];
+        assert_eq!(last.destination, ModDestination::Lfo10Rate);
+        assert_eq!(last.source, ModSource::Macro8);
+        assert_eq!(last.amount, 0.875);
+        assert!(last.auxiliary.is_none() && !last.auxiliary_inverted);
+        assert!(patch.extra_lfos[0].sync);
+        for (class, kind, count) in [
+            (
+                "mod-depth:LFO.kParamRate",
+                ImportWarningKind::Approximation,
+                2,
+            ),
+            ("mod-lfo-rate:sync", ImportWarningKind::Unsupported, 1),
+            (
+                "mod-lfo-rate:source-scope",
+                ImportWarningKind::Unsupported,
+                2,
+            ),
+            ("mod-lfo-rate:stopped", ImportWarningKind::Unsupported, 1),
+            ("mod-dest:LFO.kParamRate", ImportWarningKind::Unsupported, 2),
+        ] {
+            assert!(
+                diagnostics.warnings().iter().any(|warning| {
+                    warning.class == class && warning.context.kind == kind && warning.count == count
+                }),
+                "{class}"
+            );
+        }
+    }
+
+    #[test]
     fn import_matrix_keeps_local_destinations_and_reports_unsupported_laws() {
         let route = |module, slot, param, amount| {
             json!({
@@ -5881,7 +6008,7 @@ mod tests {
                 ImportActivity::Unknown,
             ),
             (
-                "mod-dest:LFO.kParamRate",
+                "mod-lfo-rate:sync",
                 ImportWarningKind::Unsupported,
                 ImportActivity::Unknown,
             ),

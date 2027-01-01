@@ -49,10 +49,10 @@ describe("OpenSynth parameter catalog", () => {
     expect(new Set(expandedKeys()).size).toBe(1580);
     expect(SYNTH_CATALOG.modSources.options).toHaveLength(29);
     expect(SYNTH_CATALOG.modDestinations.options.map(option => option.id)).toEqual(
-      Array.from({ length: 70 }, (_, id) => id),
+      Array.from({ length: 80 }, (_, id) => id),
     );
     expect(SYNTH_CATALOG.modAux.options).toHaveLength(30);
-    expect(SYNTH_CATALOG.modLearnTargets).toHaveLength(52);
+    expect(SYNTH_CATALOG.modLearnTargets).toHaveLength(62);
     expect(SYNTH_CATALOG.unmappedModDestinations).toHaveLength(0);
     expect(SYNTH_CATALOG.filterModels.options).toHaveLength(12);
     expect(SYNTH_CATALOG.warpModes.options).toHaveLength(70);
@@ -77,7 +77,8 @@ describe("OpenSynth parameter catalog", () => {
     for (const [control, destination] of [["osc.a.pan", 46], ["osc.b.pan", 47], ["osc.c.pan", 48],
       ["amp.attack", 49], ["filter_env.decay", 54], ["env3.sustain", 59], ["env4.release", 64],
       ["osc.a.detune", 65], ["osc.b.detune", 66], ["osc.c.detune", 67],
-      ["osc.b.semitones", 41], ["sub.semitones", 68], ["sub.fine", 69], ["tuning.transpose", 1]] as const) {
+      ["osc.b.semitones", 41], ["sub.semitones", 68], ["sub.fine", 69], ["tuning.transpose", 1],
+      ["lfo.rate", 70], ["lfo2.rate", 71], ["lfo10.rate", 79]] as const) {
       expect(SYNTH_CATALOG.modLearnTargets).toContainEqual({ control, destination });
     }
     expect(paramSpec("unison.detune")?.ids[0]).toBe("osc.a.detune");
@@ -95,13 +96,16 @@ describe("OpenSynth parameter catalog", () => {
     expect(marked.filter((option) => option.label.includes("(no effect)"))).toHaveLength(35);
     expect(SYNTH_CATALOG.warpModes.options.filter((option) => option.status === "noOp")).toHaveLength(35);
     expect(enumOptions("filterModel")).toHaveLength(12);
-    expect(enumOptions("modDestination").slice(65)).toEqual([
+    expect(enumOptions("modDestination").slice(65, 70)).toEqual([
       { value: 65, label: "Oscillator A Detune" },
       { value: 66, label: "Oscillator B Detune" },
       { value: 67, label: "Oscillator C Detune" },
       { value: 68, label: "Sub Pitch" },
       { value: 69, label: "Sub Fine Tune" },
     ]);
+    expect(enumOptions("modDestination").slice(70)).toEqual(
+      Array.from({ length: 10 }, (_, slot) => ({ value: 70 + slot, label: `LFO ${slot + 1} Rate` })),
+    );
   });
 
   it("resolves the keys the editor and the bank write", () => {

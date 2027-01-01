@@ -208,8 +208,27 @@ the route signal to the control's normalized base position and clamp it to
 The engine evaluates envelope destinations before ticking the stages. An
 envelope source feeding an envelope destination therefore uses the previous
 sample. The resulting envelope outputs feed oscillator, filter and other
-voice destinations in the current sample. Change LFO speed with its free rate
-or its tempo-synced division.
+voice destinations in the current sample.
+
+### LFO rate modulation
+
+Routes can target the Hz control of LFO 1 through LFO 10. The rate changes on
+the shared instrument clock, so each sounding voice hears the same resulting
+LFO. Choose a macro, an LFO, the step modulator or the mod wheel for either
+input. The mod wheel uses the highest value across MIDI channels. Routes
+with a per-note source have no effect.
+
+After polarity, auxiliary scaling, curve and slew, add the route signals in
+octaves. A total of +1 doubles the base rate and −1 halves it. OpenSynth
+clamps the result to the rate control's range and then applies the ×10 switch.
+A zero base rate stays stopped. Tempo-synced LFOs keep their selected division.
+
+Each sample advances the current phase by the effective rate. Adjusting a
+rate or route leaves the phase in place. Note retrigger retains its usual
+phase reset. Rate routes read LFO source values from the preceding sample,
+including when an LFO modulates its own rate. When you import supported rate
+routes, OpenSynth retains the signed normalized amount and reports that its
+octave-based response is an approximation.
 
 ## 5. Envelope minimum attack
 
