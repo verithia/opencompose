@@ -1,7 +1,7 @@
 //! Minimal SFZ sampler used by `builtin.sampler` and by imported sample layers.
 //!
 //! This is deliberately a *subset* of SFZ, not a full sfizz replacement. It
-//! decodes WAV and FLAC at load/render time, keeps decoded PCM in memory, and
+//! decodes WAV, FLAC and AIFF at load/render time, keeps decoded PCM in memory, and
 //! performs pitch resampling per output sample. No decoding or heap allocation
 //! happens inside [`Sampler::next_stereo`].
 //!
@@ -39,6 +39,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+mod aiff;
 mod coverage;
 mod envelope;
 mod packed_pcm;
@@ -647,21 +648,27 @@ fn decode_file(
         .extension()
         .and_then(std::ffi::OsStr::to_str)
         .map(str::to_ascii_lowercase);
-    let flac = match extension.as_deref() {
-        Some("wav" | "wave") => false,
-        Some("flac") => true,
-        // Extensionless and unusual names: sniff the first four magic bytes.
+    match extension.as_deref() {
+        Some("wav" | "wave") => decode_wav(file, path, policy, budget),
+        Some("flac") => decode_flac(file, path, policy, budget),
+        Some("aif" | "aiff" | "aifc") => aiff::decode(file, path, policy, budget),
         _ => {
+            // An extensionless asset can still identify its container.
             let mut magic = [0; 4];
-            let flac = file.read_exact(&mut magic).is_ok() && &magic == b"fLaC";
+            let known_magic = file.read_exact(&mut magic).is_ok();
+            let aiff = known_magic && &magic == b"FORM" && {
+                let mut form = [0; 8];
+                file.read_exact(&mut form).is_ok() && matches!(&form[4..], b"AIFF" | b"AIFC")
+            };
             file.rewind().map_err(|error| error.to_string())?;
-            flac
+            if known_magic && &magic == b"fLaC" {
+                decode_flac(file, path, policy, budget)
+            } else if aiff {
+                aiff::decode(file, path, policy, budget)
+            } else {
+                decode_wav(file, path, policy, budget)
+            }
         }
-    };
-    if flac {
-        decode_flac(file, path, policy, budget)
-    } else {
-        decode_wav(file, path, policy, budget)
     }
 }
 
@@ -3136,6 +3143,88 @@ mod tests {
         assert_eq!(actual.channels, expected.channels);
         assert_eq!(actual.rate, expected.rate);
         assert_eq!(actual.frames, expected.frames);
+    }
+
+    fn aiff_fixture(float: bool) -> Vec<u8> {
+        fn chunk(output: &mut Vec<u8>, id: &[u8; 4], bytes: &[u8]) {
+            output.extend(id);
+            output.extend((bytes.len() as u32).to_be_bytes());
+            output.extend(bytes);
+            if bytes.len() % 2 != 0 {
+                output.push(0);
+            }
+        }
+
+        let mut output = b"FORM\0\0\0\0".to_vec();
+        output.extend(if float { b"AIFC" } else { b"AIFF" });
+        if float {
+            chunk(&mut output, b"FVER", &[0xa2, 0x80, 0x51, 0x40]);
+        }
+        let mut common = vec![0, 2, 0, 0, 0, 3, 0, if float { 32 } else { 24 }];
+        common.extend([0x40, 0x0e, 0xac, 0x44, 0, 0, 0, 0, 0, 0]); // 44.1 kHz.
+        if float {
+            common.extend(b"fl32\0\0");
+        }
+        chunk(&mut output, b"COMM", &common);
+        chunk(&mut output, b"ANNO", b"synthetic");
+        let mut sound = vec![0; 8];
+        for value in [-1.0_f32, 0.5, -0.125, 0.0, 0.75, -0.5] {
+            if float {
+                sound.extend(value.to_be_bytes());
+            } else {
+                sound.extend(&((value * 8_388_608.0) as i32).to_be_bytes()[1..]);
+            }
+        }
+        chunk(&mut output, b"SSND", &sound);
+        let length = (output.len() as u32 - 8).to_be_bytes();
+        output[4..8].copy_from_slice(&length);
+        output
+    }
+
+    #[test]
+    fn aiff_pcm_and_aifc_float_share_sample_pool_and_frame_limits() {
+        let directory = TempDir::new("bounded-aiff");
+        let wanted = [-1.0_f32, 0.5, -0.125, 0.0, 0.75, -0.5];
+        for (filename, float) in [("stereo.AIF", false), ("extensionless", true)] {
+            let path = directory.join(filename);
+            std::fs::write(&path, aiff_fixture(float)).unwrap();
+            let mut pool = SamplePool::default();
+            let sample = pool.kit_layer(&path, false).unwrap();
+            assert_eq!(sample.rate(), 44_100);
+            assert_eq!(sample.channels(), 2);
+            assert_eq!(sample.frames, wanted);
+            assert!(Arc::ptr_eq(&sample, &pool.kit_layer(&path, false).unwrap()));
+            assert_eq!(sample_duration_seconds(&path), Some(3.0 / 44_100.0));
+            assert!(matches!(
+                decode_sample_with_frame_limit(&path, 2, 8),
+                Err(FrameLimitedDecodeError::FrameLimit)
+            ));
+            let mut budget = DecodeBudget::new(usize::MAX, &|| false);
+            budget.frame_limit = Some(2);
+            budget.allow_prefix = true;
+            let short =
+                decode_limited(&path, DecodeChannelPolicy::MonoOrStereo, &mut budget).unwrap();
+            assert!(budget.truncated);
+            assert_eq!(short.frames, wanted[..4]);
+        }
+    }
+
+    #[test]
+    fn aiff_rejects_truncated_or_inconsistent_chunks_before_decoding() {
+        let directory = TempDir::new("invalid-aiff");
+        let path = directory.join("sample.aiff");
+        let mut bytes = aiff_fixture(false);
+        std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+        assert!(decode_sample(&path).is_err());
+        bytes[22..26].copy_from_slice(&u32::MAX.to_be_bytes()); // Declared frame count.
+        std::fs::write(&path, bytes).unwrap();
+        assert!(decode_sample(&path).is_err());
+
+        let mut float = aiff_fixture(true);
+        let comm = float.windows(4).position(|bytes| bytes == b"COMM").unwrap();
+        float[comm + 8 + 22] = 255; // Malformed AIFC compression name.
+        std::fs::write(&path, float).unwrap();
+        assert!(decode_sample(&path).is_err());
     }
 
     #[test]

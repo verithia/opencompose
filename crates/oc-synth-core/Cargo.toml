@@ -21,6 +21,7 @@ oc-dsl = { path = "../oc-dsl" }
 oc-synth-fx = { path = "../oc-synth-fx" }
 claxon = "0.4"
 hound = "3"
+symphonia = { version = "0.5", default-features = false, features = ["aiff", "pcm"] }
 log.workspace = true
 rustfft.workspace = true
 serde = { workspace = true, features = ["rc"] }
