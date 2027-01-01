@@ -855,8 +855,8 @@ fn normalized_discrete_controls_reach_full_domain() {
     assert_eq!(patch.oscillator_c_warp_mode, super::WarpMode::RmFilt2);
     assert_eq!(patch.lfo_shape_type, super::LfoShapeType::RandomHold);
     assert_eq!(patch.filter_mode, super::FilterMode::Notch);
-    assert_eq!(patch.filter_model, super::FilterModel::Phase48N);
-    assert_eq!(patch.filter2_model, super::FilterModel::Phase48N);
+    assert_eq!(patch.filter_model, super::FilterModel::DampedCombNegative);
+    assert_eq!(patch.filter2_model, super::FilterModel::DampedCombNegative);
     assert_eq!(patch.oscillator_quality, 2);
     assert_eq!(patch.unison_voices, MAX_UNISON_VOICES);
     assert_eq!((patch.step_division, patch.lfo_division), (5, 5));
@@ -9295,12 +9295,8 @@ fn discrete_schema_keeps_exact_rendered_audio_for_existing_numeric_laws() {
         expected.set_param("unison.voices", 1.0 + position * 15.0);
         expected.set_param("quality.oversampling", position * 2.0);
         let mut actual = SynthPatch::default();
-        for key in [
-            "osc.a.waveform",
-            "filter.model",
-            "unison.voices",
-            "quality.oversampling",
-        ] {
+        actual.set_normalized_param("filter.model", (position * 17.0_f64).round() / 21.0);
+        for key in ["osc.a.waveform", "unison.voices", "quality.oversampling"] {
             actual.set_normalized_param(key, position);
         }
         let mut expected = OpenSynth::new(expected);
