@@ -514,6 +514,9 @@ How the mapping behaves:
   cents. OpenSynth limits the resulting half-span to 100 cents. Sample,
   multisample, granular, spectral, noise, and sub sources and unverified legacy
   depth encodings remain outside this mapping.
+- With no source destination specified, oscillator A feeds filter 1 and
+  the other sources bypass the voice filters. Explicit routes select the
+  destination for their source.
 - Successfully imported sample and multisample oscillators keep their A, B,
   or C slot. Their level route can modulate that layer, including one that
   starts at zero. Level changes reach the layer before the owning voice's

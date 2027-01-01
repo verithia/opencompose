@@ -2298,34 +2298,28 @@ fn detect_filter_routing(data: &Value) -> FilterRouting {
     }
 }
 
-/// Per-source filter routing in the preset. `RoutingSlot0..4` are oscillator A, B, C,
-/// noise and sub; slots 5/6 only carry the serial edge. A source's destination
-/// is Filter, Master, Direct or None. `kParamFilterBalance` is bipolar:
-/// -100 = filter 1, +100 = filter 2 (default -100), split as
-/// `(balance + 100) / 200`.
-///
-/// A slot without an explicit destination keeps the legacy filter-1 path: the
-/// defaults for B..sub are not modelled here (the preset writes Filter explicitly when a
-/// preset wants it, and the format also writes redundant Filter rows). So does
-/// `kRoutingDestNone`, which maps to Bypass rather than mute; reverse serial
-/// (slot 6 feeding slot 5) still renders forward.
+/// Per-source filter routing in the preset. Slots 0–4 select the sources
+/// A, B, C, noise and sub. The default destination for A is filter 1; the
+/// other sources join the dry path unless routed to the filters explicitly.
+/// The filter balance ranges from −100 (filter 1) to +100 (filter 2).
+/// Main, Direct and None use the dry path in the collapsed rack.
 fn source_filter_routes(data: &Value) -> Option<[SourceFilterRoute; 5]> {
-    let explicit = (0..5).any(|index| {
-        data.get(format!("RoutingSlot{index}"))
-            .and_then(|module| module.get("plainParams"))
-            .is_some_and(Value::is_object)
-    });
-    if !explicit {
+    let has_source_slots = (0..5).any(|index| data.get(format!("RoutingSlot{index}")).is_some());
+    if !has_source_slots {
         return None;
     }
-    let mut routes = [SourceFilterRoute::default(); 5];
+    let mut routes = [SourceFilterRoute {
+        target: SourceFilterTarget::Bypass,
+        ..SourceFilterRoute::default()
+    }; 5];
     for (index, route) in routes.iter_mut().enumerate() {
         let module = data.get(format!("RoutingSlot{index}"));
-        let Some(destination) = plain_str(module, "kParamRoutingDest") else {
-            continue;
+        let destination = plain_str(module, "kParamRoutingDest");
+        let uses_filter = match destination {
+            Some(destination) => destination == "kRoutingDestFilter",
+            None => index == 0,
         };
-        if destination != "kRoutingDestFilter" {
-            route.target = SourceFilterTarget::Bypass;
+        if !uses_filter {
             continue;
         }
         let balance = plain_num(module, "kParamFilterBalance").unwrap_or(-100.0);
@@ -4379,17 +4373,52 @@ mod tests {
     }
 
     #[test]
-    fn routing_slots_without_a_destination_keep_filter_one() {
+    fn default_routing_slots_only_feed_oscillator_a_into_the_filter() {
         let data = serde_json::json!({
-            "RoutingSlot1": {
-                "plainParams": { "kParamRoutingDest": "kRoutingDestFilter" }
-            }
+            "RoutingSlot0": { "plainParams": { "kParamViaEnv1": 0.0 } },
+            "RoutingSlot1": { "plainParams": "default" },
+            "RoutingSlot2": { "plainParams": { "kParamRoutingDest": "kRoutingDestFilter" } },
         });
         let patch = synthetic_preset(data).to_synth_patch(None);
         let routes = patch.source_filter_routes.expect("routing slots present");
-        for route in routes {
-            assert_eq!(route.target, SourceFilterTarget::Filter1);
-        }
+        assert_eq!(
+            routes.map(|route| route.target),
+            [
+                SourceFilterTarget::Filter1,
+                SourceFilterTarget::Bypass,
+                SourceFilterTarget::Filter1,
+                SourceFilterTarget::Bypass,
+                SourceFilterTarget::Bypass,
+            ],
+        );
+    }
+
+    #[test]
+    fn a_default_oscillator_b_route_bypasses_a_muted_filter() {
+        use oc_synth_core::synth::OpenSynth;
+
+        let mut data = serde_json::json!({
+            "Oscillator0": { "plainParams": { "kParamVolume": 0.0 } },
+            "Oscillator1": {
+                "plainParams": { "kParamEnable": 1.0, "kParamVolume": 0.35 },
+                "WTOsc1": { "plainParams": "default" },
+            },
+            "VoiceFilter0": { "plainParams": { "kParamEnable": 1.0, "kParamLevelOut": 0.0 } },
+            "RoutingSlot1": { "plainParams": "default" },
+        });
+        let render_peak = |data| {
+            let patch = synthetic_preset(data).to_synth_patch(None);
+            let mut synth = OpenSynth::new(patch);
+            synth.note_on(0, 60, 96);
+            (0..2048)
+                .flat_map(|_| synth.next_stereo(48_000))
+                .fold(0.0_f32, |peak, sample| peak.max(sample.abs()))
+        };
+        assert!(render_peak(data.clone()) > 0.01);
+        data["RoutingSlot1"]["plainParams"] = serde_json::json!({
+            "kParamRoutingDest": "kRoutingDestFilter",
+        });
+        assert_eq!(render_peak(data), 0.0);
     }
 
     #[test]
