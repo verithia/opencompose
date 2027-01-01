@@ -56,7 +56,9 @@ low-pass and high-pass responses use a second pair of poles with bounded Q.
 The additional pair has two real poles at zero resonance and opens around the
 corner as resonance increases, while retaining the 24 dB/octave stopband.
 
-On imported two-, three- and four-pole rack low-pass and high-pass models,
+The imported rack peak uses a band contribution that moves from cut to boost
+as damping falls. Four-pole peak mode cascades a second such section with
+bounded Q. On imported resonant rack filters with these modeled responses,
 variation interpolates from the full resonance-dependent passband trim to unity
 wet passband gain. It changes neither the response's pole positions nor the
 level of the dry branch.

@@ -660,7 +660,7 @@ pub fn resonant_passband_gain(resonance: f64, variation: f64) -> f64 {
 /// Linear amplitude ratio for the wide-headroom voice and rack drive stages.
 pub const FILTER_HEADROOM: f64 = 3.162_277_660_168_379_5;
 
-/// Imported low/high pass roll-off in dB/octave. Native modules keep their own Q law.
+/// Imported low-pass, high-pass or peak order. Native modules keep their own Q law.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RackFilterSlope {
     Db6,
@@ -1503,8 +1503,9 @@ impl FilterState {
         let mode = values[2].round() as i32;
         let mix = values[3].clamp(0.0, 1.0);
         let drive = values[5].clamp(0.0, 1.0);
-        let slope = module.filter_slope.filter(|_| matches!(mode, 0 | 1));
-        let headroom = if slope.is_some() {
+        let slope = module.filter_slope.filter(|_| matches!(mode, 0 | 1 | 4));
+        let imported_peak = mode == 4 && slope.is_some();
+        let headroom = if slope.is_some() && !imported_peak {
             FILTER_HEADROOM
         } else {
             1.0
@@ -1550,7 +1551,7 @@ impl FilterState {
             let mut wet = if slope == Some(RackFilterSlope::Db6) {
                 input
             } else {
-                Self::process_section(
+                let response = Self::process_section(
                     &mut self.ic1[ch],
                     &mut self.ic2[ch],
                     input,
@@ -1559,11 +1560,21 @@ impl FilterState {
                     a3,
                     k,
                     mode,
-                )
+                );
+                if imported_peak {
+                    input + (1.0 - k) * response
+                } else {
+                    response
+                }
             };
             if let Some((a1, a2, a3, k)) = skirt_coefficients {
                 let [ic1, ic2] = &mut self.extra[ch];
-                wet = Self::process_section(ic1, ic2, wet, a1, a2, a3, k, mode);
+                let response = Self::process_section(ic1, ic2, wet, a1, a2, a3, k, mode);
+                wet = if imported_peak {
+                    wet + (1.0 - k) * response
+                } else {
+                    response
+                };
             } else if matches!(slope, Some(RackFilterSlope::Db6 | RackFilterSlope::Db18)) {
                 let state = &mut self.extra[ch][0];
                 let delta = (wet - *state) * (g / (1.0 + g));
@@ -1574,7 +1585,7 @@ impl FilterState {
             wet * trim
         };
         let (wet_left, wet_right) = (channel(0, driven_left), channel(1, driven_right));
-        let (wet_left, wet_right) = if mode == 4 {
+        let (wet_left, wet_right) = if mode == 4 && !imported_peak {
             // Combine the normalized band with the input. Negative band gain
             // cuts the center; positive band gain raises it while both
             // outer bands retain the same passband gain.

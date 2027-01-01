@@ -4681,10 +4681,7 @@ fn preset_fx_params(
                     FilterMode::HighPass => 1.0,
                     FilterMode::BandPass => 2.0,
                     FilterMode::Notch => 3.0,
-                    FilterMode::Peak => {
-                        set("variation", number("kParamVar").map(normalize_percent));
-                        4.0
-                    }
+                    FilterMode::Peak => 4.0,
                 };
                 set("mode", Some(mode));
                 if !matches!(
@@ -5030,9 +5027,9 @@ fn imported_rack_filter_slope(module: &Value) -> Option<RackFilterSlope> {
         .unwrap_or("MgL6");
     match id.to_ascii_uppercase().as_str() {
         "L6" | "H6" | "MGL6" => Some(RackFilterSlope::Db6),
-        "L12" | "H12" | "MGL12" => Some(RackFilterSlope::Db12),
+        "L12" | "H12" | "P12" | "MGL12" => Some(RackFilterSlope::Db12),
         "L18" | "H18" | "MGL18" => Some(RackFilterSlope::Db18),
-        "L24" | "H24" | "MGL24" => Some(RackFilterSlope::Db24),
+        "L24" | "H24" | "P24" | "MGL24" => Some(RackFilterSlope::Db24),
         _ => None,
     }
 }
@@ -5448,6 +5445,8 @@ mod tests {
             ("L12", RackFilterSlope::Db12),
             ("L18", RackFilterSlope::Db18),
             ("H24", RackFilterSlope::Db24),
+            ("P12", RackFilterSlope::Db12),
+            ("P24", RackFilterSlope::Db24),
             ("MgL6", RackFilterSlope::Db6),
             ("MgL12", RackFilterSlope::Db12),
             ("MgL18", RackFilterSlope::Db18),

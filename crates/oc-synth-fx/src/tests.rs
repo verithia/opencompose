@@ -3622,3 +3622,39 @@ fn imported_rack_filter_preserves_the_four_pole_corner_and_separate_makeup() {
         assert!((high / low - 3.6).abs() < 1e-10);
     }
 }
+
+#[test]
+fn imported_peak_shapes_the_corner_and_passband_independently() {
+    let measure = |slope, freq: f64, resonance, variation| {
+        let mut fx = SynthFx::new(SynthFxType::Filter);
+        fx.filter_slope = Some(slope);
+        let module = FxModule::from_patch(&fx, 0);
+        let mut values = [0.0; MAX_FX_VALUE_SLOTS];
+        values[0] = 1000.0;
+        values[1] = resonance;
+        values[2] = 4.0;
+        values[3] = 1.0;
+        values[6] = variation;
+        let mut filter = FilterState::default();
+        let mut power = 0.0;
+        for i in 0..9600 {
+            let input = 0.1 * (TAU * freq * i as f64 / 48_000.0).sin();
+            let (wet, _) = filter.process(input, 0.0, &values, 48_000.0, &module);
+            if i >= 4800 {
+                power += wet * wet;
+            }
+        }
+        (power / 24.0).sqrt()
+    };
+    use RackFilterSlope::{Db12, Db24};
+    assert!((measure(Db12, 1000.0, 0.0, 0.0) - 0.5).abs() < 1e-9);
+    assert!((measure(Db24, 1000.0, 0.0, 0.0) - 0.25).abs() < 1e-9);
+    for slope in [Db12, Db24] {
+        let center = measure(slope, 1000.0, 0.65, 0.0);
+        assert!((1.3..1.4).contains(&center));
+        for sideband in [100.0, 10_000.0] {
+            assert!((measure(slope, sideband, 0.65, 1.0) - 1.0).abs() < 0.02);
+            assert!((measure(slope, sideband, 0.65, 0.0) - 1.0 / 3.6).abs() < 0.005);
+        }
+    }
+}
