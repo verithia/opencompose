@@ -782,10 +782,16 @@ pub enum ModSource {
     Lfo8Y,
     Lfo9Y,
     Lfo10Y,
+    NoteRandom1,
+    NoteRandom2,
+    Alternate1,
+    Alternate2,
+    Constant,
+    NoteNumber,
 }
 
 /// Physical order of [`ModSource`]; also the `mod.*.source` ABI.
-const MOD_SOURCE_TABLE: [ModSource; 39] = [
+const MOD_SOURCE_TABLE: [ModSource; 45] = [
     ModSource::Lfo,
     ModSource::FilterEnvelope,
     ModSource::Velocity,
@@ -825,6 +831,12 @@ const MOD_SOURCE_TABLE: [ModSource; 39] = [
     ModSource::Lfo8Y,
     ModSource::Lfo9Y,
     ModSource::Lfo10Y,
+    ModSource::NoteRandom1,
+    ModSource::NoteRandom2,
+    ModSource::Alternate1,
+    ModSource::Alternate2,
+    ModSource::Constant,
+    ModSource::NoteNumber,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2545,7 +2557,7 @@ impl SynthPatch {
                             self.mod_routes[index].slew_down = schema_dsp_clamp(name, value)
                         }
                         "bipolar" => self.mod_routes[index].bipolar = value >= 0.5,
-                        // 0 disables the auxiliary source; 1..=29 are source ids.
+                        // 0 disables the auxiliary source; other values index the source table at one.
                         "aux" => {
                             let aux = value.round() as i32;
                             self.mod_routes[index].auxiliary = if aux <= 0 {
@@ -4095,6 +4107,7 @@ struct HeldNote {
     note: u8,
     velocity: u8,
     start_frame: u64,
+    ordinal: u64,
     expression: NoteExpression,
 }
 
@@ -4112,6 +4125,8 @@ struct Voice {
     pitch_note: f64,
     key_down: bool,
     velocity: f64,
+    note_ordinal: u64,
+    note_random: [f64; 2],
     /// Unison phases 0..6 belong to oscillator A, 7 to B, 8 to the sub
     /// oscillator, and 9 to C (C follows B's single-phase path).
     phases: [f64; PHASE_COUNT],
@@ -4225,6 +4240,8 @@ impl Voice {
             pitch_note: note as f64,
             key_down: true,
             velocity: velocity as f64 / 127.0,
+            note_ordinal: age,
+            note_random: [0.0; 2],
             phases: [0.0; PHASE_COUNT],
             phases_b: [0.0; MAX_UNISON_VOICES - 1],
             phases_c: [0.0; MAX_UNISON_VOICES - 1],
@@ -4311,6 +4328,8 @@ impl Voice {
         self.velocity = f64::from(held.velocity) / 127.0;
         self.key_down = true;
         self.note_on_frame = held.start_frame;
+        self.note_ordinal = held.ordinal;
+        self.note_random = random::note_values(held.ordinal);
         self.note_expression = held.expression;
         self.pitch_bend = channel.pitch_bend;
         self.channel_pressure = channel.pressure;
@@ -6386,6 +6405,7 @@ impl OpenSynth {
             note,
             velocity,
             start_frame: self.rendered_frames,
+            ordinal: owner,
             expression: NoteExpression::default(),
         };
         self.held_notes
@@ -7553,7 +7573,17 @@ impl OpenSynth {
                 newest = Some(voice);
             }
         }
+        values[ModSource::Constant as usize] = 1.0;
         if let Some(voice) = newest {
+            for source in [
+                ModSource::NoteRandom1,
+                ModSource::NoteRandom2,
+                ModSource::Alternate1,
+                ModSource::Alternate2,
+                ModSource::NoteNumber,
+            ] {
+                values[source as usize] = note_modulation_source(source, voice);
+            }
             values[ModSource::Velocity as usize] = voice.velocity;
             values[ModSource::Keytrack as usize] = (voice.note as f64 - 60.0) / 60.0;
             values[ModSource::PitchBend as usize] = voice.pitch_bend;
@@ -9800,6 +9830,24 @@ fn modulation_source(
         | ModSource::Lfo8Y
         | ModSource::Lfo9Y
         | ModSource::Lfo10Y => lfos[source as usize - ModSource::LfoY as usize].path_y,
+        ModSource::Constant => 1.0,
+        ModSource::NoteRandom1
+        | ModSource::NoteRandom2
+        | ModSource::Alternate1
+        | ModSource::Alternate2
+        | ModSource::NoteNumber => note_modulation_source(source, voice),
+    }
+}
+
+#[inline]
+fn note_modulation_source(source: ModSource, voice: &Voice) -> f64 {
+    match source {
+        ModSource::NoteRandom1 => voice.note_random[0],
+        ModSource::NoteRandom2 => voice.note_random[1],
+        ModSource::Alternate1 => (voice.note_ordinal & 1) as f64,
+        ModSource::Alternate2 => (1 - (voice.note_ordinal & 1)) as f64,
+        ModSource::NoteNumber => f64::from(voice.note.min(127)) / 127.0,
+        _ => 0.0,
     }
 }
 

@@ -2770,7 +2770,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "label": "synth.param.mod_source",
           "unit": "none",
           "min": 0.0,
-          "max": 38.0,
+          "max": 44.0,
           "step": 1.0,
           "default": 0.0,
           "curve": "linear",
@@ -2868,7 +2868,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "label": "synth.param.mod_aux",
           "unit": "none",
           "min": 0.0,
-          "max": 39.0,
+          "max": 45.0,
           "step": 1.0,
           "default": 0.0,
           "curve": "linear",
@@ -2919,7 +2919,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "label": "synth.param.fxmod_source",
           "unit": "none",
           "min": 0.0,
-          "max": 38.0,
+          "max": 44.0,
           "step": 1.0,
           "default": 0.0,
           "curve": "linear",
@@ -3291,6 +3291,36 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 38,
         "label": "LFO 10 Y",
+        "status": "working"
+      },
+      {
+        "id": 39,
+        "label": "Note Random 1",
+        "status": "working"
+      },
+      {
+        "id": 40,
+        "label": "Note Random 2",
+        "status": "working"
+      },
+      {
+        "id": 41,
+        "label": "Alternate 1",
+        "status": "working"
+      },
+      {
+        "id": 42,
+        "label": "Alternate 2",
+        "status": "working"
+      },
+      {
+        "id": 43,
+        "label": "Constant",
+        "status": "working"
+      },
+      {
+        "id": 44,
+        "label": "Note Number",
         "status": "working"
       }
     ]
@@ -3918,6 +3948,36 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 39,
         "label": "LFO 10 Y",
+        "status": "working"
+      },
+      {
+        "id": 40,
+        "label": "Note Random 1",
+        "status": "working"
+      },
+      {
+        "id": 41,
+        "label": "Note Random 2",
+        "status": "working"
+      },
+      {
+        "id": 42,
+        "label": "Alternate 1",
+        "status": "working"
+      },
+      {
+        "id": 43,
+        "label": "Alternate 2",
+        "status": "working"
+      },
+      {
+        "id": 44,
+        "label": "Constant",
+        "status": "working"
+      },
+      {
+        "id": 45,
+        "label": "Note Number",
         "status": "working"
       }
     ]

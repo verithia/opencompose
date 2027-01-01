@@ -47,11 +47,11 @@ describe("OpenSynth parameter catalog", () => {
     expect(SYNTH_CATALOG.groups).toHaveLength(12);
     expect(expandedKeys()).toHaveLength(1589);
     expect(new Set(expandedKeys()).size).toBe(1589);
-    expect(SYNTH_CATALOG.modSources.options).toHaveLength(39);
+    expect(SYNTH_CATALOG.modSources.options).toHaveLength(45);
     expect(SYNTH_CATALOG.modDestinations.options.map(option => option.id)).toEqual(
       Array.from({ length: 82 }, (_, id) => id),
     );
-    expect(SYNTH_CATALOG.modAux.options).toHaveLength(40);
+    expect(SYNTH_CATALOG.modAux.options).toHaveLength(46);
     expect(SYNTH_CATALOG.modLearnTargets).toHaveLength(65);
     expect(SYNTH_CATALOG.unmappedModDestinations).toHaveLength(0);
     expect(SYNTH_CATALOG.filterModels.options).toHaveLength(12);

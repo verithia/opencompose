@@ -70,6 +70,7 @@ impl ModSource {
                 | Self::Macro6
                 | Self::Macro7
                 | Self::Macro8
+                | Self::Constant
                 | Self::ModWheel
         )
     }

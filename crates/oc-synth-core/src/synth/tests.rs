@@ -871,7 +871,7 @@ fn normalized_discrete_controls_reach_full_domain() {
     assert_eq!(patch.extra_lfos[0].division, 5);
     assert_eq!(
         patch.mod_routes[0].source,
-        super::ModSource::Lfo10Y,
+        super::ModSource::NoteNumber,
         "normalized source domain reaches the last appended source"
     );
     assert_eq!(
@@ -10906,4 +10906,75 @@ fn lfo_path_y_only_route_keeps_last_lane_running_across_reset() {
     synth.update_lfo_runtime(1.0 / 48_000.0, &increments, super::ALL_LFO_LANES);
     assert!((synth.lfo_runtime[9].output - 0.9).abs() < 1e-6);
     assert!((synth.lfo_runtime[9].path_y - 0.1).abs() < 1e-6);
+}
+
+#[test]
+fn note_sources_replay_across_idle_blocks_and_mono_note_priority() {
+    let patch = SynthPatch {
+        oscillator_a_level: 0.0,
+        release: 0.0,
+        mod_routes: vec![ModRoute {
+            source: ModSource::NoteRandom1,
+            destination: ModDestination::OscillatorALevel,
+            amount: 0.5,
+            auxiliary: Some(ModSource::Constant),
+            ..ModRoute::default()
+        }],
+        ..SynthPatch::default()
+    };
+    let sequence = |synth: &mut OpenSynth, idle_frames| {
+        let mut result = Vec::new();
+        for (index, note) in [0, 60, 127, 60].into_iter().enumerate() {
+            synth.advance_idle(idle_frames, 48_000);
+            synth.note_on(0, note, 96);
+            let voice = &synth.voices[0];
+            let [a, b] = voice.note_random;
+            assert!((0.0..1.0).contains(&a) && (0.0..1.0).contains(&b));
+            assert_ne!(a, b);
+            let alternate = if index % 2 == 0 { 1.0 } else { 0.0 };
+            assert_eq!(
+                super::note_modulation_source(ModSource::Alternate1, voice),
+                alternate
+            );
+            assert_eq!(
+                super::note_modulation_source(ModSource::Alternate2, voice),
+                1.0 - alternate
+            );
+            assert_eq!(
+                super::note_modulation_source(ModSource::NoteNumber, voice),
+                f64::from(note) / 127.0
+            );
+            let mut frames = [0.0; 256];
+            synth.render_interleaved(&mut frames, 48_000);
+            assert!(frames.iter().any(|sample| sample.abs() > 1e-6));
+            result.push(([a, b], frames));
+            synth.note_off(0, note);
+            synth.render_interleaved(&mut [0.0; 256], 48_000);
+            assert!(synth.is_idle());
+        }
+        result
+    };
+    let mut synth = OpenSynth::new(patch.clone());
+    let first = sequence(&mut synth, 15);
+    synth.reset();
+    assert_eq!(first, sequence(&mut synth, 887));
+    assert_ne!(
+        first[1].0, first[3].0,
+        "a repeated pitch starts fresh note sources"
+    );
+
+    let mut mono = OpenSynth::new(SynthPatch {
+        monophonic: true,
+        legato: true,
+        ..patch
+    });
+    mono.note_on(0, 60, 96);
+    let first_random = mono.voices[0].note_random;
+    mono.note_on(0, 67, 96);
+    assert_eq!(mono.voices[0].note_ordinal, 2);
+    assert_ne!(mono.voices[0].note_random, first_random);
+    mono.note_off(0, 67);
+    assert_eq!(mono.voices[0].note, 60);
+    assert_eq!(mono.voices[0].note_ordinal, 1);
+    assert_eq!(mono.voices[0].note_random, first_random);
 }

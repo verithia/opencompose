@@ -2579,11 +2579,13 @@ fn mod_source(id: i64) -> Option<ModSource> {
         14 => Some(ModSource::Lfo9),
         15 => Some(ModSource::Lfo10),
         16 => Some(ModSource::Velocity),
-        // the preset's "Note" source is the MIDI note number; `Keytrack` is the
-        // engine's nearest note-derived source ((note - 60) / 60).
-        17 => Some(ModSource::Keytrack),
+        17 => Some(ModSource::NoteNumber),
         // Channel and polyphonic aftertouch collapse into one engine source.
         18 | 19 => Some(ModSource::Aftertouch),
+        21 => Some(ModSource::NoteRandom1),
+        22 => Some(ModSource::NoteRandom2),
+        23 => Some(ModSource::Alternate1),
+        24 => Some(ModSource::Alternate2),
         25 => Some(ModSource::Macro1),
         26 => Some(ModSource::Macro2),
         27 => Some(ModSource::Macro3),
@@ -2592,9 +2594,10 @@ fn mod_source(id: i64) -> Option<ModSource> {
         30 => Some(ModSource::Macro6),
         31 => Some(ModSource::Macro7),
         32 => Some(ModSource::Macro8),
+        FIXED_MOD_SOURCE => Some(ModSource::Constant),
         // Skipped because the engine has no counterpart:
-        //   0 unused, 20 noise audio, 21..24 note random/alternating,
-        //   33 pitch bend, 34..36 MPE X/Y/Z, 37 release velocity, 38 fixed,
+        //   0 unused, 20 noise audio,
+        //   33 pitch bend, 34..36 MPE X/Y/Z, 37 release velocity,
         //   39..48 handled through path availability, 49..54 oscillator/filter audio, 55..59 bookkeeping.
         _ => None,
     }
@@ -2696,8 +2699,7 @@ impl<'a> VoiceModulation<'a> {
         };
         let id = number_as_i64(value).ok_or_else(|| "invalid".to_owned())?;
         match id {
-            // An absent source or a fixed unity multiplier has no dynamic input.
-            0 | FIXED_MOD_SOURCE => Ok(None),
+            0 => Ok(None),
             _ => import_mod_source(id, paths)
                 .map(Some)
                 .ok_or_else(|| id.to_string()),
@@ -4891,8 +4893,9 @@ mod tests {
             .iter()
             .map(|route| route.amount)
             .collect();
-        assert_eq!(amounts, [0.5, 0.1, 0.25]);
-        assert_eq!(patch.fx_mod_routes[2].fx_index, 1);
+        assert_eq!(amounts, [0.5, 0.1, 0.5, 0.25]);
+        assert_eq!(patch.fx_mod_routes[2].source, ModSource::Constant);
+        assert_eq!(patch.fx_mod_routes[3].fx_index, 1);
         assert_eq!(patch.fx[1].fx_type, SynthFxType::Multiband);
         for (class, kind, activity) in [
             (
@@ -4907,11 +4910,6 @@ mod tests {
             ),
             (
                 "fx-route-source:52",
-                ImportWarningKind::Unsupported,
-                ImportActivity::Active,
-            ),
-            (
-                "fx-route-source:38",
                 ImportWarningKind::Unsupported,
                 ImportActivity::Active,
             ),
@@ -6099,7 +6097,12 @@ mod tests {
         assert_eq!(mod_source(7), Some(ModSource::Lfo2));
         assert_eq!(mod_source(15), Some(ModSource::Lfo10));
         assert_eq!(mod_source(16), Some(ModSource::Velocity));
-        assert_eq!(mod_source(17), Some(ModSource::Keytrack));
+        assert_eq!(mod_source(17), Some(ModSource::NoteNumber));
+        assert_eq!(mod_source(21), Some(ModSource::NoteRandom1));
+        assert_eq!(mod_source(22), Some(ModSource::NoteRandom2));
+        assert_eq!(mod_source(23), Some(ModSource::Alternate1));
+        assert_eq!(mod_source(24), Some(ModSource::Alternate2));
+        assert_eq!(mod_source(38), Some(ModSource::Constant));
         assert_eq!(mod_source(18), Some(ModSource::Aftertouch));
         assert_eq!(mod_source(25), Some(ModSource::Macro1));
         assert_eq!(mod_source(28), Some(ModSource::Macro4));

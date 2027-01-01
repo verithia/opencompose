@@ -353,6 +353,14 @@ fn hash_param(param: &str) -> u64 {
     hash
 }
 
+/// Keep note randomness independent of the render quantum, active routes,
+/// and the number of samples between events. The ordinal is one-based.
+pub(super) fn note_values(ordinal: u64) -> [f64; 2] {
+    let seed = ordinal.wrapping_mul(0xD134_2543_DE82_EF95) ^ 0x49F5_3B8A_D24C_6701;
+    let mut rng = Rng(seed);
+    [rng.unit(), rng.unit()]
+}
+
 /// SplitMix64: the stream is stable across platforms and dependency updates.
 struct Rng(u64);
 

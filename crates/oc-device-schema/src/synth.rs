@@ -3640,7 +3640,7 @@ const MOD_FIELDS: &[FamilyField] = &[
         label: "synth.param.mod_source",
         unit: SynthUnit::None,
         min: 0.0,
-        max: 38.0,
+        max: 44.0,
         step: 1.0,
         default: 0.0,
         curve: LIN,
@@ -3766,7 +3766,7 @@ const MOD_FIELDS: &[FamilyField] = &[
         label: "synth.param.mod_aux",
         unit: SynthUnit::None,
         min: 0.0,
-        max: 39.0,
+        max: 45.0,
         step: 1.0,
         default: 0.0,
         curve: LIN,
@@ -3823,7 +3823,7 @@ const FXMOD_FIELDS: &[FamilyField] = &[
         label: "synth.param.fxmod_source",
         unit: SynthUnit::None,
         min: 0.0,
-        max: 38.0,
+        max: 44.0,
         step: 1.0,
         default: 0.0,
         curve: LIN,
@@ -4116,10 +4116,16 @@ const MOD_SOURCES: SynthEnum = SynthEnum {
         opt(36, "LFO 8 Y", WORK),
         opt(37, "LFO 9 Y", WORK),
         opt(38, "LFO 10 Y", WORK),
+        opt(39, "Note Random 1", WORK),
+        opt(40, "Note Random 2", WORK),
+        opt(41, "Alternate 1", WORK),
+        opt(42, "Alternate 2", WORK),
+        opt(43, "Constant", WORK),
+        opt(44, "Note Number", WORK),
     ],
 };
 
-/// `mod.N.aux`: 0 disables the auxiliary source; 1..=39 carry the same source
+/// `mod.N.aux`: 0 disables the auxiliary source; 1..=45 carry the same source
 /// ids as [`MOD_SOURCES`] shifted by one. Labels repeat the source vocabulary on
 /// purpose so the select can name "None" without moving the source ABI.
 const MOD_AUX: SynthEnum = SynthEnum {
@@ -4166,6 +4172,12 @@ const MOD_AUX: SynthEnum = SynthEnum {
         opt(37, "LFO 8 Y", WORK),
         opt(38, "LFO 9 Y", WORK),
         opt(39, "LFO 10 Y", WORK),
+        opt(40, "Note Random 1", WORK),
+        opt(41, "Note Random 2", WORK),
+        opt(42, "Alternate 1", WORK),
+        opt(43, "Alternate 2", WORK),
+        opt(44, "Constant", WORK),
+        opt(45, "Note Number", WORK),
     ],
 };
 
@@ -6337,9 +6349,9 @@ mod tests {
         assert_eq!(parameter_keys().len(), 1589);
         assert_eq!(catalog.families.len(), 7);
         assert_eq!(catalog.groups.len(), 12);
-        assert_eq!(catalog.mod_sources.options.len(), 39);
+        assert_eq!(catalog.mod_sources.options.len(), 45);
         assert_eq!(catalog.mod_destinations.options.len(), 82);
-        assert_eq!(catalog.mod_aux.options.len(), 40);
+        assert_eq!(catalog.mod_aux.options.len(), 46);
         assert_eq!(catalog.mod_learn_targets.len(), 65);
         assert_eq!(catalog.unmapped_mod_destinations.len(), 0);
         assert_eq!(catalog.filter_models.options.len(), 12);
