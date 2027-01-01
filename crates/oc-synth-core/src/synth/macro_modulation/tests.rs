@@ -190,3 +190,23 @@ fn dynamic_macro_routes_replay_seek_history() {
             .is_none()
     );
 }
+
+#[test]
+fn extended_global_source_ids_feed_macro_and_rate_routes() {
+    let mut p = patch();
+    p.mod_routes = vec![
+        route(ModSource::Constant, ModDestination::Macro1Value, 0.25),
+        route(ModSource::Lfo10Y, ModDestination::Macro2Value, 0.5),
+    ];
+    p.macros = [0.0; 4];
+    let mut synth = OpenSynth::new(p);
+    synth.next_stereo(SR);
+    assert_eq!(synth.macro_modulation.values[0], 0.25);
+    let mask = (1_u64 << ModSource::Constant as u32) | (1_u64 << ModSource::Lfo10Y as u32);
+    synth.lfo_runtime[9].path_y = 0.75;
+    let inputs = synth.global_modulation_sources(mask);
+    assert_eq!(inputs[ModSource::Lfo10Y as usize], 0.75);
+    assert_eq!(inputs[ModSource::Constant as usize], 1.0);
+    assert!(ModSource::Lfo10Y.can_modulate_lfo_rate());
+    assert!(ModSource::Constant.can_modulate_lfo_rate());
+}

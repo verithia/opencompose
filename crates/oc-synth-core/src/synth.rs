@@ -5234,7 +5234,9 @@ pub struct OpenSynth {
     active_mod_routes: [usize; MAX_MOD_ROUTES],
     active_mod_route_count: usize,
     /// Deduplicated routes used by the voice loop.
-    compiled_mod_routes: [CompiledModRoute; MAX_MOD_ROUTES],
+    // Curve data makes each compiled row large. Allocate the bounded table
+    // at preparation, then rewrite rows in place during live edits and reset.
+    compiled_mod_routes: Box<[CompiledModRoute]>,
     compiled_mod_route_count: usize,
     /// Consecutive runs of identical routes; duplicates are evaluated once and
     /// added once per member, keeping the accumulation order unchanged.
@@ -5959,20 +5961,24 @@ impl OpenSynth {
             }),
             active_mod_routes: [0; MAX_MOD_ROUTES],
             active_mod_route_count: 0,
-            compiled_mod_routes: std::array::from_fn(|_| CompiledModRoute {
-                source: 0,
-                auxiliary: None,
-                auxiliary_inverted: false,
-                input_curves: Default::default(),
-                bipolar: false,
-                destination: ModDestination::FilterCutoff,
-                amount: 0.0,
-                curve: 0.0,
-                slew_up_seconds: 0.0,
-                slew_down_seconds: 0.0,
-                slew_up: 1.0,
-                slew_down: 1.0,
-            }),
+            compiled_mod_routes: vec![
+                CompiledModRoute {
+                    source: 0,
+                    auxiliary: None,
+                    auxiliary_inverted: false,
+                    input_curves: Default::default(),
+                    bipolar: false,
+                    destination: ModDestination::FilterCutoff,
+                    amount: 0.0,
+                    curve: 0.0,
+                    slew_up_seconds: 0.0,
+                    slew_down_seconds: 0.0,
+                    slew_up: 1.0,
+                    slew_down: 1.0,
+                };
+                MAX_MOD_ROUTES
+            ]
+            .into_boxed_slice(),
             compiled_mod_route_count: 0,
             route_groups: [RouteGroup::default(); MAX_MOD_ROUTES],
             route_group_count: 0,
@@ -7580,6 +7586,7 @@ impl OpenSynth {
             );
         }
         MacroModulation::put_values(&mut values, macros);
+        values[ModSource::Constant as usize] = 1.0;
         if mask & (1 << ModSource::ModWheel as u32) != 0 {
             values[ModSource::ModWheel as usize] =
                 self.mod_wheel.iter().copied().fold(0.0, f64::max);
@@ -7606,7 +7613,6 @@ impl OpenSynth {
                 newest = Some(voice);
             }
         }
-        values[ModSource::Constant as usize] = 1.0;
         if let Some(voice) = newest {
             for source in [
                 ModSource::NoteRandom1,
