@@ -81,6 +81,9 @@ creation, including a new track. Reuse the new clip from Resources.
 
 The toolbar holds stop and play/pause, a beat-position readout, a tempo field
 and a meter menu. The tempo field accepts 1–999 BPM.
+Click the position to switch between musical position and elapsed time.
+In `137:2:3`, the last digit counts four subdivisions of beat 2 from 0 to 3.
+Elapsed time follows the tempo map and shows hours on projects over an hour.
 Click the timeline ruler to scrub and seek. The timeline follows the cursor
 during playback until you scroll it by hand; the next play resumes following.
 
@@ -416,6 +419,11 @@ removes the selection with either tool.
 
 ### Drum lane
 
+Select **Used only** above the drum names to hide unused pads. Turn it off to
+draw on any pad. The full map stays available when the part has no hits.
+The pencil draws notes and the crosshair selects them. Hover over a note to
+see its two resize handles.
+
 A drum clip whose preset is a kit (`builtin.drumkit`) gets a drum lane with
 one row per pad, in the kit's own order. Each row carries the pad name, and the
 toolbar shows the kit name beside the instrument. A note that the kit does not
@@ -468,9 +476,20 @@ inspector. On **Master** and buses, the effects section embeds the full device
 rack so you can add, reorder, bypass, edit, and load presets for any built-in
 DSP device or plugin effect, and open automation controls for supported inserts.
 
-Presets and drum kits are editable in the bottom **Presets** and **Drum Pads**
+Presets and drum kits are editable in the bottom **Presets** and **Drum Kit**
 tabs, from the **Presets** category in the left **Resources** panel, or directly
 from an instrument row in the Clip Editor (**Edit preset** or double-click).
+
+Open **Drum Kit** and choose **+ New kit** for an empty project preset.
+Enter a unique name. Choose **+ Add pad** to pick a WAV or FLAC file, or
+drop a sample onto an empty pad. Dropping on an occupied pad replaces its
+first layer. Each change has its own undo entry. To use the kit in a clip,
+choose it under **Reuse** in the instrument picker. Creating a kit directly
+from the instrument picker gives you seven synthesized pads.
+
+Use **Pads** for a compact map or **List** to compare sample names and
+layers. Search by pad, MIDI note or filename. Arrow keys inspect pads
+silently. Click a pad or press Enter to audition it.
 
 To automate a plugin on a secondary output, select that output in the mixer or
 the clip editor, then choose the control on its insert. The lane stays bound to
@@ -553,8 +572,15 @@ text. **Mod+Enter** validates and applies your draft against the document
 revision it started from. A syntax error appears inline and keeps the draft
 available for correction. If the document changes before you apply the draft,
 the editor refuses the stale edit. Each successful apply is one undo entry.
+For long documents the editor scrolls horizontally and highlights a window
+around the visible lines. The full document stays editable.
 
 ## AI panel
+
+On macOS, **Access key** asks the system to read your saved API key.
+If you trust the app on your Mac, **Always Allow** reduces repeat prompts.
+Choose **Allow** for one request or **Later** in the panel to defer access.
+Sending a message or checking credentials in settings can still prompt you.
 
 The **AI** sidebar tab is a chat about the open project. It has provider
 settings (endpoint, model, key or sign-in), quick prompts such as **Describe
@@ -857,6 +883,8 @@ file name and writes a complete built-in example; it refuses to overwrite an
 existing file.
 
 ## Help and support
+
+Expand the offline manual and choose a chapter to read it in place.
 
 The **Help & About** page holds the bundled English manual, the build, source
 and platform identity, a link to the public repository, the license and

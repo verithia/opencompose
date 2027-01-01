@@ -17,6 +17,7 @@ import { panelStore } from "../stores/panels";
 import { recoveryStore } from "../stores/recovery";
 import { workspaceStore } from "../stores/workspace";
 import { i18n } from "../stores/i18n";
+import { formatDuration } from "../utils/exportEstimate";
 import { cursorBeat } from "../utils/cursorPosition";
 import { projectClock } from "../utils/projectClock";
 import { openMidiExportDialog, openMidiImportDialog } from "../stores/midiUi";
@@ -91,6 +92,8 @@ function createToolbarPopover() {
 
 /** Uses inline SVG icons for crisp rendering at all DPIs. */
 export function Toolbar() {
+  const [elapsed, setElapsed] = createSignal(false);
+  const positionHint = () => i18n.t(elapsed() ? "toolbar.showBars" : "toolbar.showTime");
   function positionBeats() {
     const scrub = store.scrubPosition();
     if (scrub !== null) return scrub;
@@ -616,9 +619,11 @@ export function Toolbar() {
 
       {/* ── LCD readout: position, tempo, meter ── */}
       <div class="toolbar-lcd">
-      <div class="position-display">
-        {formatBeats(positionBeats())}
-      </div>
+      <button type="button" class="position-display" aria-label={positionHint()}
+        {...useTooltip(positionHint)} onClick={() => setElapsed(value => !value)}>
+        {elapsed() ? formatDuration(Math.floor(projectClock(store.project.properties).secondsAt(positionBeats()))).padStart(5, "0")
+          : formatBeats(positionBeats())}
+      </button>
 
       {/* ── Tempo + time sig ── */}
       <div class="toolbar-group tempo-group">

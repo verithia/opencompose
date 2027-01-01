@@ -368,23 +368,20 @@ export function withPadSample(
   kit: Kit,
   padName: string,
   samplePath: string,
+  note = nextFreeNote(kit),
 ): [string, string][] {
   const name = sanitizePadName(padName);
   const pad = kit.pads.find((candidate) => candidate.name === name);
-  if (!pad) {
-    const created: KitPad = {
-      ...defaultPad(name),
-      note: nextFreeNote(kit),
-      layers: [{ low: 1, high: 127, sample: samplePath, gainDb: 0 }],
-    };
-    return padParamUpdates(created);
-  }
   const updates: [string, string][] = [];
-  if (pad.layers.length === 0) {
+  if (!pad) {
+    if (note == null) return [];
+    updates.push([`pad.${name}.note`, formatNumber(note)], [`pad.${name}.one_shot`, "true"]);
+  }
+  updates.push([`layer.${name}.0.sample`, samplePath]);
+  if (!pad?.layers.length) {
     updates.push([`layer.${name}.0.low`, "1"]);
     updates.push([`layer.${name}.0.high`, "127"]);
   }
-  updates.push([`layer.${name}.0.sample`, samplePath]);
   return updates;
 }
 
@@ -397,15 +394,15 @@ export function sanitizePadName(raw: string): string {
   return /^[A-Za-z_]/.test(name) ? name : `pad_${name}`;
 }
 
-export function nextFreeNote(kit: Kit): number {
-  const used = new Set(kit.pads.map((pad) => pad.note));
-  for (const note of DEFAULT_PAD_NOTES) {
-    if (!used.has(note)) return note;
-  }
-  for (let note = 36; note < 128; note += 1) {
-    if (!used.has(note)) return note;
-  }
-  return 36;
+const noteOrder = [...new Set([...DEFAULT_PAD_NOTES, ...Array.from({ length: 128 }, (_, i) => (36 + i) % 128)])];
+
+export function availablePadNotes(kit: Kit): number[] {
+  const used = new Set(kit.pads.map(pad => pad.note));
+  return noteOrder.filter(note => !used.has(note));
+}
+
+export function nextFreeNote(kit: Kit): number | undefined {
+  return availablePadNotes(kit)[0];
 }
 
 export function midiNoteName(note: number): string {

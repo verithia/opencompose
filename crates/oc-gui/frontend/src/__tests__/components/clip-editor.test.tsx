@@ -742,6 +742,12 @@ it("uses real kit lanes and keeps the chosen named port across refresh, remount 
   fireEvent.keyDown(button(/^Upper/), { key: "End" });
   const drums = screen.getByRole("group", { name: "Drum roll" });
   expect(drums).toHaveTextContent("Hat");
+  const used = within(drums).getByRole("button", { name: "Used only" });
+  fireEvent.click(used);
+  expect(drums.querySelector(".ce-pad[title=Hat]")).toBeNull();
+  expect(drums.querySelector(".ce-pad[title=Rim]")).toBeVisible();
+  fireEvent.click(used);
+  expect(drums.querySelector(".ce-pad[title=Hat]")).toBeVisible();
   expect(button(/^Rim ·/)).toBeVisible();
   expect(screen.queryByRole("button", { name: /^Main/ })).toBeNull();
   expect(screen.getByText("Disconnected")).toBeVisible();
@@ -1138,13 +1144,15 @@ it.each(["C:\\Instruments\\Bright Keys.clap", "/Instruments/Bright Keys.clap"])(
   },
 );
 
-it("renders a matching instrument and preset name once while preserving the source tooltip", () => {
+it("keeps both rows for a matching instrument and preset name while preserving the source tooltip", () => {
   const snap = fixture(2);
   snap.authored.project.clips[0].content.Instrument.instruments[0].name = "Keys";
   expect(store.applyPreviewSnapshot(snap)).toBe(true);
   render(() => <><ClipEditor /><TooltipLayer /></>);
   const part = button(/^Keys/);
-  expect(part).toHaveTextContent(/^Keys2 outputs$/);
+  expect(part.querySelector("strong")).toHaveTextContent("Keys");
+  expect(part.querySelector("span")).toHaveTextContent("Keys");
+  expect(part.querySelector("small")).toHaveTextContent("2 outputs");
   fireEvent.focusIn(part);
   expect(part).toHaveAccessibleDescription(/CLAP · Bright Keys/);
 });

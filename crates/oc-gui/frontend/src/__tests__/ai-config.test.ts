@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
-import { DEFAULT_PROVIDERS, aiConfig, authProvidersFor, normaliseSaved, saveConfig, loadConfig, wireOf, type AiProvider } from "../ai/config";
+import { pendingKeychainNotice, answerKeychainNotice, DEFAULT_PROVIDERS, aiConfig, authProvidersFor, normaliseSaved, saveConfig, loadConfig, wireOf, type AiProvider } from "../ai/config";
 import { rustAiProvider } from "./setup";
 import { modelFor, type Catalog } from "../ai/catalog";
 import { applyModelChoice, modelKey } from "../ai/modelPicker";
@@ -206,4 +206,28 @@ describe("saved model ids", () => {
     expect(modelFor(catalog, wireOf(loaded), loaded.model)).toBeUndefined();
     expect(modelFor(catalog, wireOf(loaded), "gpt-6.1-sol")).toBeDefined();
   });
+});
+
+it("defers macOS keychain warmup until the active provider is confirmed", async () => {
+  const platform = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Macintosh");
+  try {
+    const mock = vi.mocked(invoke);
+    const [first, second] = DEFAULT_PROVIDERS;
+    mock.mockClear().mockResolvedValueOnce({
+      version: 2, active_provider: first.id, providers: [first, second].map(rustOf),
+    });
+    await loadConfig();
+    expect(pendingKeychainNotice()?.id).toBe(first.id);
+    answerKeychainNotice(false);
+    expect(pendingKeychainNotice()).toBeUndefined();
+    aiConfig.setActiveProvider(second.id);
+    aiConfig.warmCredential(second.id);
+    const reads = () => mock.mock.calls.filter(([command]) => command === "ai_warm_key");
+    expect(reads()).toEqual([]);
+    answerKeychainNotice(true);
+    expect(reads()).toEqual([["ai_warm_key", { providerId: second.id }]]);
+    expect(pendingKeychainNotice()).toBeUndefined();
+  } finally {
+    platform.mockRestore();
+  }
 });

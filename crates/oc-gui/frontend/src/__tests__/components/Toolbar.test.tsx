@@ -286,7 +286,12 @@ describe("Toolbar", () => {
   it("displays position in bar:beat:sub format", () => {
     const { container } = render(() => <Toolbar />);
     const posDisplay = container.querySelector(".position-display");
-    expect(posDisplay?.textContent).toMatch(/\d+:\d+:\d+/);
+    const musical = posDisplay!.textContent;
+    expect(musical).toMatch(/\d+:\d+:\d+/);
+    fireEvent.click(posDisplay!);
+    expect(posDisplay).toHaveTextContent("00:00");
+    fireEvent.click(posDisplay!);
+    expect(posDisplay!.textContent).toBe(musical);
   });
 
   it("leaves the project title to the status bar", () => {

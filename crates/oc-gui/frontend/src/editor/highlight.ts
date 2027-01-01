@@ -211,7 +211,10 @@ export function createOcpHighlighter(pre: HTMLPreElement) {
         const lf = source.indexOf("\n", offset);
         const end = lf === -1 ? region.newEnd : Math.min(lf + 1, region.newEnd);
         const node = pre.ownerDocument.createElement("span");
-        node.innerHTML = highlightOcp(source.slice(offset, end));
+        // A long embedded data line must not allocate an unbounded token tree.
+        const text = source.slice(offset, end);
+        if (text.length > 8192) node.textContent = text;
+        else node.innerHTML = highlightOcp(text);
         appendLine({ node, length: end - offset });
         fragment.append(node);
         offset = end;

@@ -96,7 +96,7 @@ function noteProjection(kit: Preset["source"]["Kit"], channel: Part["midi_channe
   return { pads, keys, notesFor, pitchedKit: !!kit };
 }
 
-function performance(entries: TimedEntry[], projection: ReturnType<typeof noteProjection>, length: number) {
+function performance(entries: TimedEntry[], projection: ReturnType<typeof noteProjection>, length: number, usedOnly: boolean) {
   const { pads: configuredPads, keys, notesFor, pitchedKit } = projection;
   const notes: Note[] = [];
   const flats = new Map<number, string | null>();
@@ -118,8 +118,11 @@ function performance(entries: TimedEntry[], projection: ReturnType<typeof notePr
     }
   }
   notes.sort((a, b) => a.start - b.start);
-  const lanes: Lane[] = [...pads];
-  for (let pitch = high; pitch >= low; pitch--) if (!keys.has(pitch)) lanes.push(pitch);
+  const used = usedOnly && pitchedKit && notes.length ? new Set(notes.map(note => note.lane)) : null;
+  const lanes: Lane[] = [...pads].filter(pad => !used || used.has(pad));
+  for (let pitch = high; pitch >= low; pitch--) {
+    if (!keys.has(pitch) && (!used || used.has(pitch))) lanes.push(pitch);
+  }
   const indices = new Map(lanes.map((lane, i) => [lane, i]));
   const firstOccupied = notes.reduce((row, note) => Math.min(row, indices.get(note.lane)!), Infinity);
   return { notes, lanes, flats, pads: [...pads], end: Math.max(1, end), indices, firstOccupied };
@@ -153,7 +156,8 @@ export function ClipRoll(props: Props) {
     prior => rollTiming(events(), step(), clock(), origin(), prior), undefined,
   );
   const projection = createMemo(() => noteProjection(kit(), midiChannel()));
-  const roll = createMemo(() => performance(timing()!.entries, projection(), length()));
+  const [usedOnly, setUsedOnly] = createSignal(false);
+  const roll = createMemo(() => performance(timing()!.entries, projection(), length(), usedOnly()));
   const notesByKey = createMemo(() => {
     const notes = new Map<string, Note>();
     for (const note of roll().notes) notes.set(soundKey(note), note);
@@ -329,7 +333,7 @@ export function ClipRoll(props: Props) {
     () => roll().pads.length ? 96 : 52,
     () => cancel?.(),
   );
-  const defaultLane = () => roll().pads[0] ?? 60;
+  const defaultLane = () => usedOnly() && kit() ? roll().lanes[0] ?? 60 : roll().pads[0] ?? 60;
   // Roving focus follows the selection; with none, Tab reaches the grid.
   const active = () => viewport.querySelector<HTMLButtonElement>(".ce-key[tabindex='0']");
   function focusNote() {
@@ -900,14 +904,23 @@ export function ClipRoll(props: Props) {
         </div>
       </div>
     </Portal>
-    <div class="ce-roll" ref={viewport} onScroll={rememberScroll} onKeyDown={shortcuts} tabIndex={-1} style={{ "--ce-height": zoom.height() }}>
+    <div class="ce-roll" classList={{ "ce-drum-roll": !!kit() }} ref={viewport} onScroll={rememberScroll} onKeyDown={shortcuts} tabIndex={-1} style={{ "--ce-height": zoom.height() }}>
       <div class="ce-board" style={zoom.board()}>
-        <div class="ce-ruler-corner" aria-hidden="true" />
+        <div class="ce-ruler-corner">
+          <Show when={kit()}>
+            <button type="button" aria-pressed={usedOnly()} disabled={gestures.dragging() || !!insertion()}
+              onClick={() => {
+                setUsedOnly(value => !value);
+                viewport.scrollTop = 0;
+                requestReveal();
+              }}>{t("drumkit.used")}</button>
+          </Show>
+        </div>
         <timeline.Ruler />
         <div class="ce-lanes" ref={lanes} onPointerDown={pressKey}>
           <For each={roll().lanes}>{(lane, row) => {
             if (typeof lane === "string")
-              return <div data-lane={row()} title={lane} classList={{ "ce-current": activeLanes().has(lane) }}>{lane}</div>;
+              return <div class="ce-pad" data-lane={row()} title={lane} classList={{ "ce-current": activeLanes().has(lane) }}><span>{lane}</span></div>;
             const midi = midiNoteName(lane);
             const flat = () => roll().flats.get(lane);
             const name = () => pitchLabel(flat() ?? midi);
@@ -915,7 +928,7 @@ export function ClipRoll(props: Props) {
             // A drum map can omit pitches, so only a contiguous chromatic roll
             // draws a keyboard.
             if (props.preset?.source.Kit)
-              return <div data-lane={row()} title={hint()} classList={{ "ce-current": activeLanes().has(lane) }}>{name()}</div>;
+              return <div class="ce-pad" data-lane={row()} title={hint()} classList={{ "ce-current": activeLanes().has(lane) }}><span>{name()}</span></div>;
             const accidental = BLACK.has(lane % 12);
             // A white key covers its own row and half of each neighbouring
             // black row, so C, E, F and B span 1.5 rows and D, G and A span

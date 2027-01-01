@@ -467,7 +467,7 @@ export function ClipEditor(props: { visible?: boolean }) {
                       lookup(out.selector)?.map(clipEffectName).join(" → "), "→ " + routes(out.mix)].filter(Boolean).join(" · ") })) };
                 })}>
                 <strong>{name}</strong>
-                <Show when={voice().part.preset !== name}><span>{voice().part.preset}</span></Show>
+                <span>{voice().part.preset}</span>
                 <Show when={voice().ports.length > 1}><small>{t("clipEditor.outputs", { n: voice().ports.length })}</small></Show>
               </button>;
             }}</For>

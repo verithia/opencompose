@@ -9,12 +9,29 @@ import manual from "../../../../../../docs/manual/gui.md?raw";
 import { helpUi } from "../../stores/helpUi";
 import { onboardingStore } from "../../stores/onboarding";
 import { preferencesUi } from "../../stores/preferencesUi";
-import { Show, createSignal, onMount } from "solid-js";
+import { For, Show, createSignal, onMount } from "solid-js";
 import { i18n } from "../../stores/i18n";
 import { appInfo, openUrl, type AppInfo } from "../../stores/api";
 import { diagnosticsStore } from "../../stores/diagnosticsUi";
 
 const REPOSITORY_URL = "https://github.com/verithia/opencompose";
+
+// The bundled book owns the chapter titles. Render markdown only for open
+// chapters so expanding the manual does not lay out the entire book.
+function Manual() {
+  const [intro, ...topics] = manual.split(/^## /m);
+  return <>
+    <AiMarkdown content={intro} />
+    <For each={topics}>{topic => {
+      const end = topic.indexOf("\n");
+      const [open, setOpen] = createSignal(false);
+      return <details class="manual-chapter" onToggle={e => setOpen(e.currentTarget.open)}>
+        <summary>{topic.slice(0, end)}</summary>
+        <Show when={open()}><AiMarkdown content={topic.slice(end + 1)} /></Show>
+      </details>;
+    }}</For>
+  </>;
+}
 
 export function HelpPage() {
   const [info, setInfo] = createSignal<AppInfo | null>(null);
@@ -54,7 +71,7 @@ export function HelpPage() {
         <details class="preferences-help-manual" open={helpUi.manualOpen()}
           onToggle={(event) => helpUi.setManualOpen(event.currentTarget.open)}>
           <summary>{i18n.t("preferences.help.offlineManual")}</summary>
-          <Show when={helpUi.manualOpen()}><AiMarkdown content={manual} /></Show>
+          <Show when={helpUi.manualOpen()}><Manual /></Show>
         </details>
       </section>
       <div class="preferences-divider" />

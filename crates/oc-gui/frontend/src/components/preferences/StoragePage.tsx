@@ -165,8 +165,6 @@ export function StoragePage(props: {
 
   return (
     <>
-      <div class="preferences-divider" />
-
       <section class="preferences-bundle-section" aria-label={i18n.t("preferences.bundle")}>
         <div class="keymap-title">{i18n.t("preferences.bundle")}</div>
         <div class="preferences-bundle-actions-row">

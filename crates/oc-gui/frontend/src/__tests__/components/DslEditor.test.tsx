@@ -22,6 +22,23 @@ beforeEach(async () => {
 });
 
 describe("DslEditor", () => {
+  it("bounds large highlights, follows scroll and keeps the full editable text", () => {
+    const { container } = render(() => <DslEditor />);
+    const input = container.querySelector("textarea")!;
+    const pre = container.querySelector("pre")!;
+    const source = "@track first\n" + "    @0 C4 q\n".repeat(14000) + "@track last";
+    fireEvent.input(input, { target: { value: source } });
+    expect(pre.textContent).toContain("first");
+    expect(pre.childElementCount).toBeLessThan(100);
+    input.scrollTop = 14001 * 20;
+    fireEvent.scroll(input);
+    expect(pre.textContent).toContain("last");
+    expect(input.value).toBe(source);
+    fireEvent.input(input, { target: { value: "@track short" } });
+    expect(pre.textContent).toBe("@track short\n");
+    expect(pre.style.transform).toBe("");
+  });
+
   it("renders textarea and highlight pre", () => {
     const { container } = render(() => <DslEditor />);
     expect(container.querySelector(".dsl-editor-panel")).toBeTruthy();

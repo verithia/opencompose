@@ -1,6 +1,7 @@
-import { createSignal, createEffect, createComputed, on, Show, For } from "solid-js";
+import { createSignal, createEffect, createComputed, on, onCleanup, onMount, Show, For } from "solid-js";
 import { store } from "../stores/project";
 import { createPlacementOptions } from "../editor/placementOptions";
+import { installedSourceEdits } from "../utils/sourcePublication";
 import { createOcpHighlighter } from "../editor/highlight";
 import { dialogOpen } from "./modalEscape";
 import { useTooltip } from "./Tooltip";
@@ -16,7 +17,7 @@ import { useDocumentDraft } from "../stores/documentAdmission";
 export function DslEditor() {
   let textareaRef: HTMLTextAreaElement | undefined;
   let preRef: HTMLPreElement | undefined;
-  let paintHighlight: ReturnType<typeof createOcpHighlighter> | undefined;
+  let highlight: ReturnType<typeof createOcpHighlighter> | undefined;
   const generation = () => store.documentIdentity().generation;
   const localSource = () => store.dslDraft()?.source ?? store.dslSource();
   const [parseError, setParseError] = createSignal<string | null>(null);
@@ -82,16 +83,61 @@ export function DslEditor() {
     }
   };
 
-  // Highlighted HTML
-  createEffect(() => paintHighlight?.(localSource(), !dirty()));
-
-  // Sync scroll between textarea and pre
+  // Keep the native textarea as the single editable document. For large
+  // sources only tokenize the visible lines and one screen on either side.
+  const windowed = () => localSource().length > 32_768;
+  let indexed = "";
+  let offsets = [0];
+  let first = 0, last = 0;
+  let lineHeight = 20;
   const syncScroll = () => {
-    if (textareaRef && preRef) {
-      preRef.scrollTop = textareaRef.scrollTop;
-      preRef.scrollLeft = textareaRef.scrollLeft;
+    if (!textareaRef || !preRef || !highlight) return;
+    const source = localSource();
+    const { scrollTop, scrollLeft, clientHeight } = textareaRef;
+    if (!windowed()) {
+      indexed = "";
+      offsets = [0];
+      preRef.style.transform = "";
+      highlight(source, !dirty());
+      preRef.scrollTop = scrollTop;
+      preRef.scrollLeft = scrollLeft;
+      return;
     }
+
+    const top = Math.floor(scrollTop / lineHeight);
+    const rows = Math.max(1, Math.ceil(clientHeight / lineHeight) + 1);
+    if (source !== indexed || top < first || top + rows > last) {
+      if (source !== indexed) {
+        const changes = !dirty() && installedSourceEdits(indexed, source);
+        const start = changes && changes.length ? changes[0][0] : 0;
+        // The published edit retains this prefix, including every line
+        // boundary at or before its first change.
+        if (!start) offsets = [0];
+        else while (offsets[offsets.length - 1] > start) offsets.pop();
+        indexed = source;
+      }
+      first = Math.max(0, top - rows);
+      last = top + rows * 2;
+      while (offsets.length <= last) {
+        const lf = source.indexOf("\n", offsets[offsets.length - 1]);
+        if (lf < 0) break;
+        offsets.push(lf + 1);
+      }
+      const slice = source.slice(offsets[first] ?? source.length, offsets[last]);
+      highlight(slice);
+    }
+    preRef.style.transform = `translate(${-scrollLeft}px, ${first * lineHeight - scrollTop}px)`;
   };
+  createEffect(syncScroll);
+  onMount(() => {
+    if (!textareaRef || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      lineHeight = parseFloat(getComputedStyle(textareaRef!).lineHeight) || 20;
+      syncScroll();
+    });
+    observer.observe(textareaRef);
+    onCleanup(() => observer.disconnect());
+  });
 
   const handleInput = (e: InputEvent) => {
     if (store.cleanAuthorityActive()) return;
@@ -192,10 +238,10 @@ export function DslEditor() {
           </Show>
         </form>
       </Show>
-      <div class="dsl-editor-container">
+      <div class="dsl-editor-container" classList={{ "dsl-windowed": windowed() }}>
         {/* Highlighted layer (behind) */}
         <pre
-          ref={element => { preRef = element; paintHighlight = createOcpHighlighter(element); }}
+          ref={element => { preRef = element; highlight = createOcpHighlighter(element); }}
           class="dsl-highlight-layer"
         />
 

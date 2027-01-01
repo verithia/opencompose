@@ -45,6 +45,18 @@ for (const engine of [chromium, webkit]) {
       const beat = (await page.locator(".clip-ticks .clip-beat-tick").first().boundingBox())!;
       const stripTop = (await page.locator(".timeline-loop-strip").boundingBox())!.y;
       expect(beat.y).toBeGreaterThanOrEqual(stripTop);
+      const ruler = await page.locator(".clip-ticks span").first().evaluate(el => {
+        const tick = getComputedStyle(el, "::before");
+        const box = el.getBoundingClientRect();
+        return {
+          border: getComputedStyle(el).borderLeftWidth,
+          top: box.bottom - parseFloat(tick.bottom) - parseFloat(tick.height),
+        };
+      });
+      expect(ruler.border).toBe("0px");
+      expect(ruler.top).toBeGreaterThanOrEqual(stripTop);
+      const head = (await page.locator(".clip-cursor-head").boundingBox())!;
+      expect(head.y + head.height).toBeCloseTo((await page.locator(".clip-form-lane").boundingBox())!.y);
       let initialX = 0;
       for (const offset of [0, 100]) {
         await page.locator(".clip-scroll").evaluate((el, n) => el.scrollTo(n, n), offset);
@@ -62,15 +74,17 @@ for (const engine of [chromium, webkit]) {
         expect(cue.width).toBeCloseTo(placement.width, 0);
         const bar = await rect(".clip-ticks span:nth-of-type(3)");
         expect(cue.x).toBeCloseTo(bar.x, 0);
-        // Compare the rendered pixels with the playhead at the origin and over
-        // the label. It must move across the tracks without painting on a cue.
+        // The stem crosses the sticky lane without stealing clicks from its labels.
         const line = page.locator(".clip-lines b");
         const strip = { x: gutter.width - 6, y: lane.y, width: 570, height: lane.height };
         const tracks = { ...strip, y: lane.y + lane.height, height: 42 };
         const before = await page.screenshot({ clip: strip });
         const body = await page.screenshot({ clip: tracks });
         await line.evaluate((el, x) => { el.style.left = x + "px"; }, cue.x - gutter.width + offset + 18);
-        expect(before.equals(await page.screenshot({ clip: strip }))).toBe(true);
+        expect(before.equals(await page.screenshot({ clip: strip }))).toBe(false);
+        const hit = await page.evaluate(({x,y}) => document.elementFromPoint(x,y)?.className,
+          { x: cue.x + 18, y: cue.y + cue.height / 2 });
+        expect(hit).toBe("clip-cue-name");
         expect(body.equals(await page.screenshot({ clip: tracks }))).toBe(false);
         await line.evaluate(el => { el.style.left = "0px"; });
         if (!offset) initialX = cue.x;
