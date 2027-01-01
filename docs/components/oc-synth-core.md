@@ -141,6 +141,11 @@ bulk advancement. Time-varying routes replay their LFO source and slew history
 through silence and when seeking from an earlier state. Offline rendering
 polls cancellation at least once per 16,384 skipped frames.
 
+The global matrix resolves macro dependencies in source-to-target order,
+then supplies the effective macro values to the LFO clocks, voices and rack.
+Time-varying or slewed macro routes run during silent history replay. A
+row that closes a macro cycle is skipped before route evaluation.
+
 An offline patch with fixed controls advances auxiliary envelopes only
 when a voice or rack route reads them. A static rack still processes the
 voice sum. Live controls and parameter events keep the full modulation

@@ -234,7 +234,7 @@ impl OpenSynth {
     // Stateful modulation, including a restart by a discarded note, needs
     // its original history.
     fn can_seek_note_clock(&self) -> bool {
-        !self.lfo_rate_modulation.needs_ticks()
+        !self.global_modulation_needs_ticks()
             && self.lfo_runtime.iter().enumerate().all(|(lane, runtime)| {
                 if self.lfo_lanes & (1 << lane) == 0 {
                     return true;

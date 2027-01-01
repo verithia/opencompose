@@ -31,7 +31,7 @@ impl ModDestination {
 impl ModSource {
     /// Global sources that can feed an instrument-wide LFO clock.
     pub fn can_modulate_lfo_rate(self) -> bool {
-        self.is_lfo_rate_static_source()
+        self.is_steady_global_source()
             || self == Self::Step
             || matches!(
                 self,
@@ -59,7 +59,7 @@ impl ModSource {
     }
 
     // These sources only change at parameter and MIDI event boundaries.
-    fn is_lfo_rate_static_source(self) -> bool {
+    pub(super) fn is_steady_global_source(self) -> bool {
         matches!(
             self,
             Self::Macro1
@@ -172,7 +172,7 @@ impl LfoRateModulation {
             self.ticks |= !route.immediate_slew();
             for source in std::iter::once(route.source).chain(route.auxiliary) {
                 self.source_mask |= 1 << source;
-                self.ticks |= !MOD_SOURCE_TABLE[source as usize].is_lfo_rate_static_source();
+                self.ticks |= !MOD_SOURCE_TABLE[source as usize].is_steady_global_source();
             }
         }
     }
@@ -212,7 +212,10 @@ impl LfoRateModulation {
 
 impl OpenSynth {
     pub(super) fn current_modulator_increments(&mut self, inv_sr: f64) -> [u64; 11] {
-        if self.lfo_rate_modulation.needs_ticks() {
+        if self.macro_modulation.needs_ticks() {
+            self.refresh_effective_macros();
+        }
+        if self.lfo_rate_modulation.is_active() && self.global_modulation_needs_ticks() {
             self.modulated_increments(inv_sr)
         } else {
             self.modulator_increments

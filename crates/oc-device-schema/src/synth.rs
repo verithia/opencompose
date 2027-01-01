@@ -4252,6 +4252,14 @@ const MOD_LEARN_TARGETS: &[ModLearnTarget] = &[
     ModLearnTarget::new("lfo8.rate", 77),
     ModLearnTarget::new("lfo9.rate", 78),
     ModLearnTarget::new("lfo10.rate", 79),
+    ModLearnTarget::new("macro.1", 82),
+    ModLearnTarget::new("macro.2", 83),
+    ModLearnTarget::new("macro.3", 84),
+    ModLearnTarget::new("macro.4", 85),
+    ModLearnTarget::new("macro.5", 86),
+    ModLearnTarget::new("macro.6", 87),
+    ModLearnTarget::new("macro.7", 88),
+    ModLearnTarget::new("macro.8", 89),
 ];
 
 /// Numeric ids follow `mod_destination_from_value`; every matrix destination has
@@ -4342,6 +4350,14 @@ const MOD_DESTINATIONS: SynthEnum = SynthEnum {
         opt(79, "LFO 10 Rate", WORK),
         opt(80, "Filter 1 Output Level", WORK),
         opt(81, "Filter 2 Output Level", WORK),
+        opt(82, "Macro 1 Value", WORK),
+        opt(83, "Macro 2 Value", WORK),
+        opt(84, "Macro 3 Value", WORK),
+        opt(85, "Macro 4 Value", WORK),
+        opt(86, "Macro 5 Value", WORK),
+        opt(87, "Macro 6 Value", WORK),
+        opt(88, "Macro 7 Value", WORK),
+        opt(89, "Macro 8 Value", WORK),
     ],
 };
 
@@ -6350,9 +6366,9 @@ mod tests {
         assert_eq!(catalog.families.len(), 7);
         assert_eq!(catalog.groups.len(), 12);
         assert_eq!(catalog.mod_sources.options.len(), 45);
-        assert_eq!(catalog.mod_destinations.options.len(), 82);
+        assert_eq!(catalog.mod_destinations.options.len(), 90);
         assert_eq!(catalog.mod_aux.options.len(), 46);
-        assert_eq!(catalog.mod_learn_targets.len(), 65);
+        assert_eq!(catalog.mod_learn_targets.len(), 73);
         assert_eq!(catalog.unmapped_mod_destinations.len(), 0);
         assert_eq!(catalog.filter_models.options.len(), 12);
         assert_eq!(catalog.filter_modes.options.len(), 4);

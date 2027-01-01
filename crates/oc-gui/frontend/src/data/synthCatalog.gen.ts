@@ -2784,7 +2784,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "label": "synth.param.mod_destination",
           "unit": "none",
           "min": 0.0,
-          "max": 81.0,
+          "max": 89.0,
           "step": 1.0,
           "default": 0.0,
           "curve": "linear",
@@ -3742,6 +3742,46 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 81,
         "label": "Filter 2 Output Level",
+        "status": "working"
+      },
+      {
+        "id": 82,
+        "label": "Macro 1 Value",
+        "status": "working"
+      },
+      {
+        "id": 83,
+        "label": "Macro 2 Value",
+        "status": "working"
+      },
+      {
+        "id": 84,
+        "label": "Macro 3 Value",
+        "status": "working"
+      },
+      {
+        "id": 85,
+        "label": "Macro 4 Value",
+        "status": "working"
+      },
+      {
+        "id": 86,
+        "label": "Macro 5 Value",
+        "status": "working"
+      },
+      {
+        "id": 87,
+        "label": "Macro 6 Value",
+        "status": "working"
+      },
+      {
+        "id": 88,
+        "label": "Macro 7 Value",
+        "status": "working"
+      },
+      {
+        "id": 89,
+        "label": "Macro 8 Value",
         "status": "working"
       }
     ]
@@ -5825,6 +5865,38 @@ export const SYNTH_CATALOG: SynthCatalog = {
     {
       "control": "lfo10.rate",
       "destination": 79
+    },
+    {
+      "control": "macro.1",
+      "destination": 82
+    },
+    {
+      "control": "macro.2",
+      "destination": 83
+    },
+    {
+      "control": "macro.3",
+      "destination": 84
+    },
+    {
+      "control": "macro.4",
+      "destination": 85
+    },
+    {
+      "control": "macro.5",
+      "destination": 86
+    },
+    {
+      "control": "macro.6",
+      "destination": 87
+    },
+    {
+      "control": "macro.7",
+      "destination": 88
+    },
+    {
+      "control": "macro.8",
+      "destination": 89
     }
   ],
   "unmappedModDestinations": []

@@ -7,6 +7,7 @@
 //! renderer, not in the audio callback.
 
 use self::lfo_rate_modulation::LfoRateModulation;
+use self::macro_modulation::MacroModulation;
 use self::matrix_targets::{
     EnvelopeModulation, EnvelopeRouteGroup, OscillatorModulation, UnisonDetune,
 };
@@ -54,6 +55,8 @@ mod filter_response;
 #[cfg(test)]
 mod levels;
 mod lfo_rate_modulation;
+mod macro_modulation;
+pub use macro_modulation::{MacroRouteError, MacroRouteGraph};
 mod matrix_targets;
 mod note_window;
 mod preview;
@@ -930,6 +933,14 @@ pub enum ModDestination {
     Lfo10Rate,
     FilterOutputLevel,
     Filter2OutputLevel,
+    Macro1Value,
+    Macro2Value,
+    Macro3Value,
+    Macro4Value,
+    Macro5Value,
+    Macro6Value,
+    Macro7Value,
+    Macro8Value,
 }
 
 impl ModDestination {
@@ -3930,7 +3941,7 @@ fn mod_source_from_value(value: f64) -> ModSource {
 }
 
 /// Project-parameter destination order. Append entries to preserve stored ids.
-const MOD_DESTINATION_TABLE: [ModDestination; 82] = [
+const MOD_DESTINATION_TABLE: [ModDestination; 90] = [
     ModDestination::FilterCutoff,
     ModDestination::Pitch,
     ModDestination::OscillatorMix,
@@ -4013,6 +4024,14 @@ const MOD_DESTINATION_TABLE: [ModDestination; 82] = [
     ModDestination::Lfo10Rate,
     ModDestination::FilterOutputLevel,
     ModDestination::Filter2OutputLevel,
+    ModDestination::Macro1Value,
+    ModDestination::Macro2Value,
+    ModDestination::Macro3Value,
+    ModDestination::Macro4Value,
+    ModDestination::Macro5Value,
+    ModDestination::Macro6Value,
+    ModDestination::Macro7Value,
+    ModDestination::Macro8Value,
 ];
 
 fn mod_destination_value(destination: ModDestination) -> Option<u8> {
@@ -5225,6 +5244,7 @@ pub struct OpenSynth {
     envelope_route_group_count: usize,
     envelope_modulation: EnvelopeModulation,
     lfo_rate_modulation: LfoRateModulation,
+    macro_modulation: MacroModulation,
     dynamic_voice_controls: bool,
     /// Patch-rate warp parameters; the voice loop reuses them unless a route
     /// can move a warp amount.
@@ -5960,6 +5980,7 @@ impl OpenSynth {
             envelope_route_group_count: 0,
             envelope_modulation: EnvelopeModulation::default(),
             lfo_rate_modulation: LfoRateModulation::default(),
+            macro_modulation: MacroModulation::default(),
             dynamic_voice_controls: false,
             warp_a_base: WarpParams::new(WarpMode::Off, 0.0, 0.0, WarpMode::Off, 0.0, 0.0),
             warp_b_base: WarpParams::new(WarpMode::Off, 0.0, 0.0, WarpMode::Off, 0.0, 0.0),
@@ -6785,6 +6806,7 @@ impl OpenSynth {
         });
         self.lfo_runtime.fill(LfoRuntime::default());
         self.lfo_rate_modulation.reset();
+        self.macro_modulation.reset(&self.patch);
         for index in 0..10 {
             self.reset_lfo_runtime(index);
         }
@@ -6939,7 +6961,7 @@ impl OpenSynth {
 
     pub fn set_mod_wheel(&mut self, channel: u8, value: u8) {
         self.mod_wheel[channel.min(15) as usize] = value as f64 / 127.0;
-        if self.lfo_rate_modulation.cached_mod_wheel() {
+        if self.lfo_rate_modulation.cached_mod_wheel() || self.macro_modulation.cached_mod_wheel() {
             self.modulator_increments_sample_rate = 0;
         }
     }
@@ -7306,6 +7328,8 @@ impl OpenSynth {
         self.dynamic_voice_controls = false;
         self.compiled_mod_route_count = 0;
         self.lfo_rate_modulation.clear_routes();
+        self.macro_modulation.clear_routes();
+        let mut macro_graph = MacroRouteGraph::default();
         for (index, route) in self
             .patch
             .mod_routes
@@ -7313,8 +7337,12 @@ impl OpenSynth {
             .take(MAX_MOD_ROUTES)
             .enumerate()
         {
-            let lfo_rate = route.destination.lfo_rate_slot().is_some();
-            if route.amount == 0.0 || (lfo_rate && !route.supports_lfo_rate_sources()) {
+            let lfo_slot = route.destination.lfo_rate_slot();
+            let macro_slot = route.destination.macro_slot();
+            if route.amount == 0.0
+                || (lfo_slot.is_some() && !route.supports_lfo_rate_sources())
+                || (macro_slot.is_some() && macro_graph.try_add(*route).is_err())
+            {
                 continue;
             }
             // Pre-scale units so the voice loop is a plain multiply-add.
@@ -7372,9 +7400,12 @@ impl OpenSynth {
                 slew_up: 1.0,
                 slew_down: 1.0,
             };
-            if let Some(slot) = route.destination.lfo_rate_slot() {
+            if let Some(slot) = lfo_slot {
                 self.lfo_rate_modulation
                     .add_route(self.compiled_mod_route_count, index, slot);
+            } else if let Some(slot) = macro_slot {
+                self.macro_modulation
+                    .add_route(slot, self.compiled_mod_route_count);
             }
             self.compiled_mod_route_count += 1;
             let mut sources = 1 << (route.source as usize);
@@ -7382,7 +7413,7 @@ impl OpenSynth {
                 sources |= 1 << (auxiliary as usize);
             }
             self.active_source_mask |= sources;
-            if lfo_rate {
+            if lfo_slot.is_some() || macro_slot.is_some() {
                 continue;
             }
             self.oscillator_b_tuning_modulated |=
@@ -7399,14 +7430,15 @@ impl OpenSynth {
                 self.dynamic_voice_controls |= route.destination.writes_clamped_voice_control();
             }
         }
+        self.macro_modulation.prepare(
+            macro_graph,
+            &self.compiled_mod_routes[..self.compiled_mod_route_count],
+        );
         self.route_group_count = 0;
         let mut first = 0;
         while first < self.compiled_mod_route_count {
-            if self.compiled_mod_routes[first]
-                .destination
-                .lfo_rate_slot()
-                .is_some()
-            {
+            let destination = self.compiled_mod_routes[first].destination;
+            if destination.lfo_rate_slot().is_some() || destination.macro_slot().is_some() {
                 first += 1;
                 continue;
             }
@@ -7524,6 +7556,14 @@ impl OpenSynth {
 
     /// Shared source snapshot for the global matrix and FX rack.
     fn global_modulation_sources(&self, mask: u64) -> [f64; MOD_SOURCE_TABLE.len()] {
+        self.global_modulation_sources_with_macros(mask, &self.macro_modulation.values)
+    }
+
+    fn global_modulation_sources_with_macros(
+        &self,
+        mask: u64,
+        macros: &[f64; 8],
+    ) -> [f64; MOD_SOURCE_TABLE.len()] {
         let mut values = [0.0; MOD_SOURCE_TABLE.len()];
         values[ModSource::Lfo as usize] = self.lfo_runtime[0].output;
         for index in 0..9 {
@@ -7539,14 +7579,7 @@ impl OpenSynth {
                 self.patch.step_smoothing,
             );
         }
-        values[ModSource::Macro1 as usize] = self.patch.macros[0];
-        values[ModSource::Macro2 as usize] = self.patch.macros[1];
-        values[ModSource::Macro3 as usize] = self.patch.macros[2];
-        values[ModSource::Macro4 as usize] = self.patch.macros[3];
-        values[ModSource::Macro5 as usize] = self.patch.extra_macros[0];
-        values[ModSource::Macro6 as usize] = self.patch.extra_macros[1];
-        values[ModSource::Macro7 as usize] = self.patch.extra_macros[2];
-        values[ModSource::Macro8 as usize] = self.patch.extra_macros[3];
+        MacroModulation::put_values(&mut values, macros);
         if mask & (1 << ModSource::ModWheel as u32) != 0 {
             values[ModSource::ModWheel as usize] =
                 self.mod_wheel.iter().copied().fold(0.0, f64::max);
@@ -7686,7 +7719,10 @@ impl OpenSynth {
         }
         self.lfo_rate_modulation
             .prepare(&self.patch, &self.compiled_mod_routes);
-        if self.lfo_rate_modulation.is_active() && !self.lfo_rate_modulation.needs_ticks() {
+        if !self.macro_modulation.needs_ticks() {
+            self.refresh_effective_macros();
+        }
+        if self.lfo_rate_modulation.is_active() && !self.global_modulation_needs_ticks() {
             self.modulator_increments = self.modulated_increments(inv_sr);
         }
         self.rebuild_lfo_runtime(sample_rate);
@@ -7947,7 +7983,7 @@ impl OpenSynth {
             self.rebuild_modulator_increments(sample_rate);
         }
         let inv_sr = 1.0 / sample_rate.max(1) as f64;
-        if self.lfo_rate_modulation.needs_ticks() {
+        if self.global_modulation_needs_ticks() {
             // Route sources need the same phase, fade and slew history during
             // silence as they do when voices are producing audio.
             for _ in 0..frames {
@@ -8329,8 +8365,7 @@ impl OpenSynth {
         let mut expired = false;
         let matrix_sources = VoiceModulationSources {
             lfos: &self.lfo_runtime,
-            macros: &self.patch.macros,
-            extra_macros: &self.patch.extra_macros,
+            macros: &self.macro_modulation.values,
             mod_wheel: &self.mod_wheel,
             step,
         };
@@ -8505,8 +8540,16 @@ impl OpenSynth {
                             ModDestination::OscillatorCDetune => {
                                 oscillator_modulation.detune[2] += value
                             }
-                            // Rate routes run once for the instrument clock.
-                            ModDestination::Lfo1Rate
+                            // Global routes run before the voice matrix.
+                            ModDestination::Macro1Value
+                            | ModDestination::Macro2Value
+                            | ModDestination::Macro3Value
+                            | ModDestination::Macro4Value
+                            | ModDestination::Macro5Value
+                            | ModDestination::Macro6Value
+                            | ModDestination::Macro7Value
+                            | ModDestination::Macro8Value
+                            | ModDestination::Lfo1Rate
                             | ModDestination::Lfo2Rate
                             | ModDestination::Lfo3Rate
                             | ModDestination::Lfo4Rate
@@ -8516,7 +8559,7 @@ impl OpenSynth {
                             | ModDestination::Lfo8Rate
                             | ModDestination::Lfo9Rate
                             | ModDestination::Lfo10Rate => {
-                                debug_assert!(false, "LFO rate route in the voice matrix");
+                                debug_assert!(false, "global route in the voice matrix");
                             }
                             // Envelope routes run before their stages advance.
                             ModDestination::Env1Attack
@@ -9738,8 +9781,7 @@ const fn sync_division_table() -> [f64; 43] {
 /// Global sources sampled by each voice along with its current expression.
 struct VoiceModulationSources<'a> {
     lfos: &'a [LfoRuntime; 10],
-    macros: &'a [f64; 4],
-    extra_macros: &'a [f64; 4],
+    macros: &'a [f64; 8],
     mod_wheel: &'a [f64; 16],
     step: f64,
 }
@@ -9764,7 +9806,6 @@ impl VoiceModulationSources<'_> {
                 &envelopes,
                 voice,
                 self.macros,
-                self.extra_macros,
                 pressure,
                 wheel,
                 self.step,
@@ -9784,8 +9825,7 @@ fn modulation_source(
     lfos: &[LfoRuntime; 10],
     envelopes: &[f64; 4],
     voice: &Voice,
-    macros: &[f64; 4],
-    extra_macros: &[f64; 4],
+    macros: &[f64; 8],
     expressive_pressure: f64,
     mod_wheel: f64,
     step: f64,
@@ -9794,14 +9834,14 @@ fn modulation_source(
         ModSource::Lfo => lfos[0].output,
         ModSource::FilterEnvelope => envelopes[1],
         ModSource::Velocity => voice.velocity,
-        ModSource::Macro1 => macros[0],
-        ModSource::Macro2 => macros[1],
-        ModSource::Macro3 => macros[2],
-        ModSource::Macro4 => macros[3],
-        ModSource::Macro5 => extra_macros[0],
-        ModSource::Macro6 => extra_macros[1],
-        ModSource::Macro7 => extra_macros[2],
-        ModSource::Macro8 => extra_macros[3],
+        ModSource::Macro1
+        | ModSource::Macro2
+        | ModSource::Macro3
+        | ModSource::Macro4
+        | ModSource::Macro5
+        | ModSource::Macro6
+        | ModSource::Macro7
+        | ModSource::Macro8 => MacroModulation::value_for_source(macros, source),
         ModSource::Keytrack => (voice.note as f64 - 60.0) / 60.0,
         ModSource::Aftertouch => expressive_pressure,
         ModSource::ModWheel => mod_wheel,

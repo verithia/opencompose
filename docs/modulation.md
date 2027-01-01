@@ -238,6 +238,24 @@ including when an LFO modulates its own rate. When you import supported rate
 routes, OpenSynth retains the signed normalized amount and reports that its
 octave-based response is an approximation.
 
+### Macro modulation
+
+Macro 1 through Macro 8 are destinations on the shared instrument matrix.
+Add the route signals to the authored macro value and clamp the sum to
+`0..1`. Voice, LFO rate and rack routes read the resulting value. Modulating
+it leaves the knob and authored automation value intact.
+
+Choose a macro, LFO, step modulator or mod wheel for either input. The mod
+wheel uses the highest channel value. An LFO input reads the preceding
+sample, as it does for rate modulation. A macro reads another macro's
+modulated value as soon as that upstream macro has been evaluated. A
+route that closes a macro dependency cycle is inactive, including a
+self-route or a cycle through an auxiliary input. Earlier routes and
+independent routes remain active.
+
+Import diagnostics flag the additive macro response as an approximation.
+They report omitted rows with per-voice sources or cyclic dependencies.
+
 ## 5. Envelope minimum attack
 
 The amplitude envelope's attack length is floored at 1 ms:

@@ -45,8 +45,9 @@ use oc_synth_core::synth::granular::{GrainWindow, GranularPatch};
 use oc_synth_core::synth::spectral::{SpectralPatch, SpectralWarp};
 use oc_synth_core::synth::{
     CustomWavetable, FilterMode, FilterRouting, FxModRoute, FxParam, LfoSettings, LfoShape,
-    LfoShapeType, ModDestination, ModRoute, ModSource, SourceFilterRoute, SourceFilterTarget,
-    SubShape, SynthFx, SynthFxType, SynthPatch, WarpMode, Waveform, mod_source_is_bipolar,
+    LfoShapeType, MacroRouteError, MacroRouteGraph, ModDestination, ModRoute, ModSource,
+    SourceFilterRoute, SourceFilterTarget, SubShape, SynthFx, SynthFxType, SynthPatch, WarpMode,
+    Waveform, mod_source_is_bipolar,
 };
 use oc_synth_fx::MAX_SYNTH_FX;
 
@@ -856,6 +857,7 @@ impl ForeignPreset {
             wants_sample(index, mode.map_or("WTOsc", |m| m.0), osc, level)
         });
 
+        let mut macro_graph = MacroRouteGraph::default();
         for route in voice_modulations {
             let VoiceModulation {
                 destination_module,
@@ -942,6 +944,8 @@ impl ForeignPreset {
                 diagnostics.record(code, message, context);
                 continue;
             }
+            let macro_value_route =
+                (destination_module, destination_param) == ("Macro", "kParamValue");
             let oscillator_control =
                 oscillator_route_control(destination_module, destination_param);
             let wavetable_control = destination_module == "Oscillator"
@@ -958,7 +962,9 @@ impl ForeignPreset {
             } else {
                 route
                     .destination_instance
-                    .or_else(|| (!lfo_rate_route).then_some(destination_instance))
+                    .or_else(|| {
+                        (!(lfo_rate_route || macro_value_route)).then_some(destination_instance)
+                    })
                     .and_then(|instance| {
                         mod_destination(destination_module, instance, destination_param)
                     })
@@ -1006,33 +1012,6 @@ impl ForeignPreset {
             } else {
                 amount.clamp(-1.0, 1.0)
             };
-            if let Some(message) = oscillator_control
-                .map(OscillatorRouteControl::approximation)
-                .or_else(|| {
-                    matches!(
-                        destination,
-                        ModDestination::FilterOutputLevel | ModDestination::Filter2OutputLevel
-                    )
-                    .then_some("Filter output modulation uses the full squared wet-level fader range at full depth.")
-                })
-                .or_else(|| {
-                    envelope_route_approximation(
-                        destination_module,
-                        destination_instance,
-                        destination_param,
-                    )
-                })
-                .or_else(|| lfo_rate_route.then_some(
-                    "The signed LFO rate amount follows the OpenSynth octave-based rate law on a shared clock."
-                ))
-            {
-                context.kind = ImportWarningKind::Approximation;
-                diagnostics.record(
-                    format!("mod-depth:{destination_module}.{destination_param}"),
-                    message,
-                    context,
-                );
-            }
             let input_curves = std::array::from_fn(|index| {
                 let control = ["kParamMainCurveData", "kParamAuxCurveData"][index];
                 if (index == 1 && auxiliary.is_none()) || !flag(Some(route.row), control, false) {
@@ -1070,7 +1049,7 @@ impl ForeignPreset {
                     ImportContext { kind: ImportWarningKind::Approximation, ..context },
                 );
             }
-            patch.mod_routes.push(ModRoute {
+            let route = ModRoute {
                 source,
                 destination,
                 amount: if bipolar
@@ -1096,7 +1075,52 @@ impl ForeignPreset {
                     .and_then(OscillatorRouteControl::semitone_range)
                     .unwrap_or_else(|| ModRoute::default().pitch_range),
                 ..ModRoute::default()
-            });
+            };
+            if macro_value_route && let Err(error) = macro_graph.try_add(route) {
+                let (class, message) = match error {
+                    MacroRouteError::PerVoiceSource => (
+                        "mod-macro-value:source-scope",
+                        "A shared macro needs global modulation sources; the per-voice route is omitted.",
+                    ),
+                    MacroRouteError::Cycle => (
+                        "mod-macro-value:cycle",
+                        "The macro route would form a feedback cycle; the other macro routes are retained.",
+                    ),
+                };
+                diagnostics.record(class, message, context);
+                continue;
+            }
+            if let Some(message) = oscillator_control
+                .map(OscillatorRouteControl::approximation)
+                .or_else(|| {
+                    matches!(
+                        destination,
+                        ModDestination::FilterOutputLevel | ModDestination::Filter2OutputLevel
+                    )
+                    .then_some("Filter output modulation uses the full squared wet-level fader range at full depth.")
+                })
+                .or_else(|| {
+                    envelope_route_approximation(
+                        destination_module,
+                        destination_instance,
+                        destination_param,
+                    )
+                })
+                .or_else(|| lfo_rate_route.then_some(
+                    "The signed LFO rate amount follows the OpenSynth octave-based rate law on a shared clock."
+                ))
+                .or_else(|| macro_value_route.then_some(
+                    "Macro modulation adds the signed normalized depth to the shared macro value."
+                ))
+            {
+                context.kind = ImportWarningKind::Approximation;
+                diagnostics.record(
+                    format!("mod-depth:{destination_module}.{destination_param}"),
+                    message,
+                    context,
+                );
+            }
+            patch.mod_routes.push(route);
         }
         // Deliberately not mapped yet: additional per-route `kParamCurveIn/Out`,
         // slew (`kParamSmoothRise/Fall`), and `kParamDelayOffset`. The preset
@@ -3009,6 +3033,9 @@ fn mod_destination(module: &str, instance: i64, parameter: &str) -> Option<ModDe
         },
         "LFO" if parameter == "kParamRate" => {
             ModDestination::lfo_rate(usize::try_from(instance).ok()?)
+        }
+        "Macro" if parameter == "kParamValue" => {
+            ModDestination::macro_value(usize::try_from(instance).ok()?)
         }
         "Global" => match parameter {
             "kParamVoiceAmp" => Some(ModDestination::VoiceAmp),
@@ -6169,6 +6196,68 @@ mod tests {
             mod_destination("Global", 0, "kParamVoiceAmp"),
             Some(ModDestination::VoiceAmp)
         );
+    }
+
+    #[test]
+    fn import_macro_routes_keep_global_acyclic_rows_and_report_omissions() {
+        let route = |slot, sources, amount| {
+            json!({
+                "source": sources,
+                "destModuleTypeString": "Macro",
+                "destModuleID": slot,
+                "destModuleParamName": "kParamValue",
+                "plainParams": {
+                    "kParamAmount": amount, "kParamBipolar": 1.0, "kParamAuxInverted": 1.0
+                },
+            })
+        };
+        let data = json!({
+            "Macro0": { "plainParams": { "kParamValue": 12.5 } },
+            "ModSlot0": route(1, [25, 1], -12.5),
+            "ModSlot1": route(0, [6, 26], 10.0),
+            "ModSlot2": route(3, [16, 0], 25.0),
+            "ModSlot3": route(7, [6, 0], 75.0),
+            "ModSlot4": route(5, [30, 0], 50.0),
+            "ModSlot5": route(4, [1, 0], 50.0),
+            "ModSlot6": route(8, [1, 0], 50.0),
+        });
+        let mut diagnostics = ImportDiagnostics::default();
+        let patch = synthetic_preset(data).to_synth_patch_diagnosed(None, &mut diagnostics);
+        assert_eq!(patch.macros[0], 0.125);
+        assert_eq!(patch.mod_routes.len(), 3);
+        let first = patch.mod_routes[0];
+        assert_eq!(first.destination, ModDestination::Macro2Value);
+        assert_eq!(first.source, ModSource::Macro1);
+        assert_eq!(first.amount, -0.125);
+        assert_eq!(first.auxiliary, Some(ModSource::ModWheel));
+        assert!(first.auxiliary_inverted && first.bipolar);
+        assert_eq!(patch.mod_routes[1].destination, ModDestination::Macro8Value);
+        assert_eq!(patch.mod_routes[2].destination, ModDestination::Macro5Value);
+        for (class, kind, count) in [
+            (
+                "mod-depth:Macro.kParamValue",
+                ImportWarningKind::Approximation,
+                3,
+            ),
+            (
+                "mod-macro-value:source-scope",
+                ImportWarningKind::Unsupported,
+                1,
+            ),
+            ("mod-macro-value:cycle", ImportWarningKind::Unsupported, 2),
+            (
+                "mod-dest:Macro.kParamValue",
+                ImportWarningKind::Unsupported,
+                1,
+            ),
+        ] {
+            assert!(
+                diagnostics.warnings().iter().any(|warning| {
+                    warning.class == class && warning.context.kind == kind && warning.count == count
+                }),
+                "{class}"
+            );
+        }
     }
 
     #[test]

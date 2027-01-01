@@ -49,10 +49,10 @@ describe("OpenSynth parameter catalog", () => {
     expect(new Set(expandedKeys()).size).toBe(1589);
     expect(SYNTH_CATALOG.modSources.options).toHaveLength(45);
     expect(SYNTH_CATALOG.modDestinations.options.map(option => option.id)).toEqual(
-      Array.from({ length: 82 }, (_, id) => id),
+      Array.from({ length: 90 }, (_, id) => id),
     );
     expect(SYNTH_CATALOG.modAux.options).toHaveLength(46);
-    expect(SYNTH_CATALOG.modLearnTargets).toHaveLength(65);
+    expect(SYNTH_CATALOG.modLearnTargets).toHaveLength(73);
     expect(SYNTH_CATALOG.unmappedModDestinations).toHaveLength(0);
     expect(SYNTH_CATALOG.filterModels.options).toHaveLength(12);
     expect(SYNTH_CATALOG.warpModes.options).toHaveLength(70);
@@ -78,7 +78,7 @@ describe("OpenSynth parameter catalog", () => {
       ["amp.attack", 49], ["filter_env.decay", 54], ["env3.sustain", 59], ["env4.release", 64],
       ["osc.a.detune", 65], ["osc.b.detune", 66], ["osc.c.detune", 67],
       ["osc.b.semitones", 41], ["sub.semitones", 68], ["sub.fine", 69], ["filter.level_out", 80], ["filter2.level_out", 81], ["tuning.transpose", 1],
-      ["lfo.rate", 70], ["lfo2.rate", 71], ["lfo10.rate", 79]] as const) {
+      ["lfo.rate", 70], ["lfo2.rate", 71], ["lfo10.rate", 79], ["macro.1", 82], ["macro.8", 89]] as const) {
       expect(SYNTH_CATALOG.modLearnTargets).toContainEqual({ control, destination });
     }
     expect(paramSpec("unison.detune")?.ids[0]).toBe("osc.a.detune");
@@ -105,6 +105,9 @@ describe("OpenSynth parameter catalog", () => {
     ]);
     expect(enumOptions("modDestination").slice(70, 80)).toEqual(
       Array.from({ length: 10 }, (_, slot) => ({ value: 70 + slot, label: `LFO ${slot + 1} Rate` })),
+    );
+    expect(enumOptions("modDestination").slice(82)).toEqual(
+      Array.from({ length: 8 }, (_, slot) => ({ value: 82 + slot, label: `Macro ${slot + 1} Value` })),
     );
   });
 
