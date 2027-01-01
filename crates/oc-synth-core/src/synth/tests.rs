@@ -9337,11 +9337,16 @@ fn discrete_schema_keeps_exact_rendered_audio_for_existing_numeric_laws() {
     for position in [0.0, 0.25, 0.5, 0.75, 1.0] {
         let mut expected = SynthPatch::default();
         expected.set_param("osc.a.waveform", position * 6.0);
-        expected.set_param("filter.model", position * 17.0);
+        let last_model = (oc_device_schema::synth::synth_catalog()
+            .filter_models
+            .options
+            .len()
+            - 1) as f64;
+        expected.set_param("filter.model", position * last_model);
         expected.set_param("unison.voices", 1.0 + position * 15.0);
         expected.set_param("quality.oversampling", position * 2.0);
         let mut actual = SynthPatch::default();
-        actual.set_normalized_param("filter.model", (position * 17.0_f64).round() / 21.0);
+        actual.set_normalized_param("filter.model", position);
         for key in ["osc.a.waveform", "unison.voices", "quality.oversampling"] {
             actual.set_normalized_param(key, position);
         }

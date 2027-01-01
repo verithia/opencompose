@@ -1040,7 +1040,14 @@ mod tests {
         assert_eq!(route["value"], 66.0);
         assert_eq!(route["selected_option"], "Oscillator B Detune");
         assert_eq!(route["activity"], "inactive");
-        assert_eq!(route["max"], 89.0);
+        assert_eq!(
+            route["max"],
+            (oc_device_schema::synth::synth_catalog()
+                .mod_destinations
+                .options
+                .len()
+                - 1) as f64
+        );
         state
             .values
             .insert("osc.b.unison".into(), ParamValue::Number(2.0));

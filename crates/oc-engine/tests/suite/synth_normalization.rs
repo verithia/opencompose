@@ -250,16 +250,21 @@ fn sourced_waveform_can_be_reaffirmed_by_automation_without_changing_its_audio()
 fn filter_models_3_and_11_are_reachable_and_render_differently() {
     let control_3 = render(&project(None, 3, 1));
     let control_11 = render(&project(None, 11, 1));
-    let lane_3 = render(&project(Some(("filter.model", 3.0 / 17.0)), 0, 1));
-    let lane_11 = render(&project(Some(("filter.model", 11.0 / 17.0)), 0, 1));
+    let highest_model = (oc_engine::dsp::schema::synth::synth_catalog()
+        .filter_models
+        .options
+        .len()
+        - 1) as f64;
+    let lane_3 = render(&project(Some(("filter.model", 3.0 / highest_model)), 0, 1));
+    let lane_11 = render(&project(Some(("filter.model", 11.0 / highest_model)), 0, 1));
 
     assert!(
         max_difference(&control_3, &lane_3) < 1e-7,
-        "lane 3/17 does not select model 3"
+        "normalized lane for model 3 does not select model 3"
     );
     assert!(
         max_difference(&control_11, &lane_11) < 1e-7,
-        "lane 11/17 does not select model 11"
+        "normalized lane for model 11 does not select model 11"
     );
     let delta = rms_difference(&lane_3, &lane_11);
     assert!(
