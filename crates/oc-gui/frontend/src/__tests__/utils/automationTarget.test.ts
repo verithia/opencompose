@@ -250,8 +250,8 @@ describe("automation target encoding", () => {
     expect(detune.decode(0.07)).toBeCloseTo(7, 10);
 
     const semitones = target("osc.b.semitones");
-    expect(semitones.encode(-24)).toBe(0);
-    expect(semitones.encode(24)).toBe(1);
+    expect(semitones.encode(-48)).toBe(0);
+    expect(semitones.encode(48)).toBe(1);
     expect(semitones.decode(semitones.encode(7))).toBeCloseTo(7, 10);
 
     const amount = target("filter.env.amount");

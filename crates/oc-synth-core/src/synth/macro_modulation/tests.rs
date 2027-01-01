@@ -52,7 +52,7 @@ fn macro_routes_resolve_dependencies_once_and_feed_voice_output() {
 }
 
 #[test]
-fn macro_routes_omit_cycles_and_voice_inputs_without_disabling_independent_routes() {
+fn macro_routes_omit_cycles_and_evaluate_per_voice_inputs_independently() {
     let mut patch = patch();
     let valid = route(ModSource::Macro1, ModDestination::Macro2Value, 0.5);
     let cycle = ModRoute {
@@ -60,7 +60,7 @@ fn macro_routes_omit_cycles_and_voice_inputs_without_disabling_independent_route
         ..route(ModSource::ModWheel, ModDestination::Macro1Value, 1.0)
     };
     let self_loop = route(ModSource::Macro3, ModDestination::Macro3Value, 1.0);
-    let voice_source = route(ModSource::Velocity, ModDestination::Macro2Value, 1.0);
+    let voice_source = route(ModSource::Velocity, ModDestination::Macro2Value, 0.5);
     let independent = route(ModSource::Macro4, ModDestination::Macro3Value, 0.25);
     let voice = route(ModSource::Macro2, ModDestination::VoiceAmp, 0.5);
 
@@ -68,16 +68,54 @@ fn macro_routes_omit_cycles_and_voice_inputs_without_disabling_independent_route
     assert_eq!(graph.try_add(valid), Ok(()));
     assert_eq!(graph.try_add(cycle), Err(MacroRouteError::Cycle));
     assert_eq!(graph.try_add(self_loop), Err(MacroRouteError::Cycle));
-    assert_eq!(
-        graph.try_add(voice_source),
-        Err(MacroRouteError::PerVoiceSource)
-    );
+    assert_eq!(graph.try_add(voice_source), Ok(()));
     assert_eq!(graph.try_add(independent), Ok(()));
 
-    patch.mod_routes = vec![valid, independent, voice];
+    // Cycles are still dropped while valid global and per-voice routes stay active.
+    patch.mod_routes = vec![valid, voice_source, independent, voice];
     let expected = render(patch.clone());
     patch.mod_routes = vec![valid, cycle, self_loop, voice_source, independent, voice];
     assert_eq!(render(patch), expected);
+
+    // Two overlapping voices with distinct velocities evaluate `Velocity -> Macro1`
+    // independently without overwriting each other and without heap allocations.
+    let mut poly = super::tests::patch();
+    poly.unison_voices = 1;
+    poly.macros[0] = 0.0;
+    poly.oscillator_a_level = 0.0;
+    poly.velocity_to_amp = 0.0;
+    poly.mod_routes = vec![
+        route(ModSource::Velocity, ModDestination::Macro1Value, 1.0),
+        route(ModSource::Macro1, ModDestination::OscillatorALevel, 1.0),
+    ];
+    let mut synth = OpenSynth::new(poly);
+    let mut frames = Vec::with_capacity(2048);
+    let allocs = crate::test_alloc::operations(|| {
+        synth.note_on(0, 48, 32);
+        synth.note_on(0, 67, 96);
+        for _ in 0..2048 {
+            frames.push(synth.next_stereo(SR)[0] as f64);
+        }
+    });
+    assert_eq!(allocs, 0);
+    let dft = |hz: f64| {
+        let (re, im) = frames[512..]
+            .iter()
+            .enumerate()
+            .fold((0.0, 0.0), |(re, im), (i, &s)| {
+                let p = std::f64::consts::TAU * hz * i as f64 / f64::from(SR);
+                (re + s * p.cos(), im + s * p.sin())
+            });
+        re.hypot(im)
+    };
+    let low_hz = 440.0 * 2.0_f64.powf((48.0 - 69.0) / 12.0);
+    let high_hz = 440.0 * 2.0_f64.powf((67.0 - 69.0) / 12.0);
+    let ratio = dft(high_hz) / dft(low_hz).max(1e-9);
+    // Oscillator level squares the control (`(96/127)^2 / (32/127)^2 = 9.0`).
+    assert!(
+        (ratio - 9.0).abs() < 0.8,
+        "expected per-voice velocity->macro squared amplitude ratio ~9.0, got {ratio:.3}"
+    );
 }
 
 #[test]

@@ -5,7 +5,8 @@ mod tests;
 
 use super::*;
 use oc_device_schema::synth::{
-    ENVELOPE_RELEASE_SECONDS, ENVELOPE_STAGE_SECONDS, NATIVE_PITCH_OFFSET, UNISON_DETUNE_HALF_SPAN,
+    ENVELOPE_DECAY_SECONDS, ENVELOPE_RELEASE_SECONDS, ENVELOPE_STAGE_SECONDS, NATIVE_PITCH_OFFSET,
+    UNISON_DETUNE_HALF_SPAN,
 };
 
 const OSCILLATOR_PITCH: [ModDestination; 3] = [
@@ -223,7 +224,7 @@ impl EnvelopeModulation {
         let envelope = |attack, decay, sustain, release| {
             [
                 ENVELOPE_STAGE_SECONDS.normalize(attack).unwrap_or(0.0),
-                ENVELOPE_STAGE_SECONDS.normalize(decay).unwrap_or(0.0),
+                ENVELOPE_DECAY_SECONDS.normalize(decay).unwrap_or(0.0),
                 sustain,
                 ENVELOPE_RELEASE_SECONDS.normalize(release).unwrap_or(0.0),
             ]
@@ -292,7 +293,7 @@ impl EnvelopeModulation {
                 }
                 EnvStage::Decay | EnvStage::Sustain => {
                     if stage == EnvStage::Decay && decay != 0.0 {
-                        let duration = ENVELOPE_STAGE_SECONDS
+                        let duration = ENVELOPE_DECAY_SECONDS
                             .denormalize(base[1] + decay)
                             .unwrap_or(0.0);
                         step.decay = EnvelopeStageSteps::advance(duration, sample_rate);

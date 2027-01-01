@@ -620,6 +620,48 @@ export const SYNTH_CATALOG: SynthCatalog = {
     },
     {
       "ids": [
+        "osc.a.key_min",
+        "osc.b.key_min",
+        "osc.c.key_min",
+        "noise.key_min",
+        "sub.key_min"
+      ],
+      "label": "synth.param.key_min",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 127.0,
+      "step": 1.0,
+      "default": 0.0,
+      "curve": "linear",
+      "kind": "continuous",
+      "control": "none",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.key_max",
+        "osc.b.key_max",
+        "osc.c.key_max",
+        "noise.key_max",
+        "sub.key_max"
+      ],
+      "label": "synth.param.key_max",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 127.0,
+      "step": 1.0,
+      "default": 127.0,
+      "curve": "linear",
+      "kind": "continuous",
+      "control": "none",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
         "osc.a.semitones"
       ],
       "label": "synth.param.semitones",
@@ -643,8 +685,8 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "label": "synth.param.semitones",
       "group": "osc",
       "unit": "st",
-      "min": -24.0,
-      "max": 24.0,
+      "min": -48.0,
+      "max": 48.0,
       "step": 1.0,
       "default": 0.0,
       "curve": "linear",
@@ -1045,13 +1087,31 @@ export const SYNTH_CATALOG: SynthCatalog = {
     },
     {
       "ids": [
+        "amp.hold"
+      ],
+      "label": "synth.param.hold",
+      "group": "amp",
+      "unit": "s",
+      "min": 0.0,
+      "max": 10.0,
+      "step": 0.001,
+      "default": 0.0,
+      "curve": "time",
+      "dspNormalization": "cubic",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
         "amp.decay"
       ],
       "label": "synth.param.decay",
       "group": "amp",
       "unit": "s",
       "min": 0.0,
-      "max": 10.0,
+      "max": 32.0,
       "step": 0.001,
       "default": 0.16,
       "curve": "time",
@@ -1159,13 +1219,31 @@ export const SYNTH_CATALOG: SynthCatalog = {
     },
     {
       "ids": [
+        "filter_env.hold"
+      ],
+      "label": "synth.param.hold",
+      "group": "env",
+      "unit": "s",
+      "min": 0.0,
+      "max": 10.0,
+      "step": 0.001,
+      "default": 0.0,
+      "curve": "time",
+      "dspNormalization": "cubic",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
         "filter_env.decay"
       ],
       "label": "synth.param.decay",
       "group": "env",
       "unit": "s",
       "min": 0.0,
-      "max": 10.0,
+      "max": 32.0,
       "step": 0.001,
       "default": 0.2,
       "curve": "time",
@@ -1250,6 +1328,25 @@ export const SYNTH_CATALOG: SynthCatalog = {
     },
     {
       "ids": [
+        "env3.hold",
+        "env4.hold"
+      ],
+      "label": "synth.param.hold",
+      "group": "env",
+      "unit": "s",
+      "min": 0.0,
+      "max": 10.0,
+      "step": 0.001,
+      "default": 0.0,
+      "curve": "time",
+      "dspNormalization": "cubic",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
         "env3.decay",
         "env4.decay"
       ],
@@ -1257,7 +1354,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "group": "env",
       "unit": "s",
       "min": 0.0,
-      "max": 10.0,
+      "max": 32.0,
       "step": 0.001,
       "default": 0.16,
       "curve": "time",
@@ -1685,6 +1782,23 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "control": "select",
       "status": "working",
       "enumId": "filterModel",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "filter2.keytrack"
+      ],
+      "label": "synth.param.keytrack",
+      "group": "filter",
+      "unit": "fraction",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "default": 0.0,
+      "curve": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
       "aliases": []
     },
     {

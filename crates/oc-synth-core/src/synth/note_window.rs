@@ -106,7 +106,8 @@ impl SynthPatch {
         {
             return None;
         }
-        let steps = EnvelopeStageSteps::new(0.0, 0.0, 0.0, self.release, f64::from(sample_rate));
+        let steps =
+            EnvelopeStageSteps::new(0.0, 0.0, 0.0, 0.0, self.release, f64::from(sample_rate));
         // Key damping multiplies the duration by at most two. The short-note
         // factor can only reduce that scale.
         let scale = if self.amp_damping == 0.0 { 1.0 } else { 2.0 };

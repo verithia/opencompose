@@ -424,8 +424,8 @@ fn matrix_targets_apply_adsr_in_each_native_envelope_coordinate() {
             ENVELOPE_STAGE_SECONDS
                 .denormalize(ENVELOPE_STAGE_SECONDS.normalize(bases[0]).unwrap() + offsets[0])
                 .unwrap(),
-            ENVELOPE_STAGE_SECONDS
-                .denormalize(ENVELOPE_STAGE_SECONDS.normalize(bases[1]).unwrap() + offsets[1])
+            ENVELOPE_DECAY_SECONDS
+                .denormalize(ENVELOPE_DECAY_SECONDS.normalize(bases[1]).unwrap() + offsets[1])
                 .unwrap(),
             bases[2] + offsets[2],
             ENVELOPE_RELEASE_SECONDS

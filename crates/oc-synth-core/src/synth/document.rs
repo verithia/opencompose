@@ -198,7 +198,7 @@ impl SynthPatch {
             "sub.level" => sub_level, "sub.semitones" => sub_semitones,
             "noise.level" => noise_level, "noise.pan" => noise_pan, "output.gain" => gain, "voice.amp" => voice_amp,
             "velocity.to_amp" => velocity_to_amp,
-            "amp.attack" => attack, "amp.decay" => decay, "amp.sustain" => sustain,
+            "amp.attack" => attack, "amp.hold" => amp_hold, "amp.decay" => decay, "amp.sustain" => sustain,
             "amp.release" => release, "amp.damping" => amp_damping,
             "unison.detune" => detune_cents,
             "unison.voices" => unison_voices, "unison.width" => stereo_width,
@@ -213,11 +213,11 @@ impl SynthPatch {
             "filter.keytrack" => filter_keytrack,
             "filter.keytrack.origin" => filter_keytrack_origin,
             "filter.env.amount" => filter_envelope_amount,
-            "filter_env.attack" => filter_attack, "filter_env.decay" => filter_decay,
+            "filter_env.attack" => filter_attack, "filter_env.hold" => filter_hold, "filter_env.decay" => filter_decay,
             "filter_env.sustain" => filter_sustain, "filter_env.release" => filter_release,
-            "env3.attack" => env3_attack, "env3.decay" => env3_decay,
+            "env3.attack" => env3_attack, "env3.hold" => env3_hold, "env3.decay" => env3_decay,
             "env3.sustain" => env3_sustain, "env3.release" => env3_release,
-            "env4.attack" => env4_attack, "env4.decay" => env4_decay,
+            "env4.attack" => env4_attack, "env4.hold" => env4_hold, "env4.decay" => env4_decay,
             "env4.sustain" => env4_sustain, "env4.release" => env4_release,
             "lfo.rate" => lfo_rate,
             "lfo.pitch" => lfo_pitch_cents,
@@ -295,11 +295,30 @@ impl SynthPatch {
                 oc_dsl::ast::ParamValue::Number(f64::from(u8::from(track))),
             ));
         }
+        if let Some(keytrack) = p.filter2_keytrack {
+            values.push((
+                "filter2.keytrack".into(),
+                oc_dsl::ast::ParamValue::Number(keytrack),
+            ));
+        }
         if let Some(zones) = p.oscillator_velocity_zones {
             for (oscillator, zone) in ["a", "b", "c"].into_iter().zip(zones) {
                 for (bound, value) in [("min", zone.min), ("max", zone.max)] {
                     values.push((
                         format!("osc.{oscillator}.velocity_{bound}"),
+                        oc_dsl::ast::ParamValue::Number(f64::from(value)),
+                    ));
+                }
+            }
+        }
+        if let Some(zones) = p.oscillator_key_zones {
+            for (prefix, zone) in ["osc.a", "osc.b", "osc.c", "noise", "sub"]
+                .into_iter()
+                .zip(zones)
+            {
+                for (bound, value) in [("min", zone.min), ("max", zone.max)] {
+                    values.push((
+                        format!("{prefix}.key_{bound}"),
                         oc_dsl::ast::ParamValue::Number(f64::from(value)),
                     ));
                 }
@@ -657,14 +676,25 @@ pub(super) fn validate_signal_patch(p: &SynthPatch) -> Result<(), String> {
             oscillator_start_phase, oscillator_random_phase, amp_damping);
     range!(0.05, 0.95; oscillator_a_pulse_width, oscillator_b_pulse_width,
             oscillator_c_pulse_width);
-    range!(-24.0, 24.0; oscillator_b_semitones, oscillator_c_semitones, tuning_transpose);
-    range!(0.0, 10.0; attack, decay, filter_attack, filter_decay);
+    range!(-24.0, 24.0; tuning_transpose);
+    range!(0.0, 10.0; attack, amp_hold, filter_attack, filter_hold);
+    range!(0.0, 32.0; decay, filter_decay, env3_decay, env4_decay);
     range!(0.0, 20.0; release, filter_release);
     range!(-1.0, 1.0; amp_curve, filter_curve);
-    range!(0.0, 10.0; env3_attack, env3_decay, env4_attack, env4_decay);
+    range!(0.0, 10.0; env3_attack, env3_hold, env4_attack, env4_hold);
     range!(0.0, 20.0; env3_release, env4_release);
     range!(0.0, 1.0; env3_sustain, env4_sustain);
     range!(-1.0, 1.0; env3_curve, env4_curve);
+    if let Some(keytrack) = p.filter2_keytrack
+        && (!keytrack.is_finite() || !(0.0..=1.0).contains(&keytrack))
+    {
+        return Err("out-of-range filter2_keytrack".into());
+    }
+    if let Some(zones) = p.oscillator_key_zones
+        && zones.iter().any(|zone| zone.min > 127 || zone.max > 127)
+    {
+        return Err("out-of-range oscillator key zone".into());
+    }
     let curve_range = super::BIPOLAR_MODULATION;
     for stages in p.envelope_stage_curves.iter().flatten() {
         if [stages.attack, stages.decay, stages.release]
@@ -685,7 +715,7 @@ pub(super) fn validate_signal_patch(p: &SynthPatch) -> Result<(), String> {
     range!(0.0, 5.0; lfo_rise, lfo_delay);
     range!(-1.0, 1.0; lfo_bend);
     range!(0.0, 4.0; glide_time);
-    range!(-48.0, 48.0; oscillator_a_semitones, sub_semitones);
+    range!(-48.0, 48.0; oscillator_a_semitones, oscillator_b_semitones, oscillator_c_semitones, sub_semitones);
     range!(1.0, 2.0; master_full_scale);
     range!(0.0, 127.0; filter_keytrack_origin);
     range!(400.0, 480.0; tuning_reference_hz);
@@ -775,10 +805,18 @@ pub(super) fn validate_signal_patch(p: &SynthPatch) -> Result<(), String> {
     if p.mod_routes.len() > super::MAX_MOD_ROUTES {
         return Err("invalid modulation matrix size".into());
     }
-    if p.mod_routes
-        .iter()
-        .any(|r| !r.amount.is_finite() || r.amount.abs() > 1.0)
-    {
+    if p.mod_routes.iter().any(|r| {
+        !r.amount.is_finite()
+            || r.amount.abs() > 1.0
+            || !r.curve_in.is_finite()
+            || r.curve_in.abs() > 1.0
+            || !r.aux_curve.is_finite()
+            || r.aux_curve.abs() > 1.0
+            || !r.curve_out.is_finite()
+            || r.curve_out.abs() > 1.0
+            || !r.pitch_step_semitones.is_finite()
+            || !(0.0..=96.0).contains(&r.pitch_step_semitones)
+    }) {
         return Err("invalid modulation depth".into());
     }
     if p.fx.len() > super::fx::MAX_SYNTH_FX {
@@ -798,6 +836,16 @@ pub(super) fn validate_signal_patch(p: &SynthPatch) -> Result<(), String> {
         !route.amount.is_finite()
             || route.amount.abs() > 1.0
             || route.fx_index >= super::fx::MAX_SYNTH_FX
+            || !route.curve_in.is_finite()
+            || route.curve_in.abs() > 1.0
+            || !route.aux_curve.is_finite()
+            || route.aux_curve.abs() > 1.0
+            || !route.curve_out.is_finite()
+            || route.curve_out.abs() > 1.0
+            || !route.slew_up.is_finite()
+            || !(0.0..=super::MAX_ROUTE_SLEW_SECONDS).contains(&route.slew_up)
+            || !route.slew_down.is_finite()
+            || !(0.0..=super::MAX_ROUTE_SLEW_SECONDS).contains(&route.slew_down)
     }) {
         return Err("invalid FX modulation route".into());
     }
@@ -1737,6 +1785,7 @@ mod tests {
             parameter: super::super::FxParam::Wet,
             amount: 0.75,
             bipolar: true,
+            ..Default::default()
         }];
         d.patch.mod_routes.resize(
             super::super::MAX_MOD_ROUTES,

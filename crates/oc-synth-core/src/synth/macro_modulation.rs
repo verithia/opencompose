@@ -63,6 +63,7 @@ pub enum MacroRouteError {
 #[derive(Default)]
 pub struct MacroRouteGraph {
     dependencies: [u8; 8],
+    direct_per_voice: u8,
 }
 
 impl MacroRouteGraph {
@@ -72,9 +73,10 @@ impl MacroRouteGraph {
             return Ok(());
         };
         let mut inputs = 0_u8;
+        let mut per_voice = false;
         for source in std::iter::once(route.source).chain(route.auxiliary) {
             if !source.can_modulate_lfo_rate() {
-                return Err(MacroRouteError::PerVoiceSource);
+                per_voice = true;
             }
             if let Some(slot) = macro_slot(source) {
                 inputs |= 1 << slot;
@@ -93,6 +95,9 @@ impl MacroRouteGraph {
         }
 
         self.dependencies[target] |= inputs;
+        if per_voice {
+            self.direct_per_voice |= 1 << target;
+        }
         Ok(())
     }
 
@@ -112,7 +117,10 @@ pub(super) struct MacroModulation {
     pub(super) values: [f64; 8],
     order: [u8; 8],
     routes: [u64; 8],
+    global_routes: [u64; 8],
+    per_voice_mask: u8,
     source_mask: u64,
+    per_voice_source_mask: u64,
     needs_ticks: bool,
     slew: [f64; MAX_MOD_ROUTES],
 }
@@ -123,7 +131,10 @@ impl Default for MacroModulation {
             values: [0.0; 8],
             order: [0; 8],
             routes: [0; 8],
+            global_routes: [0; 8],
+            per_voice_mask: 0,
             source_mask: 0,
+            per_voice_source_mask: 0,
             needs_ticks: false,
             slew: [0.0; MAX_MOD_ROUTES],
         }
@@ -133,6 +144,9 @@ impl Default for MacroModulation {
 impl MacroModulation {
     pub(super) fn clear_routes(&mut self) {
         self.routes.fill(0);
+        self.global_routes.fill(0);
+        self.per_voice_mask = 0;
+        self.per_voice_source_mask = 0;
     }
 
     pub(super) fn reset(&mut self, patch: &SynthPatch) {
@@ -153,21 +167,63 @@ impl MacroModulation {
 
     pub(super) fn prepare(&mut self, graph: MacroRouteGraph, routes: &[CompiledModRoute]) {
         self.source_mask = 0;
+        self.per_voice_source_mask = 0;
+        self.per_voice_mask = 0;
+        self.global_routes.fill(0);
         self.needs_ticks = false;
         if self.routes == [0; 8] {
             return;
         }
         self.order = graph.order();
-        for (index, route) in routes.iter().enumerate() {
-            if !self.routes.iter().any(|mask| mask & (1 << index) != 0) {
-                continue;
-            }
-            self.needs_ticks |= !route.immediate_slew();
-            for source in std::iter::once(route.source).chain(route.auxiliary) {
-                self.source_mask |= 1 << source;
-                self.needs_ticks |= !MOD_SOURCE_TABLE[source as usize].is_steady_global_source();
+        // Propagate per-voice scope in topological order: any macro fed by a
+        // per-voice source or by another per-voice macro evaluates per voice.
+        let mut per_voice = graph.direct_per_voice;
+        for slot in self.order.map(usize::from) {
+            if graph.dependencies[slot] & per_voice != 0 {
+                per_voice |= 1 << slot;
             }
         }
+        self.per_voice_mask = per_voice;
+        for slot in 0..8 {
+            let mut pending = self.routes[slot];
+            let slot_is_per_voice = per_voice & (1 << slot) != 0;
+            while pending != 0 {
+                let index = pending.trailing_zeros() as usize;
+                pending &= pending - 1;
+                let route = &routes[index];
+                let mut route_is_global = true;
+                let mut route_sources = 0_u64;
+                for source in std::iter::once(route.source).chain(route.auxiliary) {
+                    let source_enum = MOD_SOURCE_TABLE[source as usize];
+                    route_sources |= 1 << source;
+                    if !source_enum.can_modulate_lfo_rate()
+                        || macro_slot(source_enum).is_some_and(|s| per_voice & (1 << s) != 0)
+                    {
+                        route_is_global = false;
+                    }
+                }
+                if route_is_global {
+                    self.global_routes[slot] |= 1 << index;
+                    self.source_mask |= route_sources;
+                    self.needs_ticks |= !route.immediate_slew();
+                    for source in std::iter::once(route.source).chain(route.auxiliary) {
+                        self.needs_ticks |=
+                            !MOD_SOURCE_TABLE[source as usize].is_steady_global_source();
+                    }
+                }
+                if slot_is_per_voice {
+                    self.per_voice_source_mask |= route_sources;
+                }
+            }
+        }
+    }
+
+    pub(super) fn has_per_voice(&self) -> bool {
+        self.per_voice_mask != 0
+    }
+
+    pub(super) fn per_voice_source_mask(&self) -> u64 {
+        self.per_voice_source_mask
     }
 
     pub(super) fn needs_ticks(&self) -> bool {
@@ -188,6 +244,67 @@ impl MacroModulation {
         macros[macro_slot(source).expect("source is a macro")]
     }
 
+    /// Evaluate per-voice macro buses on the stack without allocating.
+    /// Non-per-voice slots keep their global `self.values`; per-voice slots
+    /// sum all incoming global and per-voice routes in topological order.
+    pub(super) fn apply_for_voice(
+        &self,
+        base: [f64; 8],
+        sources: &mut [f64; MOD_SOURCE_TABLE.len()],
+        routes: &[CompiledModRoute],
+        authored_rows: &[usize],
+        slew: &mut [f64; MAX_MOD_ROUTES],
+    ) {
+        if self.per_voice_mask == 0 {
+            return;
+        }
+        Self::put_values(sources, &self.values);
+        for slot in self.order.map(usize::from) {
+            if self.per_voice_mask & (1 << slot) == 0 {
+                continue;
+            }
+            let mut pending = self.routes[slot];
+            let mut value = base[slot];
+            while pending != 0 {
+                let index = pending.trailing_zeros() as usize;
+                let row = RouteGroup {
+                    first: authored_rows[index] as u8,
+                    len: 1,
+                };
+                value += row.value(&routes[index], sources, slew);
+                pending &= pending - 1;
+            }
+            let value = value.clamp(UNIT_FRACTION.min, UNIT_FRACTION.max);
+            sources[MACRO_SOURCES[slot] as usize] = value;
+        }
+    }
+
+    /// Immediate per-voice macro evaluation for the post-voice-sum FX rack.
+    pub(super) fn apply_for_fx_snapshot(
+        &self,
+        base: [f64; 8],
+        sources: &mut [f64; MOD_SOURCE_TABLE.len()],
+        routes: &[CompiledModRoute],
+    ) {
+        if self.per_voice_mask == 0 {
+            return;
+        }
+        for slot in self.order.map(usize::from) {
+            if self.per_voice_mask & (1 << slot) == 0 {
+                continue;
+            }
+            let mut pending = self.routes[slot];
+            let mut value = base[slot];
+            while pending != 0 {
+                let index = pending.trailing_zeros() as usize;
+                value += shape_mod_value(routes[index].value(sources), routes[index].curve);
+                pending &= pending - 1;
+            }
+            sources[MACRO_SOURCES[slot] as usize] =
+                value.clamp(UNIT_FRACTION.min, UNIT_FRACTION.max);
+        }
+    }
+
     fn apply(
         &mut self,
         base: [f64; 8],
@@ -197,7 +314,7 @@ impl MacroModulation {
     ) {
         self.values = base;
         for slot in self.order.map(usize::from) {
-            let mut pending = self.routes[slot];
+            let mut pending = self.global_routes[slot];
             if pending == 0 {
                 continue;
             }

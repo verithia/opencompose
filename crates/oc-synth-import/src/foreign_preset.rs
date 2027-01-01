@@ -513,7 +513,7 @@ impl ForeignPreset {
             b_level
         };
         patch.oscillator_b_pan = oscillator_pan(osc_b);
-        patch.oscillator_b_semitones = oscillator_tune_cents(osc_b).clamp(-2400.0, 2400.0) / 100.0;
+        patch.oscillator_b_semitones = oscillator_tune_cents(osc_b).clamp(-4800.0, 4800.0) / 100.0;
 
         // ---- oscillator C ------------------------------------------------
         // the preset's third wavetable oscillator is `Oscillator2`; the sample and
@@ -612,7 +612,7 @@ impl ForeignPreset {
         };
         patch.oscillator_c_pan = oscillator_pan(osc_c);
         patch.oscillator_c_pulse_width = 0.5;
-        patch.oscillator_c_semitones = oscillator_tune_cents(osc_c).clamp(-2400.0, 2400.0) / 100.0;
+        patch.oscillator_c_semitones = oscillator_tune_cents(osc_c).clamp(-4800.0, 4800.0) / 100.0;
         // Wavetable oscillators default to 180 deg initial phase in the preset.
         // The engine already staggers every unison voice, so the preset's 100 %
         // random phase is satisfied by that stagger instead of another offset.
@@ -629,7 +629,10 @@ impl ForeignPreset {
             patch.sub_level = volume.clamp(0.0, 1.0);
         }
         if sub.is_some() {
-            patch.sub_semitones = plain_num(sub, "kParamOctave").unwrap_or(0.0) * 12.0;
+            // Sub coarse pitch offsets stack directly onto the octave setting in semitones.
+            patch.sub_semitones = (plain_num(sub, "kParamOctave").unwrap_or(0.0) * 12.0
+                + plain_num(sub, "kParamCoarsePit").unwrap_or(0.0))
+            .clamp(-48.0, 48.0);
             // Fine is in cents; kParamPitch is inert for the sub.
             patch.sub_fine_cents = plain_num(sub, "kParamFine")
                 .unwrap_or(0.0)
@@ -647,6 +650,34 @@ impl ForeignPreset {
         if enabled(noise, false) {
             let volume = plain_num(noise, "kParamVolume").unwrap_or(0.0625);
             patch.noise_level = volume.clamp(0.0, 1.0);
+        }
+        // Per-oscillator key zones gate out-of-range layers across all 5 sources
+        // (A, B, C, noise, sub) when any slot restricts its MIDI note window.
+        for (prefix, module) in [
+            ("osc.a", osc_a),
+            ("osc.b", osc_b),
+            ("osc.c", osc_c),
+            ("noise", noise),
+            ("sub", sub),
+        ] {
+            if let Some(min) = plain_num(module, "kParamKeyZoneMin")
+                && min > 0.0
+            {
+                patch.set_param(&format!("{prefix}.key_min"), min);
+            }
+            if let Some(max) = plain_num(module, "kParamKeyZoneMax")
+                && max < 127.0
+            {
+                patch.set_param(&format!("{prefix}.key_max"), max);
+            }
+        }
+        // `kParamViaEnv1 = 0` lets individual sources (commonly acoustic multi-samples)
+        // bypass the main amplitude envelope and follow their own envelope or note gate.
+        for slot in 0..5 {
+            let routing_slot = data.get(format!("RoutingSlot{slot}"));
+            if !flag(routing_slot, "kParamViaEnv1", true) {
+                patch.amp_env_bypass[slot] = true;
+            }
         }
 
         // Unison and detune come from oscillator A; the preset keeps them per
@@ -689,10 +720,19 @@ impl ForeignPreset {
             patch.filter_mode = filter_mode(filter_type);
             patch.filter_model = filter_model(filter_type);
             patch.wide_filter_headroom[0] = direct_filter_response(filter_type);
-            if patch.filter_model.has_variation()
-                && let Some(variation) = plain_num(filter, "kParamVar")
-            {
-                patch.filter_variation = normalize_percent(variation);
+            if patch.filter_model.has_variation() {
+                // Damped comb filters center variation at 50%; resonant passband
+                // compensation on SVF/Moog/ladder defaults to 0% when omitted.
+                let default_var = if matches!(
+                    patch.filter_model,
+                    FilterModel::DampedCombPositive | FilterModel::DampedCombNegative
+                ) {
+                    50.0
+                } else {
+                    0.0
+                };
+                patch.filter_variation =
+                    normalize_percent(plain_num(filter, "kParamVar").unwrap_or(default_var));
             }
             report_voice_filter_approximation(filter_type, diagnostics);
             // the preset's keytrack control is a 0/1 flag (every factory preset
@@ -730,11 +770,24 @@ impl ForeignPreset {
             patch.filter2_mode = filter_mode(filter_type);
             patch.filter2_model = filter_model(filter_type);
             patch.wide_filter_headroom[1] = direct_filter_response(filter_type);
-            if patch.filter2_model.has_variation()
-                && let Some(variation) = plain_num(filter2, "kParamVar")
-            {
-                patch.filter2_variation = normalize_percent(variation);
+            if patch.filter2_model.has_variation() {
+                let default_var = if matches!(
+                    patch.filter2_model,
+                    FilterModel::DampedCombPositive | FilterModel::DampedCombNegative
+                ) {
+                    50.0
+                } else {
+                    0.0
+                };
+                patch.filter2_variation =
+                    normalize_percent(plain_num(filter2, "kParamVar").unwrap_or(default_var));
             }
+            patch.filter2_keytrack = Some(
+                plain_num(filter2, "kParamKeyTrack")
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 1.0),
+            );
+            patch.filter_keytrack_origin = 32.0;
             report_voice_filter_approximation(filter_type, diagnostics);
         }
 
@@ -744,6 +797,7 @@ impl ForeignPreset {
         // ---- envelopes ---------------------------------------------------
         let [amp, filter, env3, env4] = std::array::from_fn(|index| envelope(data, index));
         patch.attack = amp.attack;
+        patch.amp_hold = amp.hold;
         patch.decay = amp.decay;
         // Amplitude and filter sustain signals are the square of the controls.
         patch.squared_sustain_controls = true;
@@ -752,18 +806,21 @@ impl ForeignPreset {
         patch.amp_curve = amp.curves.decay;
 
         patch.filter_attack = filter.attack;
+        patch.filter_hold = filter.hold;
         patch.filter_decay = filter.decay;
         patch.filter_sustain = filter.sustain * filter.sustain;
         patch.filter_release = filter.release;
         patch.filter_curve = filter.curves.attack;
 
         patch.env3_attack = env3.attack;
+        patch.env3_hold = env3.hold;
         patch.env3_decay = env3.decay;
         patch.env3_sustain = env3.sustain;
         patch.env3_release = env3.release;
         patch.env3_curve = env3.curves.attack;
 
         patch.env4_attack = env4.attack;
+        patch.env4_hold = env4.hold;
         patch.env4_decay = env4.decay;
         patch.env4_sustain = env4.sustain;
         patch.env4_release = env4.release;
@@ -1201,20 +1258,49 @@ impl ForeignPreset {
                 diagnostics.record(class, message, ImportContext { kind, ..context });
                 curve
             });
-            if input_curves.iter().any(Option::is_some)
-                && ["kParamCurveIn", "kParamCurveOut", "kParamAuxCurve"]
-                    .iter()
-                    .any(|key| plain_num(Some(route.row), key).is_some_and(|value| value != 0.0))
-            {
-                diagnostics.record(
-                    "mod-input-curve-shaping",
-                    "Additional modulation curve shaping is unavailable; the route uses its imported transfer points.",
-                    ImportContext { kind: ImportWarningKind::Approximation, ..context },
-                );
-            }
+            let curve_in = plain_num(Some(route.row), "kParamCurveIn")
+                .map(|value| (value / 100.0).clamp(-1.0, 1.0))
+                .unwrap_or(0.0);
+            let aux_curve = if auxiliary.is_some() {
+                plain_num(Some(route.row), "kParamAuxCurve")
+                    .map(|value| (value / 100.0).clamp(-1.0, 1.0))
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            let curve_out = plain_num(Some(route.row), "kParamCurveOut")
+                .map(|value| (value / 100.0).clamp(-1.0, 1.0))
+                .unwrap_or(0.0);
+            let slew_up = plain_num(Some(route.row), "kParamSmoothRise")
+                .map(mod_route_slew_seconds)
+                .unwrap_or(0.0);
+            let slew_down = plain_num(Some(route.row), "kParamSmoothFall")
+                .map(mod_route_slew_seconds)
+                .unwrap_or(0.0);
+            let two_sided_pitch = bipolar || mod_source_is_bipolar(source);
+            let pitch_range = match oscillator_control {
+                Some(OscillatorRouteControl::Octave) => {
+                    // An octave selector spans -4..+4 (8 octaves = 96 st). Unipolar
+                    // routes traverse the full 8-octave range while two-sided routes
+                    // span +/-4 octaves around the base octave.
+                    if two_sided_pitch { 48.0 } else { 96.0 }
+                }
+                other => other
+                    .and_then(OscillatorRouteControl::semitone_range)
+                    .unwrap_or_else(|| ModRoute::default().pitch_range),
+            };
+            let pitch_step_semitones =
+                if matches!(oscillator_control, Some(OscillatorRouteControl::Octave)) {
+                    12.0
+                } else {
+                    0.0
+                };
             let route = ModRoute {
                 source,
                 destination,
+                // Center a unipolar input without doubling the fader sweep; the
+                // engine's bipolar coordinate spans [-1, 1] while authored travel
+                // is half-span on each side.
                 amount: if bipolar
                     && !mod_source_is_bipolar(source)
                     && (macro_value_route
@@ -1226,6 +1312,8 @@ impl ForeignPreset {
                                 | ModDestination::OscillatorCLevel
                                 | ModDestination::NoiseLevel
                                 | ModDestination::SubLevel
+                                | ModDestination::FilterOutputLevel
+                                | ModDestination::Filter2OutputLevel
                         )) {
                     amount * 0.5
                 } else {
@@ -1235,9 +1323,13 @@ impl ForeignPreset {
                 auxiliary,
                 auxiliary_inverted,
                 input_curves,
-                pitch_range: oscillator_control
-                    .and_then(OscillatorRouteControl::semitone_range)
-                    .unwrap_or_else(|| ModRoute::default().pitch_range),
+                curve_in,
+                aux_curve,
+                curve_out,
+                slew_up,
+                slew_down,
+                pitch_range,
+                pitch_step_semitones,
                 ..ModRoute::default()
             };
             if macro_value_route && let Err(error) = macro_graph.try_add(route) {
@@ -1643,16 +1735,16 @@ fn osc_level_enabled(module: Option<&Value>, enabled_by_default: bool, fallback:
         .clamp(0.0, 1.0)
 }
 
-/// the preset octave/coarse/fine controls in cents. Sample layers use this because
-/// they do not go through the wavetable oscillator's semitone fields.
+/// Octave, semitone, coarse pitch, and fine tuning are independent additive
+/// offsets in equal temperament; summing them preserves stacked transpositions.
 fn oscillator_tune_cents(module: Option<&Value>) -> f64 {
     let octave = plain_num(module, "kParamOctave").unwrap_or(0.0);
-    let pitch = plain_num(module, "kParamPitch")
-        .or_else(|| plain_num(module, "kParamCoarsePit"))
+    let pitch = plain_num(module, "kParamPitch").unwrap_or(0.0);
+    let coarse = plain_num(module, "kParamCoarsePit")
         .or_else(|| plain_num(module, "kParamCoarse"))
         .unwrap_or(0.0);
     let fine = plain_num(module, "kParamFine").unwrap_or(0.0);
-    octave * 1200.0 + pitch * 100.0 + fine
+    octave * 1200.0 + (pitch + coarse) * 100.0 + fine
 }
 
 /// Append a the preset sample/multisample slot to the patch's sampler layer.
@@ -2585,17 +2677,23 @@ fn degrees(value: f64) -> f64 {
     (value / 360.0).clamp(0.0, 1.0)
 }
 
-/// the preset stores oscillator transpose as octave + semitone + fine controls.
-/// `kParamPitch` is the live semitone knob; `kParamCoarsePit` is the older
-/// wide control and is only a fallback.
+/// Octave, semitone, coarse pitch, and fine tuning are independent additive
+/// offsets in equal temperament; summing them preserves stacked transpositions.
 fn oscillator_semitones(module: Option<&Value>) -> f64 {
     let octave = plain_num(module, "kParamOctave").unwrap_or(0.0);
-    let pitch = plain_num(module, "kParamPitch")
-        .or_else(|| plain_num(module, "kParamCoarsePit"))
+    let pitch = plain_num(module, "kParamPitch").unwrap_or(0.0);
+    let coarse = plain_num(module, "kParamCoarsePit")
         .or_else(|| plain_num(module, "kParamCoarse"))
         .unwrap_or(0.0);
     let fine = plain_num(module, "kParamFine").unwrap_or(0.0);
-    (octave * 12.0 + pitch + fine / 100.0).clamp(-48.0, 48.0)
+    (octave * 12.0 + pitch + coarse + fine / 100.0).clamp(-48.0, 48.0)
+}
+
+/// Quadratic taper mapping percent smoothing (`0..=100`) onto the engine's
+/// bounded one-pole modulation slew range (`0..=MOD_ROUTE_SLEW.max`).
+fn mod_route_slew_seconds(percent: f64) -> f64 {
+    let fraction = (percent / 100.0).clamp(0.0, 1.0);
+    fraction * fraction * oc_device_schema::synth::MOD_ROUTE_SLEW.max
 }
 
 /// the preset's `Main Vol` controller default: 50 % on the UI, -9 dB of gain.
@@ -2705,6 +2803,7 @@ fn source_filter_routes(data: &Value, required: bool) -> Option<[SourceFilterRou
 
 struct ImportedEnvelope {
     attack: f64,
+    hold: f64,
     decay: f64,
     sustain: f64,
     release: f64,
@@ -2718,9 +2817,12 @@ fn envelope(data: &Value, index: usize) -> ImportedEnvelope {
         attack: plain_num(module, "kParamAttack")
             .unwrap_or(if index == 0 { 0.001 } else { 0.0005 })
             .clamp(0.0, 10.0),
+        hold: plain_num(module, "kParamHold")
+            .unwrap_or(0.0)
+            .clamp(0.0, 10.0),
         decay: plain_num(module, "kParamDecay")
             .unwrap_or(1.0)
-            .clamp(0.0, 10.0),
+            .clamp(0.0, 32.0),
         sustain: plain_num(module, "kParamSustain")
             .unwrap_or(1.0)
             .clamp(0.0, 1.0),
@@ -3437,6 +3539,7 @@ fn mod_destination(module: &str, instance: i64, parameter: &str) -> Option<ModDe
         "NoiseOsc" if instance == 3 && parameter == "kParamVolume" => {
             Some(ModDestination::NoiseLevel)
         }
+        "SubOsc" if instance == 4 && parameter == "kParamVolume" => Some(ModDestination::SubLevel),
         "WTOsc" | "Oscillator" => match parameter {
             // the preset's destination instance is 0 = A, 1 = B, 2 = C, 3 = noise,
             // 4 = sub. B keeps the legacy `OscillatorMix` destination so old
@@ -4272,7 +4375,8 @@ fn import_fx_mod_routes(
             && !mod_source_is_bipolar(source)
             && matches!(
                 parameter,
-                FxParam::Gain1
+                FxParam::LevelOut
+                    | FxParam::Gain1
                     | FxParam::Gain2
                     | FxParam::Band1Makeup
                     | FxParam::Band2Makeup
@@ -4283,6 +4387,25 @@ fn import_fx_mod_routes(
         } else {
             amount
         };
+        let curve_in = plain_num(Some(module), "kParamCurveIn")
+            .map(|value| (value / 100.0).clamp(-1.0, 1.0))
+            .unwrap_or(0.0);
+        let aux_curve = if auxiliary.is_some() {
+            plain_num(Some(module), "kParamAuxCurve")
+                .map(|value| (value / 100.0).clamp(-1.0, 1.0))
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let curve_out = plain_num(Some(module), "kParamCurveOut")
+            .map(|value| (value / 100.0).clamp(-1.0, 1.0))
+            .unwrap_or(0.0);
+        let slew_up = plain_num(Some(module), "kParamSmoothRise")
+            .map(mod_route_slew_seconds)
+            .unwrap_or(0.0);
+        let slew_down = plain_num(Some(module), "kParamSmoothFall")
+            .map(mod_route_slew_seconds)
+            .unwrap_or(0.0);
         if parameter == FxParam::MultibandThreshold
             && [
                 "band1_ratio_below",
@@ -4310,6 +4433,11 @@ fn import_fx_mod_routes(
             parameter,
             amount,
             bipolar,
+            curve_in,
+            aux_curve,
+            curve_out,
+            slew_up,
+            slew_down,
         });
     }
     routes
@@ -5103,6 +5231,8 @@ fn direct_filter_response(id: &str) -> bool {
             | "MGL18"
             | "MGL24"
             | "LADDERMG"
+            | "LADDERACID"
+            | "LADDEREMS"
             | "DIRTYMG"
     )
 }
@@ -7727,15 +7857,12 @@ mod tests {
         assert_eq!(route.parameter, FxParam::Drive);
         assert_eq!(route.source, ModSource::Macro8);
         assert_eq!(route.amount, 0.75);
-        for class in [
-            "voice-filter-model:CombHL6P",
-            "voice-filter-model:LadderEMS",
-            "fx-filter-model:DirtyMg",
-        ] {
+        for class in ["voice-filter-model:CombHL6P", "fx-filter-model:DirtyMg"] {
             assert!(diagnostics.warnings().iter().any(|warning| {
                 warning.class == class && warning.context.kind == ImportWarningKind::Approximation
             }));
         }
+        assert!(patch.wide_filter_headroom[1]);
     }
 
     #[test]
@@ -8091,7 +8218,7 @@ mod tests {
         let patch = synthetic_preset(data).to_synth_patch_diagnosed(None, &mut diagnostics);
         assert_eq!(patch.filter_output_level, 0.0);
         assert_eq!(patch.filter2_output_level, 1.5);
-        assert_eq!(patch.mod_routes.len(), 2);
+        assert_eq!(patch.mod_routes.len(), 3);
         assert_eq!(
             patch.mod_routes[0].destination,
             ModDestination::FilterOutputLevel
@@ -8100,15 +8227,20 @@ mod tests {
             patch.mod_routes[1].destination,
             ModDestination::Filter2OutputLevel
         );
+        assert_eq!(
+            patch.mod_routes[2].destination,
+            ModDestination::Filter2Variation
+        );
         assert_eq!(patch.mod_routes[0].amount, 0.25);
         assert_eq!(patch.mod_routes[1].amount, 0.25);
+        assert_eq!(patch.mod_routes[2].amount, 0.25);
         let warnings = diagnostics.warnings();
         assert!(warnings.iter().any(|warning| {
             warning.class == "mod-depth:VoiceFilter.kParamLevelOut"
                 && warning.context.kind == ImportWarningKind::Approximation
                 && warning.count == 2
         }));
-        for parameter in ["kParamVar", "kParamStereo", "kParamX", "kParamY"] {
+        for parameter in ["kParamStereo", "kParamX", "kParamY"] {
             assert!(warnings.iter().any(|warning| {
                 warning.class == format!("mod-dest:VoiceFilter.{parameter}")
                     && warning.context.kind == ImportWarningKind::Unsupported
@@ -8351,25 +8483,22 @@ mod tests {
         let mut diagnostics = ImportDiagnostics::default();
         let patch = synthetic_preset(data).to_synth_patch_diagnosed(None, &mut diagnostics);
         assert_eq!(patch.macros[0], 0.125);
-        assert_eq!(patch.mod_routes.len(), 3);
+        assert_eq!(patch.mod_routes.len(), 4);
         let first = patch.mod_routes[0];
         assert_eq!(first.destination, ModDestination::Macro2Value);
         assert_eq!(first.source, ModSource::Macro1);
         assert_eq!(first.amount, -0.0625);
         assert_eq!(first.auxiliary, Some(ModSource::ModWheel));
         assert!(first.auxiliary_inverted && first.bipolar);
-        assert_eq!(patch.mod_routes[1].destination, ModDestination::Macro8Value);
-        assert_eq!(patch.mod_routes[2].destination, ModDestination::Macro5Value);
+        assert_eq!(patch.mod_routes[1].destination, ModDestination::Macro4Value);
+        assert_eq!(patch.mod_routes[1].source, ModSource::Velocity);
+        assert_eq!(patch.mod_routes[2].destination, ModDestination::Macro8Value);
+        assert_eq!(patch.mod_routes[3].destination, ModDestination::Macro5Value);
         for (class, kind, count) in [
             (
                 "mod-depth:Macro.kParamValue",
                 ImportWarningKind::Approximation,
-                3,
-            ),
-            (
-                "mod-macro-value:source-scope",
-                ImportWarningKind::Unsupported,
-                1,
+                4,
             ),
             ("mod-macro-value:cycle", ImportWarningKind::Unsupported, 2),
             (
@@ -10696,5 +10825,75 @@ mod tests {
         // 11.4 octaves per unit is the fitted slope of the same probe set.
         let decades = (cutoff_hz(0.6) / cutoff_hz(0.1)).log2() / (0.6 - 0.1);
         assert!((decades - 11.4).abs() < 0.25, "{decades}");
+    }
+
+    #[test]
+    fn imports_pitch_summing_octave_quantization_level_out_centering_and_voice_flags() {
+        let data = json!({
+            "Oscillator0": { "plainParams": {
+                "kParamEnable": 1.0, "kParamOctave": 0.0, "kParamPitch": 12.0,
+                "kParamCoarsePit": -15.0, "kParamKeyZoneMin": 48.0, "kParamKeyZoneMax": 72.0
+            } },
+            "Oscillator1": { "plainParams": { "kParamEnable": 1.0, "kParamOctave": -4.0 } },
+            "Oscillator4": { "plainParams": {
+                "kParamEnable": 1.0, "kParamOctave": -1.0, "kParamCoarsePit": -4.75,
+                "kParamKeyZoneMin": 85.0, "kParamKeyZoneMax": 108.0
+            } },
+            "RoutingSlot0": { "plainParams": { "kParamViaEnv1": 0.0 } },
+            "VoiceFilter0": { "plainParams": {
+                "kParamEnable": 1.0, "kParamType": "LadderAcid", "kParamVar": 60.0,
+                "kParamKeyTrack": 1.0
+            } },
+            "VoiceFilter1": { "plainParams": {
+                "kParamEnable": 1.0, "kParamType": "MgL12", "kParamKeyTrack": 0.0
+            } },
+            "Env0": { "plainParams": { "kParamHold": 0.205, "kParamDecay": 32.0 } },
+            "FXRack0": { "FX": [{
+                "type": 14, "FXUtils": { "plainParams": { "kParamLevelOut": 0.0 } }
+            }] },
+            "ModSlot0": {
+                "source": [25, 0], "destModuleTypeString": "WTOsc",
+                "destModuleID": 0, "destModuleParamName": "kParamOctave",
+                "plainParams": { "kParamAmount": 30.29, "kParamBipolar": 0.0 }
+            },
+            "ModSlot1": {
+                "source": [25, 0], "destModuleTypeString": "VoiceFilter",
+                "destModuleID": 0, "destModuleParamName": "kParamLevelOut",
+                "plainParams": {
+                    "kParamAmount": 100.0, "kParamBipolar": 1.0,
+                    "kParamCurveIn": -50.0, "kParamSmoothRise": 50.0
+                }
+            },
+            "ModSlot2": {
+                "source": [25, 0], "destModuleTypeString": "FXUtils",
+                "destModuleID": 0, "destModuleParamName": "kParamLevelOut",
+                "plainParams": { "kParamAmount": 100.0, "kParamBipolar": 1.0 }
+            }
+        });
+        let patch = synthetic_preset(data).to_synth_patch(None);
+        assert!((patch.oscillator_a_semitones - (-3.0)).abs() < 1e-9);
+        assert!((patch.oscillator_b_semitones - (-48.0)).abs() < 1e-9);
+        assert!((patch.sub_semitones - (-16.75)).abs() < 1e-9);
+        assert!(patch.wide_filter_headroom[0]);
+        assert!((patch.filter_variation - 0.6).abs() < 1e-9);
+        assert_eq!(patch.filter2_variation, 0.0);
+        assert_eq!(patch.filter_keytrack, 1.0);
+        assert_eq!(patch.filter2_keytrack, Some(0.0));
+        assert!(patch.amp_env_bypass[0]);
+        assert!(!patch.amp_env_bypass[1]);
+        assert!((patch.amp_hold - 0.205).abs() < 1e-9);
+        assert_eq!(patch.decay, 32.0);
+        let zones = patch.oscillator_key_zones.expect("key zones imported");
+        assert_eq!((zones[0].min, zones[0].max), (48, 72));
+        assert_eq!((zones[4].min, zones[4].max), (85, 108));
+        // Unipolar octave route spans 8 octaves (96 st) quantized to 12 st steps.
+        assert_eq!(patch.mod_routes[0].pitch_range, 96.0);
+        assert_eq!(patch.mod_routes[0].pitch_step_semitones, 12.0);
+        // Bipolar unipolar-source FilterOutputLevel and FX LevelOut halve to +/-0.5.
+        assert_eq!(patch.mod_routes[1].amount, 0.5);
+        assert!((patch.mod_routes[1].curve_in - (-0.5)).abs() < 1e-9);
+        assert!(patch.mod_routes[1].slew_up > 0.0);
+        assert_eq!(patch.fx_mod_routes.len(), 1);
+        assert_eq!(patch.fx_mod_routes[0].amount, 0.5);
     }
 }
