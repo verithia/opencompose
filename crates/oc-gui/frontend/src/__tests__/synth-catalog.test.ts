@@ -37,7 +37,7 @@ describe("OpenSynth parameter catalog", () => {
     expect(SYNTH_CATALOG.pluginId).toBe("builtin.open_synth");
     expect(SYNTH_CATALOG.waveforms.options.filter(option => option.requiresSource).map(option => option.id))
       .toEqual([5, 6]);
-    expect(SYNTH_CATALOG.params).toHaveLength(127);
+    expect(SYNTH_CATALOG.params).toHaveLength(128);
     for (const [key, value] of [["osc.a.waveform", 1], ["osc.b.waveform", 2], ["osc.c.waveform", 0],
       ["osc.a.level", 0.78], ["osc.b.level", 0], ["osc.c.level", 0]] as const) {
       expect(specForConcreteKey(key)?.ids).toEqual([key]);
@@ -45,8 +45,8 @@ describe("OpenSynth parameter catalog", () => {
     }
     expect(SYNTH_CATALOG.families).toHaveLength(7);
     expect(SYNTH_CATALOG.groups).toHaveLength(12);
-    expect(expandedKeys()).toHaveLength(1589);
-    expect(new Set(expandedKeys()).size).toBe(1589);
+    expect(expandedKeys()).toHaveLength(1592);
+    expect(new Set(expandedKeys()).size).toBe(1592);
     expect(SYNTH_CATALOG.modSources.options).toHaveLength(45);
     expect(SYNTH_CATALOG.modDestinations.options.map(option => option.id)).toEqual(
       Array.from({ length: 90 }, (_, id) => id),

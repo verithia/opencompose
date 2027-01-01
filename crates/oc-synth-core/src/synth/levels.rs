@@ -820,3 +820,51 @@ fn oscillator_velocity_zones_split_at_inclusive_boundaries_after_modulation() {
         );
     }
 }
+
+#[test]
+fn fixed_wavetable_pitch_tracks_midi_zero_independently_in_each_oscillator() {
+    let mut patch = SynthPatch {
+        oscillator_a_waveform: Waveform::Wavetable,
+        oscillator_b_waveform: Waveform::Wavetable,
+        oscillator_c_waveform: Waveform::Wavetable,
+        oscillator_a_level: 0.0,
+        oscillator_b_level: 0.0,
+        oscillator_c_level: 0.0,
+        oscillator_quality: 0,
+        velocity_to_amp: 0.0,
+        gain: 0.025,
+        ..stage_patch()
+    };
+    for (slot, key) in ["a", "b", "c"].into_iter().enumerate() {
+        patch.set_param(&format!("osc.{key}.level"), 0.5);
+        patch.set_param(&format!("osc.{key}.pitch_track"), 0.0);
+        patch.set_param(&format!("osc.{key}.semitones"), 12.0);
+        let low = render_notes(&patch, &[48], 0.12);
+        let high = render_notes(&patch, &[72], 0.12);
+        assert!(rms_dbfs(&low).is_finite());
+        assert_eq!(low, high);
+
+        let mut synth = OpenSynth::new(patch.clone());
+        synth.note_on(0, 60, 127);
+        let phase_slot = [0, PHASE_B, PHASE_C][slot];
+        let initial = synth.voices[0].phases[phase_slot];
+        synth.next_stereo(RATE);
+        let phase_step = (synth.voices[0].phases[phase_slot] - initial).rem_euclid(1.0);
+        let expected_frequency = TUNING_REFERENCE_HZ.default * 2f64.powf((12.0 - 69.0) / 12.0);
+        assert!((phase_step * f64::from(RATE) - expected_frequency).abs() < 1e-8);
+
+        // Sync uses the fixed master clock and keeps the same sample sequence.
+        patch.set_param(&format!("osc.{key}.warp_mode"), WarpMode::Sync as u8 as f64);
+        patch.set_param(&format!("osc.{key}.warp_amount"), 0.5);
+        assert_eq!(
+            render_notes(&patch, &[48], 0.12),
+            render_notes(&patch, &[72], 0.12)
+        );
+        patch.set_param(&format!("osc.{key}.pitch_track"), 1.0);
+        assert_ne!(
+            render_notes(&patch, &[48], 0.12),
+            render_notes(&patch, &[72], 0.12)
+        );
+        patch.set_param(&format!("osc.{key}.level"), 0.0);
+    }
+}

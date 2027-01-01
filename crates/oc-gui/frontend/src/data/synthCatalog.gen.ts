@@ -558,6 +558,25 @@ export const SYNTH_CATALOG: SynthCatalog = {
     },
     {
       "ids": [
+        "osc.a.pitch_track",
+        "osc.b.pitch_track",
+        "osc.c.pitch_track"
+      ],
+      "label": "synth.param.keytrack",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 1.0,
+      "default": 1.0,
+      "curve": "linear",
+      "kind": "bool",
+      "control": "toggle",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
         "osc.a.velocity_min",
         "osc.b.velocity_min",
         "osc.c.velocity_min"

@@ -275,6 +275,22 @@ describe("catalog-driven synth controls", () => {
     await waitFor(() => expect(calls).toContainEqual(["osc.a.warp_var", "0.5"]));
   });
 
+  it("toggles pitch tracking independently for wavetable oscillators", async () => {
+    const calls = setup(true, [
+      ["osc.a.waveform", { Number: 4 }],
+      ["osc.c.waveform", { Number: 4 }],
+    ]);
+    const a = control("osc.a.pitch_track")!.querySelector("input")!;
+    const c = control("osc.c.pitch_track")!.querySelector("input")!;
+    expect(a.checked).toBe(true);
+    expect(c.checked).toBe(true);
+    expect(control("osc.b.pitch_track")).toBeNull();
+    fireEvent.click(a);
+    await waitFor(() => expect(calls).toEqual([["osc.a.pitch_track", "0"]]));
+    expect(a.checked).toBe(false);
+    expect(c.checked).toBe(true);
+  });
+
   it("commits each filter output level from the catalog range", async () => {
     const calls = setup();
     openFilterPage();

@@ -242,6 +242,12 @@ impl SynthPatch {
             p.lfo_rise,
             p.lfo_delay,
         );
+        for (oscillator, track) in ["a", "b", "c"].into_iter().zip(p.oscillator_pitch_track) {
+            values.push((
+                format!("osc.{oscillator}.pitch_track"),
+                oc_dsl::ast::ParamValue::Number(f64::from(u8::from(track))),
+            ));
+        }
         if let Some(zones) = p.oscillator_velocity_zones {
             for (oscillator, zone) in ["a", "b", "c"].into_iter().zip(zones) {
                 for (bound, value) in [("min", zone.min), ("max", zone.max)] {
@@ -1241,6 +1247,24 @@ mod tests {
             restored.filter2_model,
             super::super::FilterModel::DirtyLadder
         );
+    }
+
+    #[test]
+    fn wavetable_pitch_tracking_options_round_trip_through_ocp() {
+        let mut d = document();
+        assert!(d.patch.set_param("osc.a.pitch_track", 0.0));
+        assert!(d.patch.set_param("osc.c.pitch_track", 0.0));
+        let params = d.to_ocp_params().unwrap();
+        let mut restored = SynthPatch::default();
+        restored.apply_params(Some(&params));
+        assert_eq!(restored.oscillator_pitch_track, [false, true, false]);
+        let mut legacy = serde_json::to_value(&d.patch).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("oscillator_pitch_track");
+        let restored: SynthPatch = serde_json::from_value(legacy).unwrap();
+        assert_eq!(restored.oscillator_pitch_track, [true; 3]);
     }
 
     #[test]

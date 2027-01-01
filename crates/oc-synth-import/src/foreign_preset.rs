@@ -349,6 +349,7 @@ impl ForeignPreset {
             match kind {
                 "WTOsc" | "Oscillator" => {
                     patch.oscillator_a_waveform = Waveform::Wavetable;
+                    patch.oscillator_pitch_track[0] = flag(osc_a, "kParamPitchTrack", true);
                     patch.oscillator_a_wavetable_position =
                         table_position(mode).unwrap_or(patch.oscillator_a_wavetable_position);
                     patch.oscillator_start_phase =
@@ -430,6 +431,7 @@ impl ForeignPreset {
             match kind {
                 "WTOsc" | "Oscillator" => {
                     patch.oscillator_b_waveform = Waveform::Wavetable;
+                    patch.oscillator_pitch_track[1] = flag(osc_b, "kParamPitchTrack", true);
                     patch.oscillator_b_wavetable_position =
                         table_position(mode).unwrap_or(patch.oscillator_b_wavetable_position);
                     patch.oscillator_b_warp_mode = warp_mode(mode);
@@ -524,6 +526,7 @@ impl ForeignPreset {
             match kind {
                 "WTOsc" | "Oscillator" => {
                     patch.oscillator_c_waveform = Waveform::Wavetable;
+                    patch.oscillator_pitch_track[2] = flag(osc_c, "kParamPitchTrack", true);
                     patch.oscillator_c_wavetable_position =
                         table_position(mode).unwrap_or(patch.oscillator_c_wavetable_position);
                     patch.oscillator_c_warp_mode = warp_mode(mode);
@@ -5937,6 +5940,28 @@ mod tests {
             ModDestination::Filter2Cutoff
         );
         assert!((patch.mod_routes[0].amount - 0.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn imports_per_oscillator_wavetable_pitch_tracking() {
+        let preset = synthetic_preset(json!({
+            "Oscillator0": {
+                "plainParams": {"kParamPitchTrack": 0.0},
+                "WTOsc0": {"plainParams": "default"}
+            },
+            "Oscillator1": {
+                "plainParams": {"kParamEnable": 1.0},
+                "WTOsc1": {"plainParams": "default"}
+            },
+            "Oscillator2": {
+                "plainParams": {"kParamEnable": 1.0, "kParamPitchTrack": 0.0},
+                "WTOsc2": {"plainParams": "default"}
+            }
+        }));
+        assert_eq!(
+            preset.to_synth_patch(None).oscillator_pitch_track,
+            [false, true, false]
+        );
     }
 
     #[test]

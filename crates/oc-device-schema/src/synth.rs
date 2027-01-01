@@ -1120,6 +1120,27 @@ const PARAMS: &[SynthParam] = &[
         aliases: &[],
     },
     SynthParam {
+        ids: &["osc.a.pitch_track", "osc.b.pitch_track", "osc.c.pitch_track"],
+        label: "synth.param.keytrack",
+        group: "osc",
+        unit: SynthUnit::None,
+        min: 0.0,
+        max: 1.0,
+        step: 1.0,
+        default: 1.0,
+        curve: LIN,
+        dsp_normalization: None,
+        dsp_normalization_floor: None,
+        dsp_normalization_span: None,
+        dsp_runtime_bounds: None,
+        kind: BOOL,
+        control: TOGGLE,
+        status: WORK,
+        enum_id: None,
+        note: None,
+        aliases: &[],
+    },
+    SynthParam {
         ids: &["osc.a.velocity_min", "osc.b.velocity_min", "osc.c.velocity_min"],
         label: "synth.param.velocity_min",
         group: "osc",
@@ -6349,7 +6370,7 @@ mod tests {
     fn catalog_shape_is_pinned() {
         let catalog = synth_catalog();
         assert_eq!(catalog.version, 5);
-        assert_eq!(catalog.params.len(), 127);
+        assert_eq!(catalog.params.len(), 128);
         for (key, default) in [
             ("osc.a.waveform", 1.0),
             ("osc.b.waveform", 2.0),
@@ -6362,7 +6383,7 @@ mod tests {
             assert_eq!(param.ids, &[key]);
             assert_eq!(param.default, default, "{key}");
         }
-        assert_eq!(parameter_keys().len(), 1589);
+        assert_eq!(parameter_keys().len(), 1592);
         assert_eq!(catalog.families.len(), 7);
         assert_eq!(catalog.groups.len(), 12);
         assert_eq!(catalog.mod_sources.options.len(), 45);

@@ -82,6 +82,7 @@ OpenSynth 有三个振荡器（A、B、C）、一个副振荡器、一个噪声�
 |---|---|
 | `osc.<x>.waveform` | `0` 正弦，`1` 锯齿，`2` 方波，`3` 三角，`4` 波表，`5` 颗粒，`6` 频谱 |
 | `osc.<x>.level` | 0–1 |
+| `osc.<x>.pitch_track` | 设为 1（默认）时，波表音高随 MIDI 音符变化。设为 0 时，振荡器以 MIDI 音符 0 为基准，仍响应调音和音高调制 |
 | `osc.<x>.velocity_min`、`osc.<x>.velocity_max` | MIDI 按键力度范围，包含两个边界，默认为 0–127 |
 | `osc.<x>.semitones` | 粗调（A：±48，B/C：−24…+24） |
 | `osc.<x>.pan` | −1…1 |

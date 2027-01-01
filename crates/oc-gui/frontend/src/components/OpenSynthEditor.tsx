@@ -1905,6 +1905,11 @@ export function OpenSynthEditor(props: {
     if (!spec || spec.control !== "slider") return null;
     return Range({ name: key, label: paramLabel(key).toUpperCase() });
   };
+  const CatalogToggle = (key: string) => {
+    const spec = specForConcreteKey(key);
+    if (!spec || spec.control !== "toggle") return null;
+    return Toggle({ name: key, label: paramLabel(key), fallback: spec.default });
+  };
   /** Catalog-driven enum select, including the no-op status suffix. */
   const CatalogSelect = (key: string) => {
     const spec = specForConcreteKey(key);
@@ -2268,6 +2273,9 @@ export function OpenSynthEditor(props: {
                       {CatalogSelect("osc.a.warp2_mode")}
                       {CatalogRange("osc.a.warp2_amount")}
                       {CatalogRange("osc.a.warp2_var")}
+                      <Show when={value("osc.a.waveform", 1) === 4}>
+                        {CatalogToggle("osc.a.pitch_track")}
+                      </Show>
                     </div>
                   </div>
                 </article>
@@ -2296,6 +2304,9 @@ export function OpenSynthEditor(props: {
                       {CatalogSelect("osc.b.warp2_mode")}
                       {CatalogRange("osc.b.warp2_amount")}
                       {CatalogRange("osc.b.warp2_var")}
+                      <Show when={value("osc.b.waveform", 2) === 4}>
+                        {CatalogToggle("osc.b.pitch_track")}
+                      </Show>
                     </div>
                   </div>
                 </article>
@@ -2324,6 +2335,9 @@ export function OpenSynthEditor(props: {
                       {CatalogSelect("osc.c.warp2_mode")}
                       {CatalogRange("osc.c.warp2_amount")}
                       {CatalogRange("osc.c.warp2_var")}
+                      <Show when={value("osc.c.waveform", 1) === 4}>
+                        {CatalogToggle("osc.c.pitch_track")}
+                      </Show>
                     </div>
                   </div>
                 </article>
