@@ -24,6 +24,22 @@ instrument measures each patch once, for loudness, on its own.
 The ceiling is a static, memoryless law, not a measurement, so the preview does
 not render the figure to measure its peak. See [Audition preview](#audition-preview).
 
+## Source patch levels
+
+A source patch can carry a full-scale gain distinct from the master fader
+position. The fader stays in 0–1 over its entire travel. Multiply by full scale
+and any runtime loudness trim after the rack, then apply the same output ceiling.
+Changing the fader must not change compressor input or filter drive.
+
+A wide-headroom filter stage trims its input by 10 dB before the cubic and
+restores the trim afterwards. In the four-pole loop, restore it after the loop
+limiter. The two numerator taps share the pole weight. Feedback retains its
+passband loss. The state-variable family uses the same feedback loss at the
+filter input. Only the wet branch changes. Native patches default to the
+compensated response and the drive budget described below. These calibration
+settings live in the source or native state document, outside numeric-only
+exports.
+
 ## Per-stage audit
 
 Levels are measured at `output.gain = 0.1` unless the row says unity, so the

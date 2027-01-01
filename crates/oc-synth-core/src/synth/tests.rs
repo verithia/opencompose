@@ -5824,6 +5824,61 @@ fn empty_and_disabled_fx_chain_are_bit_identical_to_no_fx() {
 }
 
 #[test]
+fn source_gain_staging_preserves_quiet_drive_and_feedback_loss() {
+    for model in [FilterModel::Svf, FilterModel::Moog12] {
+        let dc = |level, resonance, drive, wide| {
+            let coefficients =
+                FilterCoefficients::for_voice(model, 2400.0, resonance, 0.0, 48_000.0, wide);
+            let mut filter = StateVariableFilter::default();
+            let mut ladder = LadderFilter::default();
+            let mut moog = MoogLadder::default();
+            let mut last = 0.0;
+            for _ in 0..2048 {
+                last = process_voice_filter(
+                    &mut filter,
+                    &mut ladder,
+                    &mut moog,
+                    level,
+                    drive,
+                    coefficients,
+                    FilterMode::LowPass,
+                );
+            }
+            last
+        };
+        let quiet = dc(0.0001, 0.0, 1.0, true);
+        assert!((quiet / dc(0.0001, 0.0, 1.0, false) - 1.0).abs() < 1e-5);
+        let driven = dc(1.0, 0.0, 1.0, true);
+        assert!((driven - 10.0_f64.sqrt()).abs() < 1e-6);
+        assert!((dc(1.0, 0.0, 1.0, false) - 1.0).abs() < 1e-6);
+        let ratio = dc(0.0001, 0.35, 1.0, true) / quiet;
+        assert!((ratio * (1.0 + moog_feedback(0.35)) - 1.0).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn source_master_scale_survives_patch_storage_without_baking_in_runtime_trim() {
+    let patch = SynthPatch {
+        gain: 0.75,
+        master_full_scale: 1.4,
+        loudness_gain: 0.5,
+        wide_filter_headroom: true,
+        ..Default::default()
+    };
+    let mut decoded: SynthPatch =
+        serde_json::from_value(serde_json::to_value(&patch).unwrap()).unwrap();
+    assert!(decoded.wide_filter_headroom);
+    assert_eq!(decoded.effective_master(), 2.0 * patch.effective_master());
+    assert!(decoded.to_ocp_params().is_err());
+    assert!(decoded.to_project_params().is_ok());
+    decoded.master_full_scale = 3.0;
+    assert!(decoded.validate_state().is_err());
+    let synth = OpenSynth::new(patch);
+    assert!((synth.apply_master([0.1, 0.0])[0] - 0.0525).abs() < 1e-6);
+    assert!(synth.apply_master([10.0, 0.0])[0] <= OUTPUT_CEILING as f32);
+}
+
+#[test]
 fn master_gain_after_the_rack_does_not_change_the_compressor_input() {
     let render = |gain: f64| {
         let mut patch = SynthPatch {

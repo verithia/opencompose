@@ -673,11 +673,12 @@ impl ForeignPreset {
         // ---- filter ------------------------------------------------------
         // the preset stores `kParamEnable` only for an engaged filter, so a missing key
         // is a bypass; the stale cutoff and resonance beside it must not apply.
+        patch.wide_filter_headroom = true;
         let filter = data.get("VoiceFilter0");
         if enabled(filter, false) && !filter_type_bypassed(filter) {
             let frequency = plain_num(filter, "kParamFreq").unwrap_or(0.5);
             patch.filter_cutoff = cutoff_hz(frequency);
-            let resonance = plain_num(filter, "kParamReso").unwrap_or(0.0);
+            let resonance = plain_num(filter, "kParamReso").unwrap_or(VOICE_RESONANCE_DEFAULT);
             patch.filter_resonance = normalize_percent(resonance);
             let drive = plain_num(filter, "kParamDrive").unwrap_or(0.0);
             patch.filter_drive = normalize_percent(drive);
@@ -685,7 +686,7 @@ impl ForeignPreset {
             patch.filter_wet = plain_num(filter, "kParamWet")
                 .map(|wet| (wet / 100.0).clamp(0.0, 1.0))
                 .unwrap_or(1.0);
-            let filter_type = plain_str(filter, "kParamType").unwrap_or("L12");
+            let filter_type = plain_str(filter, "kParamType").unwrap_or(VOICE_FILTER_DEFAULT);
             patch.filter_mode = filter_mode(filter_type);
             patch.filter_model = filter_model(filter_type);
             if patch.filter_model.has_variation()
@@ -717,7 +718,7 @@ impl ForeignPreset {
         if patch.filter2_enabled {
             let frequency = plain_num(filter2, "kParamFreq").unwrap_or(0.5);
             patch.filter2_cutoff = cutoff_hz(frequency);
-            let resonance = plain_num(filter2, "kParamReso").unwrap_or(0.0);
+            let resonance = plain_num(filter2, "kParamReso").unwrap_or(VOICE_RESONANCE_DEFAULT);
             patch.filter2_resonance = normalize_percent(resonance);
             let drive = plain_num(filter2, "kParamDrive").unwrap_or(0.0);
             patch.filter2_drive = normalize_percent(drive);
@@ -725,7 +726,7 @@ impl ForeignPreset {
             patch.filter2_wet = plain_num(filter2, "kParamWet")
                 .map(|wet| (wet / 100.0).clamp(0.0, 1.0))
                 .unwrap_or(1.0);
-            let filter_type = plain_str(filter2, "kParamType").unwrap_or("L12");
+            let filter_type = plain_str(filter2, "kParamType").unwrap_or(VOICE_FILTER_DEFAULT);
             patch.filter2_mode = filter_mode(filter_type);
             patch.filter2_model = filter_model(filter_type);
             if patch.filter2_model.has_variation()
@@ -838,12 +839,12 @@ impl ForeignPreset {
         patch.glide_time = plain_num(global, "kParamPortamentoTime")
             .unwrap_or(0.0)
             .clamp(0.0, 4.0);
-        // The stored master is linear, with 0.25 at the default -9 dB.
-        // An explicit default must give the same level as an omitted key.
+        // Keep the full fader travel. Clipping the converted amplitude at unity
+        // makes every position above unity sound identical, even on quiet inputs.
         let master = plain_num(global, "kParamMasterVolume").unwrap_or(MASTER_CONTROL_DEFAULT);
-        let output = master * (MASTER_VOLUME_DEFAULT / MASTER_CONTROL_DEFAULT);
-        patch.gain = output.clamp(0.0, 1.0);
-        if output != patch.gain {
+        patch.master_full_scale = MASTER_VOLUME_DEFAULT / MASTER_CONTROL_DEFAULT;
+        patch.gain = master.clamp(0.0, 1.0);
+        if master != patch.gain {
             diagnostics.record(
                 "master-level:Global.kParamMasterVolume",
                 "Master level exceeds the output fader range and was clamped.",
@@ -2596,6 +2597,9 @@ const SAMPLE_OSCILLATOR_LEVEL_GAIN: f64 = 2.0;
 // A multisample uses an additional 3.01 dB of gain per channel. Apply
 // it before the source fader, independently of channel correlation.
 const MULTISAMPLE_LEVEL_GAIN: f64 = SAMPLE_OSCILLATOR_LEVEL_GAIN * std::f64::consts::SQRT_2;
+// Default-valued fields are absent from an enabled voice filter.
+const VOICE_FILTER_DEFAULT: &str = "MgL12";
+const VOICE_RESONANCE_DEFAULT: f64 = 10.0;
 const MASTER_CONTROL_DEFAULT: f64 = 0.25;
 const MASTER_VOLUME_DEFAULT: f64 = 0.354_813_389_233_575_47;
 
@@ -8232,18 +8236,43 @@ mod tests {
         assert!((patch.mod_routes[0].amount - 1.0).abs() < 1e-9);
         // Voice Amp is a 0.5-centred gain in the preset; 0.43 is 0.86 of unity.
         assert_eq!(patch.voice_amp, 0.43);
-        assert_eq!(patch.gain, 2.0 * MASTER_VOLUME_DEFAULT);
+        assert_eq!(
+            patch.gain * patch.master_full_scale,
+            2.0 * MASTER_VOLUME_DEFAULT
+        );
+    }
+
+    #[test]
+    fn omitted_filter_controls_match_explicit_defaults_on_both_slots() {
+        let read = |settings: Value| {
+            synthetic_preset(json!({
+                "VoiceFilter0": {"plainParams":settings},
+                "VoiceFilter1": {"plainParams":settings}
+            }))
+            .to_synth_patch(None)
+        };
+        let omitted = read(json!({"kParamEnable":1.0}));
+        let explicit = read(json!({"kParamEnable":1.0,"kParamType":"MgL12","kParamReso":10.0}));
+        let zero = read(json!({"kParamEnable":1.0,"kParamType":"L12","kParamReso":0.0}));
+        assert!(omitted.wide_filter_headroom);
+        assert_eq!(omitted.filter_model, explicit.filter_model);
+        assert_eq!(omitted.filter2_model, explicit.filter2_model);
+        assert_eq!(omitted.filter_resonance, 0.1);
+        assert_eq!(omitted.filter2_resonance, 0.1);
+        assert_eq!(zero.filter_resonance, 0.0);
+        assert_eq!(zero.filter2_resonance, 0.0);
+        assert_ne!(zero.filter_model, omitted.filter_model);
     }
 
     #[test]
     fn missing_master_volume_uses_the_preset_controller_default() {
         let patch = synthetic_preset(serde_json::json!({})).to_synth_patch(None);
-        assert!((patch.gain - MASTER_VOLUME_DEFAULT).abs() < 1e-12);
+        assert!((patch.gain * patch.master_full_scale - MASTER_VOLUME_DEFAULT).abs() < 1e-12);
         let patch = synthetic_preset(serde_json::json!({
             "Global0": { "plainParams": { "kParamMasterVolume": 0.2 } }
         }))
         .to_synth_patch(None);
-        assert!((patch.gain - 0.8 * MASTER_VOLUME_DEFAULT).abs() < 1e-12);
+        assert!((patch.gain * patch.master_full_scale - 0.8 * MASTER_VOLUME_DEFAULT).abs() < 1e-12);
     }
 
     #[test]
@@ -9921,7 +9950,12 @@ mod tests {
         assert!((patch.filter_resonance - 0.038671147).abs() < 1e-6);
         // Portamento is in seconds. Master level is relative to the stored default.
         assert!((patch.glide_time - 0.07517805662784978).abs() < 1e-9);
-        assert!((patch.gain - 0.19551098293192926 * 4.0 * MASTER_VOLUME_DEFAULT).abs() < 1e-9);
+        assert!(
+            (patch.gain * patch.master_full_scale
+                - 0.19551098293192926 * 4.0 * MASTER_VOLUME_DEFAULT)
+                .abs()
+                < 1e-9
+        );
     }
 
     #[test]
@@ -9931,13 +9965,14 @@ mod tests {
             (0.125, 0.5 * MASTER_VOLUME_DEFAULT),
             (0.25, MASTER_VOLUME_DEFAULT),
             (0.5, 2.0 * MASTER_VOLUME_DEFAULT),
-            (1.0, 1.0),
+            (0.75, 3.0 * MASTER_VOLUME_DEFAULT),
+            (1.0, 4.0 * MASTER_VOLUME_DEFAULT),
         ] {
             let data = serde_json::json!({
                 "Global0": { "plainParams": { "kParamMasterVolume": value } }
             });
             let patch = synthetic_preset(data).to_synth_patch(None);
-            assert!((patch.gain - expected).abs() < 1e-12);
+            assert!((patch.gain * patch.master_full_scale - expected).abs() < 1e-12);
         }
     }
 

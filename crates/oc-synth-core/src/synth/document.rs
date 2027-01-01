@@ -128,6 +128,9 @@ impl SynthPatch {
             {
                 return Err("modulation input curves require a native state document".into());
             }
+            if p.master_full_scale != 1.0 || p.wide_filter_headroom {
+                return Err("source gain settings require a native state document".into());
+            }
             if p.squared_sustain_controls {
                 return Err("squared sustain controls require a native state document".into());
             }
@@ -651,6 +654,7 @@ pub(super) fn validate_signal_patch(p: &SynthPatch) -> Result<(), String> {
     range!(-1.0, 1.0; lfo_bend);
     range!(0.0, 4.0; glide_time);
     range!(-48.0, 48.0; oscillator_a_semitones, sub_semitones);
+    range!(1.0, 2.0; master_full_scale);
     range!(0.0, 127.0; filter_keytrack_origin);
     range!(400.0, 480.0; tuning_reference_hz);
     range!(-1.0, 1.0; noise_pan);

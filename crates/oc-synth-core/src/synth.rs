@@ -1595,7 +1595,7 @@ fn default_oscillator_c_level() -> f64 {
     schema_dsp_default("osc.c.level")
 }
 
-fn default_loudness_gain() -> f64 {
+fn unity_gain() -> f64 {
     1.0
 }
 
@@ -1840,11 +1840,19 @@ pub struct SynthPatch {
     #[serde(default = "default_voice_amp")]
     pub voice_amp: f64,
     pub gain: f64,
+    /// Linear output at full travel of the source patch's master fader.
+    /// Independent of runtime loudness trim and applied only after rack processing.
+    #[serde(default = "unity_gain")]
+    pub master_full_scale: f64,
+    /// Use a high-headroom drive stage and preserve feedback loss on
+    /// resonant state-variable and four-pole loop filters.
+    #[serde(default)]
+    pub wide_filter_headroom: bool,
     /// Linear gain the engine's per-patch loudness law applies after `gain`.
     ///
     /// Runtime only: a document carries the level the operator wrote, and a
     /// serialized patch never carries this field. One is unity.
-    #[serde(default = "default_loudness_gain", skip)]
+    #[serde(default = "unity_gain", skip)]
     pub loudness_gain: f64,
     /// Linear velocity-to-amplitude depth: 0 keeps the level constant, 1
     /// follows `velocity / 127`. Imported presets store 0; velocity is a matrix
@@ -2109,6 +2117,8 @@ impl Default for SynthPatch {
             squared_sustain_controls: false,
             gain: schema_dsp_default("output.gain"),
             loudness_gain: 1.0,
+            master_full_scale: 1.0,
+            wide_filter_headroom: false,
             velocity_to_amp: schema_dsp_default("velocity.to_amp"),
             arpeggiator: None,
             attack: schema_dsp_default("amp.attack"),
@@ -2228,8 +2238,13 @@ impl SynthPatch {
             && !self.sub_contiguous_phase
     }
 
+    #[inline]
+    fn effective_master(&self) -> f64 {
+        self.gain * self.master_full_scale * self.loudness_gain
+    }
+
     fn has_dry_note_sources(&self) -> bool {
-        let master = self.gain * self.loudness_gain;
+        let master = self.effective_master();
         master.is_finite()
             && !master.is_sign_negative()
             && self.fx.is_empty()
@@ -5949,6 +5964,8 @@ struct FilterCoefficients {
     moog_feedback: f64,
     phase: PhaseCoefficients,
     comb: comb::CombCoefficients,
+    drive_input: f64,
+    loop_output: f64,
     input_gain: f64,
 }
 
@@ -5967,6 +5984,8 @@ impl Default for FilterCoefficients {
             moog_feedback: 0.0,
             phase: PhaseCoefficients::default(),
             comb: comb::CombCoefficients::default(),
+            drive_input: 1.0,
+            loop_output: 1.0,
             input_gain: 1.0,
         }
     }
@@ -6026,6 +6045,7 @@ impl FilterCoefficients {
         resonance: f64,
         variation: f64,
         sample_rate: f64,
+        wide_headroom: bool,
     ) -> Self {
         if let Some(comb) =
             comb::CombCoefficients::new(model, cutoff, resonance, variation, sample_rate)
@@ -6036,7 +6056,28 @@ impl FilterCoefficients {
                 ..Self::default()
             }
         } else {
-            Self::new(model, cutoff, resonance, sample_rate)
+            let mut coefficients = Self::new(model, cutoff, resonance, sample_rate);
+            if wide_headroom && (model.is_moog() || model.has_resonance()) {
+                // A four-pole negative-feedback loop already loses 1/(1+k)
+                // at DC. Do not add makeup. Give the linear state-variable
+                // models the same passband loss without altering their Q.
+                // Leave 10 dB before the cubic and undo precisely that trim
+                // after it. This moves the knee without boosting quiet notes.
+                const HEADROOM: f64 = 3.162_277_660_168_379_5;
+                coefficients.drive_input = HEADROOM.recip();
+                coefficients.input_gain = if model.is_moog() {
+                    // The numerator taps share the stage weight. Otherwise
+                    // the fixed zero shifts the pole as well as the phase.
+                    coefficients.moog_g /= 1.0 + MOOG_STAGE_ZERO;
+                    coefficients.moog_k = MOOG_STAGE_ZERO * coefficients.moog_g;
+                    // Restore level after the feedback loop's own limiter.
+                    coefficients.loop_output = HEADROOM;
+                    1.0
+                } else {
+                    HEADROOM / (1.0 + moog_feedback(resonance))
+                };
+            }
+            coefficients
         }
     }
 }
@@ -10081,6 +10122,7 @@ impl OpenSynth {
                     resonance,
                     filter_variation,
                     sr,
+                    self.patch.wide_filter_headroom,
                 );
                 // Key tracking, expression and the dedicated filter envelope
                 // feed both filters. Matrix cutoff routes address individual filters.
@@ -10098,6 +10140,7 @@ impl OpenSynth {
                         filter2_resonance,
                         filter2_variation,
                         sr,
+                        self.patch.wide_filter_headroom,
                     );
                 }
                 voice.filter_coefficients_valid = true;
@@ -10335,7 +10378,7 @@ impl OpenSynth {
     #[inline]
     fn apply_master(&self, [left, right]: [f64; 2]) -> [f32; 2] {
         // The patch master feeds the output safety clip after the FX rack.
-        let master = self.patch.gain * self.patch.loudness_gain;
+        let master = self.patch.effective_master();
         [
             soft_clip(left * master) as f32,
             soft_clip(right * master) as f32,
@@ -10980,7 +11023,7 @@ fn finish_trim_prefix(
     if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
         return Err("render cancelled".into());
     }
-    if !(synth.patch.gain * synth.patch.loudness_gain).is_finite() {
+    if !synth.patch.effective_master().is_finite() {
         return Err("native render trim produced a nonfinite master gain".into());
     }
     let mut output = vec![0.0; (start + prefix.len()) * 2];
@@ -12061,6 +12104,7 @@ fn process_voice_filter(
     mode: FilterMode,
 ) -> f64 {
     let model = coefficients.model;
+    let input = input * coefficients.drive_input;
     // The drive stage precedes every model. The Moog saturator is always on;
     // the other families keep drive 0 transparent.
     let input = if model.is_moog() {
@@ -12116,7 +12160,7 @@ fn process_voice_filter(
                 coefficients.moog_k,
                 coefficients.moog_feedback,
                 model.poles(),
-            )
+            ) * coefficients.loop_output
         }
     }
 }
