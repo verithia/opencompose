@@ -6190,13 +6190,15 @@ impl PreparedSources {
     }
 }
 
+/// A parameter edit that needs resources beyond the prepared instrument.
 #[derive(Debug)]
-enum WaveformEditError {
+pub enum SynthParameterEditError {
     ChangesSourceEngine(usize),
     SourceUnavailable(usize),
+    CombHistoryUnavailable(usize),
 }
 
-impl std::fmt::Display for WaveformEditError {
+impl std::fmt::Display for SynthParameterEditError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match *self {
             Self::ChangesSourceEngine(slot) => write!(
@@ -6209,9 +6211,16 @@ impl std::fmt::Display for WaveformEditError {
                 "OpenSynth oscillator {}: waveform automation requires a prepared source asset",
                 oscillator_slot_label(slot)
             ),
+            Self::CombHistoryUnavailable(slot) => write!(
+                f,
+                "OpenSynth filter {}: comb automation requires prepared delay history",
+                slot + 1
+            ),
         }
     }
 }
+
+impl std::error::Error for SynthParameterEditError {}
 
 /// A patch with validated, shared assets for its selected sources.
 #[derive(Clone)]
@@ -6674,7 +6683,7 @@ impl OpenSynth {
                 _ => {}
             },
             MidiMessage::PluginParam { name, value } => self
-                .apply_normalized_param(name, *value)
+                .set_normalized_param(name, *value)
                 .map_err(|error| error.to_string())?,
             _ => {}
         }
@@ -7483,9 +7492,7 @@ impl OpenSynth {
             let _ = self.set_mpe_config(config);
             return;
         }
-        if !self.comb_layout.supports_parameter(name, value)
-            || self.validate_waveform_edit(name, value).is_err()
-        {
+        if self.validate_parameter_edit(name, value).is_err() {
             return;
         }
         self.patch.set_signal_param(name, value);
@@ -7581,13 +7588,40 @@ impl OpenSynth {
         self.refresh_warp_cache();
     }
 
-    /// Set a normalized control on a prepared instrument. MIDI callers use
-    /// `send_midi` to receive any waveform preparation error.
-    pub fn set_normalized_param(&mut self, name: &str, value: f64) {
-        let _ = self.apply_normalized_param(name, value);
+    /// Reserve comb histories for the filter slots used by a declared event
+    /// plan. Call off the audio thread before processing the events.
+    pub fn prepare_parameter_events<'a>(
+        &mut self,
+        events: impl IntoIterator<Item = &'a MidiMessage>,
+    ) {
+        let mut new_slots = CombLayout([false; 2]);
+        for event in events {
+            if let MidiMessage::PluginParam { name, value } = event
+                && value.is_finite()
+                && let Some(slot) = CombLayout::filter_slot(name)
+                && !self.comb_layout.0[slot]
+                && !new_slots.0[slot]
+                && FilterModel::from_value(normalized_param_to_physical(name, *value)).is_comb()
+            {
+                new_slots.0[slot] = true;
+            }
+        }
+        if new_slots.0.into_iter().any(|prepared| prepared) {
+            for voice in self.voices.iter_mut().chain(&mut self.spare_voices) {
+                voice.prepare_filter_history(new_slots);
+            }
+            for (prepared, new) in self.comb_layout.0.iter_mut().zip(new_slots.0) {
+                *prepared |= new;
+            }
+        }
     }
 
-    fn apply_normalized_param(&mut self, name: &str, value: f64) -> Result<(), WaveformEditError> {
+    /// Set a normalized control on a prepared instrument.
+    pub fn set_normalized_param(
+        &mut self,
+        name: &str,
+        value: f64,
+    ) -> Result<(), SynthParameterEditError> {
         if !value.is_finite() {
             return Ok(());
         }
@@ -7596,18 +7630,25 @@ impl OpenSynth {
             self.set_param(name, physical);
             return Ok(());
         }
-        self.validate_waveform_edit(name, physical)?;
+        self.validate_parameter_edit(name, physical)?;
         self.patch.set_signal_param(name, physical);
         self.refresh_parameter_caches(name);
         Ok(())
     }
 
-    fn validate_waveform_edit(&self, name: &str, value: f64) -> Result<(), WaveformEditError> {
+    fn validate_parameter_edit(
+        &self,
+        name: &str,
+        value: f64,
+    ) -> Result<(), SynthParameterEditError> {
+        if let Some(slot) = self.comb_layout.unprepared_slot(name, value) {
+            return Err(SynthParameterEditError::CombHistoryUnavailable(slot));
+        }
         let Some(slot) = oscillator_waveform_slot(name).filter(|_| value.is_finite()) else {
             return Ok(());
         };
         if !supports_live_voice_parameter(self.patch.waveforms(), name, value) {
-            return Err(WaveformEditError::ChangesSourceEngine(slot));
+            return Err(SynthParameterEditError::ChangesSourceEngine(slot));
         }
         let prepared = match waveform_from_value(value) {
             Waveform::Granular => self.sources.granular[slot].is_some(),
@@ -7620,7 +7661,7 @@ impl OpenSynth {
         if prepared {
             Ok(())
         } else {
-            Err(WaveformEditError::SourceUnavailable(slot))
+            Err(SynthParameterEditError::SourceUnavailable(slot))
         }
     }
 
@@ -10773,7 +10814,9 @@ fn render_track_with_constructor(
         .any(|event| matches!(event.event, MidiMessage::PluginParam { .. }));
     // An offline program without parameter edits cannot make an unused
     // modulator audible later. Live and automated renders keep its history.
-    if !automated {
+    if automated {
+        synth.prepare_parameter_events(events.iter().map(|event| &event.event));
+    } else {
         synth.prepare_fixed_render();
     }
     if (automated || !synth.patch.gain.is_finite() || synth.patch.gain.is_sign_negative())
@@ -11864,13 +11907,17 @@ impl CombLayout {
         Self([patch.filter_model.is_comb(), patch.filter2_model.is_comb()])
     }
 
-    fn supports_parameter(self, name: &str, value: f64) -> bool {
-        let slot = match name {
-            "filter.model" => 0,
-            "filter2.model" => 1,
-            _ => return true,
-        };
-        self.0[slot] || !FilterModel::from_value(value).is_comb()
+    fn filter_slot(name: &str) -> Option<usize> {
+        match name {
+            "filter.model" => Some(0),
+            "filter2.model" => Some(1),
+            _ => None,
+        }
+    }
+
+    fn unprepared_slot(self, name: &str, value: f64) -> Option<usize> {
+        let slot = Self::filter_slot(name)?;
+        (!self.0[slot] && FilterModel::from_value(value).is_comb()).then_some(slot)
     }
 }
 
@@ -11895,7 +11942,7 @@ impl LiveParameterLayout {
         if name.starts_with("fx.") {
             parse_live_fx_parameter(name, |index| self.fx[index]).is_some()
         } else {
-            self.comb_layout.supports_parameter(name, value)
+            self.comb_layout.unprepared_slot(name, value).is_none()
                 && supports_live_voice_parameter(self.waveforms, name, value)
         }
     }

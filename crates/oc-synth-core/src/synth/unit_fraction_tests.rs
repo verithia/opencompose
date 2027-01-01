@@ -274,7 +274,7 @@ fn oscillator_fraction_schema_live_updates_and_rendering_do_not_allocate() {
                         value.to_bits()
                     );
                     synth.set_param(key, value);
-                    synth.set_normalized_param(key, value);
+                    synth.set_normalized_param(key, value).unwrap();
                     for _ in 0..8 {
                         assert!(
                             synth

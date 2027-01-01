@@ -29,11 +29,11 @@ which stays below unity. The damped variants put a first-order high-pass and
 low-pass in the loop. Increasing Variation lowers the high-pass corner and
 raises the low-pass corner.
 
-The synth reserves delay history only for filter slots prepared with a comb
-model. Dedicated histories preserve the left and right signals. Note resets
-invalidate the history range and leave the reserved memory in place. Changing
-an unprepared slot to a comb model requires rebuilding the synth off the audio
-thread.
+The synth reserves delay history for filter slots that use a comb model in
+the preset or its declared automation. Dedicated histories preserve the left
+and right signals. Note resets invalidate the history range and retain the
+reserved memory. A live edit to a slot without history requires rebuilding
+the synth off the audio thread.
 
 ## Damping and the resonance ceiling
 

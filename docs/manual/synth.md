@@ -304,7 +304,9 @@ Comb cutoff sets the spacing of the resonances. Polarity moves the peaks by
 half that spacing. Resonance increases feedback. For the damped models,
 Variation opens the feedback bandwidth as you raise it. Use matrix destination
 `90` for Filter 1 Variation or `91` for Filter 2 Variation. The mode selector
-has no effect on comb responses.
+has no effect on comb responses. Playback prepares comb histories for filters
+selected in the preset or declared automation lanes. A live edit that selects a
+comb model without prepared history requires a reload.
 
 Both filters offer the same models. The resonance law, passband trim and
 measured slope of each family are in

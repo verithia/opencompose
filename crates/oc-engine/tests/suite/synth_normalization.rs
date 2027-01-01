@@ -247,6 +247,71 @@ fn sourced_waveform_can_be_reaffirmed_by_automation_without_changing_its_audio()
 
 #[test]
 #[cfg(feature = "plugin-host")]
+fn declared_comb_lane_matches_static_filter_in_offline_and_block_rendering() {
+    use oc_engine::block_source::{BlockSource, StreamingSourcePreparation};
+    let path = Path::new("unused.sf2");
+    let automated = project(Some(("filter.model", 1.0)), 0, 1);
+    let expected = render(&project(None, 21, 1));
+    assert!(max_difference(&expected, &render(&automated)) < 1e-7);
+
+    let events = oc_engine::interpret::try_interpret(&automated, &Default::default()).unwrap();
+    let parameter = events
+        .iter()
+        .find(|event| matches!(&event.event, oc_engine::interpret::MidiMessage::PluginParam { name, .. } if name == "filter.model"))
+        .unwrap();
+    let preset = &automated.presets[0];
+    let mut unplanned =
+        BlockSource::new(Some(preset), &preset.params, path, RATE, 120.0, None).unwrap();
+    assert!(
+        unplanned
+            .send(&parameter.event)
+            .unwrap_err()
+            .contains("prepared delay history")
+    );
+
+    let mut assets = Default::default();
+    let mut with_plan = BlockSource::new_streaming(
+        Some(preset),
+        &preset.params,
+        path,
+        RATE,
+        120.0,
+        None,
+        StreamingSourcePreparation {
+            assets: &mut assets,
+            events: &[&parameter.event],
+            workers: Default::default(),
+        },
+    )
+    .unwrap();
+    with_plan.send(&parameter.event).unwrap();
+
+    let static_project = project(None, 21, 1);
+    let static_preset = &static_project.presets[0];
+    let mut fixed = BlockSource::new(
+        Some(static_preset),
+        &static_preset.params,
+        path,
+        RATE,
+        120.0,
+        None,
+    )
+    .unwrap();
+    let note = oc_engine::interpret::MidiMessage::NoteOn {
+        channel: 0,
+        note: 48,
+        velocity: 90,
+    };
+    with_plan.send(&note).unwrap();
+    fixed.send(&note).unwrap();
+    let transport = oc_host::PluginTransport::new(0, RATE, 120.0);
+    let pcm = with_plan.render(512, RATE, transport.clone());
+    assert!(pcm.iter().any(|sample| sample.abs() > 1e-4));
+    assert_eq!(pcm, fixed.render(512, RATE, transport));
+}
+
+#[test]
+#[cfg(feature = "plugin-host")]
 fn filter_models_3_and_11_are_reachable_and_render_differently() {
     let control_3 = render(&project(None, 3, 1));
     let control_11 = render(&project(None, 11, 1));

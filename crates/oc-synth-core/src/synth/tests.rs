@@ -911,7 +911,7 @@ fn nonfinite_automation_preserves_patch_and_audio() {
             "voice.polyphony",
         ] {
             actual.set_param(key, value);
-            actual.set_normalized_param(key, value);
+            actual.set_normalized_param(key, value).unwrap();
         }
     }
     for _ in 0..4800 {
@@ -999,7 +999,7 @@ fn voice_count_is_bounded_and_deterministic() {
     synth.set_param("voice.polyphony", 4.0);
     assert_eq!(synth.voices.len(), 4);
     assert_eq!(synth.voices.first().unwrap().note, 96);
-    synth.set_normalized_param("voice.polyphony", 1.0);
+    synth.set_normalized_param("voice.polyphony", 1.0).unwrap();
     assert_eq!(synth.patch.polyphony, MAX_VOICES);
     for note in 20..100 {
         synth.note_on(0, note, 100);
@@ -4372,7 +4372,7 @@ fn unison_coefficient_cache_tracks_physical_and_normalized_updates() {
     assert_eq!(synth.unison_ratios[3], 1.0);
     assert!((synth.unison_ratios[6] - 2f64.powf(24.0 / 1200.0)).abs() < f64::EPSILON);
 
-    synth.set_normalized_param("unison.detune", 0.5);
+    synth.set_normalized_param("unison.detune", 0.5).unwrap();
     assert!((synth.patch.detune_cents - 50.0).abs() < f64::EPSILON);
     assert!((synth.unison_ratios[0] - 2f64.powf(-50.0 / 1200.0)).abs() < f64::EPSILON);
 }
@@ -5237,7 +5237,7 @@ fn modulation_route_cache_tracks_patch_and_automation_updates() {
     assert_eq!(&synth.active_mod_routes[..2], &[3, 12]);
     synth.set_param("mod.4.amount", 0.0);
     assert_eq!(&synth.active_mod_routes[..1], &[12]);
-    synth.set_normalized_param("mod.1.amount", 1.0);
+    synth.set_normalized_param("mod.1.amount", 1.0).unwrap();
     assert_eq!(&synth.active_mod_routes[..2], &[0, 12]);
     assert!(!synth.oscillator_b_tuning_modulated);
     synth.set_param("mod.1.destination", 8.0);
@@ -5405,7 +5405,7 @@ fn oscillator_b_ratio_cache_tracks_physical_and_normalized_updates() {
     assert!((synth.oscillator_b_ratio - 2.0_f64.powf(7.0 / 1200.0)).abs() < 1e-12);
     synth.set_param("osc.b.semitones", 12.0);
     assert!((synth.oscillator_b_ratio - 2.0).abs() < f64::EPSILON);
-    synth.set_normalized_param("osc.b.semitones", 0.0);
+    synth.set_normalized_param("osc.b.semitones", 0.0).unwrap();
     assert!((synth.oscillator_b_ratio - 0.25).abs() < f64::EPSILON);
 }
 
@@ -5437,7 +5437,7 @@ fn static_voice_frequency_cache_invalidates_for_pitch_controls() {
     synth.set_param("mod.1.destination", 1.0);
     synth.set_param("mod.1.amount", 0.5);
     assert!(synth.pitch_modulated);
-    synth.set_normalized_param("mod.1.amount", 0.5);
+    synth.set_normalized_param("mod.1.amount", 0.5).unwrap();
     assert!(!synth.pitch_modulated);
 }
 
@@ -5564,6 +5564,49 @@ fn filter_refresh_uses_current_expression_and_continuous_route_slew() {
             last_cutoff
         );
     }
+}
+
+#[test]
+fn normalized_comb_automation_requires_and_reuses_declared_history() {
+    let mut synth = OpenSynth::new(SynthPatch::default());
+    let comb = MidiMessage::PluginParam {
+        name: "filter.model".to_owned(),
+        value: 1.0,
+    };
+    assert!(matches!(
+        synth.set_normalized_param("filter.model", 1.0),
+        Err(SynthParameterEditError::CombHistoryUnavailable(0))
+    ));
+    assert!(synth.send_midi(&comb).unwrap_err().contains("filter 1"));
+    assert_eq!(synth.patch.filter_model, FilterModel::Svf);
+
+    synth.prepare_parameter_events([&comb]);
+    assert_eq!(synth.comb_layout.0, [true, false]);
+    assert_eq!(
+        crate::test_alloc::operations(|| {
+            synth.prepare_parameter_events([&comb]);
+            synth.note_on(0, 60, 96);
+            synth.send_midi(&comb).unwrap();
+            assert_eq!(synth.patch.filter_model, FilterModel::DampedCombNegative);
+            for _ in 0..1024 {
+                assert!(
+                    synth
+                        .next_stereo(48_000)
+                        .iter()
+                        .all(|sample| sample.is_finite())
+                );
+            }
+            synth.set_normalized_param("filter.model", 0.0).unwrap();
+            let _ = synth.next_stereo(48_000);
+            synth.send_midi(&comb).unwrap();
+            let _ = synth.next_stereo(48_000);
+        }),
+        0
+    );
+    assert!(matches!(
+        synth.set_normalized_param("filter2.model", 1.0),
+        Err(SynthParameterEditError::CombHistoryUnavailable(1))
+    ));
 }
 
 #[test]
@@ -8415,7 +8458,9 @@ fn learned_macro_route_moves_the_destination_monotonically() {
     synth.note_on(0, 60, 100);
     let mut previous = 0.0;
     for step in 0..=10 {
-        synth.set_normalized_param("macro.1", f64::from(step) / 10.0);
+        synth
+            .set_normalized_param("macro.1", f64::from(step) / 10.0)
+            .unwrap();
         // The filter coefficient is refreshed at control rate (32 samples).
         for _ in 0..64 {
             synth.next_stereo(48_000);
@@ -10408,7 +10453,7 @@ fn amplitude_fraction_schema_prepared_updates_and_mappings_allocate_nothing() {
                     value.to_bits()
                 );
                 patch.set_param(key, physical);
-                synth.set_normalized_param(key, value);
+                synth.set_normalized_param(key, value).unwrap();
                 synth.set_param(key, physical);
                 for _ in 0..32 {
                     assert!(

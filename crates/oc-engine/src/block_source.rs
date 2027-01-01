@@ -716,12 +716,18 @@ impl BlockSource {
                 let patch = oc_synth::synth::load_project_patch(params, root)?;
                 let synth = match preparation {
                     Some(prep) => {
-                        PreparedSynthPatch::try_new_in(patch, &mut prep.streaming.assets.samples)
-                            .map(|prepared| prepared.into_instrument(tempo))
+                        let mut synth = PreparedSynthPatch::try_new_in(
+                            patch,
+                            &mut prep.streaming.assets.samples,
+                        )
+                        .map_err(|error| error.to_string())?
+                        .into_instrument(tempo);
+                        synth.prepare_parameter_events(prep.streaming.events.iter().copied());
+                        synth
                     }
-                    None => OpenSynth::try_new_with_tempo(patch, tempo),
-                }
-                .map_err(|error| error.to_string())?;
+                    None => OpenSynth::try_new_with_tempo(patch, tempo)
+                        .map_err(|error| error.to_string())?,
+                };
                 Ok(Self::Synth(Box::new(synth)))
             }
             _ if crate::soundfont::is_streaming_source(preset) => {
