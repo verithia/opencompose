@@ -88,6 +88,14 @@ LFO 1 can also build its shape from the 256 points in `lfo.curve.N`.
 The physical setter also accepts 7 with the same behavior as 5 and 6. The
 `lfo.smooth` and `lfoN.smooth` parameters control output smoothing.
 
+An imported geometric path has two outputs. Its original vertex order sets
+the traversal. The main LFO source reads X and the path Y source reads Y.
+Both use the same phase, retrigger, fade and smooth settings. Closed paths
+include the segment back to the starting vertex. Import approximates path
+timing with equal segment durations and interpolates each coordinate with a
+spline. Routes can also apply an imported piecewise-linear transfer curve to
+each input before polarity and auxiliary scaling.
+
 ## 2. LFO parameters
 
 | Parameter | Range | Unit | Default | Patch field |

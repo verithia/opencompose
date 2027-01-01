@@ -871,7 +871,7 @@ fn normalized_discrete_controls_reach_full_domain() {
     assert_eq!(patch.extra_lfos[0].division, 5);
     assert_eq!(
         patch.mod_routes[0].source,
-        super::ModSource::Timbre,
+        super::ModSource::Lfo10Y,
         "normalized source domain reaches the last appended source"
     );
     assert_eq!(
@@ -5278,6 +5278,7 @@ fn auxiliary_source_scales_and_inverts_the_route() {
     sources[ModSource::Macro6 as usize] = 0.0;
     let route = CompiledModRoute {
         source: ModSource::Lfo5 as u8,
+        input_curves: Default::default(),
         auxiliary: Some(ModSource::Macro6 as u8),
         auxiliary_inverted: false,
         bipolar: false,
@@ -5307,6 +5308,7 @@ fn bipolar_route_centres_a_unipolar_source() {
     let mut sources = [0.0; MOD_SOURCE_TABLE.len()];
     let unipolar = CompiledModRoute {
         source: ModSource::Macro1 as u8,
+        input_curves: Default::default(),
         auxiliary: None,
         auxiliary_inverted: false,
         bipolar: false,
@@ -10835,4 +10837,50 @@ fn matrix_pitch_matches_static_pitch_for_granular_and_spectral_sources() {
             assert!(actual != dry, "{waveform:?} {destination:?}");
         }
     }
+}
+
+#[test]
+fn lfo_path_y_only_route_keeps_last_lane_running_across_reset() {
+    use super::{
+        LfoShape, LfoShapeType, ModDestination, ModRoute, ModSource, OpenSynth, SynthPatch,
+    };
+    use std::sync::Arc;
+
+    let mut patch = SynthPatch {
+        mod_routes: vec![ModRoute {
+            source: ModSource::Lfo10Y,
+            destination: ModDestination::OscillatorALevel,
+            amount: 0.5,
+            ..ModRoute::default()
+        }],
+        ..SynthPatch::default()
+    };
+    patch.extra_lfos[8].shape_type = LfoShapeType::Path;
+    let phases = [0.0, 0.25, 0.5, 0.75];
+    let bends = [0.5; 4];
+    patch.extra_lfos[8].shape = Arc::new(LfoShape::from_points(
+        &phases,
+        &[0.1, 0.9, 0.9, 0.1],
+        &bends,
+    ));
+    patch.lfo_path_y[9] = Some(Arc::new(LfoShape::from_points(
+        &phases,
+        &[0.1, 0.1, 0.9, 0.9],
+        &bends,
+    )));
+    let mut synth = OpenSynth::new(patch);
+    synth.prepare_fixed_render();
+    assert_eq!(synth.lfo_lanes, 1 << 9);
+    for _ in 0..12_000 {
+        synth.next_stereo(48_000);
+    }
+    let previous = synth.lfo_runtime[9].path_y;
+    assert!((previous - 0.5).abs() > 0.01);
+    synth.reset_lfo_runtime(9);
+    assert_eq!(synth.lfo_runtime[9].path_y, 0.5);
+    assert_eq!(synth.lfo_runtime[9].output, 0.5);
+    synth.extra_lfo_phases[8] = 0.25;
+    synth.update_lfo_runtime(1.0 / 48_000.0);
+    assert!((synth.lfo_runtime[9].output - 0.9).abs() < 1e-6);
+    assert!((synth.lfo_runtime[9].path_y - 0.1).abs() < 1e-6);
 }

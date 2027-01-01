@@ -47,11 +47,11 @@ describe("OpenSynth parameter catalog", () => {
     expect(SYNTH_CATALOG.groups).toHaveLength(12);
     expect(expandedKeys()).toHaveLength(1582);
     expect(new Set(expandedKeys()).size).toBe(1582);
-    expect(SYNTH_CATALOG.modSources.options).toHaveLength(29);
+    expect(SYNTH_CATALOG.modSources.options).toHaveLength(39);
     expect(SYNTH_CATALOG.modDestinations.options.map(option => option.id)).toEqual(
       Array.from({ length: 82 }, (_, id) => id),
     );
-    expect(SYNTH_CATALOG.modAux.options).toHaveLength(30);
+    expect(SYNTH_CATALOG.modAux.options).toHaveLength(40);
     expect(SYNTH_CATALOG.modLearnTargets).toHaveLength(64);
     expect(SYNTH_CATALOG.unmappedModDestinations).toHaveLength(0);
     expect(SYNTH_CATALOG.filterModels.options).toHaveLength(12);
@@ -103,7 +103,7 @@ describe("OpenSynth parameter catalog", () => {
       { value: 68, label: "Sub Pitch" },
       { value: 69, label: "Sub Fine Tune" },
     ]);
-    expect(enumOptions("modDestination").slice(70)).toEqual(
+    expect(enumOptions("modDestination").slice(70, 80)).toEqual(
       Array.from({ length: 10 }, (_, slot) => ({ value: 70 + slot, label: `LFO ${slot + 1} Rate` })),
     );
   });

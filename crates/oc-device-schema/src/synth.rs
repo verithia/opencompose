@@ -3571,7 +3571,7 @@ const MOD_FIELDS: &[FamilyField] = &[
         label: "synth.param.mod_source",
         unit: SynthUnit::None,
         min: 0.0,
-        max: 28.0,
+        max: 38.0,
         step: 1.0,
         default: 0.0,
         curve: LIN,
@@ -3697,7 +3697,7 @@ const MOD_FIELDS: &[FamilyField] = &[
         label: "synth.param.mod_aux",
         unit: SynthUnit::None,
         min: 0.0,
-        max: 29.0,
+        max: 39.0,
         step: 1.0,
         default: 0.0,
         curve: LIN,
@@ -3754,7 +3754,7 @@ const FXMOD_FIELDS: &[FamilyField] = &[
         label: "synth.param.fxmod_source",
         unit: SynthUnit::None,
         min: 0.0,
-        max: 28.0,
+        max: 38.0,
         step: 1.0,
         default: 0.0,
         curve: LIN,
@@ -4037,10 +4037,20 @@ const MOD_SOURCES: SynthEnum = SynthEnum {
         opt(26, "Amp Env", WORK),
         opt(27, "Pitch Bend", WORK),
         opt(28, "Timbre", WORK),
+        opt(29, "LFO 1 Y", WORK),
+        opt(30, "LFO 2 Y", WORK),
+        opt(31, "LFO 3 Y", WORK),
+        opt(32, "LFO 4 Y", WORK),
+        opt(33, "LFO 5 Y", WORK),
+        opt(34, "LFO 6 Y", WORK),
+        opt(35, "LFO 7 Y", WORK),
+        opt(36, "LFO 8 Y", WORK),
+        opt(37, "LFO 9 Y", WORK),
+        opt(38, "LFO 10 Y", WORK),
     ],
 };
 
-/// `mod.N.aux`: 0 disables the auxiliary source; 1..=29 carry the same source
+/// `mod.N.aux`: 0 disables the auxiliary source; 1..=39 carry the same source
 /// ids as [`MOD_SOURCES`] shifted by one. Labels repeat the source vocabulary on
 /// purpose so the select can name "None" without moving the source ABI.
 const MOD_AUX: SynthEnum = SynthEnum {
@@ -4077,6 +4087,16 @@ const MOD_AUX: SynthEnum = SynthEnum {
         opt(27, "Amp Env", WORK),
         opt(28, "Pitch Bend", WORK),
         opt(29, "Timbre", WORK),
+        opt(30, "LFO 1 Y", WORK),
+        opt(31, "LFO 2 Y", WORK),
+        opt(32, "LFO 3 Y", WORK),
+        opt(33, "LFO 4 Y", WORK),
+        opt(34, "LFO 5 Y", WORK),
+        opt(35, "LFO 6 Y", WORK),
+        opt(36, "LFO 7 Y", WORK),
+        opt(37, "LFO 8 Y", WORK),
+        opt(38, "LFO 9 Y", WORK),
+        opt(39, "LFO 10 Y", WORK),
     ],
 };
 
@@ -6247,9 +6267,9 @@ mod tests {
         assert_eq!(parameter_keys().len(), 1582);
         assert_eq!(catalog.families.len(), 7);
         assert_eq!(catalog.groups.len(), 12);
-        assert_eq!(catalog.mod_sources.options.len(), 29);
+        assert_eq!(catalog.mod_sources.options.len(), 39);
         assert_eq!(catalog.mod_destinations.options.len(), 82);
-        assert_eq!(catalog.mod_aux.options.len(), 30);
+        assert_eq!(catalog.mod_aux.options.len(), 40);
         assert_eq!(catalog.mod_learn_targets.len(), 64);
         assert_eq!(catalog.unmapped_mod_destinations.len(), 0);
         assert_eq!(catalog.filter_models.options.len(), 12);

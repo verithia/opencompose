@@ -335,14 +335,14 @@ The routes are `mod.1` … `mod.64`. Each one has these fields:
 
 | Field | Meaning |
 |---|---|
-| `mod.N.source` | `0` LFO 1, `1` filter envelope, `2` velocity, `3`–`6` macro 1–4, `7` keytrack, `8` aftertouch, `9` mod wheel, `10` step sequencer, `11`–`19` LFO 2–10, `20` env 3, `21` env 4, `22`–`25` macro 5–8, `26` amp envelope, `27` pitch bend, `28` timbre (CC74) |
+| `mod.N.source` | `0` LFO 1, `1` filter envelope, `2` velocity, `3`–`6` macro 1–4, `7` keytrack, `8` aftertouch, `9` mod wheel, `10` step sequencer, `11`–`19` LFO 2–10, `20` env 3, `21` env 4, `22`–`25` macro 5–8, `26` amp envelope, `27` pitch bend, `28` timbre (CC74), `29`–`38` LFO 1–10 path Y |
 | `mod.N.destination` | `0` filter cutoff, `1` global pitch, `2` oscillator mix, `3` resonance, `4` stereo width, `5` pulse width A, `6` ring mod level, `7` wavetable position A, `8` oscillator B tuning, `9` filter drive, `10` oscillator C level, `11` wavetable position C, `12`–`14` filter 2 cutoff/resonance/drive, `15` voice amp, `16`–`21` warp and warp-2 amounts A/B/C, `22` wavetable position B, `23`–`34` source density/position/morph/bend A/B/C, `35` oscillator A level, `36` noise level, `37` sub level, `38` filter wet, `39` filter 2 wet, `40`–`42` oscillator pitch A/B/C, `43`–`45` oscillator fine tune A/B/C, `46`–`48` oscillator pan A/B/C, `49`–`64` Env 1–4 attack/decay/sustain/release in groups of four, `65`–`67` oscillator A/B/C unison detune, `68` sub pitch, `69` sub fine tune, `70`–`79` LFO 1–10 free rates, `80` filter 1 output level, `81` filter 2 output level |
 | `mod.N.amount` | −1…1 |
 | `mod.N.pitch_range` | 0…96 semitones (default `12`; full-scale depth for global pitch, oscillator pitch A/B/C and sub pitch) |
 | `mod.N.bipolar` | recenter a unipolar source on zero |
 | `mod.N.curve` | −1…1 shaping exponent around identity |
 | `mod.N.slew_up`, `mod.N.slew_down` | one-pole rise/fall in seconds |
-| `mod.N.aux`, `mod.N.aux_invert` | second source that multiplies the route depth: `0` none, `1`–`29` the source ids above plus one; `aux_invert` negates it |
+| `mod.N.aux`, `mod.N.aux_invert` | second source that multiplies the route depth: `0` none, `1`–`39` the source ids above plus one; `aux_invert` negates it |
 
 Filter output modulation adds up to two fader units at full depth before
 clamping the fader to 0–2.
@@ -490,6 +490,12 @@ How the mapping behaves:
   modulation depth uses the reported OpenSynth scale. These routes omit
   sample-layer pitch and pan, the wide coarse-tuning control, and octave
   modulation.
+- An imported geometric LFO path runs its X and Y coordinates on one clock.
+  Use the normal LFO source for X and the corresponding **LFO Y** source
+  for Y. The Y source produces zero without a geometric path. The importer
+  approximates path segments with a spline and modulation input curves with
+  up to eight linearly joined points. Review the findings for unsupported
+  shapes and routing controls.
 - Wavetable oscillators can import their own unison detune route. The importer
   converts depth around the stored spread to approximate the source curve in
   cents. OpenSynth limits the resulting half-span to 100 cents. Sample,

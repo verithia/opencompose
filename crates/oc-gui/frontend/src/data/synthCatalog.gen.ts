@@ -2713,7 +2713,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "label": "synth.param.mod_source",
           "unit": "none",
           "min": 0.0,
-          "max": 28.0,
+          "max": 38.0,
           "step": 1.0,
           "default": 0.0,
           "curve": "linear",
@@ -2811,7 +2811,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "label": "synth.param.mod_aux",
           "unit": "none",
           "min": 0.0,
-          "max": 29.0,
+          "max": 39.0,
           "step": 1.0,
           "default": 0.0,
           "curve": "linear",
@@ -2862,7 +2862,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "label": "synth.param.fxmod_source",
           "unit": "none",
           "min": 0.0,
-          "max": 28.0,
+          "max": 38.0,
           "step": 1.0,
           "default": 0.0,
           "curve": "linear",
@@ -3184,6 +3184,56 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 28,
         "label": "Timbre",
+        "status": "working"
+      },
+      {
+        "id": 29,
+        "label": "LFO 1 Y",
+        "status": "working"
+      },
+      {
+        "id": 30,
+        "label": "LFO 2 Y",
+        "status": "working"
+      },
+      {
+        "id": 31,
+        "label": "LFO 3 Y",
+        "status": "working"
+      },
+      {
+        "id": 32,
+        "label": "LFO 4 Y",
+        "status": "working"
+      },
+      {
+        "id": 33,
+        "label": "LFO 5 Y",
+        "status": "working"
+      },
+      {
+        "id": 34,
+        "label": "LFO 6 Y",
+        "status": "working"
+      },
+      {
+        "id": 35,
+        "label": "LFO 7 Y",
+        "status": "working"
+      },
+      {
+        "id": 36,
+        "label": "LFO 8 Y",
+        "status": "working"
+      },
+      {
+        "id": 37,
+        "label": "LFO 9 Y",
+        "status": "working"
+      },
+      {
+        "id": 38,
+        "label": "LFO 10 Y",
         "status": "working"
       }
     ]
@@ -3761,6 +3811,56 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 29,
         "label": "Timbre",
+        "status": "working"
+      },
+      {
+        "id": 30,
+        "label": "LFO 1 Y",
+        "status": "working"
+      },
+      {
+        "id": 31,
+        "label": "LFO 2 Y",
+        "status": "working"
+      },
+      {
+        "id": 32,
+        "label": "LFO 3 Y",
+        "status": "working"
+      },
+      {
+        "id": 33,
+        "label": "LFO 4 Y",
+        "status": "working"
+      },
+      {
+        "id": 34,
+        "label": "LFO 5 Y",
+        "status": "working"
+      },
+      {
+        "id": 35,
+        "label": "LFO 6 Y",
+        "status": "working"
+      },
+      {
+        "id": 36,
+        "label": "LFO 7 Y",
+        "status": "working"
+      },
+      {
+        "id": 37,
+        "label": "LFO 8 Y",
+        "status": "working"
+      },
+      {
+        "id": 38,
+        "label": "LFO 9 Y",
+        "status": "working"
+      },
+      {
+        "id": 39,
+        "label": "LFO 10 Y",
         "status": "working"
       }
     ]

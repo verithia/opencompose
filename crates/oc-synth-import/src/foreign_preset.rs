@@ -320,6 +320,10 @@ impl ForeignPreset {
         let mut patch = SynthPatch::default();
         let data = &self.data;
         let source_seed = self.source_seed();
+        let lfo_paths: [_; 10] = std::array::from_fn(|index| {
+            data.get(format!("LFO{index}")).and_then(geometric_lfo_path)
+        });
+        let available_path_outputs = lfo_paths.each_ref().map(Option::is_some);
         let voice_modulations: Vec<_> = (0..MOD_SLOT_COUNT)
             .filter_map(|index| data.get(format!("ModSlot{index}")))
             .filter_map(VoiceModulation::from_row)
@@ -332,7 +336,8 @@ impl ForeignPreset {
             level > 0.0
                 || (enabled(oscillator, index == 0)
                     && voice_modulations.iter().any(|route| {
-                        route.targets_sample_level(index, kind) && route.can_raise_level()
+                        route.targets_sample_level(index, kind)
+                            && route.can_raise_level(&available_path_outputs)
                     }))
         };
         let osc_a = data.get("Oscillator0");
@@ -746,13 +751,14 @@ impl ForeignPreset {
         patch.lfo_smooth = lfo_percent(lfo0, "kParamSmooth");
         patch.lfo_rise = lfo_seconds(lfo0, "kParamRise");
         patch.lfo_delay = lfo_seconds(lfo0, "kParamDelay");
-        let (shape_type, shape) = lfo_shape_diagnosed(lfo0, diagnostics);
+        let (shape_type, shape) = lfo_shape_diagnosed(lfo0, lfo_paths[0].as_ref(), diagnostics);
         patch.lfo_shape_type = shape_type;
         patch.lfo_shape = std::sync::Arc::new(shape);
 
         for (offset, settings) in patch.extra_lfos.iter_mut().enumerate() {
             let module = data.get(format!("LFO{}", offset + 1));
-            let (shape_type, shape) = lfo_shape_diagnosed(module, diagnostics);
+            let (shape_type, shape) =
+                lfo_shape_diagnosed(module, lfo_paths[offset + 1].as_ref(), diagnostics);
             *settings = LfoSettings {
                 rate: lfo_rate(module),
                 shape_type,
@@ -769,6 +775,8 @@ impl ForeignPreset {
                 ..LfoSettings::default()
             };
         }
+
+        patch.lfo_path_y = lfo_paths.map(|path| path.map(|[_, y]| std::sync::Arc::new(y)));
 
         // ---- macros / voice / global -------------------------------------
         for index in 0..8 {
@@ -878,7 +886,7 @@ impl ForeignPreset {
             // LFO 5 x Macro 6). It is kept as a live source rather than folded
             // into the amount, so a macro at 0 gates the route now and a later
             // macro change brings it back without re-importing.
-            let auxiliary = match route.auxiliary() {
+            let auxiliary = match route.auxiliary(&available_path_outputs) {
                 Ok(source) => source,
                 Err(id) => {
                     diagnostics.record(
@@ -891,7 +899,7 @@ impl ForeignPreset {
                     continue;
                 }
             };
-            let Some(source) = mod_source(source_id) else {
+            let Some(source) = import_mod_source(source_id, &available_path_outputs) else {
                 diagnostics.record(
                     format!("mod-source:{source_id}"),
                     format!("Modulation source {source_id} is unavailable; the route is omitted."),
@@ -1005,24 +1013,97 @@ impl ForeignPreset {
                     context,
                 );
             }
+            let input_curves = std::array::from_fn(|index| {
+                let control = ["kParamMainCurveData", "kParamAuxCurveData"][index];
+                if (index == 1 && auxiliary.is_none()) || !flag(Some(route.row), control, false) {
+                    return None;
+                }
+                let curve = route
+                    .row
+                    .get("flex")
+                    .and_then(|curves| curves.get(index))
+                    .and_then(mod_input_curve);
+                let (kind, class, message) = if curve.is_some() {
+                    (
+                        ImportWarningKind::Approximation,
+                        "mod-input-curve-linear",
+                        "Modulation input curve uses linear interpolation between its control points.",
+                    )
+                } else {
+                    (
+                        ImportWarningKind::Unsupported,
+                        "mod-input-curve-unavailable",
+                        "Modulation input curve exceeds the supported size or is malformed; the route uses an unshaped input.",
+                    )
+                };
+                diagnostics.record(class, message, ImportContext { kind, ..context });
+                curve
+            });
+            if input_curves.iter().any(Option::is_some)
+                && ["kParamCurveIn", "kParamCurveOut", "kParamAuxCurve"]
+                    .iter()
+                    .any(|key| plain_num(Some(route.row), key).is_some_and(|value| value != 0.0))
+            {
+                diagnostics.record(
+                    "mod-input-curve-shaping",
+                    "Additional modulation curve shaping is unavailable; the route uses its imported transfer points.",
+                    ImportContext { kind: ImportWarningKind::Approximation, ..context },
+                );
+            }
             patch.mod_routes.push(ModRoute {
                 source,
                 destination,
-                amount,
+                amount: if bipolar
+                    && !mod_source_is_bipolar(source)
+                    && (input_curves[0].is_some()
+                        || matches!(
+                            destination,
+                            ModDestination::OscillatorALevel
+                                | ModDestination::OscillatorMix
+                                | ModDestination::OscillatorCLevel
+                                | ModDestination::NoiseLevel
+                                | ModDestination::SubLevel
+                        )) {
+                    amount * 0.5
+                } else {
+                    amount
+                },
                 bipolar,
                 auxiliary,
                 auxiliary_inverted,
+                input_curves,
                 pitch_range: oscillator_control
                     .and_then(OscillatorRouteControl::semitone_range)
                     .unwrap_or_else(|| ModRoute::default().pitch_range),
                 ..ModRoute::default()
             });
         }
-        // Deliberately not mapped yet: per-route curves (`flex`,
-        // `kParamMainCurveData`/`kParamAuxCurveData`), `kParamCurveIn/Out`,
-        // slew (`kParamSmoothRise/Fall`), `kParamDelayOffset` and
-        // `kParamOut`. Their scaling is not modelled here, so the patch keeps the
-        // neutral defaults and the raw the preset file retains them.
+        // Deliberately not mapped yet: additional per-route `kParamCurveIn/Out`,
+        // slew (`kParamSmoothRise/Fall`), and `kParamDelayOffset`. The preset
+        // file retains these controls when the patch uses neutral defaults.
+
+        if noise
+            .and_then(|module| module.get("NoiseOsc3"))
+            .and_then(|module| module.get("relativePathToNoiseSample"))
+            .and_then(Value::as_str)
+            .is_some_and(|path| !path.trim().is_empty())
+            && enabled(noise, false)
+            && (patch.noise_level > 0.0
+                || patch
+                    .mod_routes
+                    .iter()
+                    .any(|route| route.destination == ModDestination::NoiseLevel))
+        {
+            diagnostics.record(
+                "noise-sample",
+                "Imported noise uses the built-in generator in place of the referenced noise sample.",
+                ImportContext {
+                    kind: ImportWarningKind::Approximation,
+                    activity: ImportActivity::Active,
+                    scope: ImportScope::Oscillator,
+                },
+            );
+        }
 
         // ---- FX racks ----------------------------------------------------
         // the preset's Main rack is the only serial chain; Bus 1/2 are parallel
@@ -1030,7 +1111,8 @@ impl ForeignPreset {
         // are skipped level-neutrally (the dry path passes unchanged) with a
         // warning instead of being guessed into an unrelated effect.
         let imported_fx = import_fx(data, diagnostics);
-        patch.fx_mod_routes = import_fx_mod_routes(data, &imported_fx, diagnostics);
+        patch.fx_mod_routes =
+            import_fx_mod_routes(data, &imported_fx, &available_path_outputs, diagnostics);
         patch.fx = imported_fx.modules;
 
         // ---- optional wavetable assets -----------------------------------
@@ -2321,8 +2403,21 @@ fn lfo_seconds(module: Option<&Value>, key: &str) -> f64 {
 /// engine value is `1 - y`; `numPoints` counts segments.
 fn lfo_shape_diagnosed(
     module: Option<&Value>,
+    geometry: Option<&[LfoShape; 2]>,
     diagnostics: &mut ImportDiagnostics,
 ) -> (LfoShapeType, LfoShape) {
+    if let Some([x, _]) = geometry {
+        diagnostics.record(
+            "lfo-path-geometry",
+            "LFO path uses evenly timed spline segments; stored path bends may differ.",
+            ImportContext {
+                kind: ImportWarningKind::Approximation,
+                activity: ImportActivity::Unknown,
+                scope: ImportScope::Preset,
+            },
+        );
+        return (LfoShapeType::Path, *x);
+    }
     if let Some(module) = module {
         for key in ["pathData", "curveData"] {
             if let Some(data) = module.get(key)
@@ -2361,6 +2456,32 @@ fn lfo_shape(module: Option<&Value>) -> (LfoShapeType, LfoShape) {
             None => (LfoShapeType::Curve, LfoShape::triangle()),
         },
     }
+}
+
+/// Geometric paths store the coordinates of successive vertices. The first
+/// coordinate is a value, so point order must survive even when X reverses.
+fn geometric_lfo_path(module: &Value) -> Option<[LfoShape; 2]> {
+    if plain_str(Some(module), "kParamType") != Some("Path") {
+        return None;
+    }
+    let data = module.get("pathData")?;
+    let open = data.get("isOpen")?.as_bool()?;
+    let x = data.get("xVals")?.as_array()?;
+    let y = data.get("yVals")?.as_array()?;
+    let points = x.len().min(y.len());
+    if !(2..=oc_synth_core::synth::LFO_SHAPE_POINTS).contains(&points) {
+        return None;
+    }
+    let intervals = if open { points - 1 } else { points };
+    let mut shapes = [LfoShape::triangle(); 2];
+    for (coordinate, values) in shapes.iter_mut().zip([x, y]) {
+        coordinate.points = points;
+        for (index, value) in values.iter().take(points).enumerate() {
+            coordinate.x[index] = index as f32 / intervals as f32;
+            coordinate.y[index] = value.as_f64()?.clamp(0.0, 1.0) as f32;
+        }
+    }
+    Some(shapes)
 }
 
 fn shape_from_data(data: &Value) -> Option<LfoShape> {
@@ -2450,13 +2571,54 @@ fn mod_source(id: i64) -> Option<ModSource> {
         // Skipped because the engine has no counterpart:
         //   0 unused, 20 noise audio, 21..24 note random/alternating,
         //   33 pitch bend, 34..36 MPE X/Y/Z, 37 release velocity, 38 fixed,
-        //   39..44/47/48 unidentified, 49..54 oscillator/filter audio, 55..59 bookkeeping.
+        //   39..48 handled through path availability, 49..54 oscillator/filter audio, 55..59 bookkeeping.
         _ => None,
     }
 }
 
+/// The secondary output is usable only when its lane has an imported path.
+fn import_mod_source(id: i64, paths: &[bool; 10]) -> Option<ModSource> {
+    const PATH_SOURCES: [ModSource; 10] = [
+        ModSource::LfoY,
+        ModSource::Lfo2Y,
+        ModSource::Lfo3Y,
+        ModSource::Lfo4Y,
+        ModSource::Lfo5Y,
+        ModSource::Lfo6Y,
+        ModSource::Lfo7Y,
+        ModSource::Lfo8Y,
+        ModSource::Lfo9Y,
+        ModSource::Lfo10Y,
+    ];
+    let lane = usize::try_from(id.checked_sub(39)?).ok();
+    if let Some(lane) = lane.filter(|&lane| lane < paths.len()) {
+        return paths[lane].then_some(PATH_SOURCES[lane]);
+    }
+    mod_source(id)
+}
+
+fn mod_input_curve(data: &Value) -> Option<oc_synth_core::synth::ModInputCurve> {
+    use oc_synth_core::synth::{MOD_INPUT_CURVE_POINTS, ModInputCurve};
+    let x = data.get("xVals")?.as_array()?;
+    let y = data.get("yVals")?.as_array()?;
+    let points = number_as_i64(data.get("numPoints")?)?.checked_add(1)?;
+    let points = usize::try_from(points).ok()?;
+    if points > MOD_INPUT_CURVE_POINTS || points > x.len().min(y.len()) {
+        return None;
+    }
+    let mut coordinates = [[0.0; 2]; MOD_INPUT_CURVE_POINTS];
+    for (coordinate, (x, y)) in coordinates[..points].iter_mut().zip(x.iter().zip(y)) {
+        *coordinate = [x.as_f64()? as f32, (1.0 - y.as_f64()?) as f32];
+    }
+    ModInputCurve::from_points(&coordinates[..points])
+}
+
 fn modulation_amount(module: &Value) -> Option<f64> {
     let amount = plain_num(Some(module), "kParamAmount")? / 100.0;
+    let output = plain_num(Some(module), "kParamOut")
+        .unwrap_or(100.0)
+        .clamp(0.0, 100.0);
+    let amount = amount * output / 100.0;
     (amount != 0.0 && !flag(Some(module), "kParamBypass", false)).then_some(amount)
 }
 
@@ -2467,6 +2629,7 @@ struct VoiceModulation<'a> {
     destination_instance: Option<i64>,
     source_id: i64,
     auxiliary_source: Option<&'a Value>,
+    row: &'a Value,
     amount: f64,
     bipolar: bool,
     inverted_auxiliary: bool,
@@ -2496,13 +2659,14 @@ impl<'a> VoiceModulation<'a> {
             destination_instance: row.get("destModuleID").and_then(number_as_i64),
             source_id,
             auxiliary_source: sources.get(1),
+            row,
             amount,
             bipolar: flag(Some(row), "kParamBipolar", false),
             inverted_auxiliary: flag(Some(row), "kParamAuxInverted", false),
         })
     }
 
-    fn auxiliary(self) -> Result<Option<ModSource>, String> {
+    fn auxiliary(self, paths: &[bool; 10]) -> Result<Option<ModSource>, String> {
         let Some(value) = self.auxiliary_source.filter(|value| !value.is_null()) else {
             return Ok(None);
         };
@@ -2510,7 +2674,9 @@ impl<'a> VoiceModulation<'a> {
         match id {
             // An absent source or a fixed unity multiplier has no dynamic input.
             0 | FIXED_MOD_SOURCE => Ok(None),
-            _ => mod_source(id).map(Some).ok_or_else(|| id.to_string()),
+            _ => import_mod_source(id, paths)
+                .map(Some)
+                .ok_or_else(|| id.to_string()),
         }
     }
 
@@ -2520,8 +2686,11 @@ impl<'a> VoiceModulation<'a> {
             && (self.destination_module == "Oscillator" || self.destination_module == kind)
     }
 
-    fn can_raise_level(self) -> bool {
-        let (Some(source), Ok(auxiliary)) = (mod_source(self.source_id), self.auxiliary()) else {
+    fn can_raise_level(self, paths: &[bool; 10]) -> bool {
+        let (Some(source), Ok(auxiliary)) = (
+            import_mod_source(self.source_id, paths),
+            self.auxiliary(paths),
+        ) else {
             return false;
         };
         self.bipolar
@@ -3209,6 +3378,7 @@ fn fx_mod_param(fx_type: SynthFxType, parameter: &str) -> Option<FxParam> {
 fn import_fx_mod_routes(
     data: &Value,
     imported: &ImportedFx,
+    paths: &[bool; 10],
     diagnostics: &mut ImportDiagnostics,
 ) -> Vec<FxModRoute> {
     let mut routes = Vec::new();
@@ -3286,7 +3456,7 @@ fn import_fx_mod_routes(
             );
             continue;
         };
-        let Some(source) = source_id.and_then(mod_source) else {
+        let Some(source) = source_id.and_then(|id| import_mod_source(id, paths)) else {
             let id = source_id.map_or_else(|| "missing".to_owned(), |id| id.to_string());
             diagnostics.record(
                 format!("fx-route-source:{id}"),
@@ -4068,7 +4238,7 @@ mod tests {
             assert!(shape_from_data(&data).is_none());
             let module = json!({"curveData": data});
             let mut diagnostics = ImportDiagnostics::default();
-            lfo_shape_diagnosed(Some(&module), &mut diagnostics);
+            lfo_shape_diagnosed(Some(&module), None, &mut diagnostics);
             assert!(!diagnostics.is_empty());
         }
         assert!(
@@ -6500,6 +6670,98 @@ mod tests {
                 .all(|(a, b)| (a - b).abs() < 1e-6)
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn modulation_output_scaling_applies_before_asset_demand() {
+        let route = |output| {
+            json!({
+                "source": [16, 0], "destModuleTypeString": "SampleOsc",
+                "destModuleID": 0, "destModuleParamName": "kParamVolume",
+                "plainParams": { "kParamAmount": 80.0, "kParamOut": output }
+            })
+        };
+        assert_eq!(modulation_amount(&route(None)), Some(0.8));
+        assert_eq!(modulation_amount(&route(Some(25.0))), Some(0.2));
+        assert!(VoiceModulation::from_row(&route(Some(0.0))).is_none());
+    }
+
+    #[test]
+    fn path_outputs_shape_oscillator_gain_with_velocity_and_amp_envelope() {
+        let data = json!({
+            "Oscillator0": { "plainParams": { "kParamVolume": 0.0 } },
+            "Env0": { "plainParams": { "kParamAttack": 0.01, "kParamRelease": 0.01 } },
+            "LFO0": {
+                "plainParams": { "kParamType": "Path", "kParamRate": 2.0 },
+                "pathData": {
+                    "isOpen": false, "numPoints": 2,
+                    "xVals": [0.8, 0.8], "yVals": [0.75, 0.75],
+                    "curveVals": [0.0, 0.0]
+                }
+            },
+            "ModSlot0": {
+                "source": [39, 6], "destModuleTypeString": "Oscillator",
+                "destModuleID": 0, "destModuleParamName": "kParamVolume",
+                "plainParams": {
+                    "kParamAmount": 100.0, "kParamBipolar": 1.0,
+                    "kParamMainCurveData": 1.0, "kParamAuxCurveData": 1.0
+                },
+                "flex": [
+                    { "numPoints": 1, "xVals": [0.0, 1.0], "yVals": [1.0, 0.0] },
+                    { "numPoints": 1, "xVals": [0.0, 1.0], "yVals": [0.0, 1.0] }
+                ]
+            }
+        });
+        let render = |patch, velocity| {
+            let mut synth = oc_synth_core::synth::OpenSynth::new(patch);
+            synth.note_on(0, 60, velocity);
+            (0..1600)
+                .map(|frame| {
+                    if frame == 800 {
+                        synth.note_off(0, 60);
+                    }
+                    synth.next_stereo(48_000)
+                })
+                .collect::<Vec<_>>()
+        };
+        let rms = |frames: &[[f32; 2]]| {
+            (frames
+                .iter()
+                .flatten()
+                .map(|&sample| (sample as f64).powi(2))
+                .sum::<f64>()
+                / (frames.len() * 2) as f64)
+                .sqrt()
+        };
+        let assert_gain = |patch: &SynthPatch, velocity, gain| {
+            let actual = render(patch.clone(), velocity);
+            let mut baked = patch.clone();
+            baked.mod_routes.clear();
+            baked.oscillator_a_level = gain;
+            let expected = render(baked, velocity);
+            assert!(rms(&actual[480..800]) > 1e-4);
+            assert!(rms(&actual[..80]) < rms(&actual[480..800]) * 0.4);
+            assert!(rms(&actual[1280..]) < 1e-6);
+            for (actual, expected) in actual.iter().flatten().zip(expected.iter().flatten()) {
+                assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
+            }
+            actual
+        };
+
+        let patch = synthetic_preset(data.clone()).to_synth_patch(None);
+        assert_eq!(patch.oscillator_a_level, 0.0);
+        assert_eq!(patch.mod_routes[0].source, ModSource::LfoY);
+        assert_eq!(patch.mod_routes[0].auxiliary, Some(ModSource::Lfo));
+        assert_gain(&patch, 127, ((0.75f64 - 0.5) * (1.0 - 0.8)).powi(2));
+
+        let mut data = data;
+        data["ModSlot0"]["source"][1] = json!(16);
+        data["ModSlot0"]["plainParams"]["kParamAuxCurveData"] = json!(0.0);
+        let patch = synthetic_preset(data).to_synth_patch(None);
+        let loud = assert_gain(&patch, 127, (0.75f64 - 0.5).powi(2));
+        let quiet = assert_gain(&patch, 64, ((0.75f64 - 0.5) * 64.0 / 127.0).powi(2));
+        let ratio = rms(&quiet[480..800]) / rms(&loud[480..800]);
+        assert!((ratio - (64.0f64 / 127.0).powi(2)).abs() < 1e-4);
     }
 
     #[test]

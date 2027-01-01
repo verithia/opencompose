@@ -45,6 +45,16 @@ impl ModSource {
                     | Self::Lfo8
                     | Self::Lfo9
                     | Self::Lfo10
+                    | Self::LfoY
+                    | Self::Lfo2Y
+                    | Self::Lfo3Y
+                    | Self::Lfo4Y
+                    | Self::Lfo5Y
+                    | Self::Lfo6Y
+                    | Self::Lfo7Y
+                    | Self::Lfo8Y
+                    | Self::Lfo9Y
+                    | Self::Lfo10Y
             )
     }
 
@@ -82,7 +92,7 @@ struct LfoRateRoute {
 pub(super) struct LfoRateModulation {
     routes: [LfoRateRoute; MAX_MOD_ROUTES],
     count: usize,
-    source_mask: u32,
+    source_mask: u64,
     ticks: bool,
     base: [f64; 10],
     rate_x10: [bool; 10],

@@ -369,6 +369,10 @@ impl LfoShape {
     }
 }
 
+fn no_path_coordinates(paths: &[Option<Arc<LfoShape>>; 10]) -> bool {
+    paths.iter().all(Option::is_none)
+}
+
 fn is_default_shape(shape: &Arc<LfoShape>) -> bool {
     // Playback only looks at active points. A later partial array edit can
     // expose stored values beyond them, so omission needs full equality.
@@ -750,10 +754,20 @@ pub enum ModSource {
     PitchBend,
     /// Per-voice CC74 timbre/slide, centred on 0.5.
     Timbre,
+    LfoY,
+    Lfo2Y,
+    Lfo3Y,
+    Lfo4Y,
+    Lfo5Y,
+    Lfo6Y,
+    Lfo7Y,
+    Lfo8Y,
+    Lfo9Y,
+    Lfo10Y,
 }
 
 /// Physical order of [`ModSource`]; also the `mod.*.source` ABI.
-const MOD_SOURCE_TABLE: [ModSource; 29] = [
+const MOD_SOURCE_TABLE: [ModSource; 39] = [
     ModSource::Lfo,
     ModSource::FilterEnvelope,
     ModSource::Velocity,
@@ -783,6 +797,16 @@ const MOD_SOURCE_TABLE: [ModSource; 29] = [
     ModSource::AmpEnvelope,
     ModSource::PitchBend,
     ModSource::Timbre,
+    ModSource::LfoY,
+    ModSource::Lfo2Y,
+    ModSource::Lfo3Y,
+    ModSource::Lfo4Y,
+    ModSource::Lfo5Y,
+    ModSource::Lfo6Y,
+    ModSource::Lfo7Y,
+    ModSource::Lfo8Y,
+    ModSource::Lfo9Y,
+    ModSource::Lfo10Y,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -916,6 +940,71 @@ impl ModDestination {
     }
 }
 
+/// Maximum number of breakpoints on a modulation input transfer curve.
+pub const MOD_INPUT_CURVE_POINTS: usize = 8;
+
+/// Bounded, piecewise-linear transfer of a normalized modulation input.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "ModInputCurveState")]
+pub struct ModInputCurve {
+    points: [[f32; 2]; MOD_INPUT_CURVE_POINTS],
+    len: u8,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModInputCurveState {
+    points: [[f32; 2]; MOD_INPUT_CURVE_POINTS],
+    len: u8,
+}
+
+impl TryFrom<ModInputCurveState> for ModInputCurve {
+    type Error = &'static str;
+
+    fn try_from(state: ModInputCurveState) -> Result<Self, Self::Error> {
+        state
+            .points
+            .get(..usize::from(state.len))
+            .and_then(Self::from_points)
+            .ok_or("modulation input curve needs ordered, finite breakpoints")
+    }
+}
+
+impl ModInputCurve {
+    pub fn from_points(points: &[[f32; 2]]) -> Option<Self> {
+        if !(2..=MOD_INPUT_CURVE_POINTS).contains(&points.len())
+            || points.iter().flatten().any(|value| !value.is_finite())
+            || points.windows(2).any(|pair| pair[0][0] > pair[1][0])
+        {
+            return None;
+        }
+        let mut curve = Self {
+            points: [[0.0; 2]; MOD_INPUT_CURVE_POINTS],
+            len: points.len() as u8,
+        };
+        for (target, point) in curve.points.iter_mut().zip(points) {
+            *target = point.map(|value| value.clamp(0.0, 1.0));
+        }
+        Some(curve)
+    }
+
+    #[inline]
+    fn value(&self, input: f64) -> f64 {
+        let points = &self.points[..usize::from(self.len).clamp(2, MOD_INPUT_CURVE_POINTS)];
+        let input = input.clamp(0.0, 1.0);
+        let high = points.partition_point(|point| f64::from(point[0]) <= input);
+        if high == 0 {
+            return f64::from(points[0][1]).clamp(0.0, 1.0);
+        }
+        let [x, y] = points[high - 1].map(f64::from);
+        let Some(end) = points.get(high) else {
+            return y.clamp(0.0, 1.0);
+        };
+        let [end_x, end_y] = end.map(f64::from);
+        (y + (end_y - y) * (input - x) / (end_x - x)).clamp(0.0, 1.0)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModRoute {
@@ -935,6 +1024,9 @@ pub struct ModRoute {
     /// Negates the auxiliary source.
     #[serde(default, skip_serializing_if = "is_false")]
     pub auxiliary_inverted: bool,
+    /// Transfer curves for the primary and auxiliary inputs, before polarity.
+    #[serde(default, skip_serializing_if = "curves_are_absent")]
+    pub input_curves: [Option<ModInputCurve>; 2],
     /// Shape exponent -1..1 applied to the route signal (0 is identity).
     #[serde(
         default = "default_mod_route_curve",
@@ -980,6 +1072,7 @@ impl Default for ModRoute {
             bipolar: schema_discrete_default("mod.1.bipolar") >= 0.5,
             auxiliary: None,
             auxiliary_inverted: schema_discrete_default("mod.1.aux_invert") >= 0.5,
+            input_curves: Default::default(),
             curve: schema_dsp_default("mod.1.curve"),
             slew_up: schema_dsp_default("mod.1.slew_up"),
             slew_down: schema_dsp_default("mod.1.slew_down"),
@@ -1647,6 +1740,10 @@ pub struct SynthPatch {
     // LFO 2..LFO 10; LFO 1 keeps the flat fields above for ABI stability.
     #[serde(default)]
     pub extra_lfos: [LfoSettings; 9],
+    /// Optional second coordinates for geometric paths. A lane shares phase,
+    /// rate, retriggering, and fade between its two outputs.
+    #[serde(default, skip_serializing_if = "no_path_coordinates")]
+    pub lfo_path_y: [Option<Arc<LfoShape>>; 10],
     pub step_rate: f64,
     pub step_sync: bool,
     pub step_division: usize,
@@ -1824,6 +1921,7 @@ impl Default for SynthPatch {
             lfo_phase: schema_dsp_default("lfo.phase"),
             lfo_rate_x10: schema_discrete_default("lfo.rate_x10") >= 0.5,
             extra_lfos: std::array::from_fn(|_| LfoSettings::default()),
+            lfo_path_y: Default::default(),
             step_rate: STEP_RATE_HZ.default,
             step_sync: schema_discrete_default("step.sync") >= 0.5,
             step_division: schema_discrete_default("step.division") as usize,
@@ -2579,6 +2677,10 @@ fn default_extra_lfo_bend() -> f64 {
 
 fn default_extra_lfo_smooth() -> f64 {
     schema_dsp_default("lfo2.smooth")
+}
+
+fn curves_are_absent(curves: &[Option<ModInputCurve>; 2]) -> bool {
+    curves.iter().all(Option::is_none)
 }
 
 fn default_mod_route_curve() -> f64 {
@@ -3757,37 +3859,10 @@ pub fn macro_mod_source(index: usize) -> Option<ModSource> {
 }
 
 fn mod_source_from_value(value: f64) -> ModSource {
-    match value.round() as i32 {
-        1 => ModSource::FilterEnvelope,
-        2 => ModSource::Velocity,
-        3 => ModSource::Macro1,
-        4 => ModSource::Macro2,
-        5 => ModSource::Macro3,
-        6 => ModSource::Macro4,
-        7 => ModSource::Keytrack,
-        8 => ModSource::Aftertouch,
-        9 => ModSource::ModWheel,
-        10 => ModSource::Step,
-        11 => ModSource::Lfo2,
-        12 => ModSource::Lfo3,
-        13 => ModSource::Lfo4,
-        14 => ModSource::Lfo5,
-        15 => ModSource::Lfo6,
-        16 => ModSource::Lfo7,
-        17 => ModSource::Lfo8,
-        18 => ModSource::Lfo9,
-        19 => ModSource::Lfo10,
-        20 => ModSource::Env3,
-        21 => ModSource::Env4,
-        22 => ModSource::Macro5,
-        23 => ModSource::Macro6,
-        24 => ModSource::Macro7,
-        25 => ModSource::Macro8,
-        26 => ModSource::AmpEnvelope,
-        27 => ModSource::PitchBend,
-        28 => ModSource::Timbre,
-        _ => ModSource::Lfo,
-    }
+    MOD_SOURCE_TABLE
+        .get(value.round() as usize)
+        .copied()
+        .unwrap_or(ModSource::Lfo)
 }
 
 /// Project-parameter destination order. Append entries to preserve stored ids.
@@ -4863,6 +4938,7 @@ struct LfoRuntime {
     output: f64,
     /// One-pole state for the per-LFO `Smooth` parameter.
     smooth_state: f64,
+    path_y: f64,
     /// Seconds since the LFO phase was last reset.
     age: f64,
     smooth_coeff: f64,
@@ -5090,12 +5166,12 @@ pub struct OpenSynth {
     /// FX modulation routes, evaluated at [`FX_MOD_CONTROL_INTERVAL`] samples.
     compiled_fx_mod_routes: [CompiledFxModRoute; MAX_FX_MOD_ROUTES],
     compiled_fx_mod_route_count: usize,
-    fx_mod_source_mask: u32,
+    fx_mod_source_mask: u64,
     fx_mod_countdown: u32,
     /// Bit i is set when any active route uses `MOD_SOURCE_TABLE[i]`.
-    active_source_mask: u32,
-    envelope_source_mask: u32,
-    audio_source_mask: u32,
+    active_source_mask: u64,
+    envelope_source_mask: u64,
+    audio_source_mask: u64,
     /// Auxiliary envelope lanes that can contribute to a fixed offline program.
     aux_envelopes: u8,
     /// Amplitude, filter, Env3 and Env4 curves.
@@ -5796,6 +5872,7 @@ impl OpenSynth {
                 source: 0,
                 auxiliary: None,
                 auxiliary_inverted: false,
+                input_curves: Default::default(),
                 bipolar: false,
                 destination: ModDestination::FilterCutoff,
                 amount: 0.0,
@@ -7211,6 +7288,7 @@ impl OpenSynth {
                 source: route.source as u8,
                 auxiliary: route.auxiliary.map(|source| source as u8),
                 auxiliary_inverted: route.auxiliary.is_some() && route.auxiliary_inverted,
+                input_curves: route.input_curves,
                 bipolar: route.bipolar,
                 destination: route.destination,
                 amount: route.amount * scale,
@@ -7373,11 +7451,14 @@ impl OpenSynth {
     }
 
     /// Shared source snapshot for the global matrix and FX rack.
-    fn global_modulation_sources(&self, mask: u32) -> [f64; MOD_SOURCE_TABLE.len()] {
+    fn global_modulation_sources(&self, mask: u64) -> [f64; MOD_SOURCE_TABLE.len()] {
         let mut values = [0.0; MOD_SOURCE_TABLE.len()];
         values[ModSource::Lfo as usize] = self.lfo_runtime[0].output;
         for index in 0..9 {
             values[ModSource::Lfo2 as usize + index] = self.lfo_runtime[index + 1].output;
+        }
+        for (index, runtime) in self.lfo_runtime.iter().enumerate() {
+            values[ModSource::LfoY as usize + index] = runtime.path_y;
         }
         if mask & (1 << ModSource::Step as u32) != 0 {
             values[ModSource::Step as usize] = step_value_at(
@@ -7556,7 +7637,8 @@ impl OpenSynth {
             let runtime = &mut self.lfo_runtime[index];
             runtime.triangle = shape.is_triangle();
             runtime.smooth_coeff = smoothing_coefficient(smooth, MAX_LFO_SMOOTH_SECONDS, sr);
-            runtime.direct_triangle = runtime.triangle
+            runtime.direct_triangle = self.patch.lfo_path_y[index].is_none()
+                && runtime.triangle
                 && matches!(kind, LfoShapeType::Curve | LfoShapeType::Path)
                 && bend == 0.0
                 && delay <= 0.0
@@ -7896,6 +7978,12 @@ impl OpenSynth {
         runtime.age = 0.0;
         runtime.output = 0.5;
         runtime.smooth_state = 0.5;
+        runtime.path_y =
+            if shape_type == LfoShapeType::Path && self.patch.lfo_path_y[index].is_some() {
+                0.5
+            } else {
+                0.0
+            };
         runtime.chaos = seed;
         runtime.chaos_curr = chaos_step(shape_type, &mut runtime.chaos);
         runtime.chaos_next = chaos_step(shape_type, &mut runtime.chaos);
@@ -7910,7 +7998,8 @@ impl OpenSynth {
         let extra_lfos = (sources >> ModSource::Lfo2 as u32) as u16 & (ALL_LFO_LANES >> 1);
         let first_lfo =
             sources & (1 << ModSource::Lfo as u32) != 0 || self.patch.lfo_pitch_cents != 0.0;
-        (extra_lfos << 1) | first_lfo as u16
+        let path_lfos = (sources >> ModSource::LfoY as u32) as u16 & ALL_LFO_LANES;
+        (extra_lfos << 1) | first_lfo as u16 | path_lfos
     }
 
     /// A fixed offline program cannot enable a dormant filter or LFO route.
@@ -7956,6 +8045,7 @@ impl OpenSynth {
                 };
                 runtime.output = triangle_value(phase);
                 runtime.smooth_state = runtime.output;
+                runtime.path_y = 0.0;
                 continue;
             }
             let (shape_type, phase, hold, rise, delay, bend) = if index == 0 {
@@ -7984,7 +8074,11 @@ impl OpenSynth {
                 &self.patch.extra_lfos[index - 1].shape
             };
             let phase = warp_lfo_phase(phase, bend);
+            let second = self.patch.lfo_path_y[index]
+                .as_ref()
+                .filter(|_| shape_type == LfoShapeType::Path);
             let shaped = match shape_type {
+                LfoShapeType::Path if second.is_some() => path_shape_value(shape, phase),
                 // A three-point path uses the same linear segments as a
                 // straight curve. Keep the exact interpolation order at 0.5.
                 LfoShapeType::Curve | LfoShapeType::Path if self.lfo_runtime[index].triangle => {
@@ -8002,6 +8096,12 @@ impl OpenSynth {
             let runtime = &mut self.lfo_runtime[index];
             // Fade around the midpoint, so a starting LFO sits at neutral 0.5.
             let fade = lfo_fade(runtime.age, delay, rise);
+            if let Some(second) = second {
+                let target = 0.5 + (path_shape_value(second, phase) - 0.5) * fade;
+                runtime.path_y += (target - runtime.path_y) * runtime.smooth_coeff;
+            } else {
+                runtime.path_y = 0.0;
+            }
             let faded = if fade >= 1.0 {
                 shaped
             } else if fade <= 0.0 {
@@ -9543,7 +9643,7 @@ struct VoiceModulationSources<'a> {
 
 impl VoiceModulationSources<'_> {
     #[inline]
-    fn values(&self, mut mask: u32, voice: &Voice) -> [f64; MOD_SOURCE_TABLE.len()] {
+    fn values(&self, mut mask: u64, voice: &Voice) -> [f64; MOD_SOURCE_TABLE.len()] {
         let mut values = [0.0; MOD_SOURCE_TABLE.len()];
         let envelopes = [
             voice.amplitude_level,
@@ -9617,6 +9717,16 @@ fn modulation_source(
         ModSource::AmpEnvelope => envelopes[0],
         ModSource::PitchBend => voice.pitch_bend,
         ModSource::Timbre => voice.expressive_timbre() * 2.0 - 1.0,
+        ModSource::LfoY
+        | ModSource::Lfo2Y
+        | ModSource::Lfo3Y
+        | ModSource::Lfo4Y
+        | ModSource::Lfo5Y
+        | ModSource::Lfo6Y
+        | ModSource::Lfo7Y
+        | ModSource::Lfo8Y
+        | ModSource::Lfo9Y
+        | ModSource::Lfo10Y => lfos[source as usize - ModSource::LfoY as usize].path_y,
     }
 }
 
@@ -10155,6 +10265,7 @@ struct CompiledModRoute {
     /// Auxiliary source index (`source[1]`); `None` is unity.
     auxiliary: Option<u8>,
     auxiliary_inverted: bool,
+    input_curves: [Option<ModInputCurve>; 2],
     bipolar: bool,
     destination: ModDestination,
     /// Amount already scaled into destination units (semitones, octaves, ...).
@@ -10223,6 +10334,7 @@ impl CompiledModRoute {
         self.source == other.source
             && self.auxiliary == other.auxiliary
             && self.auxiliary_inverted == other.auxiliary_inverted
+            && self.input_curves == other.input_curves
             && self.bipolar == other.bipolar
             && self.destination == other.destination
             && self.amount == other.amount
@@ -10237,19 +10349,35 @@ impl CompiledModRoute {
     fn value(&self, sources: &[f64; MOD_SOURCE_TABLE.len()]) -> f64 {
         let source = MOD_SOURCE_TABLE[self.source as usize];
         let mut value = sources[self.source as usize];
+        if let Some(curve) = &self.input_curves[0] {
+            value = curve_mod_input(curve, source, value);
+        }
         // Bipolar mode centres a unipolar source on zero. Sources that
         // already swing around zero are left as they are.
         if self.bipolar && !mod_source_is_bipolar(source) {
             value = value * 2.0 - 1.0;
         }
         if let Some(auxiliary) = self.auxiliary {
-            let mut auxiliary = sources[auxiliary as usize];
+            let index = auxiliary as usize;
+            let mut auxiliary = sources[index];
+            if let Some(curve) = &self.input_curves[1] {
+                auxiliary = curve_mod_input(curve, MOD_SOURCE_TABLE[index], auxiliary);
+            }
             if self.auxiliary_inverted {
                 auxiliary = -auxiliary;
             }
             value *= auxiliary;
         }
         value * self.amount
+    }
+}
+
+#[inline]
+fn curve_mod_input(curve: &ModInputCurve, source: ModSource, value: f64) -> f64 {
+    if mod_source_is_bipolar(source) {
+        2.0 * curve.value(0.5 * (value + 1.0)) - 1.0
+    } else {
+        curve.value(value)
     }
 }
 
