@@ -73,7 +73,9 @@ fn convolution_does_not_allocate_while_playing() {
 
 #[test]
 fn independent_voice_sends_render_without_heap_operations() {
-    use oc_synth::synth::{SourceFilterRoute, VoiceFxRouting};
+    use oc_synth::synth::{
+        ModDestination, ModRoute, ModSource, SourceFilterRoute, VoiceFxRouting, VoiceSendTarget,
+    };
     let mut rack = SynthFx::new(SynthFxType::ParallelRack);
     rack.set_param("gain2", 1.0);
     rack.set_param("gain3", 1.0);
@@ -83,6 +85,13 @@ fn independent_voice_sends_render_without_heap_operations() {
         source_filter_routes: Some([SourceFilterRoute::default(); 5]),
         voice_fx_routing: Some(routing),
         fx: vec![rack],
+        macros: [0.5; 8],
+        mod_routes: vec![ModRoute {
+            source: ModSource::Macro1,
+            destination: ModDestination::VoiceSend(VoiceSendTarget::from_indices(0, 0).unwrap()),
+            amount: 0.4,
+            ..ModRoute::default()
+        }],
         ..SynthPatch::default()
     });
     synth.prepare_live_parameters(48_000);

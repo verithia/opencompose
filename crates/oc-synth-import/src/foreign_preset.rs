@@ -48,8 +48,8 @@ use oc_synth_core::synth::{
     LfoPointAssignment, LfoPointAxis, LfoRateState, LfoSettings, LfoShape, LfoShapeType,
     LfoSyncGrid, MacroRouteError, MacroRouteGraph, ModDestination, ModRoute, ModSource,
     SourceFilterRoute, SourceFilterTarget, SubShape, SynthFx, SynthFxType, SynthPatch,
-    VoiceFxRoute, VoiceFxRouting, VoiceOutput, WarpMode, Waveform, macro_mod_source,
-    mod_source_is_bipolar, modulation_auxiliary_depth,
+    VoiceFxRoute, VoiceFxRouting, VoiceOutput, VoiceSendTarget, WarpMode, Waveform,
+    macro_mod_source, mod_source_is_bipolar, modulation_auxiliary_depth,
 };
 use oc_synth_fx::MAX_SYNTH_FX;
 
@@ -737,8 +737,6 @@ impl ForeignPreset {
 
         // ---- filter routing ----------------------------------------------
         patch.filter_routing = detect_filter_routing(data);
-        patch.voice_fx_routing = import_voice_fx_routing(data, diagnostics);
-        patch.source_filter_routes = source_filter_routes(data, patch.voice_fx_routing.is_some());
 
         // ---- envelopes ---------------------------------------------------
         let (a_attack, a_decay, a_sustain, a_release, _) = envelope(data, 0);
@@ -1013,6 +1011,8 @@ impl ForeignPreset {
             }
             let macro_value_route =
                 (destination_module, destination_param) == ("Macro", "kParamValue");
+            let needs_instance =
+                lfo_rate_route || macro_value_route || destination_module == "RoutingSlot";
             let oscillator_control =
                 oscillator_route_control(destination_module, destination_param);
             let wavetable_control = destination_module == "Oscillator"
@@ -1031,9 +1031,7 @@ impl ForeignPreset {
             } else {
                 route
                     .destination_instance
-                    .or_else(|| {
-                        (!(lfo_rate_route || macro_value_route)).then_some(destination_instance)
-                    })
+                    .or_else(|| (!needs_instance).then_some(destination_instance))
                     .and_then(|instance| {
                         mod_destination(destination_module, instance, destination_param)
                     })
@@ -1229,10 +1227,22 @@ impl ForeignPreset {
         }
 
         // ---- FX racks ----------------------------------------------------
-        // Parallel sends and returns feed the serial main rack.
+        // Reserve a bus even when its base fader is at zero if a retained
+        // voice route can supply a signal.
+        let mut modulated_sends = [false; 2];
+        for route in &patch.mod_routes {
+            if let ModDestination::VoiceSend(target) = route.destination
+                && route.amount != 0.0
+            {
+                modulated_sends[target.bus_index()] = true;
+            }
+        }
+        patch.voice_fx_routing = import_voice_fx_routing(data, modulated_sends, diagnostics);
+        patch.source_filter_routes = source_filter_routes(data, patch.voice_fx_routing.is_some());
         let imported_fx = import_fx(
             data,
             patch.voice_fx_routing.as_ref(),
+            modulated_sends,
             content_root,
             diagnostics,
         );
@@ -3190,6 +3200,15 @@ fn mod_destination(module: &str, instance: i64, parameter: &str) -> Option<ModDe
             }),
             _ => None,
         },
+        "RoutingSlot" => {
+            let bus = match parameter {
+                "kParamFXBus1Level" => 0,
+                "kParamFXBus2Level" => 1,
+                _ => return None,
+            };
+            VoiceSendTarget::from_indices(usize::try_from(instance).ok()?, bus)
+                .map(ModDestination::VoiceSend)
+        }
         "VoiceFilter" => match (instance, parameter) {
             (0, "kParamVar") => Some(ModDestination::FilterVariation),
             (1, "kParamVar") => Some(ModDestination::Filter2Variation),
@@ -3518,9 +3537,10 @@ fn resolve_impulse(relative: &str, content_root: Option<&Path>) -> Option<PathBu
 
 fn import_voice_fx_routing(
     data: &Value,
+    modulated_sends: [bool; 2],
     diagnostics: &mut ImportDiagnostics,
 ) -> Option<VoiceFxRouting> {
-    let mut needs_routing = false;
+    let mut needs_routing = modulated_sends.into_iter().any(|bus| bus);
     let mut slot = |index: usize| {
         let module = data.get(format!("RoutingSlot{index}"));
         let sends = ["kParamFXBus1Level", "kParamFXBus2Level"]
@@ -3558,6 +3578,7 @@ fn import_voice_fx_routing(
 fn import_fx(
     data: &Value,
     routing: Option<&VoiceFxRouting>,
+    modulated_sends: [bool; 2],
     content_root: Option<&Path>,
     diagnostics: &mut ImportDiagnostics,
 ) -> ImportedFx {
@@ -3567,11 +3588,12 @@ fn import_fx(
     };
     let sends = routing.map_or([false; 2], |routing| {
         std::array::from_fn(|bus| {
-            routing
-                .sources
-                .iter()
-                .chain(&routing.filters)
-                .any(|route| route.sends[bus] > 0.0)
+            modulated_sends[bus]
+                || routing
+                    .sources
+                    .iter()
+                    .chain(&routing.filters)
+                    .any(|route| route.sends[bus] > 0.0)
         })
     });
     let has_sends = sends.into_iter().any(|bus| bus);
@@ -6441,6 +6463,92 @@ mod tests {
         assert_eq!(patch.fx[2].fx_type, SynthFxType::Delay);
         assert_eq!(patch.fx[3].fx_type, SynthFxType::Chorus);
         assert_eq!(patch.fx[4].fx_type, SynthFxType::Reverb);
+    }
+
+    #[test]
+    fn source_backed_send_routes_admit_buses_with_zero_saved_levels() {
+        let preset = synthetic_preset(json!({
+            "RoutingSlot0": {"plainParams": {"kParamRoutingDest": "kRoutingDestNone"}},
+            "RoutingSlot5": {"plainParams": {"kParamRoutingDest": "kRoutingDestNone"}},
+            "FXRack1": {"FX": [{"type": 12, "FXUtils": {"plainParams": "default"}}]},
+            "FXRack2": {"FX": [{"type": 12, "FXUtils": {"plainParams": "default"}}]},
+            "ModSlot0": {
+                "source": [25, 0],
+                "destModuleTypeString": "RoutingSlot",
+                "destModuleID": 0,
+                "destModuleParamName": "kParamFXBus1Level",
+                "plainParams": {"kParamAmount": 100.0}
+            },
+            "ModSlot1": {
+                "source": [26, 0],
+                "destModuleTypeString": "RoutingSlot",
+                "destModuleID": 5,
+                "destModuleParamName": "kParamFXBus2Level",
+                "plainParams": {"kParamAmount": 100.0}
+            },
+            "ModSlot2": {
+                "source": [25, 0],
+                "destModuleTypeString": "Oscillator",
+                "destModuleID": 0,
+                "destModuleParamName": "kParamVolume",
+                "plainParams": {"kParamAmount": 40.0}
+            },
+            "ModSlot3": {
+                "source": [25, 0],
+                "destModuleTypeString": "RoutingSlot",
+                "destModuleID": 7,
+                "destModuleParamName": "kParamFXBus1Level",
+                "plainParams": {"kParamAmount": 100.0}
+            }
+        }));
+        let patch = preset.to_synth_patch(None);
+        assert_eq!(patch.mod_routes.len(), 3);
+        assert_eq!(
+            patch.mod_routes[0].destination,
+            ModDestination::VoiceSend(VoiceSendTarget::from_indices(0, 0).unwrap())
+        );
+        assert_eq!(
+            patch.mod_routes[1].destination,
+            ModDestination::VoiceSend(VoiceSendTarget::from_indices(5, 1).unwrap())
+        );
+        let routing = patch.voice_fx_routing.unwrap();
+        assert_eq!(routing.sources[0].sends, [0.0; 2]);
+        assert_eq!(routing.filters[0].sends, [0.0; 2]);
+        assert_eq!(patch.fx[0].param("count2"), Some(1.0));
+        assert_eq!(patch.fx[0].param("count3"), Some(1.0));
+        assert_eq!(patch.fx[0].param("gain2"), Some(1.0));
+        assert_eq!(patch.fx[0].param("gain3"), Some(1.0));
+
+        let root =
+            oc_test_support::temp_dir("opencompose-synth-import", "source-backed-send-routes");
+        let file = "fixture.SerumPreset";
+        std::fs::write(root.join(file), preset.to_vst3_state().unwrap()).unwrap();
+        let mut edited = patch.clone();
+        edited.mod_routes[0].amount = 0.0;
+        edited.mod_routes[2].amount = 0.25;
+        let mut params = edited.to_project_params().unwrap();
+        assert!(!params.iter().any(|(key, _)| key == "mod.1.destination"));
+        assert!(!params.iter().any(|(key, _)| key == "mod.2.destination"));
+        assert!(params.iter().any(|(key, _)| key == "mod.3.destination"));
+        params.push((
+            "serum_file".into(),
+            oc_dsl::ast::ParamValue::String(file.into()),
+        ));
+        let restored = crate::load_project_patch(&params, Some(&root)).unwrap();
+        for (actual, expected) in restored.mod_routes.iter().zip(&edited.mod_routes) {
+            assert_eq!(actual.destination, expected.destination);
+            assert_eq!(actual.amount, expected.amount);
+        }
+        assert_eq!(
+            restored.mod_routes[2].destination,
+            ModDestination::OscillatorALevel
+        );
+        let native: SynthPatch =
+            serde_json::from_value(serde_json::to_value(&patch).unwrap()).unwrap();
+        assert_eq!(
+            native.mod_routes[1].destination,
+            patch.mod_routes[1].destination
+        );
     }
 
     #[test]

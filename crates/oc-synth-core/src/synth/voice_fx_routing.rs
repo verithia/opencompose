@@ -28,6 +28,78 @@ pub struct VoiceFxRouting {
     pub filters: [VoiceFxRoute; 2],
 }
 
+/// Position of a source-backed modulation destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VoiceSendTap {
+    OscillatorA,
+    OscillatorB,
+    OscillatorC,
+    Noise,
+    Sub,
+    Filter1,
+    Filter2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VoiceSendBus {
+    First,
+    Second,
+}
+
+/// A native patch route targets one tap and one effects bus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VoiceSendTarget {
+    pub tap: VoiceSendTap,
+    pub bus: VoiceSendBus,
+}
+
+impl VoiceSendTarget {
+    pub fn from_indices(tap: usize, bus: usize) -> Option<Self> {
+        let tap = match tap {
+            0 => VoiceSendTap::OscillatorA,
+            1 => VoiceSendTap::OscillatorB,
+            2 => VoiceSendTap::OscillatorC,
+            3 => VoiceSendTap::Noise,
+            4 => VoiceSendTap::Sub,
+            5 => VoiceSendTap::Filter1,
+            6 => VoiceSendTap::Filter2,
+            _ => return None,
+        };
+        let bus = match bus {
+            0 => VoiceSendBus::First,
+            1 => VoiceSendBus::Second,
+            _ => return None,
+        };
+        Some(Self { tap, bus })
+    }
+
+    pub fn bus_index(self) -> usize {
+        usize::from(self.bus == VoiceSendBus::Second)
+    }
+
+    pub(super) fn tap_index(self) -> usize {
+        self.tap as usize
+    }
+}
+
+pub(super) type SendLevels = [[f64; 2]; 7];
+
+impl VoiceFxRouting {
+    /// Matrix offsets apply in fader units. Calculate the base once during
+    /// preparation; static paths reuse their stored linear gains exactly.
+    pub(super) fn send_bases(&self) -> SendLevels {
+        std::array::from_fn(|tap| {
+            let route = if tap < self.sources.len() {
+                self.sources[tap]
+            } else {
+                self.filters[tap - self.sources.len()]
+            };
+            route.sends.map(f64::cbrt)
+        })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct VoiceFxFrame {
     pub rack: [f64; 2],
@@ -36,8 +108,19 @@ pub(super) struct VoiceFxFrame {
 }
 
 impl VoiceFxFrame {
-    pub fn add_sends(&mut self, signal: [f64; 2], route: VoiceFxRoute) {
-        for (bus, gain) in self.sends.iter_mut().zip(route.sends) {
+    pub fn add_sends(
+        &mut self,
+        signal: [f64; 2],
+        route: VoiceFxRoute,
+        bases: [f64; 2],
+        offsets: [f64; 2],
+    ) {
+        for (index, bus) in self.sends.iter_mut().enumerate() {
+            let gain = if offsets[index] == 0.0 {
+                route.sends[index]
+            } else {
+                (bases[index] + offsets[index]).clamp(0.0, 1.0).powi(3)
+            };
             bus[0] += signal[0] * gain;
             bus[1] += signal[1] * gain;
         }
@@ -116,6 +199,49 @@ mod tests {
             } else {
                 assert!(b > 0.005 && 30.0 * a < b, "{a}, {b}");
             }
+        }
+    }
+
+    #[test]
+    fn zero_base_sends_open_in_fader_coordinates_for_each_tap() {
+        use crate::synth::{ModDestination, ModRoute, ModSource, SourceFilterTarget};
+
+        for tap in [0, 5] {
+            let mut routing = VoiceFxRouting::default();
+            routing.sources[0].output = VoiceOutput::Silent;
+            routing.filters[0].output = VoiceOutput::Silent;
+            let mut routes = [SourceFilterRoute::default(); 5];
+            if tap == 0 {
+                routes[0].target = SourceFilterTarget::Bypass;
+            }
+            let target = VoiceSendTarget::from_indices(tap, 1).unwrap();
+            let mut rack = SynthFx::new(SynthFxType::ParallelRack);
+            rack.set_param("gain3", 1.0);
+            let patch = SynthPatch {
+                source_filter_routes: Some(routes),
+                voice_fx_routing: Some(routing),
+                fx: vec![rack],
+                mod_routes: vec![ModRoute {
+                    source: ModSource::Macro1,
+                    destination: ModDestination::VoiceSend(target),
+                    amount: 1.0,
+                    ..ModRoute::default()
+                }],
+                ..SynthPatch::default()
+            };
+            let peak = |value: f64| {
+                let mut p = patch.clone();
+                p.macros[0] = value;
+                let mut synth = OpenSynth::new(p);
+                synth.note_on(0, 60, 100);
+                (0..2048)
+                    .flat_map(|_| synth.next_stereo_before_master(48_000))
+                    .fold(0.0f64, |peak, sample| peak.max(sample.abs()))
+            };
+            let full = peak(1.0);
+            assert!(full > 0.01, "tap {tap}");
+            assert_eq!(peak(0.0), 0.0, "tap {tap}");
+            assert!((peak(0.5) / full - 0.125).abs() < 1e-9, "tap {tap}");
         }
     }
 

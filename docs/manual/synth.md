@@ -605,8 +605,10 @@ How the mapping behaves:
   a size route can change it.
 - Each bus processes its own stereo sum. A source can feed a filter or the
   main path and send to either bus at the same time. A direct output bypasses the
-  rack and stays aligned to the rack latency. The import detail reports
-  modulation of send levels as unsupported.
+  rack and stays aligned to the rack latency. A send-level route modulates
+  its own fader before converting the result to gain, even when the saved
+  fader is at zero. Keep the source-backed preset or a native patch document
+  to retain these routes.
 - Imported mod routes get the neutral `curve` and `slew` defaults, because the
   importer has no scaling law for them.
 - The intermediate **wet** positions of the Utils module use the shared amplitude

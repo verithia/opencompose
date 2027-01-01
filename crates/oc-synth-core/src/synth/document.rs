@@ -312,15 +312,15 @@ impl SynthPatch {
         for index in 0..super::MAX_MOD_ROUTES {
             let route = p.mod_routes.get(index).copied().unwrap_or_default();
             let destination = super::mod_destination_value(route.destination);
-            let point_route = matches!(route.destination, super::ModDestination::LfoPointBus(_));
-            if destination.is_none() && (route.amount != 0.0 || point_route) {
+            let source_backed = route.destination.is_source_backed();
+            if destination.is_none() && (route.amount != 0.0 || source_backed) {
                 if require_packaging {
                     return Err(format!(
                         "mod route {} destination has no numeric id",
                         index + 1
                     ));
                 }
-                if !point_route {
+                if !source_backed {
                     // The source file rebuilds this route.
                     continue;
                 }
@@ -342,9 +342,9 @@ impl SynthPatch {
                 ("slew_down", route.slew_down),
                 ("pitch_range", route.pitch_range),
             ] {
-                // Point buses come from source-backed state. Keep an edited
-                // row's controls even when its destination cannot be numeric.
-                if field == "destination" && point_route {
+                // Source-backed destinations stay in their numbered rows.
+                // Retain the edited controls without inventing a numeric destination.
+                if field == "destination" && source_backed {
                     continue;
                 }
                 values.push((
@@ -686,6 +686,13 @@ pub(super) fn validate_signal_patch(p: &SynthPatch) -> Result<(), String> {
             if p.lfo_point_assignment(bus).is_none())
     }) {
         return Err("LFO point route needs an assigned bus".into());
+    }
+    if p.voice_fx_routing.is_none()
+        && p.mod_routes
+            .iter()
+            .any(|route| matches!(route.destination, super::ModDestination::VoiceSend(_)))
+    {
+        return Err("voice send route needs voice effects routing".into());
     }
     if p.mod_routes.len() > super::MAX_MOD_ROUTES {
         return Err("invalid modulation matrix size".into());

@@ -79,8 +79,10 @@ pub use preview::{
     PREVIEW_SAMPLE_RATE, WaveformPreview, WaveformPreviewer, waveform_preview,
 };
 pub use sub_osc::SubShape;
-use voice_fx_routing::VoiceFxFrame;
-pub use voice_fx_routing::{VoiceFxRoute, VoiceFxRouting, VoiceOutput};
+use voice_fx_routing::{SendLevels, VoiceFxFrame};
+pub use voice_fx_routing::{
+    VoiceFxRoute, VoiceFxRouting, VoiceOutput, VoiceSendBus, VoiceSendTap, VoiceSendTarget,
+};
 /// Maximum simultaneous OpenSynth voices.
 pub const MAX_VOICES: usize = 32;
 /// Most per-voice traces one preview returns; the rest are summed only.
@@ -1004,6 +1006,7 @@ pub enum ModDestination {
     Lfo9Rate,
     Lfo10Rate,
     LfoPointBus(u8),
+    VoiceSend(VoiceSendTarget),
     FilterOutputLevel,
     Filter2OutputLevel,
     Macro1Value,
@@ -1021,6 +1024,10 @@ pub enum ModDestination {
 }
 
 impl ModDestination {
+    fn is_source_backed(self) -> bool {
+        matches!(self, Self::LfoPointBus(_) | Self::VoiceSend(_))
+    }
+
     fn writes_clamped_voice_control(self) -> bool {
         !matches!(
             self,
@@ -1056,6 +1063,7 @@ impl ModDestination {
                 | Self::SubFineTune
                 | Self::SubPan
                 | Self::NoisePan
+                | Self::VoiceSend(_)
         )
     }
 }
@@ -5550,6 +5558,7 @@ impl VoiceControls {
 }
 
 pub struct OpenSynth {
+    voice_send_bases: SendLevels,
     comb_layout: CombLayout,
     voice_controls: VoiceControls,
     default_wavetable_reads: [Option<DefaultWavetableRead>; 3],
@@ -6367,6 +6376,10 @@ impl OpenSynth {
         let sample_player = sources.sampler.take().map(PreparedSampler::into_sampler);
         let tempo = tempo.clamp(*PROJECT_TEMPO_BPM.start(), *PROJECT_TEMPO_BPM.end());
         let mut synth = Self {
+            voice_send_bases: patch
+                .voice_fx_routing
+                .as_ref()
+                .map_or_else(SendLevels::default, VoiceFxRouting::send_bases),
             comb_layout: CombLayout::new(&patch),
             arpeggiators: patch.arpeggiator.map(|settings| {
                 std::array::from_fn(|_| {
@@ -7870,6 +7883,8 @@ impl OpenSynth {
                 || (matches!(route.destination, ModDestination::LfoPointBus(_))
                     && point_bus.is_none())
                 || (macro_slot.is_some() && macro_graph.try_add(*route).is_err())
+                || (matches!(route.destination, ModDestination::VoiceSend(_))
+                    && self.patch.voice_fx_routing.is_none())
             {
                 continue;
             }
@@ -9041,6 +9056,7 @@ impl OpenSynth {
             let mut source_morph = [0.0f64; 3];
             let mut source_bend = [0.0f64; 3];
             let mut voice_amp = self.patch.voice_amp * MAX_VOICE_AMP;
+            let mut send_offsets: Option<SendLevels> = None;
             let mut oscillator_modulation = OscillatorModulation::default();
             if !FIXED && self.route_group_count != 0 {
                 let source_values = matrix_sources.values(self.audio_source_mask, voice);
@@ -9049,6 +9065,10 @@ impl OpenSynth {
                     let value = group.value(route, &source_values, &mut voice.route_slew);
                     for _ in 0..group.len {
                         match route.destination {
+                            ModDestination::VoiceSend(target) => {
+                                send_offsets.get_or_insert_default()[target.tap_index()]
+                                    [target.bus_index()] += value;
+                            }
                             ModDestination::FilterCutoff => cutoff_octaves += value,
                             ModDestination::Pitch => {
                                 pitch_semitones += value;
@@ -9993,7 +10013,14 @@ impl OpenSynth {
                         routes.map_or_else(SourceFilterRoute::default, |routes| routes[index]);
                     if let Some(fx_routes) = fx_routes {
                         let fx_route = fx_routes.sources[index];
-                        voice_buses.add_sends(signal, fx_route);
+                        voice_buses.add_sends(
+                            signal,
+                            fx_route,
+                            self.voice_send_bases[index],
+                            send_offsets
+                                .as_ref()
+                                .map_or([0.0; 2], |offsets| offsets[index]),
+                        );
                         if route.target == SourceFilterTarget::Bypass {
                             voice_buses.add_output(signal, fx_route.output);
                             continue;
@@ -10021,7 +10048,14 @@ impl OpenSynth {
                             filter_inputs[index]
                         };
                         let route = fx_routes.filters[index];
-                        voice_buses.add_sends(signal, route);
+                        voice_buses.add_sends(
+                            signal,
+                            route,
+                            self.voice_send_bases[5 + index],
+                            send_offsets
+                                .as_ref()
+                                .map_or([0.0; 2], |offsets| offsets[5 + index]),
+                        );
                         if route.output == VoiceOutput::OtherFilter {
                             filter_inputs[1 - index][0] += signal[0];
                             filter_inputs[1 - index][1] += signal[1];
