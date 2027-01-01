@@ -290,15 +290,6 @@ describe("automation target encoding", () => {
   });
 
   it("spans every enum value the engine exposes", () => {
-    const mode = target("filter.mode");
-    expect(mode.stepped).toBe(true);
-    expect(mode.encode(0)).toBe(0);
-    expect(mode.encode(3)).toBe(1);
-    expect(mode.decode(0.5)).toBe(2);
-    for (let model = 0; model <= 3; model += 1) {
-      expect(mode.decode(mode.encode(model))).toBe(model);
-    }
-
     const shape = target("lfo.shape");
     for (let option = 0; option <= 4; option += 1) {
       expect(shape.decode(shape.encode(option))).toBe(option);
@@ -313,6 +304,8 @@ describe("automation target encoding", () => {
     }
 
     for (const [key, { options }] of [
+      ["filter.mode", SYNTH_CATALOG.filterModes],
+      ["filter2.mode", SYNTH_CATALOG.filterModes],
       ["filter.model", SYNTH_CATALOG.filterModels],
       ["filter2.model", SYNTH_CATALOG.filterModels],
       ["mod.1.source", SYNTH_CATALOG.modSources],

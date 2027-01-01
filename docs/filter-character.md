@@ -19,6 +19,14 @@ does, slopes that match their names, and tails that always decay.
 | `Ladder` | `LadderMg`/`LadderAcid`/`LadderEMS` | four-pole TPT ladder, linear feedback |
 | `DirtyLadder` | `DirtyMg` | same ladder with saturating stages |
 
+## Peak response
+
+Peak mode sums a normalized band-pass signal into the input. Resonance sets
+the signed band gain, with the same +6 dB wet-stage ceiling as the other voice
+responses. The four-pole variant applies its extra section only to the band
+signal, narrowing the peak while passing frequencies on both sides. The
+state-variable input trim still applies to the whole wet signal.
+
 ## Comb filters
 
 A fractional-delay loop repeats the spectrum at intervals set by the cutoff.

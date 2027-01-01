@@ -1382,6 +1382,11 @@ impl FlangerState {
     }
 }
 
+/// Signed contribution of the normalized band in a peak filter.
+pub fn peak_band_gain(resonance: f64) -> f64 {
+    4.0 * resonance.clamp(0.0, 1.0) - 1.0
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct FilterState {
     ic1: [f64; 2],
@@ -1457,7 +1462,7 @@ impl FilterState {
             // outer bands retain the same passband gain.
             let variation = values[6].clamp(0.0, 1.0);
             let passband = 1.0 - 0.95 * resonance.sqrt() * (1.0 - variation);
-            let band_gain = 4.0 * resonance - 1.0;
+            let band_gain = peak_band_gain(resonance);
             (
                 passband * (driven_left + band_gain * wet_left),
                 passband * (driven_right + band_gain * wet_right),

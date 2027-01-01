@@ -7,7 +7,8 @@ use super::{FilterMode, FilterModel};
 /// The response is encoded in the ID prefix: `L*`/`LBH*` are low-pass,
 /// `H*` high-pass, `B*`/`BP*` band-pass, and `N*` notch (for example `L12`,
 /// `H24`, `B12`, `N12`, `LBH12`). Long descriptive IDs without a matching
-/// prefix keep the low-pass fallback.
+/// prefix keep the low-pass fallback. The plain two- and four-pole peak
+/// IDs have a dedicated response.
 pub fn mode(id: &str) -> FilterMode {
     let upper = id.to_ascii_uppercase();
     if upper == "BYPASS"
@@ -24,10 +25,12 @@ pub fn mode(id: &str) -> FilterMode {
         FilterMode::HighPass
     } else if upper.contains("EQ") {
         // `HEQ12`/`HEQ6`/`BEQ12` are EQ bands, not highpass/bandpass. The
-        // engine has no shelf/peak response, so keep the low-pass fallback
+        // engine has no shelf or combined EQ response, so keep the low-pass fallback
         // rather than removing the whole low end (the FXFilter alone turned PL
         // into silence).
         FilterMode::LowPass
+    } else if matches!(upper.as_str(), "P12" | "P24") {
+        FilterMode::Peak
     } else if upper.starts_with('B') {
         FilterMode::BandPass
     } else if upper.starts_with('H') {

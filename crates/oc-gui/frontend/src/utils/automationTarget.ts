@@ -122,8 +122,6 @@ const CURVES: Record<string, AutomationCurveSpec> = {
   "osc.a.warp2_mode": WARP_MODES,
   "osc.b.warp2_mode": WARP_MODES,
   "osc.c.warp2_mode": WARP_MODES,
-  "filter.mode": linear(0, 3, true),
-  "filter2.mode": linear(0, 3, true),
   "quality.oversampling": linear(0, 2, true),
   "unison.voices": UNISON_VOICES,
   "osc.a.unison": UNISON_VOICES,

@@ -165,6 +165,7 @@ pub enum FilterMode {
     BandPass,
     HighPass,
     Notch,
+    Peak,
 }
 
 /// Voice filter topology. `Svf` is the legacy 2-pole state-variable filter;
@@ -3025,6 +3026,7 @@ fn filter_mode_from_value(value: f64) -> FilterMode {
         1 => FilterMode::BandPass,
         2 => FilterMode::HighPass,
         3 => FilterMode::Notch,
+        4 => FilterMode::Peak,
         _ => FilterMode::LowPass,
     }
 }
@@ -5871,6 +5873,7 @@ impl StateVariableFilter {
         g: f64,
         damping: f64,
         recip: f64,
+        peak_band_gain: f64,
         mode: FilterMode,
     ) -> f64 {
         let high = input - self.integrator_two;
@@ -5883,6 +5886,7 @@ impl StateVariableFilter {
             FilterMode::BandPass => band,
             FilterMode::HighPass => high - damping * band - g * band,
             FilterMode::Notch => low + high - damping * band - g * band,
+            FilterMode::Peak => input + peak_band_gain * damping * band,
         }
     }
 
@@ -5897,10 +5901,22 @@ impl StateVariableFilter {
         damping: f64,
         recip: f64,
         skirt_recip: f64,
+        peak_band_gain: f64,
         mode: FilterMode,
         extra_poles: usize,
     ) -> f64 {
-        let core = self.process_mode_cached(input, g, damping, recip, mode);
+        if mode == FilterMode::Peak && extra_poles == 2 {
+            // Cascade only the band signal, preserving the unfiltered paths
+            // above and below the peak.
+            let band =
+                self.process_mode_cached(input, g, damping, recip, 0.0, FilterMode::BandPass);
+            let skirt = self.process_skirt(band, g, skirt_recip, FilterMode::BandPass);
+            return input + peak_band_gain * damping * BUTTERWORTH_DAMPING * skirt;
+        }
+        let core = self.process_mode_cached(input, g, damping, recip, peak_band_gain, mode);
+        if mode == FilterMode::Peak {
+            return core;
+        }
         if extra_poles == 1 {
             self.process_first_order(core, g, mode)
         } else {
@@ -5920,6 +5936,7 @@ impl StateVariableFilter {
             FilterMode::BandPass => band,
             FilterMode::HighPass => high - BUTTERWORTH_DAMPING * band - g * band,
             FilterMode::Notch => low + high - BUTTERWORTH_DAMPING * band - g * band,
+            FilterMode::Peak => input,
         }
     }
 
@@ -5931,6 +5948,7 @@ impl StateVariableFilter {
         self.first_order = low + v;
         match mode {
             FilterMode::HighPass => input - low,
+            FilterMode::Peak => input,
             _ => low,
         }
     }
@@ -5956,6 +5974,7 @@ struct FilterCoefficients {
     recip: f64,
     /// Reciprocal of the fixed extra section's denominator (24 dB/oct only).
     skirt_recip: f64,
+    peak_band_gain: f64,
     ladder_g: f64,
     ladder_k: f64,
     /// Moog one-pole coefficient `G = f2/(1+f2)` and its fixed zero `0.29G`.
@@ -5977,6 +5996,7 @@ impl Default for FilterCoefficients {
             damping: 1.0,
             recip: 1.0,
             skirt_recip: 1.0,
+            peak_band_gain: 0.0,
             ladder_g: 0.0,
             ladder_k: 0.0,
             moog_g: 0.0,
@@ -6029,6 +6049,8 @@ impl FilterCoefficients {
             coefficients.recip = 1.0 / (1.0 + g * (g + damping));
             coefficients.skirt_recip = 1.0 / (1.0 + g * (g + BUTTERWORTH_DAMPING));
             coefficients.input_gain = svf_input_gain(resonance);
+            // A unity band contribution shares the voice filter's +6 dB ceiling.
+            coefficients.peak_band_gain = fx::peak_band_gain(resonance).min(1.0);
         } else if model == FilterModel::Svf1 {
             coefficients.g = angle.sin();
         } else {
@@ -12131,6 +12153,7 @@ fn process_voice_filter(
             coefficients.g,
             coefficients.damping,
             coefficients.recip,
+            coefficients.peak_band_gain,
             mode,
         ),
         FilterModel::Svf1 => svf.process_first_order(input, coefficients.g, mode),
@@ -12140,6 +12163,7 @@ fn process_voice_filter(
             coefficients.damping,
             coefficients.recip,
             coefficients.skirt_recip,
+            coefficients.peak_band_gain,
             mode,
             model.poles() - 2,
         ),

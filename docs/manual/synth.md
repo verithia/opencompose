@@ -296,6 +296,11 @@ Filter models (`filter.model`):
 - `18`/`19` Comb +/−
 - `20`/`21` Damped Comb +/−
 
+Select Peak mode (`4`) to change the level around the cutoff while passing
+the frequencies on either side. The two-pole and four-pole state-variable
+models give the peak a broad or narrow shape. The import review marks peak
+filter variation as unavailable.
+
 Phase models move several notches with one cutoff control. P adds the shifted
 signal and N subtracts it. Changing polarity exchanges the peaks and nulls.
 Resonance feeds back the shifted signal. The low-pass, high-pass, band-pass

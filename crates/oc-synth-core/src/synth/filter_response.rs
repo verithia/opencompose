@@ -70,6 +70,30 @@ fn magnitude_db(response: &[f64], frequencies: &[f64]) -> Vec<f64> {
         .collect()
 }
 
+#[test]
+fn peak_filter_shapes_the_center_and_preserves_both_outer_bands() {
+    let cutoff = 1000.0;
+    let frequencies = [40.0, cutoff, 16_000.0];
+    for model in [FilterModel::Svf, FilterModel::Svf4] {
+        for (resonance, boosts_center) in [(0.0, false), (0.7, true)] {
+            let impulse = impulse_response(model, FilterMode::Peak, cutoff, resonance, 8192);
+            let levels = magnitude_db(&impulse, &frequencies);
+            let passband = 20.0 * svf_input_gain(resonance).log10();
+            for actual in [levels[0], levels[2]] {
+                assert!((actual - passband).abs() < 0.4, "{model:?}, {levels:?}");
+            }
+            if boosts_center {
+                assert!(
+                    (passband + 4.5..passband + 6.05).contains(&levels[1]),
+                    "{model:?}, {levels:?}"
+                );
+            } else {
+                assert!(levels[1] < passband - 20.0, "{model:?}, {levels:?}");
+            }
+        }
+    }
+}
+
 struct Response {
     response: Vec<f64>,
     frequencies: Vec<f64>,

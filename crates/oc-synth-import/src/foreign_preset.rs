@@ -4570,15 +4570,14 @@ fn preset_fx_params(
             if let Some(id) = plain_str(Some(module), "kParamType")
                 .or_else(|| plain_str(Some(module), "kParamMode"))
             {
-                let mode = if matches!(id.to_ascii_uppercase().as_str(), "P12" | "P24") {
-                    set("variation", number("kParamVar").map(normalize_percent));
-                    4.0
-                } else {
-                    match filter_mode(id) {
-                        FilterMode::HighPass => 1.0,
-                        FilterMode::BandPass => 2.0,
-                        FilterMode::Notch => 3.0,
-                        FilterMode::LowPass => 0.0,
+                let mode = match filter_mode(id) {
+                    FilterMode::LowPass => 0.0,
+                    FilterMode::HighPass => 1.0,
+                    FilterMode::BandPass => 2.0,
+                    FilterMode::Notch => 3.0,
+                    FilterMode::Peak => {
+                        set("variation", number("kParamVar").map(normalize_percent));
+                        4.0
                     }
                 };
                 set("mode", Some(mode));
@@ -4904,6 +4903,18 @@ fn fx_cutoff(value: f64) -> f64 {
 }
 
 fn report_voice_filter_approximation(id: &str, diagnostics: &mut ImportDiagnostics) {
+    if filter_mode(id) == FilterMode::Peak {
+        diagnostics.record(
+            format!("voice-filter-model:{id}"),
+            format!("Voice Filter type '{id}' uses a peak response with fixed passband gain. The variation control is unavailable."),
+            ImportContext {
+                kind: ImportWarningKind::Approximation,
+                scope: ImportScope::Preset,
+                activity: ImportActivity::Active,
+            },
+        );
+        return;
+    }
     if matches!(
         id.to_ascii_uppercase().as_str(),
         "L6" | "L12"
@@ -7139,6 +7150,38 @@ mod tests {
         let native: SynthPatch =
             serde_json::from_value(serde_json::to_value(&patch).unwrap()).unwrap();
         assert_eq!(native.fx[0].filter_cutoff, RackFilterCutoff::FullRange);
+    }
+
+    #[test]
+    fn peak_voice_filters_retain_response_and_model_through_project_params() {
+        let preset = synthetic_preset(json!({
+            "VoiceFilter0": { "plainParams": {
+                "kParamEnable": 1.0, "kParamType": "P12", "kParamVar": 25.0
+            }},
+            "VoiceFilter1": { "plainParams": {
+                "kParamEnable": 1.0, "kParamType": "P24", "kParamVar": 50.0
+            }}
+        }));
+        let mut diagnostics = ImportDiagnostics::default();
+        let patch = preset.to_synth_patch_diagnosed(None, &mut diagnostics);
+        let params = patch.to_project_params().unwrap();
+        let mut restored = crate::load_project_patch(&params, None).unwrap();
+        assert_eq!(restored.filter_mode, FilterMode::Peak);
+        assert_eq!(restored.filter2_mode, FilterMode::Peak);
+        assert_eq!(restored.filter_model, FilterModel::Svf);
+        assert_eq!(restored.filter2_model, FilterModel::Svf4);
+        for key in ["filter.mode", "filter2.mode"] {
+            restored.set_param(key, 0.0);
+            restored.set_normalized_param(key, 1.0);
+        }
+        assert_eq!(restored.filter_mode, FilterMode::Peak);
+        assert_eq!(restored.filter2_mode, FilterMode::Peak);
+        for id in ["P12", "P24"] {
+            assert!(diagnostics.warnings().iter().any(|warning| {
+                warning.class == format!("voice-filter-model:{id}")
+                    && warning.message.contains("variation control is unavailable")
+            }));
+        }
     }
 
     #[test]

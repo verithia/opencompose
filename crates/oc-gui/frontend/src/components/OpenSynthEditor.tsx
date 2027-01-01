@@ -258,7 +258,13 @@ function FilterDisplay(props: { cutoff: number; resonance: number; mode: number;
     }
     const x = Math.max(5, Math.min(94, Math.log(props.cutoff / 20) / Math.log(1000) * 100));
     const bump = 4 + props.resonance * 18;
-    if ((props.model ?? 0) > 0) return `M0 10 L${Math.max(0, x - 20)} 10 Q${x - 3} ${10 - bump} ${x + 4} 16 L100 46`;
+    const model = props.model ?? 0;
+    if (props.mode === 4 && [0, 5, 6, 7].includes(model)) {
+      if (model === 5) return "M0 26H100";
+      const center = 26 - Math.min(1, 4 * props.resonance - 1) * 7;
+      return `M0 26 C${x - 14} 26 ${x - 9} ${center} ${x} ${center} S${x + 10} 26 100 26`;
+    }
+    if (model > 0) return `M0 10 L${Math.max(0, x - 20)} 10 Q${x - 3} ${10 - bump} ${x + 4} 16 L100 46`;
     if (props.mode === 1) return `M0 44 Q${x - 12} 42 ${x} ${10 - bump} Q${x + 12} 42 100 44`;
     if (props.mode === 2) return `M0 44 Q${Math.max(0, x - 8)} 38 ${x} 10 L100 10`;
     if (props.mode === 3) return `M0 10 L${Math.max(0, x - 11)} 10 Q${x} ${44 + bump * 0.25} ${Math.min(100, x + 11)} 10 L100 10`;

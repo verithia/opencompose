@@ -2107,11 +2107,11 @@ const PARAMS: &[SynthParam] = &[
         group: "filter",
         unit: SynthUnit::None,
         min: 0.0,
-        max: 3.0,
+        max: 4.0,
         step: 1.0,
         default: 0.0,
         curve: LIN,
-        dsp_normalization: None,
+        dsp_normalization: Some(SynthDspLaw::Linear),
         dsp_normalization_floor: None,
         dsp_normalization_span: None,
         dsp_runtime_bounds: None,
@@ -2359,11 +2359,11 @@ const PARAMS: &[SynthParam] = &[
         group: "filter",
         unit: SynthUnit::None,
         min: 0.0,
-        max: 3.0,
+        max: 4.0,
         step: 1.0,
         default: 0.0,
         curve: LIN,
-        dsp_normalization: None,
+        dsp_normalization: Some(SynthDspLaw::Linear),
         dsp_normalization_floor: None,
         dsp_normalization_span: None,
         dsp_runtime_bounds: None,
@@ -4496,6 +4496,7 @@ const FILTER_MODES: SynthEnum = SynthEnum {
         opt(1, "Band-pass", WORK),
         opt(2, "High-pass", WORK),
         opt(3, "Notch", WORK),
+        opt(4, "Peak", WORK),
     ],
 };
 
@@ -6495,7 +6496,7 @@ mod tests {
         assert_eq!(catalog.mod_learn_targets.len(), 77);
         assert_eq!(catalog.unmapped_mod_destinations.len(), 0);
         assert_eq!(catalog.filter_models.options.len(), 22);
-        assert_eq!(catalog.filter_modes.options.len(), 4);
+        assert_eq!(catalog.filter_modes.options.len(), 5);
         assert_eq!(catalog.warp_modes.options.len(), 70);
         assert_eq!(catalog.waveforms.options.len(), 7);
         assert_eq!(catalog.sub_shapes.options.len(), 6);

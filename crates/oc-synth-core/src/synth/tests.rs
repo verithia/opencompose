@@ -828,6 +828,7 @@ fn normalized_discrete_controls_reach_full_domain() {
         "osc.b.warp_mode",
         "osc.c.warp_mode",
         "filter.mode",
+        "filter2.mode",
         "filter.model",
         "filter2.model",
         "quality.oversampling",
@@ -855,7 +856,8 @@ fn normalized_discrete_controls_reach_full_domain() {
     assert_eq!(patch.oscillator_b_warp_mode, super::WarpMode::RmFilt2);
     assert_eq!(patch.oscillator_c_warp_mode, super::WarpMode::RmFilt2);
     assert_eq!(patch.lfo_shape_type, super::LfoShapeType::RandomHold);
-    assert_eq!(patch.filter_mode, super::FilterMode::Notch);
+    assert_eq!(patch.filter_mode, super::FilterMode::Peak);
+    assert_eq!(patch.filter2_mode, super::FilterMode::Peak);
     assert_eq!(patch.filter_model, super::FilterModel::DampedCombNegative);
     assert_eq!(patch.filter2_model, super::FilterModel::DampedCombNegative);
     assert_eq!(patch.oscillator_quality, 2);
