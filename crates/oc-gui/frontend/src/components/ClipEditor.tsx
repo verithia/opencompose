@@ -537,7 +537,8 @@ export function ClipEditor(props: { visible?: boolean }) {
           </div>
         </Show>
         <Show when={selected()}>{voice => <ClipRoll toolbarHost={rollToolbar} scrollPositions={rollScroll} showSource={showClipSource} target={editTarget()!} part={voice().part} preset={voice().preset} step={score()?.step}
-          clock={clock()} origin={origin()} length={length()} placement={item() && { id: item()!.id, start: item()!.start, end: item()!.end }} />}</Show>
+          clock={clock()} origin={origin()} length={length()} placement={item() && { id: item()!.id, start: item()!.start, end: item()!.end }}
+          reveal={saved()?.part === voice().part.id && saved()?.placement === placementId() ? saved()?.reveal : undefined} />}</Show>
       </Show>
     </div>
     </div>

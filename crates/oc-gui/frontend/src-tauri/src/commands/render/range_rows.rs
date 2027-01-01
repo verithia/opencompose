@@ -31,6 +31,7 @@ pub(super) struct RangeRows {
     clock: Option<RowClock>,
     pub(super) signal_taps: Vec<SignalTap>,
     pub(super) row_tap: Option<TapNode>,
+    pub(super) coverage_contributions: Option<ContributionMap>,
 }
 
 /// The requested musical address and the physical graph node for this lowering.
@@ -49,6 +50,7 @@ pub(super) struct RangeSource<'a> {
     pub project: &'a Project,
     pub session: Option<&'a ClipSession>,
     pub stage_document: Option<&'a crate::state::clip_document::ClipDocument>,
+    pub sampler_coverage: bool,
 }
 
 impl RangeSource<'_> {
@@ -138,6 +140,7 @@ impl RangeRows {
             clock: None,
             signal_taps: Vec::new(),
             row_tap: None,
+            coverage_contributions: None,
         }
     }
 
@@ -226,7 +229,7 @@ impl RangeRows {
                 let ids: Vec<_> = rows.indices.iter().map(|&i| project.tracks[i].id).collect();
                 oc_engine::authored_routes::row_preview(project, &ids, sample_rate, root)?
             };
-            let (scope, score) = if request.stems || row_tap.is_some() {
+            let (scope, score) = if request.stems || row_tap.is_some() || source.sampler_coverage {
                 let (scope, export) = selection
                     .lower_with_contributions()
                     .map_err(|e| e.to_string())?;
@@ -242,10 +245,20 @@ impl RangeRows {
                             .row_tap(project.tracks[*row].id, tap)
                             .map_err(|e| e.to_string())?,
                     );
-                } else if let Some(export) = &export {
+                } else if request.stems
+                    && let Some(export) = &export
+                {
                     rows.index_sources(project, &export.contributions)?;
                 }
-                (scope, export.map(|export| export.score))
+                (
+                    scope,
+                    export.map(|export| {
+                        if source.sampler_coverage {
+                            rows.coverage_contributions = Some(export.contributions);
+                        }
+                        export.score
+                    }),
+                )
             } else {
                 selection.lower().map_err(|e| e.to_string())?
             };
@@ -335,6 +348,15 @@ impl RangeRows {
             if synchronized {
                 rows.clock = Some(RowClock::new(project, &export.contributions, &rows.owners)?);
             }
+            if source.sampler_coverage {
+                rows.coverage_contributions = Some(export.contributions);
+            }
+            export.score
+        } else if source.sampler_coverage {
+            let export = project
+                .lower_playback_with_contributions(full_facts()?.as_ref())
+                .map_err(|error| error.to_string())?;
+            rows.coverage_contributions = Some(export.contributions);
             export.score
         } else {
             project
@@ -483,6 +505,7 @@ mod tests {
                 project,
                 session,
                 stage_document: None,
+                sampler_coverage: false,
             };
             let select =
                 |rows: &[usize], f: &RangeFilter| source.matching_target_placements(rows, f);
@@ -528,6 +551,7 @@ mod tests {
                 project,
                 session: None,
                 stage_document: None,
+                sampler_coverage: false,
             },
             &request,
             filter.as_ref(),

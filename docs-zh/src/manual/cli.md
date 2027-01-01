@@ -68,6 +68,8 @@ ocp fmt -w song.ocp
 
 `check` 和 `validate` 成功时输出 `Valid:` 和输入路径。加 `--json` 可读取 `valid` 和 `diagnostics`。按 `code` 和 `severity` 筛选，存在 `start`、`end` 时，用它们定位 UTF-8 字节区间，包含起点、不含终点。`project.preflight` 表示文档已通过检查，问题出在播放准备阶段。
 
+SFZ 映射诊断 `sampler.unmapped_note` 是警告，`sampler.partial_sequence` 是信息提示。其余预检通过时，`valid` 仍为 `true`。诊断列出受影响的乐段声部、摆放、实际 MIDI 音符和力度，`sampler_coverage` 提供总数。运行 `ocp validate --json --sampler-offset 0 song.ocp` 可逐条查看发生位置。把返回的 `occurrences` 条数加到 `sampler_coverage.page.offset` 得到下一页偏移量，达到 `sampler_coverage.page.total` 后停止。
+
 `fmt` 把规范文本写到 stdout，保留 `//` 注释并规范化空白与声明顺序。`-w` 会原地改写文件。
 
 ## 导出

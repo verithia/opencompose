@@ -10,6 +10,9 @@ import { openContextMenu } from "./ContextMenu";
 import { uniqueName } from "../utils/naming";
 import { pluginFormatLabel } from "../devices/labels";
 import { KeyboardIcon, PlugIcon, SliderIcon, WaveIcon } from "./icons";
+import { captureResourceDocument, resourcesBlocked, showClipEditor } from "../stores/clipResources";
+import type { Score } from "../utils/clipMusic";
+import { SamplerCoverageWarnings } from "./SamplerCoverageWarnings";
 
 interface RowMessage {
   text: string;
@@ -30,7 +33,10 @@ export function PluginBrowser() {
   const [filter, setFilter] = createSignal("");
   const [formatFilter, setFormatFilter] = createSignal<string>("all");
   const [categoryFilter, setCategoryFilter] = createSignal<string>("all");
-  const [compatibility, setCompatibility] = createSignal<api.ProjectCompatibilityReport | null>(null);
+  const [compatibility, setCompatibility] = createSignal<{ report: api.ProjectCompatibilityReport; current: () => boolean }>();
+  const [compatibilityBusy, setCompatibilityBusy] = createSignal(false);
+  let compatibilityRequest = 0;
+  onCleanup(() => { compatibilityRequest++; });
   const [samplerAssets, setSamplerAssets] = createSignal<api.SamplerAssetInfo[]>([]);
   const [soundfonts, setSoundfonts] = createSignal<api.SoundfontListing | null>(null);
   const [soundfontError, setSoundfontError] = createSignal<string | null>(null);
@@ -63,7 +69,7 @@ export function PluginBrowser() {
     // the new list without a spinning button.
     void listen<number>("plugin_inventory_updated", () => {
       void handleScan(false, true);
-      setCompatibility(null);
+      setCompatibility(undefined);
     }).then(keep);
     onCleanup(() => {
       disposed = true;
@@ -141,12 +147,31 @@ export function PluginBrowser() {
         })
       : i18n.t("soundfont.downloadingBytes", { received: megabytes(progress.received) });
 
-  const refreshCompatibility = async () => {
+  const refreshCompatibility = async (samplerOffset?: number) => {
+    const request = ++compatibilityRequest;
+    const current = captureResourceDocument();
+    setCompatibilityBusy(true);
     try {
-      setCompatibility(await api.projectCompatibilityReport());
+      const report = await api.projectCompatibilityReport(samplerOffset);
+      if (request === compatibilityRequest && current()) setCompatibility({ report, current });
     } catch (e) {
-      console.error("Project compatibility audit failed:", e);
+      if (request === compatibilityRequest && current()) setScanError(String(e));
+    } finally {
+      if (request === compatibilityRequest) setCompatibilityBusy(false);
     }
+  };
+
+  const locateSamplerOccurrence = (item: api.SamplerCoverageDiagnostic) => {
+    if (!compatibility()?.current() || resourcesBlocked()) return;
+    const placement = store.authoredClipUses().byPlacement.get(item.placement)?.item;
+    const part = placement?.kind === "notes"
+      ? (placement.data as Score).instruments.find(instrument => instrument.id === item.instrument_id)
+      : undefined;
+    if (!part || !showClipEditor(item.placement)) return;
+    store.setSelectedClipPart({
+      clip: item.clip_id, placement: item.placement, part: part.id, name: part.name,
+      reveal: { event: item.first.event, member: item.first.member },
+    });
   };
 
   const filtered = createMemo(() => {
@@ -260,7 +285,8 @@ export function PluginBrowser() {
         <span style={{ "font-size": "var(--font-size-xs)", color: "var(--text-muted)" }}>
           {i18n.t("plugin.count", { count: plugins().length })}
         </span>
-        <button class="toolbar-btn" aria-label={i18n.t("plugin.refreshReport")} onClick={refreshCompatibility}>{i18n.t("plugin.checkProject")}</button>
+        <button class="toolbar-btn" aria-label={i18n.t("plugin.refreshReport")} disabled={compatibilityBusy()}
+          onClick={() => void refreshCompatibility()}>{i18n.t("plugin.checkProject")}</button>
       </div>
 
       <Show when={scanError()}>
@@ -273,7 +299,7 @@ export function PluginBrowser() {
         <div class="plugin-scan-error selectable" role="alert">{effectError()}</div>
       </Show>
 
-      <Show when={compatibility()}>
+      <Show when={compatibility()?.current() && compatibility()?.report}>
         {(report) => (
           <div class="project-compatibility selectable" style={{ padding: "8px", "border-bottom": "1px solid var(--border)" }}>
             <div style={{ color: report().compatible ? "var(--success, #65b96e)" : "var(--warning, #e2a842)", "font-size": "var(--font-size-sm)" }}>
@@ -284,6 +310,10 @@ export function PluginBrowser() {
             <For each={report().issues}>
               {(issue) => <div class="compatibility-issue" style={{ "font-size": "var(--font-size-xs)", color: "var(--text-muted)", "margin-top": "3px" }}><strong>{issue.subject}:</strong> {issue.message}</div>}
             </For>
+            <Show when={report().sampler_coverage}>
+              {coverage => <SamplerCoverageWarnings report={coverage()} onLocate={locateSamplerOccurrence}
+                onPage={offset => void refreshCompatibility(offset)} busy={compatibilityBusy()} />}
+            </Show>
             <Show when={report().resolved_plugins.length > 0}>
               <details style={{ "margin-top": "5px", "font-size": "var(--font-size-xs)" }}>
                 <summary>{i18n.t("plugin.resolvedExternal", { count: report().resolved_plugins.length })}</summary>

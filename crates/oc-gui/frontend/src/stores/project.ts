@@ -288,7 +288,12 @@ const clipSoloPending = () => clipSoloPendingTrack() !== null;
 // never a reference to its old document or to a rendered track.
 const [selectedClipPart, setSelectedClipPart] = createSignal<{
   clip: number; placement: number | null; part: number; name: string; output?: string;
+  reveal?: { event: number; member: number };
 }>();
+function consumeClipPartReveal(request: NonNullable<NonNullable<ReturnType<typeof selectedClipPart>>["reveal"]>) {
+  const current = selectedClipPart();
+  if (current?.reveal === request) setSelectedClipPart({ ...current, reveal: undefined });
+}
 const [selectedTrackIndex, setSelectedTrackIndex] = createSignal<number | null>(null);
 const [selectedPresetNameValue, setSelectedPresetName] = createSignal<string | null>(null);
 const [presetFocusRequest, setPresetFocusRequest] = createSignal<{ name: string; seq: number } | null>(null);
@@ -3354,6 +3359,7 @@ export const store = {
   focusOpenedClip,
   closeOpenedClip,
   setSelectedClipPart,
+  consumeClipPartReveal,
   setSelectedPresetName,
   setSelectedPatternName,
   setEditorSelection,

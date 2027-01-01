@@ -912,6 +912,13 @@ impl EditSource {
         Some(Self(EditText::Indexed(Arc::clone(Self::installed(inner)?))))
     }
 
+    pub(crate) fn line_span(&self, parser_id: u64) -> Option<oc_dsl::source_map::ByteSpan> {
+        let EditText::Indexed(snapshot) = &self.0 else {
+            return None;
+        };
+        snapshot.reader.line_span(parser_id)
+    }
+
     fn installed(inner: &crate::state::AppStateInner) -> Option<&Arc<Snapshot>> {
         let snapshot = inner
             .authored

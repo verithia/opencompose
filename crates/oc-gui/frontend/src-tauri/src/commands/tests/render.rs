@@ -269,7 +269,7 @@ fn export_off_thread(
             },
         )
         .await;
-        done.send(result).unwrap();
+        done.send(result.map(|result| result.path)).unwrap();
     });
 }
 
@@ -356,7 +356,7 @@ fn a_second_export_supersedes_the_one_in_flight() {
         crate::commands::render::render_offline_snapshot,
     ))
     .unwrap();
-    assert_eq!(newer, new_output.display().to_string());
+    assert_eq!(newer.path, new_output.display().to_string());
     assert!(new_output.is_file());
 
     release_tx.send(()).unwrap();

@@ -112,6 +112,7 @@ fn lower(
             project,
             session: document.session.as_ref(),
             stage_document: None,
+            sampler_coverage: false,
         },
         request,
         None,

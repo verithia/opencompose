@@ -368,6 +368,63 @@ fn test_project_compatibility_reports_missing_external_resources() {
 }
 
 #[test]
+fn compatibility_audit_reports_sampler_occurrences_without_decoding() {
+    use crate::state::clip_document::Candidate;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("project.ocp");
+    let wav = dir.path().join("present.wav");
+    std::fs::write(&wav, b"RIFF").unwrap();
+    std::fs::write(
+        dir.path().join("keys.sfz"),
+        "<region> key=65 sample=present.wav\n",
+    )
+    .unwrap();
+    let text = r#"@project "Sampler probe"
+  tempo: 120
+@preset Keys | source: builtin, plugin: "builtin.sampler"
+  params: {sampler.sfz_file: "keys.sfz"}
+@clip phrase
+  - Keys | preset: Keys
+    @0 [F4 F5] 0.5q v=96
+    @2 F5 0.5q v=96
+@track Keys
+  clip: phrase [0 - 4]
+"#;
+    let state = crate::state::AppState::new();
+    {
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        inner.eager.configure(false);
+        install_clip_project(
+            &mut inner,
+            path,
+            Candidate::parse(text.into()).unwrap(),
+            true,
+        )
+        .unwrap();
+    }
+    let report = project_compatibility_report_blocking(&state, Some(1));
+    assert!(report.compatible, "{:?}", report.issues);
+    let [warning] = report.sampler_coverage.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(warning.instrument, "phrase.Keys");
+    assert_eq!(warning.count, 2);
+    assert_eq!(warning.first.member, 1);
+    assert_eq!(warning.note, 77);
+    let page = report.sampler_coverage.page.unwrap();
+    assert_eq!(page.total, 2);
+    assert_eq!(page.occurrences.len(), 1);
+    assert_eq!(page.occurrences[0].first.member, 0);
+
+    std::fs::remove_file(wav).unwrap();
+    let missing = project_compatibility_report_blocking(&state, None);
+    assert!(!missing.compatible);
+    assert_eq!(missing.missing_sfz_samples[0].sample, "present.wav");
+    assert!(missing.sampler_coverage.is_empty());
+}
+
+#[test]
 fn test_project_compatibility_accepts_builtin_project() {
     let project = default_project();
     let report = build_project_compatibility_report(&project, None, &[]);
@@ -1636,7 +1693,7 @@ fn a_migration_with_nothing_to_do_reports_nothing_and_pushes_no_undo() {
 fn the_compatibility_report_command_stays_async() {
     fn assert_async_command<F, Fut>(_: F)
     where
-        F: Fn(tauri::AppHandle) -> Fut,
+        F: Fn(tauri::AppHandle, Option<u32>) -> Fut,
         Fut: std::future::Future<Output = ProjectCompatibilityReport>,
     {
     }

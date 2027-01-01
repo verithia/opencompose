@@ -26,6 +26,72 @@ fn run(root: &Path, args: &[&str], ok: bool) -> Output {
 }
 
 #[test]
+fn playback_sampler_coverage_keeps_sparse_projects_valid() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = r#"@project "🌊"
+  tempo: 120
+@preset Keys | source: builtin, plugin: "builtin.sampler"
+  params: {sampler.sfz_file: "keys.sfz"}
+@clip phrase
+  - mapped | preset: Keys
+    @0 F4 0.5q v=96
+  - high | preset: Keys
+    @0 [F4 F5] 0.5q v=96
+    @2 F5 0.5q v=96
+@track Keys
+  clip: phrase [0 - 4]
+"#;
+    fs::write(root.join("song.ocp"), source).unwrap();
+    fs::write(
+        root.join("keys.sfz"),
+        "<region> key=65 sample=present.wav\n",
+    )
+    .unwrap();
+    // File presence alone is enough for coverage preflight.
+    fs::write(root.join("present.wav"), b"RIFF").unwrap();
+    let check = run(root, &["check", "--json", "song.ocp"], true);
+    let check: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
+    assert_eq!(check["diagnostics"], serde_json::json!([]));
+    assert!(check.get("sampler_coverage").is_none());
+
+    let result = run(
+        root,
+        &["validate", "--json", "--sampler-offset", "1", "song.ocp"],
+        true,
+    );
+    let result: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(result["valid"], true);
+    let warnings = result["diagnostics"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{result}");
+    let warning = &warnings[0];
+    assert_eq!(warning["instrument"], "phrase.high");
+    assert_eq!(warning["code"], "sampler.unmapped_note");
+    assert_eq!(warning["severity"], "warning");
+    assert_eq!(warning["reason"]["kind"], "missing_key");
+    assert_eq!(warning["first"]["member"], 1);
+    assert_eq!(warning["note"], 77);
+    assert_eq!(warning["velocity"], 96);
+    assert_eq!(warning["count"], 2);
+    assert_eq!(warning["entirely_unmapped"], false);
+    let start = warning["start"].as_u64().unwrap() as usize;
+    let end = warning["end"].as_u64().unwrap() as usize;
+    assert!(source[start..end].contains("[F4 F5]"));
+    let page = &result["sampler_coverage"]["page"];
+    assert_eq!(page["offset"], 1);
+    assert_eq!(page["total"], 2);
+    assert_eq!(page["occurrences"][0]["count"], 1);
+    assert_eq!(page["occurrences"][0]["first"]["time_samples"], 48_000);
+
+    fs::remove_file(root.join("present.wav")).unwrap();
+    let result = run(root, &["validate", "--json", "song.ocp"], false);
+    let result: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(result["valid"], false);
+    assert_eq!(result["diagnostics"][0]["code"], "sampler.missing_sample");
+    assert_eq!(result["diagnostics"][0]["sample"], "present.wav");
+}
+
+#[test]
 fn canonical_text_and_typed_json_keep_the_same_clip_project() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

@@ -120,6 +120,8 @@ AI 助手排除以下工具：
 5. 对比工作区内的参考音频时，先使用 `audio_reference_attach` 将工作区内的音频文件导入会话归档，再把返回的 `source_render` 路径传给 `audio_analyze`、`audio_compare`、`analyze_notes`、`audition_clip_source` 或 `audio_clip_transients`。`audition_range` 与 `render_range` 支持 `tracks`、`exclude_tracks`、`clip_id`、`placement_id`、`instrument_id`、`output_id` 和 `dry: true`；当内联试听被截断时，`audition_range` 返回 `next_start_s` 供连续试听，并在 `source_render` 中保留完整未截断的渲染文件。
    单独试听音轨或摆放时，SFZ 检查覆盖选中的乐器和相关侧链。其他无关音轨缺采样不会影响这次检查。若返回 `partial_render: true`，先查看 `missing_sfz_samples`，再决定是否与参考音频比较。完整混音会检查所有未静音的摆放。
 
+调用 `render_compat_report` 可检查当前工程的采样器覆盖。`sampler.unmapped_note` 表示实际琴键或力度没有对应区域，`sampler.partial_sequence` 表示轮询中的部分位置可能静音。两者均为提示。用 `sampler_offset: 0` 逐条查看事件，把返回的 `occurrences` 条数加到 `sampler_coverage.page.offset` 得到下一页偏移量，达到 `sampler_coverage.page.total` 后停止。编辑工程后从头读取。完整摆放区间若返回 `sampler_coverage`，其中包含所选演奏源及保留的侧链。试听较短时间区间时，可另用兼容性报告检查覆盖。
+
 编辑回执和校验结果每页最多提供 8 条警告，警告数组上限为 3 KiB。若还有下一页，请将 `next_warning_offset` 作为 `warning_offset`，用相同的路径和替换内容再次调用 `project_validate`。分页时 `warning_count` 表示总数。若修订号变化，请从头读取。单条乐段警告过大时会标记 `oversized: true`，并保留诊断代码和源码位置，供定位原文。校验错误仍会阻止编辑。
 
 编辑已获取的托管乐器自动化乐段时，请保留原生参数编号和 `receiver:` 插件选择器。更改显示名称会保留同一个目标。如果接收插件已更换，`project_validate` 会返回 `authored.hosted_receiver_changed` 警告，`project_get.authored.dormant_hosted_automation` 会列出未生效的乐段编号。仍可编辑源码，未生效的乐段会暂停参数写入。

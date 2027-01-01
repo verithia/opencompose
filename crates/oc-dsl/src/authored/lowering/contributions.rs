@@ -100,6 +100,8 @@ pub struct PassId {
 pub struct NoteOrigin {
     pub occurrence: PassId,
     pub event: EventId,
+    /// Zero-based note or pad index within the authored event.
+    pub member: usize,
     pub channel: u8,
 }
 

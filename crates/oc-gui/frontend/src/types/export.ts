@@ -121,6 +121,7 @@ export interface RenderAudioRequest {
 }
 
 export interface RenderAudioResult {
+  sampler_coverage?: import("../stores/pluginApi").SamplerCoverageReport;
   scope: ExportScope;
   /** The published file, or the mix of a stem set. */
   path: string;

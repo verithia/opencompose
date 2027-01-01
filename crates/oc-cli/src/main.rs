@@ -157,6 +157,9 @@ enum Commands {
         /// Report structured diagnostics as JSON
         #[arg(long)]
         json: bool,
+        /// Include a page of individual sampler occurrences beginning at this offset
+        #[arg(long, requires = "json")]
+        sampler_offset: Option<usize>,
     },
 
     /// Format an .ocp file (normalize whitespace and ordering)
@@ -1185,8 +1188,12 @@ fn run() -> Result<()> {
                 }
             }
         },
-        Commands::Check { input, json } => project::check(&input, json, false)?,
-        Commands::Validate { input, json } => project::check(&input, json, true)?,
+        Commands::Check { input, json } => project::check(&input, json)?,
+        Commands::Validate {
+            input,
+            json,
+            sampler_offset,
+        } => project::validate(&input, json, sampler_offset)?,
         Commands::Format { input, write } => project::format(&input, write)?,
         Commands::Export {
             input,
@@ -1325,6 +1332,7 @@ fn run() -> Result<()> {
                 document,
                 stem_groups,
                 missing_sfz_samples,
+                sampler_coverage,
                 ..
             } = project::render(&input, purpose, sample_rate)?;
             if !missing_sfz_samples.is_empty() {
@@ -1344,6 +1352,7 @@ fn run() -> Result<()> {
                     details.join("\n")
                 );
             }
+            project::print_sampler_coverage(&sampler_coverage);
             // A bare instrument family gets its built-in default only when no
             // legacy fallback is supplied; `--soundfont` must stay authoritative.
             if soundfont.is_some() {

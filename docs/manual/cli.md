@@ -89,6 +89,15 @@ On success `check` and `validate` print `Valid:` and the input path. With
 When present, `start` and `end` mark a half-open range of UTF-8 bytes.
 `project.preflight` means the document passed and playback preparation failed.
 
+For SFZ mappings, `sampler.unmapped_note` is a warning and
+`sampler.partial_sequence` is informational. Both leave `valid: true` when
+the rest of preflight succeeds. The diagnostic names the affected clip part,
+placement, effective MIDI note and velocity. `sampler_coverage` reports totals.
+To list individual occurrences, run
+`ocp validate --json --sampler-offset 0 song.ocp`. For the next page, add the
+number of returned `occurrences` to `sampler_coverage.page.offset` and stop
+when you reach `sampler_coverage.page.total`.
+
 `fmt` writes canonical text to stdout while preserving `//` comments and
 normalizing whitespace and declaration order. With `-w` it rewrites the file.
 

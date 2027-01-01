@@ -438,10 +438,47 @@ export interface ProjectCompatibilityReport {
     state_abi: string | null;
   }[];
   issues: CompatibilityIssue[];
+  sampler_coverage?: SamplerCoverageReport;
 }
 
-export const projectCompatibilityReport = () =>
-  invoke<ProjectCompatibilityReport>("project_compatibility_report");
+export interface SamplerCoverageDiagnostic {
+  code: "sampler.unmapped_note" | "sampler.partial_sequence";
+  severity: "warning" | "info";
+  reason: { kind: "missing_key" | "missing_velocity" }
+    | { kind: "partial_sequence"; cycle_length: number; covered_positions: number };
+  preset: string;
+  clip: string;
+  clip_id: number;
+  instrument: string;
+  instrument_id: number;
+  placement: number;
+  placement_name?: string | null;
+  note: number;
+  velocity: number;
+  count: number;
+  first: { event: number; member: number; pass: number; time_samples: number };
+  span?: { start: number; end: number } | null;
+  entirely_unmapped: boolean;
+  available_ranges: { min: number; max: number }[];
+}
+
+export interface SamplerCoverageReport {
+  diagnostics: SamplerCoverageDiagnostic[];
+  sample_rate: number;
+  unmapped_notes: number;
+  partial_sequence_notes: number;
+  omitted_occurrences: number;
+  page?: {
+    offset: number;
+    total: number;
+    occurrences: SamplerCoverageDiagnostic[];
+  } | null;
+}
+
+export const projectCompatibilityReport = (samplerOffset?: number) =>
+  samplerOffset === undefined
+    ? invoke<ProjectCompatibilityReport>("project_compatibility_report")
+    : invoke<ProjectCompatibilityReport>("project_compatibility_report", { samplerOffset });
 
 export interface PluginParamInfo {
   id: number;

@@ -60,6 +60,7 @@ interface Props {
   length: number;
   /** The edited placement in project quarters, when the roll shows one. */
   placement?: { id: number; start: number; end: number };
+  reveal?: { event: number; member: number };
 }
 
 type TimedEntry = ReturnType<typeof rollTiming>["entries"][number];
@@ -413,6 +414,12 @@ export function ClipRoll(props: Props) {
     focusNote();
     requestReveal();
   }
+  createEffect(on(() => props.reveal, request => {
+    if (!request) return;
+    store.consumeClipPartReveal(request);
+    const note = roll().notes.find(note => note.event === request.event && note.member === request.member);
+    if (note) navigateTo(note);
+  }));
   // Authored order survives occurrence isolation even when identities change.
   // A split leaves the untouched members before the moved members. Follow
   // actual published group sizes, including unsplit pitch-only gestures.

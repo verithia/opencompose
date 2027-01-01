@@ -4,9 +4,17 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::tool_registry::ToolId;
-use crate::tool_registry::arguments::{ToolArguments, empty_arguments};
+use crate::tool_registry::arguments::ToolArguments;
 
-empty_arguments! { RenderCompatReportArgs => RenderCompatReport }
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RenderCompatReportArgs {
+    /// Include a page of individual sampler occurrences beginning at this offset.
+    pub sampler_offset: Option<u32>,
+}
+
+impl ToolArguments for RenderCompatReportArgs {
+    const ID: ToolId = ToolId::RenderCompatReport;
+}
 
 #[derive(Debug, Deserialize, JsonSchema)]
 /// Export the whole mix, one file per track and bus, and stems.json into an existing directory, exactly like the toolbar's Export stems. Use it to hand stems to a mix engineer or to read every part's level at once; for one window of the song use render_range with stems instead. The directory must already exist. The set uses the project's export format at the app's current output sample rate (Preferences → Audio; this call cannot override either), and the mix is normalised to the project loudness target while the stems are not. Returns the manifest path, shared container, sample format, dither, sample rate and channels, and each file's absolute path, frames, peak, RMS and integrated LUFS; a render superseded by a newer one is refused.

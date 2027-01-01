@@ -57,7 +57,11 @@ impl ControlOrder {
         }
     }
 
-    fn finish(self, events: &mut [MidiEvent]) {
+    fn finish(
+        self,
+        events: &mut [MidiEvent],
+        mut origins: Option<&mut BTreeMap<usize, SourceNoteOrdinal>>,
+    ) {
         for group in self.slots.into_values() {
             if group.is_sorted_by(|a, b| a.1 <= b.1)
                 || !group.iter().any(|&(i, _)| {
@@ -71,11 +75,17 @@ impl ControlOrder {
             }
             let mut ordered: Vec<_> = group
                 .iter()
-                .map(|&(index, at)| (at, events[index].clone()))
+                .map(|&(index, at)| {
+                    let origin = origins.as_mut().and_then(|origins| origins.remove(&index));
+                    (at, events[index].clone(), origin)
+                })
                 .collect();
             ordered.sort_by(|a, b| a.0.total_cmp(&b.0));
-            for ((index, _), (_, event)) in group.into_iter().zip(ordered) {
+            for ((index, _), (_, event, origin)) in group.into_iter().zip(ordered) {
                 events[index] = event;
+                if let (Some(origins), Some(origin)) = (&mut origins, origin) {
+                    origins.insert(index, origin);
+                }
             }
         }
     }
@@ -100,6 +110,7 @@ pub(super) fn interpret_phrase(
     section_flags: &[super::section::SectionFlag],
     member_bends: &mut Option<MemberBends>,
     events: &mut Vec<MidiEvent>,
+    mut origins: Option<(&mut BTreeMap<usize, SourceNoteOrdinal>, usize)>,
 ) -> Result<(), String> {
     let notes = super::gliss::expand(&phrase.events, context)?;
     let notes = notes.as_ref();
@@ -315,6 +326,15 @@ pub(super) fn interpret_phrase(
             );
 
             let curve_on_index = events.len();
+            if let Some((origins, phrase)) = &mut origins {
+                origins.insert(
+                    curve_on_index,
+                    SourceNoteOrdinal {
+                        phrase: *phrase,
+                        note: note_ordinal,
+                    },
+                );
+            }
             if !edges.is_empty() {
                 order.mark(note_on_time, note_channel, curve_on_index, swung_beat);
             }
@@ -400,7 +420,7 @@ pub(super) fn interpret_phrase(
     for control in controls {
         dispatch(control, events, &mut order);
     }
-    order.finish(events);
+    order.finish(events, origins.map(|(origins, _)| origins));
     let last_pedal_down = emit_pedal_marks(
         &phrase.pedals,
         phrase_offset,

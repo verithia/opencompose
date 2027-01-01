@@ -4904,10 +4904,16 @@
     "name": "render_range"
   },
   {
-    "description": "Report plugin/feature compatibility for the current project.",
+    "description": "Report playback compatibility, missing SFZ samples, and sampler coverage for the current project. Pass sampler_offset: 0 for individual occurrences, then advance by the number of occurrences returned.",
     "inputSchema": {
       "additionalProperties": false,
-      "properties": {},
+      "properties": {
+        "sampler_offset": {
+          "description": "Include a page of individual sampler occurrences beginning at this offset.",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
       "required": [],
       "type": "object"
     },

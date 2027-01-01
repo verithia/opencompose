@@ -29,10 +29,20 @@ impl StemGroups {
         project: &Project,
         capabilities: &Capabilities,
     ) -> Result<(Score, Self), LowerError> {
+        let (export, groups) = Self::lower_with_contributions(project, capabilities)?;
+        Ok((export.score, groups))
+    }
+
+    /// Retain the source identities alongside the exact score used for stems.
+    pub fn lower_with_contributions(
+        project: &Project,
+        capabilities: &Capabilities,
+    ) -> Result<(ExportScore, Self), LowerError> {
+        let export = project.lower_with_contributions_and_capabilities(capabilities)?;
         let ExportScore {
             score,
             contributions,
-        } = project.lower_with_contributions_and_capabilities(capabilities)?;
+        } = &export;
         let definitions: BTreeMap<_, _> =
             project.definitions().map(|clip| (clip.id, clip)).collect();
         let instruments: BTreeMap<InstrumentId, _> = definitions
@@ -118,7 +128,7 @@ impl StemGroups {
             };
             groups.buses.insert(bus.name.clone(), name);
         }
-        Ok((score, groups))
+        Ok((export, groups))
     }
 
     /// Resolve public bus names to all graph taps in that bus stem.

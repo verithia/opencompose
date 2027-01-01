@@ -36,6 +36,7 @@ import {
   type WritableContainer,
 } from "../types/export";
 import { bytesText } from "../utils/bytesText";
+import { SamplerCoverageWarnings } from "./SamplerCoverageWarnings";
 import {
   estimateExportBytes,
   formatDuration,
@@ -939,6 +940,9 @@ export function ExportAudioDialog(props: ExportAudioDialogProps) {
                           ? i18n.t("export.audio.finishedAboveFullScale")
                           : i18n.t("export.audio.finishedClean")}
                     </p>
+                    <Show when={value().sampler_coverage}>
+                      {coverage => <SamplerCoverageWarnings report={coverage()} />}
+                    </Show>
                   </>
                 )}
               </Show>

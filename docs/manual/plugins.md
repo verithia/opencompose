@@ -126,6 +126,11 @@ not counted.
 The plugin browser opens with the saved inventory and registered SoundFont
 packs. **Rescan** updates the inventory and reads the configured sampler
 library. **Check project** checks the project’s files and plugin references.
+It also reports missing SFZ samples and notes with no matching sampler
+region. Use **Show note** to open the affected instrument and note in the
+clip editor. **List occurrences** shows individual events with their project
+time and placement pass. Mix and stem exports also show sampler coverage
+in the finished summary when the project contains mapping gaps.
 To scan for plugins and local sounds together, use **Scan again** on the
 Folders page.
 
