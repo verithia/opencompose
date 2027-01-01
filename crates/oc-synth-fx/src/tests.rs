@@ -1305,6 +1305,7 @@ fn level_out_scales_the_whole_module_output() {
 #[test]
 fn omitted_params_use_the_module_defaults() {
     let fx = SynthFx {
+        impulse: None,
         fx_type: SynthFxType::Eq3,
         enabled: true,
         params: Vec::new(),
@@ -1943,6 +1944,56 @@ fn convolution_ir_generation_is_deterministic() {
     let mut other = ConvState::new();
     other.prepare(48_000.0, 0);
     assert_ne!(first.taps(0), other.taps(0));
+}
+
+#[test]
+fn supplied_convolution_impulses_preserve_channels_gain_and_timing() {
+    let mut fx = SynthFx::new(SynthFxType::Conv);
+    fx.set_param("damp", 0.0);
+    fx.set_param("predelay", 0.0);
+    fx.set_param("width", 1.0);
+    fx.set_param("mix", 1.0);
+    fx.set_param("input_gain", 0.5);
+    let mut chain = SynthFxChain::new();
+    let render = |chain: &mut SynthFxChain, fx: &SynthFx| {
+        chain.sync_from_patch(std::slice::from_ref(fx));
+        assert_eq!(
+            fx_rack_drain_samples(std::slice::from_ref(fx), 48_000.0),
+            CONV_LATENCY + 2
+        );
+        let mut output = [[0.0; 2]; CONV_LATENCY + 4];
+        let operations = crate::test_alloc::operations(|| {
+            chain.reset();
+            for (index, frame) in output.iter_mut().enumerate() {
+                let input = f64::from(index == 0);
+                *frame = chain.process(input, input, 48_000.0);
+            }
+        });
+        assert_eq!(operations, 0);
+        output
+    };
+    fx.impulse = Some(std::sync::Arc::new(
+        ConvolutionImpulse::new(48_000, vec![1.0, 0.0, 0.25], Vec::new()).unwrap(),
+    ));
+    let mono = render(&mut chain, &fx);
+    assert!(mono.iter().all(|frame| frame[0] == frame[1]));
+    assert!((mono[CONV_LATENCY][0] - 0.5).abs() < 1e-9);
+    assert!((mono[CONV_LATENCY + 2][1] - 0.125).abs() < 1e-9);
+    fx.impulse = Some(std::sync::Arc::new(
+        ConvolutionImpulse::new(48_000, vec![1.0, 0.0, 0.25], vec![0.25, 0.0, 0.0]).unwrap(),
+    ));
+    let stereo = render(&mut chain, &fx);
+    assert!((stereo[CONV_LATENCY][0] - 0.5).abs() < 1e-9);
+    assert!((stereo[CONV_LATENCY][1] - 0.125).abs() < 1e-9);
+    fx.set_param("mix", 0.0);
+    chain.sync_from_patch(&[fx.clone()]);
+    let dry = (0..=CONV_LATENCY)
+        .map(|i| chain.process(f64::from(i == 0), f64::from(i == 0), 48_000.0))
+        .last()
+        .unwrap();
+    assert_eq!(dry, [1.0, 1.0]);
+    let restored: SynthFx = serde_json::from_str(&serde_json::to_string(&fx).unwrap()).unwrap();
+    assert_eq!(restored.impulse, fx.impulse);
 }
 
 #[test]

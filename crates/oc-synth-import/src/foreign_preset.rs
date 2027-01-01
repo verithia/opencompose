@@ -1157,7 +1157,7 @@ impl ForeignPreset {
         // sends that the flat OpenSynth rack cannot represent. Unknown modules
         // are skipped level-neutrally (the dry path passes unchanged) with a
         // warning instead of being guessed into an unrelated effect.
-        let imported_fx = import_fx(data, diagnostics);
+        let imported_fx = import_fx(data, content_root, diagnostics);
         patch.fx_mod_routes =
             import_fx_mod_routes(data, &imported_fx, &available_path_outputs, diagnostics);
         patch.fx = imported_fx.modules;
@@ -3196,6 +3196,7 @@ fn collect_rack_modules(
             fx_type,
             enabled,
             params: preset_fx_params(fx_type, module, diagnostics, context),
+            impulse: None,
         };
         // Splitter counts address the preset modules; skipped children shift the
         // branches, so rewrite the counts in imported units.
@@ -3213,6 +3214,129 @@ fn collect_rack_modules(
         modules.push((preset_id, fx));
     }
     modules
+}
+
+fn configure_impulse(
+    fx: &mut SynthFx,
+    module: &Value,
+    content_root: Option<&Path>,
+    diagnostics: &mut ImportDiagnostics,
+    context: ImportContext,
+) {
+    let embedded = module.get("embeddedIR").filter(|value| !value.is_null());
+    let relative = module
+        .get("relativePathToIR")
+        .and_then(Value::as_str)
+        .filter(|path| !path.trim().is_empty());
+    let impulse = if let Some(embedded) = embedded {
+        read_embedded_impulse(embedded, module.get("sampleRate"))
+            .map(|impulse| (impulse, false))
+            .map_err(str::to_owned)
+    } else if let Some(relative) = relative {
+        resolve_impulse(relative, content_root)
+            .ok_or_else(|| format!("Impulse file '{relative}' is unavailable."))
+            .and_then(|path| oc_synth_core::sampler::decode_convolution_impulse(&path))
+            .map(|decoded| (decoded.impulse, decoded.truncated))
+    } else {
+        return;
+    };
+    match impulse {
+        Ok((impulse, truncated)) => {
+            fx.impulse = Some(std::sync::Arc::new(impulse));
+            if plain_num(Some(module), "kParamPredelay").is_none()
+                && plain_num(Some(module), "kParamPreDelay").is_none()
+            {
+                fx.set_param("predelay", 0.0);
+            }
+            if plain_num(Some(module), "kParamDamping").is_none()
+                && plain_num(Some(module), "kParamDamp").is_none()
+            {
+                fx.set_param("damp", 0.0);
+            }
+            if plain_num(Some(module), "kParamWidth").is_none() {
+                fx.set_param("width", 1.0);
+            }
+            diagnostics.record(
+                if truncated {
+                    "fx-convolution-impulse-truncated"
+                } else {
+                    "fx-convolution-impulse"
+                },
+                if truncated {
+                    "The supplied impulse exceeds the convolution budget; OpenSynth uses its initial segment."
+                } else {
+                    "Convolution plays the supplied impulse at its stored duration within the playback budget. The imported size control retains that duration."
+                },
+                ImportContext { kind: ImportWarningKind::Approximation, ..context },
+            );
+        }
+        Err(error) => {
+            fx.enabled = false;
+            diagnostics.record(
+                "fx-convolution-impulse-unavailable",
+                format!("Convolution is bypassed. {error}"),
+                ImportContext {
+                    kind: ImportWarningKind::MissingDependency,
+                    ..context
+                },
+            );
+        }
+    }
+}
+
+fn read_embedded_impulse(
+    data: &Value,
+    rate: Option<&Value>,
+) -> Result<oc_synth_fx::ConvolutionImpulse, &'static str> {
+    use oc_synth_fx::ConvolutionImpulse;
+    const INVALID: &str =
+        "Embedded convolution impulse is malformed or exceeds the supported size.";
+    let data = data
+        .as_array()
+        .filter(|channels| (1..=2).contains(&channels.len()))
+        .ok_or(INVALID)?;
+    let rate = rate
+        .and_then(number_as_i64)
+        .and_then(|rate| u32::try_from(rate).ok())
+        .ok_or(INVALID)?;
+    let read = |value: &Value| -> Result<Vec<f32>, &'static str> {
+        let values = value
+            .as_array()
+            .filter(|values| (1..=ConvolutionImpulse::MAX_FRAMES).contains(&values.len()))
+            .ok_or(INVALID)?;
+        values
+            .iter()
+            .map(|value| value.as_f64().map(|value| value as f32).ok_or(INVALID))
+            .collect()
+    };
+    let left = read(&data[0])?;
+    let right = data.get(1).map(read).transpose()?.unwrap_or_default();
+    ConvolutionImpulse::new(rate, left, right)
+}
+
+fn resolve_impulse(relative: &str, content_root: Option<&Path>) -> Option<PathBuf> {
+    let root = content_root?;
+    let relative = relative.trim().replace('\\', "/");
+    let relative = Path::new(&relative);
+    if relative.components().any(|part| {
+        !matches!(
+            part,
+            std::path::Component::Normal(_) | std::path::Component::CurDir
+        )
+    }) {
+        return None;
+    }
+    [
+        root.join("Impulses"),
+        root.parent().unwrap_or(root).join("Impulses"),
+        root.to_path_buf(),
+    ]
+    .into_iter()
+    .filter_map(|root| root.canonicalize().ok())
+    .find_map(|root| {
+        let candidate = root.join(relative).canonicalize().ok()?;
+        (candidate.starts_with(root) && candidate.is_file()).then_some(candidate)
+    })
 }
 
 /// Loudest per-source send to each bus. The engine has one post-voice sum, so
@@ -3241,7 +3365,11 @@ fn bus_send_levels(data: &Value) -> [f64; 2] {
 
 /// Build the imported rack tree. A bus rack with a live send becomes a parallel
 /// branch around the voice sum; the main chain runs after the branch sum.
-fn import_fx(data: &Value, diagnostics: &mut ImportDiagnostics) -> ImportedFx {
+fn import_fx(
+    data: &Value,
+    content_root: Option<&Path>,
+    diagnostics: &mut ImportDiagnostics,
+) -> ImportedFx {
     let mut imported = ImportedFx {
         modules: Vec::new(),
         by_id: Vec::new(),
@@ -3281,7 +3409,7 @@ fn import_fx(data: &Value, diagnostics: &mut ImportDiagnostics) -> ImportedFx {
         }
     }
     if buses[0].is_empty() && buses[1].is_empty() {
-        push_modules(&mut imported, main);
+        push_modules(&mut imported, main, data, content_root, diagnostics);
         return imported;
     }
     // Branch 1 is the dry path; branches 2 and 3 are the two bus sends.
@@ -3292,14 +3420,34 @@ fn import_fx(data: &Value, diagnostics: &mut ImportDiagnostics) -> ImportedFx {
     parallel.set_param("gain3", if buses[1].is_empty() { 0.0 } else { sends[1] });
     imported.modules.push(parallel);
     let [bus1, bus2] = buses;
-    push_modules(&mut imported, bus1);
-    push_modules(&mut imported, bus2);
-    push_modules(&mut imported, main);
+    push_modules(&mut imported, bus1, data, content_root, diagnostics);
+    push_modules(&mut imported, bus2, data, content_root, diagnostics);
+    push_modules(&mut imported, main, data, content_root, diagnostics);
     imported
 }
 
-fn push_modules(imported: &mut ImportedFx, modules: Vec<(usize, SynthFx)>) {
-    for (id, fx) in modules {
+fn push_modules(
+    imported: &mut ImportedFx,
+    modules: Vec<(usize, SynthFx)>,
+    data: &Value,
+    content_root: Option<&Path>,
+    diagnostics: &mut ImportDiagnostics,
+) {
+    for (id, mut fx) in modules {
+        if fx.fx_type == SynthFxType::Conv
+            && let Some((_, module)) = data
+                .get(format!("FXRack{}", id / 100))
+                .and_then(|rack| rack.get("FX"))
+                .and_then(|items| items.get(id % 100))
+                .and_then(preset_fx_module)
+        {
+            let context = ImportContext {
+                kind: ImportWarningKind::Unsupported,
+                activity: effect_activity(fx.enabled),
+                scope: ImportScope::Effect,
+            };
+            configure_impulse(&mut fx, module, content_root, diagnostics, context);
+        }
         let index = imported.modules.len();
         imported.insert(id, fx.fx_type, index);
         imported.modules.push(fx);
@@ -4036,6 +4184,10 @@ fn preset_fx_params(
         // Size selects one of the generated rooms/plates; the rest shape the
         // wet path. Only the wet and output trims were mapped before.
         SynthFxType::Conv => {
+            set(
+                "input_gain",
+                number("kParamIpTrim").map(|db| 10.0_f64.powf(db.clamp(-120.0, 24.0) / 20.0)),
+            );
             set(
                 "size",
                 number("kParamSize").map(|value| (value / 100.0).clamp(0.0, 1.0)),
@@ -5012,6 +5164,67 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn convolution_import_reads_ir_assets_and_bypasses_a_missing_reference() {
+        let root = oc_test_support::temp_dir("opencompose-synth-import", "impulse-media");
+        let directory = root.join("Impulses");
+        std::fs::create_dir(&directory).unwrap();
+        write_test_wav(&directory.join("mono.wav"), |_| 0.5);
+        let patch_data = |impulse| {
+            json!({
+                "FXRack0": { "FX": [{ "FXConv": impulse }] },
+            })
+        };
+        let file =
+            |path| json!({ "relativePathToIR": path, "plainParams": { "kParamIpTrim": -6.0 } });
+        let patch = synthetic_preset(patch_data(file("mono.wav"))).to_synth_patch(Some(&root));
+        assert!(patch.fx[0].enabled);
+        assert!(patch.fx[0].impulse.is_some());
+        let gain = patch.fx[0].param("input_gain").unwrap();
+        assert!((gain - 10.0_f64.powf(-0.3)).abs() < 1e-9);
+        assert_eq!(patch.fx[0].param("predelay"), Some(0.0));
+        let embedded = json!({
+            "embeddedIR": [[1.0, 0.0], [0.0, 0.5]], "sampleRate": 48000,
+            "relativePathToIR": "unavailable.wav",
+        });
+        let patch = synthetic_preset(patch_data(embedded)).to_synth_patch(Some(&root));
+        assert!(patch.fx[0].enabled);
+        assert!(patch.fx[0].impulse.is_some());
+
+        let mut diagnostics = ImportDiagnostics::default();
+        let patch = synthetic_preset(patch_data(file("unavailable.wav")))
+            .to_synth_patch_diagnosed(Some(&root), &mut diagnostics);
+        assert!(!patch.fx[0].enabled);
+        assert!(diagnostics.warnings().iter().any(|warning| {
+            warning.class == "fx-convolution-impulse-unavailable"
+                && warning.context.kind == ImportWarningKind::MissingDependency
+        }));
+        let mut long = hound::WavWriter::create(
+            directory.join("long.wav"),
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for index in 0..=oc_synth_fx::ConvolutionImpulse::MAX_FRAMES {
+            long.write_sample(if index == 0 { 16384i16 } else { 0 })
+                .unwrap();
+        }
+        long.finalize().unwrap();
+        let mut diagnostics = ImportDiagnostics::default();
+        let patch = synthetic_preset(patch_data(file("long.wav")))
+            .to_synth_patch_diagnosed(Some(&root), &mut diagnostics);
+        assert!(patch.fx[0].enabled && patch.fx[0].impulse.is_some());
+        assert!(diagnostics.warnings().iter().any(|warning| {
+            warning.class == "fx-convolution-impulse-truncated"
+                && warning.context.kind == ImportWarningKind::Approximation
+        }));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

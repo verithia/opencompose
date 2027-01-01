@@ -403,6 +403,7 @@ impl SynthFxType {
                 ("width", 0.8),
                 ("mix", 0.25),
                 ("level_out", 1.0),
+                ("input_gain", 1.0),
             ],
             // Three-band compander over the oc-dsp device. `range` stays 0 so a
             // freshly inserted band is neutral; each band's makeup is static.
@@ -455,6 +456,106 @@ fn default_enabled() -> bool {
     true
 }
 
+/// A user-supplied response for a convolution effect.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "ImpulseData")]
+pub struct ConvolutionImpulse {
+    rate: u32,
+    left: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    right: Vec<f32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImpulseData {
+    rate: u32,
+    #[serde(deserialize_with = "impulse_channel")]
+    left: Vec<f32>,
+    #[serde(default, deserialize_with = "impulse_channel")]
+    right: Vec<f32>,
+}
+
+fn impulse_channel<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<f32>, D::Error> {
+    struct ChannelVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for ChannelVisitor {
+        type Value = Vec<f32>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                formatter,
+                "an impulse channel of at most {MAX_IR_SAMPLES} samples"
+            )
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut values: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut result =
+                Vec::with_capacity(values.size_hint().unwrap_or(0).min(MAX_IR_SAMPLES));
+            while let Some(sample) = values.next_element()? {
+                if result.len() == MAX_IR_SAMPLES {
+                    return Err(serde::de::Error::invalid_length(result.len() + 1, &self));
+                }
+                result.push(sample);
+            }
+            Ok(result)
+        }
+    }
+
+    d.deserialize_seq(ChannelVisitor)
+}
+
+impl TryFrom<ImpulseData> for ConvolutionImpulse {
+    type Error = &'static str;
+
+    fn try_from(data: ImpulseData) -> Result<Self, Self::Error> {
+        Self::new(data.rate, data.left, data.right)
+    }
+}
+
+impl ConvolutionImpulse {
+    /// Maximum stored samples per channel, matching the prepared convolution.
+    pub const MAX_FRAMES: usize = MAX_IR_SAMPLES;
+
+    /// An empty right channel uses the left response for both inputs.
+    pub fn new(rate: u32, left: Vec<f32>, right: Vec<f32>) -> Result<Self, &'static str> {
+        if !(1..=384_000).contains(&rate)
+            || !(1..=MAX_IR_SAMPLES).contains(&left.len())
+            || (!right.is_empty() && right.len() != left.len())
+            || left
+                .iter()
+                .chain(&right)
+                .any(|sample| !sample.is_finite() || sample.abs() > 1.0)
+        {
+            return Err("invalid convolution impulse sample rate, channels, or samples");
+        }
+        Ok(Self { rate, left, right })
+    }
+
+    fn timing(&self) -> ImpulseTiming {
+        ImpulseTiming {
+            rate: self.rate,
+            frames: self.left.len(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ImpulseTiming {
+    rate: u32,
+    frames: usize,
+}
+
+impl ImpulseTiming {
+    fn frames_at(self, rate: f64) -> usize {
+        ((self.frames as f64 * rate / f64::from(self.rate)).ceil() as usize)
+            .clamp(1, MAX_IR_SAMPLES)
+    }
+}
+
 /// One configured module in a patch's FX tree.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -464,6 +565,8 @@ pub struct SynthFx {
     pub enabled: bool,
     #[serde(default)]
     pub params: Vec<(String, f64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impulse: Option<std::sync::Arc<ConvolutionImpulse>>,
 }
 
 impl SynthFx {
@@ -472,6 +575,7 @@ impl SynthFx {
         Self {
             fx_type,
             enabled: true,
+            impulse: None,
             params: fx_type
                 .default_params()
                 .iter()
@@ -515,6 +619,7 @@ struct FxModule {
     time_slot: usize,
     /// Slot of the post-mix imported output trim; [`usize::MAX`] means unity.
     level_out_slot: usize,
+    impulse_timing: Option<ImpulseTiming>,
 }
 
 impl FxModule {
@@ -543,6 +648,7 @@ impl FxModule {
             timing_modulated: false,
             time_slot,
             level_out_slot: fx_param_slot(fx.fx_type, "level_out").unwrap_or(usize::MAX),
+            impulse_timing: fx.impulse.as_deref().map(ConvolutionImpulse::timing),
         }
     }
 }
@@ -561,6 +667,7 @@ impl Default for FxModule {
             timing_modulated: false,
             time_slot: 0,
             level_out_slot: usize::MAX,
+            impulse_timing: None,
         }
     }
 }
@@ -2580,6 +2687,7 @@ struct ConvState {
     damp_right: f64,
     ir_rate: f64,
     ir_preset: usize,
+    impulse: Option<std::sync::Arc<ConvolutionImpulse>>,
     diffusion_lines: Box<[f64]>,
 }
 
@@ -2602,6 +2710,7 @@ impl ConvState {
             damp_right: 0.0,
             ir_rate: 0.0,
             ir_preset: usize::MAX,
+            impulse: None,
             diffusion_lines: vec![0.0; 3 * 320].into_boxed_slice(),
         }
     }
@@ -2620,31 +2729,64 @@ impl ConvState {
         self.diffusion_lines.fill(0.0);
     }
 
-    /// Regenerate the IR bank at a new rate or size. Bounded, allocation-free,
-    /// and only runs when the cached rate/preset changes.
+    fn set_impulse(&mut self, impulse: Option<&std::sync::Arc<ConvolutionImpulse>>) {
+        let changed = match (self.impulse.as_ref(), impulse) {
+            (Some(current), Some(next)) => !std::sync::Arc::ptr_eq(current, next),
+            (None, None) => false,
+            _ => true,
+        };
+        if changed {
+            self.impulse = impulse.cloned();
+            self.ir_rate = 0.0;
+        }
+    }
+
+    /// Regenerate taps within the prepared buffers when the effective IR changes.
     fn prepare(&mut self, sr: f64, preset: usize) {
-        if (self.ir_rate - sr).abs() < 0.5 && self.ir_preset == preset {
+        if (self.ir_rate - sr).abs() < 0.5 && (self.impulse.is_some() || self.ir_preset == preset) {
             return;
         }
         self.ir_rate = sr;
         self.ir_preset = preset;
-        let samples = conv_ir_frames(preset, sr);
-        self.left.ir_samples = samples;
-        self.right.ir_samples = samples;
-        generate_ir(
-            preset,
-            sr,
-            0,
-            &mut self.left.taps,
-            &mut self.diffusion_lines,
-        );
-        generate_ir(
-            preset,
-            sr,
-            1,
-            &mut self.right.taps,
-            &mut self.diffusion_lines,
-        );
+        if let Some(impulse) = &self.impulse {
+            let left = impulse.left.as_slice();
+            let right = if impulse.right.is_empty() {
+                left
+            } else {
+                impulse.right.as_slice()
+            };
+            let frames = impulse.timing().frames_at(sr);
+            let ratio = f64::from(impulse.rate) / sr;
+            for (channel, source) in [(&mut self.left, left), (&mut self.right, right)] {
+                channel.ir_samples = frames;
+                for (index, tap) in channel.taps[..frames].iter_mut().enumerate() {
+                    let position = index as f64 * ratio;
+                    let first = position as usize;
+                    let fraction = position.fract();
+                    let current = source.get(first).copied().unwrap_or(0.0) as f64;
+                    let next = source.get(first + 1).copied().unwrap_or(0.0) as f64;
+                    *tap = (current + (next - current) * fraction) * ratio;
+                }
+            }
+        } else {
+            let samples = conv_ir_frames(preset, sr);
+            self.left.ir_samples = samples;
+            self.right.ir_samples = samples;
+            generate_ir(
+                preset,
+                sr,
+                0,
+                &mut self.left.taps,
+                &mut self.diffusion_lines,
+            );
+            generate_ir(
+                preset,
+                sr,
+                1,
+                &mut self.right.taps,
+                &mut self.diffusion_lines,
+            );
+        }
         self.left.load(&self.fft);
         self.right.load(&self.fft);
         self.reset();
@@ -2660,8 +2802,9 @@ impl ConvState {
         self.prepare(sr, conv_preset_for_size(values[0]));
         let delay = conv_predelay_frames(values[2], sr);
         let len = self.predelay_left.len();
-        self.predelay_left[self.predelay_write] = left;
-        self.predelay_right[self.predelay_write] = right;
+        let input_gain = values[6].clamp(0.0, 16.0);
+        self.predelay_left[self.predelay_write] = left * input_gain;
+        self.predelay_right[self.predelay_write] = right * input_gain;
         let read = (self.predelay_write + len - delay) % len;
         let pre_left = self.predelay_left[read];
         let pre_right = self.predelay_right[read];
@@ -3514,7 +3657,10 @@ fn module_timing(module: &FxModule, sr: f64, mode: TimingMode) -> FxTiming {
                     0
                 };
                 conv_predelay_frames(values[2], sr)
-                    + conv_ir_frames(conv_preset_for_size(values[0]), sr)
+                    + module.impulse_timing.map_or_else(
+                        || conv_ir_frames(conv_preset_for_size(values[0]), sr),
+                        |impulse| impulse.frames_at(sr),
+                    )
                     - 1
                     + filter
             }
@@ -3893,6 +4039,15 @@ impl SynthFxChain {
             .resize_with(time_counts[4].max(self.bode_delays.len()), BodeDelay::new);
         self.convolutions
             .resize_with(time_counts[5].max(self.convolutions.len()), ConvState::new);
+        for (index, module) in fx.iter().take(count).enumerate() {
+            if module.fx_type == SynthFxType::Conv {
+                self.convolutions[self.modules[index].time_slot]
+                    .set_impulse(module.impulse.as_ref());
+            }
+        }
+        for convolution in &mut self.convolutions[time_counts[5]..] {
+            convolution.set_impulse(None);
+        }
         self.count = count;
         let layout = RackLayout::new(&self.modules[..count]);
         let topology_changed = topology_changed || self.layout != layout;

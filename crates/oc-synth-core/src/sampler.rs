@@ -504,6 +504,39 @@ pub(crate) fn decode_sample_with_policy(
     decode_limited(path, policy, &mut DecodeBudget::new(usize::MAX, &|| false))
 }
 
+/// Decode an impulse directly into the bounded mono/stereo convolution format.
+pub struct DecodedImpulse {
+    pub impulse: oc_synth_fx::ConvolutionImpulse,
+    pub truncated: bool,
+}
+
+/// Decode only the impulse frames the bounded convolver can retain.
+pub fn decode_convolution_impulse(path: &Path) -> Result<DecodedImpulse, String> {
+    use oc_synth_fx::ConvolutionImpulse;
+    let mut budget = DecodeBudget::new(usize::MAX, &|| false);
+    budget.samples = 2 * ConvolutionImpulse::MAX_FRAMES;
+    budget.frame_limit = Some(ConvolutionImpulse::MAX_FRAMES);
+    budget.allow_prefix = true;
+    let sample = decode_limited(path, DecodeChannelPolicy::MonoOrStereo, &mut budget)?;
+    let channels = sample.channels();
+    let mut left = Vec::with_capacity(sample.frame_count());
+    let mut right = if channels == 2 {
+        Vec::with_capacity(sample.frame_count())
+    } else {
+        Vec::new()
+    };
+    for frame in sample.frames.chunks_exact(channels) {
+        left.push(frame[0]);
+        if channels == 2 {
+            right.push(frame[1]);
+        }
+    }
+    Ok(DecodedImpulse {
+        impulse: ConvolutionImpulse::new(sample.rate(), left, right).map_err(str::to_owned)?,
+        truncated: budget.truncated,
+    })
+}
+
 pub(crate) enum FrameLimitedDecodeError {
     FrameLimit,
     Decode(String),
@@ -533,6 +566,8 @@ pub(crate) fn decode_sample_with_frame_limit(
 struct DecodeBudget<'a> {
     samples: usize,
     frame_limit: Option<usize>,
+    allow_prefix: bool,
+    truncated: bool,
     stopped: &'a dyn Fn() -> bool,
     interrupted: bool,
 }
@@ -542,6 +577,8 @@ impl<'a> DecodeBudget<'a> {
         Self {
             samples: bytes / size_of::<f32>(),
             frame_limit: None,
+            allow_prefix: false,
+            truncated: false,
             stopped,
             interrupted: false,
         }
@@ -550,6 +587,15 @@ impl<'a> DecodeBudget<'a> {
     fn apply_frame_limit(&mut self, channels: usize) {
         if let Some(frames) = self.frame_limit {
             self.samples = self.samples.min(frames.saturating_mul(channels));
+        }
+    }
+
+    fn prefix_length(&mut self, declared: usize) -> usize {
+        if self.allow_prefix && declared > self.samples {
+            self.truncated = true;
+            self.samples
+        } else {
+            declared
         }
     }
 
@@ -685,12 +731,13 @@ fn decode_wav(
     validate_decode_channels(channels, policy)?;
     budget.apply_frame_limit(channels);
     let mut frames = Vec::new();
-    let declared = reader.len() as usize;
+    let length = reader.len() as usize;
+    let declared = budget.prefix_length(length);
     budget.check(declared)?;
     reserve_decoded(&mut frames, declared, path)?;
     match spec.sample_format {
         hound::SampleFormat::Float => {
-            for sample in reader.samples::<f32>() {
+            for sample in reader.samples::<f32>().take(declared) {
                 push_decoded(
                     &mut frames,
                     sample.map_err(|error| error.to_string())?,
@@ -699,7 +746,9 @@ fn decode_wav(
                 )?;
             }
         }
-        hound::SampleFormat::Int if spec.bits_per_sample == 24 && declared >= 4096 => {
+        hound::SampleFormat::Int
+            if spec.bits_per_sample == 24 && declared >= 4096 && declared == length =>
+        {
             packed_pcm::read_24(reader, &mut frames, path, budget)?;
         }
         hound::SampleFormat::Int => {
@@ -711,7 +760,7 @@ fn decode_wav(
                 ));
             }
             let scale = 1.0 / (1i64 << (spec.bits_per_sample - 1)) as f32;
-            for sample in reader.samples::<i32>() {
+            for sample in reader.samples::<i32>().take(declared) {
                 push_decoded(
                     &mut frames,
                     sample.map_err(|error| error.to_string())? as f32 * scale,
@@ -744,16 +793,30 @@ fn decode_flac(
     budget.apply_frame_limit(channels);
     let scale = 1.0 / (1i64 << (info.bits_per_sample - 1)) as f32;
     let mut frames = Vec::new();
-    let declared = (info.samples.unwrap_or(0) as usize).saturating_mul(channels);
+    let length = (info.samples.unwrap_or(0) as usize).saturating_mul(channels);
+    let declared = budget.prefix_length(length);
     budget.check(declared)?;
     reserve_decoded(&mut frames, declared, path)?;
-    for sample in reader.samples() {
+    let mut samples = reader.samples();
+    let limit = if budget.allow_prefix {
+        budget.samples
+    } else {
+        usize::MAX
+    };
+    for sample in samples.by_ref().take(limit) {
         push_decoded(
             &mut frames,
             sample.map_err(|error| error.to_string())? as f32 * scale,
             path,
             budget,
         )?;
+    }
+    if budget.allow_prefix && frames.len() == limit && !budget.truncated {
+        budget.truncated = samples
+            .next()
+            .transpose()
+            .map_err(|error| error.to_string())?
+            .is_some();
     }
     finish_decoded(frames, channels, info.sample_rate, path, budget)
 }

@@ -91,6 +91,16 @@ across more than a thousand taps.
 
 ## Conv: generator and partitioned convolution
 
+### Supplied responses
+
+Preset import uses an embedded or locally resolved WAV or FLAC impulse when
+the source provides one. A mono impulse is applied to each channel. A stereo
+impulse preserves its left and right responses. Input trim applies to the wet
+path before convolution. The response is linearly resampled for playback and uses at
+most 38,400 samples per channel. An imported response retains its own length
+within that budget. Import findings report when a file exceeds
+the response budget or when an unreadable reference bypasses the effect.
+
 ### IR generation law
 
 Each state owns two independent IR channels (true stereo). The channels use
