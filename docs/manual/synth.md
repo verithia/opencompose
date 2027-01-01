@@ -604,7 +604,8 @@ How the mapping behaves:
   events), **Beat Sync** for other rack effects, and some
   multiband compressor controls.
 - Rack modulation uses the highest current envelope value across active
-  voices. Routes to an effect’s output level add their offsets in the fader
+  voices. Imported auxiliary sources change the route depth live, including
+  an inverted ModWheel. The input curve applies before inversion. Routes to an effect’s output level add their offsets in the fader
   coordinate before it is squared to obtain linear gain.
 - Imported note-source Ratio mode on wavetable oscillators retains the saved
   multiplier and adds the saved and modulated frequency offsets in Hz.

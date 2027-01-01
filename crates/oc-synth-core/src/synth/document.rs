@@ -107,6 +107,12 @@ impl SynthPatch {
                     "sample sources require a native state document, not numeric export".into(),
                 );
             }
+            if p.fx_mod_routes
+                .iter()
+                .any(|route| route.auxiliary.is_some())
+            {
+                return Err("FX auxiliary modulation requires a native state document".into());
+            }
             if p.note_ratio_pitch.iter().any(Option::is_some) {
                 return Err("note-source ratio pitch requires a native state document".into());
             }
@@ -1663,6 +1669,7 @@ mod tests {
             super::super::SynthFxType::Distortion,
         )];
         d.patch.fx_mod_routes = vec![super::super::FxModRoute {
+            auxiliary: None,
             source: super::super::ModSource::Macro2,
             fx_index: 0,
             parameter: super::super::FxParam::Wet,

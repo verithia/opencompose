@@ -45,12 +45,12 @@ use oc_synth_core::synth::filter_id::{mode as filter_mode, model as filter_model
 use oc_synth_core::synth::granular::{GrainWindow, GranularPatch};
 use oc_synth_core::synth::spectral::{SpectralPatch, SpectralWarp};
 use oc_synth_core::synth::{
-    CustomWavetable, FilterMode, FilterRouting, FxModRoute, FxParam, LFO_POINT_BUSES,
+    CustomWavetable, FilterMode, FilterRouting, FxAuxiliary, FxModRoute, FxParam, LFO_POINT_BUSES,
     LfoPointAssignment, LfoPointAxis, LfoRateState, LfoSettings, LfoShape, LfoShapeType,
     LfoSyncGrid, MacroRouteError, MacroRouteGraph, ModDestination, ModRoute, ModSource,
     NoteRatioPitch, SourceFilterRoute, SourceFilterTarget, SubShape, SynthFx, SynthFxType,
     SynthPatch, VoiceFxRoute, VoiceFxRouting, VoiceOutput, VoiceSendTarget, WarpMode, Waveform,
-    macro_mod_source, mod_source_is_bipolar, modulation_auxiliary_depth,
+    mod_source_is_bipolar, modulation_auxiliary_depth,
 };
 use oc_synth_fx::{MAX_SYNTH_FX, RackFilterCutoff};
 
@@ -4112,12 +4112,15 @@ fn import_fx_mod_routes(
         };
         let auxiliary = source_values.and_then(|values| values.get(1));
         let auxiliary_id = auxiliary.and_then(number_as_i64);
-        let auxiliary_scale = match auxiliary_id {
-            None if auxiliary.is_none_or(Value::is_null) => 1.0,
-            Some(0) => 1.0,
-            Some(FIXED_MOD_SOURCE) => static_auxiliary_depth(module, ModSource::Constant, 1.0),
+        let (auxiliary, scale) = match auxiliary_id {
+            None if auxiliary.is_none_or(Value::is_null) => (None, 1.0),
+            Some(0) => (None, 1.0),
+            Some(FIXED_MOD_SOURCE) => (
+                None,
+                static_auxiliary_depth(module, ModSource::Constant, 1.0),
+            ),
             id => {
-                let Some((source, value)) = id.and_then(|id| macro_auxiliary(data, id)) else {
+                let Some(source) = id.and_then(|id| import_mod_source(id, paths)) else {
                     let id = id.map_or_else(|| "invalid".to_owned(), |id| id.to_string());
                     diagnostics.record(
                         format!("fx-route-aux-source:{id}"),
@@ -4126,19 +4129,28 @@ fn import_fx_mod_routes(
                     );
                     continue;
                 };
-                diagnostics.record(
-                    "fx-route-aux-macro",
-                    "This FX route uses the macro's saved value as a fixed depth. Live auxiliary changes are unavailable.",
-                    ImportContext { kind: ImportWarningKind::Approximation, ..context },
-                );
-                static_auxiliary_depth(module, source, value)
+                let curve = auxiliary_input_curve(module);
+                if curve.is_none() && flag(Some(module), "kParamAuxCurveData", false) {
+                    diagnostics.record(
+                        "fx-route-aux-curve",
+                        "The FX auxiliary transfer curve is malformed or too large; the route uses an unshaped input.",
+                        ImportContext { kind: ImportWarningKind::Approximation, ..context },
+                    );
+                }
+                let auxiliary = FxAuxiliary {
+                    source,
+                    inverted: flag(Some(module), "kParamAuxInverted", false),
+                    curve,
+                };
+                (Some(auxiliary), 1.0)
             }
         };
-        let amount = (amount * auxiliary_scale).clamp(-1.0, 1.0);
+        let amount = (amount * scale).clamp(-1.0, 1.0);
         if amount == 0.0 {
             continue;
         }
         routes.push(FxModRoute {
+            auxiliary,
             source,
             fx_index,
             parameter,
@@ -4813,29 +4825,19 @@ fn preset_output_fader(value: Option<f64>) -> f64 {
     oc_device_schema::synth::OUTPUT_FADER.max * value.unwrap_or(0.5).clamp(0.0, 1.0)
 }
 
+fn auxiliary_input_curve(row: &Value) -> Option<oc_synth_core::synth::ModInputCurve> {
+    flag(Some(row), "kParamAuxCurveData", false)
+        .then(|| row.get("flex")?.get(1).and_then(mod_input_curve))
+        .flatten()
+}
+
 fn static_auxiliary_depth(row: &Value, source: ModSource, value: f64) -> f64 {
-    let curve = flag(Some(row), "kParamAuxCurveData", false)
-        .then(|| {
-            row.get("flex")
-                .and_then(|curves| curves.get(1))
-                .and_then(mod_input_curve)
-        })
-        .flatten();
     modulation_auxiliary_depth(
         source,
         value,
-        curve.as_ref(),
+        auxiliary_input_curve(row).as_ref(),
         flag(Some(row), "kParamAuxInverted", false),
     )
-}
-
-/// Macro 1..8 are source ids 25..32 and store 0..100.
-fn macro_auxiliary(data: &Value, id: i64) -> Option<(ModSource, f64)> {
-    let index = usize::try_from(id.checked_sub(25)?).ok()?;
-    let source = macro_mod_source(index)?;
-    let module = data.get(format!("Macro{index}"));
-    let value = (plain_num(module, "kParamValue").unwrap_or(0.0) / 100.0).clamp(0.0, 1.0);
-    Some((source, value))
 }
 
 fn frequency_to_tone(value: f64) -> f64 {
@@ -5693,7 +5695,7 @@ mod tests {
             ] },
             "ModSlot0": route("FXDelay", json!(0), [26, 38], 50.0, 0.0),
             "ModSlot1": route("FXDelay", json!(0), [26, 25], 40.0, 0.0),
-            "ModSlot2": route("FXDelay", json!(0), [26, 6], 50.0, 0.0),
+            "ModSlot2": route("FXDelay", json!(0), [26, 53], 50.0, 0.0),
             "ModSlot3": route("FXDelay", json!(0), [52, 0], 50.0, 0.0),
             "ModSlot4": route("FXDelay", json!(0), [52, 0], 50.0, 1.0),
             "ModSlot5": route("FXDelay", json!(0), [52, 0], 0.0, 0.0),
@@ -5710,18 +5712,17 @@ mod tests {
             .iter()
             .map(|route| route.amount)
             .collect();
-        assert_eq!(amounts, [0.5, 0.1, 0.5, 0.25]);
+        assert_eq!(amounts, [0.5, 0.4, 0.5, 0.25]);
+        assert_eq!(
+            patch.fx_mod_routes[1].auxiliary.unwrap().source,
+            ModSource::Macro1
+        );
         assert_eq!(patch.fx_mod_routes[2].source, ModSource::Constant);
         assert_eq!(patch.fx_mod_routes[3].fx_index, 1);
         assert_eq!(patch.fx[1].fx_type, SynthFxType::Multiband);
         for (class, kind, activity) in [
             (
-                "fx-route-aux-macro",
-                ImportWarningKind::Approximation,
-                ImportActivity::Active,
-            ),
-            (
-                "fx-route-aux-source:6",
+                "fx-route-aux-source:53",
                 ImportWarningKind::Unsupported,
                 ImportActivity::Active,
             ),
@@ -5946,38 +5947,51 @@ mod tests {
     }
 
     #[test]
-    fn imported_fx_auxiliary_folds_the_saved_curve_and_polarity() {
-        for (auxiliary, value, expected) in [
-            (25, None, Some(0.8)),
-            (25, Some(50.0), Some(0.6)),
-            (25, Some(100.0), None),
-            (FIXED_MOD_SOURCE, None, None),
-        ] {
-            let mut data = json!({
-                "FXRack0": {"FX": [{"type": 4, "FXDelay": {"plainParams": {}}}]},
-                "ModSlot0": {
-                    "source": [38, auxiliary], "destModuleTypeString": "FXDelay",
-                    "destModuleID": 0, "destModuleParamName": "kParamWet",
-                    "plainParams": {
-                        "kParamAmount": 80.0, "kParamAuxInverted": 1.0, "kParamAuxCurveData": 1.0
-                    },
-                    "flex": [
-                        {},
-                        {"numPoints": 2, "xVals": [0.0, 0.5, 1.0], "yVals": [1.0, 0.75, 0.0]}
-                    ]
-                }
-            });
-            if let Some(value) = value {
-                data["Macro0"] = json!({"plainParams": {"kParamValue": value}});
+    fn imported_fx_auxiliary_retains_live_wheel_curve_through_source_reopen() {
+        use oc_dsl::ast::ParamValue;
+        let data = json!({
+            "FXRack0": {"FX": [{"type": 6, "FXEQ": {"plainParams": {"kParamFreq2": 70.0, "kParamType2": 2}}}]},
+            "ModSlot0": {
+                "source": [30, 1], "destModuleTypeString": "FXEQ",
+                "destModuleID": 0, "destModuleParamName": "kParamFreq2",
+                "plainParams": {
+                    "kParamAmount": 80.0, "kParamAuxInverted": 1.0, "kParamAuxCurveData": 1.0
+                },
+                "flex": [
+                    {},
+                    {"numPoints": 2, "xVals": [0.0, 0.5, 1.0], "yVals": [1.0, 0.75, 0.0]}
+                ]
             }
-            let patch = synthetic_preset(data).to_synth_patch(None);
-            if let Some(expected) = expected {
-                assert_eq!(patch.fx_mod_routes.len(), 1);
-                assert!((patch.fx_mod_routes[0].amount - expected).abs() < 1e-12);
-            } else {
-                assert!(patch.fx_mod_routes.is_empty());
-            }
-        }
+        });
+        let source = synthetic_preset(data);
+        let mut diagnostics = ImportDiagnostics::default();
+        let patch = source.to_synth_patch_diagnosed(None, &mut diagnostics);
+        assert_eq!(patch.fx_mod_routes.len(), 1);
+        let route = patch.fx_mod_routes[0];
+        assert_eq!(route.source, ModSource::Macro6);
+        assert_eq!(route.parameter, FxParam::Freq2);
+        assert_eq!(route.amount, 0.8);
+        let aux = route.auxiliary.unwrap();
+        assert_eq!(aux.source, ModSource::ModWheel);
+        assert!(aux.inverted);
+        assert_eq!(
+            modulation_auxiliary_depth(aux.source, 0.5, aux.curve.as_ref(), true),
+            0.75
+        );
+        let bytes = serde_json::to_vec(&patch).unwrap();
+        let restored: SynthPatch = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(serde_json::to_vec(&restored).unwrap(), bytes);
+
+        let root = oc_test_support::temp_dir("opencompose-synth-import", "live-fx-auxiliary");
+        let file = "fixture.SerumPreset";
+        std::fs::write(root.join(file), source.to_vst3_state().unwrap()).unwrap();
+        let mut project = patch.to_project_params().unwrap();
+        project.push(("serum_file".into(), ParamValue::String(file.into())));
+        let reopened = crate::load_project_patch(&project, Some(&root)).unwrap();
+        let aux = reopened.fx_mod_routes[0].auxiliary.unwrap();
+        assert_eq!(aux.source, ModSource::ModWheel);
+        assert!(aux.inverted && aux.curve.is_some());
+        assert!(patch.to_ocp_params().unwrap_err().contains("FX auxiliary"));
     }
 
     #[test]

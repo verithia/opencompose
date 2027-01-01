@@ -1474,6 +1474,17 @@ fn fx_param_from_value(value: f64) -> FxParam {
     FxParam::ALL.get(index).copied().unwrap_or_default()
 }
 
+/// A live depth multiplier for an effect-rack modulation route.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FxAuxiliary {
+    pub source: ModSource,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub inverted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curve: Option<ModInputCurve>,
+}
+
 /// One FX-parameter modulation route. `fx_index` is zero-based into
 /// `SynthPatch::fx`. The rack is post-voice-sum, so voice-domain sources
 /// (velocity, envelopes, keytrack) use a representative voice; see
@@ -1490,6 +1501,8 @@ pub struct FxModRoute {
     /// Sources that are already bipolar are left unchanged.
     #[serde(default)]
     pub bipolar: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auxiliary: Option<FxAuxiliary>,
 }
 
 impl Default for FxModRoute {
@@ -1500,6 +1513,7 @@ impl Default for FxModRoute {
             parameter: fx_param_from_value(schema_discrete_default("fxmod.1.parameter")),
             amount: schema_dsp_default("fxmod.1.amount"),
             bipolar: schema_discrete_default("fxmod.1.bipolar") >= 0.5,
+            auxiliary: None,
         }
     }
 }
@@ -6514,6 +6528,7 @@ impl OpenSynth {
                 amount: 0.0,
                 bipolar: false,
                 full_filter_cutoff: false,
+                auxiliary_row: None,
             }),
             compiled_fx_mod_route_count: 0,
             fx_mod_source_mask: 0,
@@ -8135,7 +8150,7 @@ impl OpenSynth {
         self.fx_mod_source_mask = 0;
         self.fx_mod_countdown = 0;
         for route_index in 0..self.patch.fx_mod_routes.len().min(MAX_FX_MOD_ROUTES) {
-            let route = self.patch.fx_mod_routes[route_index];
+            let route = &self.patch.fx_mod_routes[route_index];
             if !route.amount.is_finite() || route.amount == 0.0 {
                 continue;
             }
@@ -8159,11 +8174,15 @@ impl OpenSynth {
                 parameter: route.parameter,
                 amount: route.amount,
                 bipolar: route.bipolar,
+                auxiliary_row: route.auxiliary.as_ref().map(|_| route_index as u8),
                 full_filter_cutoff: route.parameter == FxParam::Cutoff
                     && module.filter_cutoff == fx::RackFilterCutoff::FullRange,
             };
             self.compiled_fx_mod_route_count += 1;
             self.fx_mod_source_mask |= 1 << (route.source as u32);
+            if let Some(auxiliary) = &route.auxiliary {
+                self.fx_mod_source_mask |= 1 << (auxiliary.source as u32);
+            }
         }
         // Clear any values left by routes that were just removed.
         self.fx_chain.reset_modulation();
@@ -8262,7 +8281,18 @@ impl OpenSynth {
                 source = source * 2.0 - 1.0;
             }
             let fx_index = route.fx_index as usize;
-            let offset = source * route.amount;
+            let depth = route
+                .auxiliary_row
+                .and_then(|row| self.patch.fx_mod_routes[row as usize].auxiliary.as_ref())
+                .map_or(1.0, |auxiliary| {
+                    modulation_auxiliary_depth(
+                        auxiliary.source,
+                        sources[auxiliary.source as usize],
+                        auxiliary.curve.as_ref(),
+                        auxiliary.inverted,
+                    )
+                });
+            let offset = source * depth * route.amount;
             if route.full_filter_cutoff {
                 *cutoff_offsets[fx_index].get_or_insert(0.0) += offset;
             } else if route.parameter == FxParam::LevelOut {
@@ -11274,7 +11304,12 @@ struct CompiledFxModRoute {
     amount: f64,
     bipolar: bool,
     full_filter_cutoff: bool,
+    // The authored route owns its curve. Keep only a bounded row index here.
+    auxiliary_row: Option<u8>,
 }
+
+// FX input curves live in the patch rather than expanding the fixed rack table.
+const _: () = assert!(std::mem::size_of::<CompiledFxModRoute>() <= 16);
 
 /// A consecutive run of routes that produce the same value every sample.
 #[derive(Debug, Clone, Copy, Default)]
