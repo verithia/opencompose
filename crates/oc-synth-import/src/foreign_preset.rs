@@ -673,7 +673,6 @@ impl ForeignPreset {
         // ---- filter ------------------------------------------------------
         // the preset stores `kParamEnable` only for an engaged filter, so a missing key
         // is a bypass; the stale cutoff and resonance beside it must not apply.
-        patch.wide_filter_headroom = true;
         let filter = data.get("VoiceFilter0");
         if enabled(filter, false) && !filter_type_bypassed(filter) {
             let frequency = plain_num(filter, "kParamFreq").unwrap_or(0.5);
@@ -689,6 +688,7 @@ impl ForeignPreset {
             let filter_type = plain_str(filter, "kParamType").unwrap_or(VOICE_FILTER_DEFAULT);
             patch.filter_mode = filter_mode(filter_type);
             patch.filter_model = filter_model(filter_type);
+            patch.wide_filter_headroom[0] = direct_filter_response(filter_type);
             if patch.filter_model.has_variation()
                 && let Some(variation) = plain_num(filter, "kParamVar")
             {
@@ -729,6 +729,7 @@ impl ForeignPreset {
             let filter_type = plain_str(filter2, "kParamType").unwrap_or(VOICE_FILTER_DEFAULT);
             patch.filter2_mode = filter_mode(filter_type);
             patch.filter2_model = filter_model(filter_type);
+            patch.wide_filter_headroom[1] = direct_filter_response(filter_type);
             if patch.filter2_model.has_variation()
                 && let Some(variation) = plain_num(filter2, "kParamVar")
             {
@@ -4963,6 +4964,36 @@ fn fx_cutoff(value: f64) -> f64 {
     }
 }
 
+// A morph falling back to its first response does not share that
+// response's resonance loss. Keep the gain law local to its own slot.
+fn direct_filter_response(id: &str) -> bool {
+    matches!(
+        id.to_ascii_uppercase().as_str(),
+        "P12"
+            | "P24"
+            | "L6"
+            | "L12"
+            | "L18"
+            | "L24"
+            | "H6"
+            | "H12"
+            | "H18"
+            | "H24"
+            | "B12"
+            | "B18"
+            | "B24"
+            | "N12"
+            | "N18"
+            | "N24"
+            | "MGL6"
+            | "MGL12"
+            | "MGL18"
+            | "MGL24"
+            | "LADDERMG"
+            | "DIRTYMG"
+    )
+}
+
 fn report_voice_filter_approximation(id: &str, diagnostics: &mut ImportDiagnostics) {
     if filter_model(id) == FilterModel::AllPass {
         diagnostics.record(
@@ -4988,28 +5019,7 @@ fn report_voice_filter_approximation(id: &str, diagnostics: &mut ImportDiagnosti
         );
         return;
     }
-    if matches!(
-        id.to_ascii_uppercase().as_str(),
-        "L6" | "L12"
-            | "L18"
-            | "L24"
-            | "H6"
-            | "H12"
-            | "H18"
-            | "H24"
-            | "B12"
-            | "B18"
-            | "B24"
-            | "N12"
-            | "N18"
-            | "N24"
-            | "MGL6"
-            | "MGL12"
-            | "MGL18"
-            | "MGL24"
-            | "LADDERMG"
-            | "DIRTYMG"
-    ) {
+    if direct_filter_response(id) {
         return;
     }
     diagnostics.record(
@@ -8457,7 +8467,13 @@ mod tests {
         let omitted = read(json!({"kParamEnable":1.0}));
         let explicit = read(json!({"kParamEnable":1.0,"kParamType":"MgL12","kParamReso":10.0}));
         let zero = read(json!({"kParamEnable":1.0,"kParamType":"L12","kParamReso":0.0}));
-        assert!(omitted.wide_filter_headroom);
+        assert_eq!(omitted.wide_filter_headroom, [true, true]);
+        let mixed = synthetic_preset(json!({
+            "VoiceFilter0":{"plainParams":{"kParamEnable":1.0,"kParamType":"HP12"}},
+            "VoiceFilter1":{"plainParams":{"kParamEnable":1.0,"kParamType":"H12"}}
+        }))
+        .to_synth_patch(None);
+        assert_eq!(mixed.wide_filter_headroom, [false, true]);
         assert_eq!(omitted.filter_model, explicit.filter_model);
         assert_eq!(omitted.filter2_model, explicit.filter2_model);
         assert_eq!(omitted.filter_resonance, 0.1);

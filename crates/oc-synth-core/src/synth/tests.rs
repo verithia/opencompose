@@ -5872,12 +5872,12 @@ fn source_master_scale_survives_patch_storage_without_baking_in_runtime_trim() {
         gain: 0.75,
         master_full_scale: 1.4,
         loudness_gain: 0.5,
-        wide_filter_headroom: true,
+        wide_filter_headroom: [true, false],
         ..Default::default()
     };
     let mut decoded: SynthPatch =
         serde_json::from_value(serde_json::to_value(&patch).unwrap()).unwrap();
-    assert!(decoded.wide_filter_headroom);
+    assert_eq!(decoded.wide_filter_headroom, [true, false]);
     assert_eq!(decoded.effective_master(), 2.0 * patch.effective_master());
     assert!(decoded.to_ocp_params().is_err());
     assert!(decoded.to_project_params().is_ok());

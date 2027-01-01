@@ -1875,7 +1875,7 @@ pub struct SynthPatch {
     /// Use a high-headroom drive stage and preserve feedback loss on
     /// resonant state-variable and four-pole loop filters.
     #[serde(default)]
-    pub wide_filter_headroom: bool,
+    pub wide_filter_headroom: [bool; 2],
     /// Linear gain the engine's per-patch loudness law applies after `gain`.
     ///
     /// Runtime only: a document carries the level the operator wrote, and a
@@ -2146,7 +2146,7 @@ impl Default for SynthPatch {
             gain: schema_dsp_default("output.gain"),
             loudness_gain: 1.0,
             master_full_scale: 1.0,
-            wide_filter_headroom: false,
+            wide_filter_headroom: [false; 2],
             velocity_to_amp: schema_dsp_default("velocity.to_amp"),
             arpeggiator: None,
             attack: schema_dsp_default("amp.attack"),
@@ -10192,7 +10192,7 @@ impl OpenSynth {
                     resonance,
                     filter_variation,
                     sr,
-                    self.patch.wide_filter_headroom,
+                    self.patch.wide_filter_headroom[0],
                 );
                 // Key tracking, expression and the dedicated filter envelope
                 // feed both filters. Matrix cutoff routes address individual filters.
@@ -10210,7 +10210,7 @@ impl OpenSynth {
                         filter2_resonance,
                         filter2_variation,
                         sr,
-                        self.patch.wide_filter_headroom,
+                        self.patch.wide_filter_headroom[1],
                     );
                 }
                 voice.filter_coefficients_valid = true;

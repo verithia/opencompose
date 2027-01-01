@@ -128,7 +128,7 @@ impl SynthPatch {
             {
                 return Err("modulation input curves require a native state document".into());
             }
-            if p.master_full_scale != 1.0 || p.wide_filter_headroom {
+            if p.master_full_scale != 1.0 || p.wide_filter_headroom.contains(&true) {
                 return Err("source gain settings require a native state document".into());
             }
             if p.squared_sustain_controls {
