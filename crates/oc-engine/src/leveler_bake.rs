@@ -14,6 +14,7 @@ use oc_dsl::ast::{
 };
 use oc_dsl::timing::ProjectClock;
 use oc_dsp::leveler::Leveler;
+use oc_dsp::schema::MAX_GAIN_FACTOR;
 use oc_host::clap_instance::ClapInstance;
 
 use crate::dsp::AudioEffect;
@@ -22,8 +23,6 @@ use crate::dsp::AudioEffect;
 const THINNING_TOLERANCE_DB: f64 = 0.05;
 /// Quarter-note ticks used to place control points; about 0.1 ms at 120 BPM.
 const BAKE_PPQ: u32 = 4_800;
-/// The device clamps its range at 24 dB, so a factor above this cannot occur.
-const MAX_GAIN_FACTOR: f64 = 16.0;
 
 /// What one bake wrote, for the CLI report and its tests.
 #[derive(Debug, Clone)]
@@ -73,6 +72,7 @@ pub fn bake(
         ));
     }
     let (leveler_index, params) = leveler_params(&project.tracks[index], track_name)?;
+    check_bake_inputs(project, index, leveler_index)?;
     let dry = dry_project(project, index, leveler_index);
     let samples = render_dry(
         &dry,
@@ -144,27 +144,50 @@ fn leveler_params(track: &Track, name: &str) -> Result<(usize, Vec<(String, Para
     }
 }
 
-/// The authored project with the leveler (and its own gain lane) removed and
-/// every other track muted, so one track's chain output is captured alone.
+/// A static law cannot stand in for a changing or partially mixed device.
+/// Resolve references against the original chain before removing its last slot.
+fn check_bake_inputs(project: &Project, index: usize, slot: usize) -> Result<(), String> {
+    use oc_dsl::automation::{effect_lane, resolve_effect};
+    let track = &project.tracks[index];
+    let effect = &track.effects[slot];
+    if !crate::graph::audible_tracks(project)[index]
+        || effect.bypass
+        || crate::graph::effect_wet(effect)? != 1.0
+    {
+        return Err(format!(
+            "track '{}': bake requires an audible, fully wet leveler",
+            track.name
+        ));
+    }
+    let lanes = track.automation().map(|lane| lane.param.as_str());
+    let links = project
+        .properties
+        .control_links
+        .iter()
+        .flat_map(|link| &link.targets)
+        .filter(|target| target.track == track.name)
+        .map(|target| target.param.as_str());
+    for param in lanes.chain(links) {
+        if let Some((target, _)) = effect_lane(param)
+            && resolve_effect(&track.effects, target).ok() == Some(slot)
+        {
+            return Err(format!(
+                "track '{}': leveler is controlled by '{param}', bake requires static settings",
+                track.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Capture only the chosen pre-fader signal. Other tracks keep their authored
+/// state because earlier inserts can depend on their sidechain feeds.
 fn dry_project(project: &Project, index: usize, leveler_index: usize) -> Project {
     let mut dry = project.clone();
     oc_dsl::instruments::apply_defaults(&mut dry);
     let track = &mut dry.tracks[index];
     track.effects.remove(leveler_index);
     track.gain_automation.clear();
-    track.mix.volume_db = 0.0;
-    track.mix.pan = 0.0;
-    track.mix.mute = false;
-    track.mix.solo = false;
-    for (other, track) in dry.tracks.iter_mut().enumerate() {
-        if other != index {
-            track.mix.mute = true;
-            track.mix.solo = false;
-        }
-    }
-    for bus in &mut dry.buses {
-        bus.solo = false;
-    }
     if let Some(master) = &mut dry.master {
         master.loudness_target = None;
     }
@@ -615,6 +638,70 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("vocal"), "{error}");
         assert!(error.contains("no clip"), "{error}");
+    }
+
+    #[test]
+    fn a_bake_refuses_inactive_or_controlled_slots_before_reading_audio() {
+        for (settings, controls, reason) in [
+            (", bypass=true", "", "fully wet"),
+            (", slot/wet=25%", "", "fully wet"),
+            (
+                "",
+                "  automation: fx1.target {1:1=-22dB, 1:2=-16dB}\n",
+                "fx1.target",
+            ),
+            (
+                "",
+                "  automation: leveler.slot/wet {1:1=0.5, 1:2=1}\n",
+                "leveler.slot/wet",
+            ),
+            (
+                "",
+                "@control_link rider\n  from: cc(1)\n  -> track: vocal, param: fx1.target, formula: linear\n",
+                "fx1.target",
+            ),
+        ] {
+            let text = project(
+                "1:1 - 3:1",
+                &format!("  effects:\n    - leveler: target=-18dB{settings}\n{controls}"),
+            );
+            let mut input = oc_dsl::parse(&text).unwrap();
+            let before = input.clone();
+            let error = bake(
+                &mut input,
+                "vocal",
+                RATE,
+                None,
+                Path::new(""),
+                &mut HashMap::new(),
+            )
+            .unwrap_err();
+            assert!(error.contains(reason), "{error}");
+            assert_eq!(input.tracks[0].effects, before.tracks[0].effects);
+            assert!(input.tracks[0].gain_automation.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_dry_pass_preserves_key_feeds_and_refuses_a_muted_target() {
+        let text = project(
+            "1:1 - 3:1",
+            "  effects:\n    - compression: threshold=-18dB\n    - leveler: target=-18dB, slot/wet=100%\n@track key | instrument: audio/clip\n",
+        );
+        let mut input = oc_dsl::parse(&text).unwrap();
+        input.tracks[0].effects[0].sidechain_source = Some("key".into());
+        check_bake_inputs(&input, 0, 1).unwrap();
+        for muted in [true, false] {
+            input.tracks[1].mix.mute = muted;
+            let dry = dry_project(&input, 0, 1);
+            assert_eq!(dry.tracks[1].mix.mute, muted);
+            assert_eq!(
+                dry.tracks[0].effects[0].sidechain_source.as_deref(),
+                Some("key")
+            );
+        }
+        input.tracks[0].mix.mute = true;
+        assert!(check_bake_inputs(&input, 0, 1).is_err());
     }
 
     #[test]

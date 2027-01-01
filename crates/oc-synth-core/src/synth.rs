@@ -8244,7 +8244,7 @@ impl OpenSynth {
                     }
                     voice.phases[oscillator] = next;
                 }
-                sample *= inv_oversampling;
+                sample *= inv_oversampling * fundamental_gain(detuned);
                 sample *= self.unison_weights[oscillator];
                 if !FIXED
                     && let Some(capture) = self.preview_capture.as_mut()
@@ -8321,7 +8321,7 @@ impl OpenSynth {
                         }
                         *oscillator_phase = next;
                     }
-                    sample *= inv_oversampling;
+                    sample *= inv_oversampling * fundamental_gain(detuned);
                     sample *= self.unison_b_weights[unison];
                     if !FIXED
                         && let Some(capture) = self.preview_capture.as_mut()
@@ -8409,7 +8409,7 @@ impl OpenSynth {
                         }
                         *oscillator_phase = next;
                     }
-                    sample *= inv_oversampling;
+                    sample *= inv_oversampling * fundamental_gain(detuned);
                     sample *= self.unison_c_weights[unison];
                     if !FIXED
                         && let Some(capture) = self.preview_capture.as_mut()
@@ -9773,6 +9773,19 @@ impl WarpParams {
     fn has_sync(&self) -> bool {
         self.flags & WARP_SYNC != 0
     }
+}
+
+/// Fade the played fundamental across the last four percent of the output
+/// band. Use the detuned pitch before sync, not a carrier or oversampling
+/// substep. Phase and mip state keep advancing during an inaudible sweep.
+#[inline]
+fn fundamental_gain(cycles_per_frame: f64) -> f64 {
+    let pitch = cycles_per_frame.abs();
+    if pitch <= 0.48 {
+        return 1.0;
+    }
+    let x = ((0.5 - pitch) * 50.0).max(0.0);
+    x * x * (3.0 - 2.0 * x)
 }
 
 /// Advance the sync window by the unwarped increment and restart the

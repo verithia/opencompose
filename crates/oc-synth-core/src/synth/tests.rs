@@ -2483,6 +2483,42 @@ fn triangle_folded_ninth_is_suppressed() {
 }
 
 #[test]
+fn a_transposed_fundamental_does_not_fold_back_into_the_output_band() {
+    assert_eq!(super::fundamental_gain(0.48), 1.0);
+    assert!((super::fundamental_gain(0.49) - 0.5).abs() < 1e-12);
+    assert_eq!(super::fundamental_gain(0.5), 0.0);
+    // MIDI 117 plus two octaves is 28,160 Hz. It should still sound at 96 kHz.
+    for source in ["osc.a", "osc.b", "osc.c"] {
+        for quality in [0.0, 1.0, 2.0] {
+            let mut patch = SynthPatch {
+                oscillator_a_level: 0.0,
+                oscillator_a_waveform: Waveform::Sine,
+                oscillator_b_waveform: Waveform::Sine,
+                oscillator_c_waveform: Waveform::Sine,
+                unison_voices: 1,
+                ..Default::default()
+            };
+            assert!(patch.set_param(&format!("{source}.level"), 0.8));
+            assert!(patch.set_param(&format!("{source}.semitones"), 24.0));
+            assert!(patch.set_param("quality.oversampling", quality));
+            for rate in [44_100, 48_000, 96_000] {
+                let mut synth = OpenSynth::new(patch.clone());
+                synth.note_on(0, 117, 112);
+                let peak = (0..1024)
+                    .flat_map(|_| synth.next_stereo(rate))
+                    .map(f32::abs)
+                    .fold(0.0, f32::max);
+                if rate == 96_000 {
+                    assert!(peak > 1e-4, "{source} at {rate} Hz: {peak}");
+                } else {
+                    assert!(peak < 1e-7, "{source} at {rate} Hz: {peak}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn builtin_wavetable_rejects_folded_high_harmonics() {
     // Coherent 3750 Hz at 48 kHz: harmonic nine folds to 14250 Hz,
     // which is not an in-band harmonic of the intended oscillator.
@@ -7657,10 +7693,23 @@ fn two_slots_apply_slot_two_before_slot_one() {
 #[test]
 fn inert_warp_families_are_off_or_a_flat_gain() {
     let off = warp_render(WarpMode::Off, 0.0);
+    use oc_device_schema::synth::{SupportStatus, synth_catalog};
+    let options = synth_catalog().warp_modes.options;
     for mode in WarpMode::ALL {
-        if matches!(mode as u8, 33..=56 | 58..=65) {
-            assert_eq!(warp_render(mode, 0.5), off, "{mode:?} must be inert");
+        let option = &options[mode as usize];
+        assert_eq!(option.id as usize, mode as usize);
+        if mode == WarpMode::Off {
+            continue;
         }
+        let signal = warp_render(mode, 0.73);
+        let status = if signal == off {
+            SupportStatus::NoOp
+        } else if mode.is_rm_gain() {
+            SupportStatus::Partial
+        } else {
+            SupportStatus::Working
+        };
+        assert_eq!(option.status, status, "{mode:?}");
     }
     for mode in [
         WarpMode::RmNoise,

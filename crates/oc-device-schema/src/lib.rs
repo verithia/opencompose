@@ -438,6 +438,9 @@ const fn with_description(mut schema: ParamSchema, description: &'static str) ->
     schema
 }
 
+/// Largest linear gain supported by the gain insert and baked gain lanes.
+pub const MAX_GAIN_FACTOR: f64 = 16.0;
+
 /// Every built-in device, in the order the browser lists them.
 pub static DEVICES: &[DeviceSchema] = &[
     DeviceSchema {
@@ -445,7 +448,15 @@ pub static DEVICES: &[DeviceSchema] = &[
         name: "Gain",
         category: DeviceCategory::Utility,
         params: &[
-            param("factor", "Gain", ParamUnit::None, 0.0, 16.0, 1.0, Linear),
+            param(
+                "factor",
+                "Gain",
+                ParamUnit::None,
+                0.0,
+                MAX_GAIN_FACTOR,
+                1.0,
+                Linear,
+            ),
             param("mix", "Mix", Fraction, 0.0, 1.0, 1.0, Linear),
         ],
         ports: AUDIO_IN,

@@ -4923,13 +4923,7 @@ fn build_effect_chain_selection<'a>(
             continue;
         }
         rewind::validate_recreate(effect, owner, place)?;
-        let wet = effect
-            .params
-            .iter()
-            .find(|(name, _)| name == SlotControl::WET_ID)
-            .map(|(_, value)| oc_dsl::automation::slot_point_value(SlotControl::Wet, value))
-            .transpose()?
-            .unwrap_or(SlotControl::DEFAULT_WET);
+        let wet = effect_wet(effect)?;
         let resources = dsp::EffectResources {
             root: resource_root,
             transport: transport.as_ref(),
@@ -5089,6 +5083,17 @@ fn build_effect_chain_selection<'a>(
         chain.effects.push(fx);
     }
     Ok(chain)
+}
+
+pub(crate) fn effect_wet(effect: &oc_dsl::ast::Effect) -> Result<f64, String> {
+    use oc_dsp::schema::effect_slot::SlotControl;
+    Ok(effect
+        .params
+        .iter()
+        .find(|(name, _)| name == SlotControl::WET_ID)
+        .map(|(_, value)| oc_dsl::automation::slot_point_value(SlotControl::Wet, value))
+        .transpose()?
+        .unwrap_or(SlotControl::DEFAULT_WET))
 }
 
 fn effect_device_params(

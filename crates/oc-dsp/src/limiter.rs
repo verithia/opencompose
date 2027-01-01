@@ -988,6 +988,9 @@ impl AudioEffect for Limiter {
     }
 
     fn set_param(&mut self, name: &str, value: f64) {
+        if !value.is_finite() {
+            return;
+        }
         match name {
             "ceiling" => {
                 self.ceiling_db = value.clamp(-12.0, 0.0);

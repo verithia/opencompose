@@ -36,6 +36,9 @@ impl AudioEffect for Gain {
     }
 
     fn set_param(&mut self, name: &str, value: f64) {
+        if !value.is_finite() {
+            return;
+        }
         if name == "gain_db" || name == "gain" {
             self.gain_db = value.clamp(-60.0, 24.0);
             self.gain_linear = 10.0_f64.powf(self.gain_db / 20.0);

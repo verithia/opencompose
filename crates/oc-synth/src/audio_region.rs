@@ -50,12 +50,8 @@ pub fn load_document(
         root.ok_or("relative region state requires resource root")?
             .join(path)
     };
-    if std::fs::metadata(&path).map_err(|e| e.to_string())?.len() > 4 * 1024 * 1024 {
-        return Err("region document exceeds 4MiB".into());
-    }
-    let document: RegionDocument =
-        serde_json::from_slice(&std::fs::read(&path).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
+    let bytes = oc_audio::bounded_file::read_regular_state_file(&path, 4 * 1024 * 1024)?;
+    let document: RegionDocument = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     if document.sample_rate == 0 || document.regions.is_empty() {
         return Err("invalid region document".into());
     }
@@ -114,6 +110,9 @@ impl RegionDocument {
         rate: u32,
     ) -> Result<Vec<f32>, String> {
         self.media_files()?;
+        if self.end_frame(rate)? > frames as u64 {
+            return Err("output would truncate regions".into());
+        }
         self.render_bounded(document_path, 0, frames, rate, rate as usize * 1800)
     }
 
@@ -146,71 +145,57 @@ impl RegionDocument {
         if frames > budget {
             return Err("compound region render memory bound exceeded".into());
         }
-        if start_frame == 0 && self.end_frame(rate)? > frames as u64 {
-            return Err("output would truncate regions".into());
-        }
+        self.end_frame(rate)?;
+        let block_end = start_frame
+            .checked_add(frames as u64)
+            .ok_or("block overflow")?;
         let mut output = vec![0.0; frames.checked_mul(2).ok_or("output overflow")?];
         for item in &self.regions {
+            let region = &item.region;
+            let first = start_frame.max(region.timeline_start);
+            let last = block_end.min(region.timeline_start + region.length);
+            if first >= last {
+                continue;
+            }
+            let relative = first - region.timeline_start;
+            let count = (last - first) as usize;
+            let source_start = region
+                .source_start
+                .checked_add(relative)
+                .ok_or("source overflow")?;
             let stereo = if let Some(child) = &item.source_document {
-                let child_frames = usize::try_from(child.end_frame(rate)?)
-                    .map_err(|_| "compound length overflow")?;
-                child.render_bounded(document_path, 0, child_frames, rate, budget - frames)?
+                region.validate(child.end_frame(rate)?)?;
+                child.render_bounded(document_path, source_start, count, rate, budget - frames)?
             } else {
                 let path = document_path
                     .parent()
                     .ok_or("missing resource root")?
                     .join(item.file.as_ref().ok_or("missing region file")?);
-                if std::fs::metadata(&path).map_err(|e| e.to_string())?.len() > 128 * 1024 * 1024 {
-                    return Err("region media exceeds 128MiB".into());
+                let file =
+                    oc_audio::bounded_file::BoundedRegularFile::open(&path, 128 * 1024 * 1024)?;
+                let handle = file.handle().try_clone().map_err(|e| e.to_string())?;
+                let mut wav = oc_audio::wav::open_file_reader(handle).map_err(|e| e.to_string())?;
+                if wav.spec().sample_rate != rate {
+                    return Err("region media rate mismatch".into());
                 }
-                let mut wav = oc_audio::wav::open_reader(&path).map_err(|e| e.to_string())?;
-                let spec = wav.spec();
-                if spec.sample_rate != rate || !(1..=2).contains(&spec.channels) {
-                    return Err("region media rate/channels unsupported".into());
-                }
-                let samples: Vec<f32> = match spec.sample_format {
-                    hound::SampleFormat::Float => wav
-                        .samples::<f32>()
-                        .collect::<Result<_, _>>()
-                        .map_err(|e| e.to_string())?,
-                    hound::SampleFormat::Int => {
-                        if spec.bits_per_sample == 0 || spec.bits_per_sample > 32 {
-                            return Err("invalid PCM width".into());
-                        }
-                        let scale = 2.0_f64.powi(spec.bits_per_sample as i32 - 1);
-                        wav.samples::<i32>()
-                            .map(|v| v.map(|v| (v as f64 / scale) as f32))
-                            .collect::<Result<_, _>>()
-                            .map_err(|e| e.to_string())?
-                    }
-                };
-                if spec.channels == 1 {
-                    samples.iter().flat_map(|v| [*v, *v]).collect()
-                } else {
-                    samples
-                }
+                region.validate(u64::from(wav.duration()))?;
+                let start = source_start as usize;
+                oc_audio::wav::read_stereo_window(&mut wav, start..start + count)?
             };
-            item.region.validate(&stereo)?;
+            let dst = ((first - start_frame) * 2) as usize;
+            let span = &mut output[dst..dst + stereo.len()];
             if let Some(points) = &item.underlay_envelope {
-                let mut mask = item.region.clone();
-                mask.envelope = points.clone();
-                mask.validate(&stereo)?;
                 if points.is_empty() || points.iter().any(|(_, v)| !(0.0..=1.0).contains(v)) {
                     return Err("invalid underlay envelope".into());
                 }
-                let block_end = start_frame.saturating_add(frames as u64);
-                let first = start_frame.max(item.region.timeline_start);
-                let last = block_end.min(item.region.timeline_start + item.region.length);
-                for frame in first..last {
-                    let relative = frame - item.region.timeline_start;
-                    let dst = ((frame - start_frame) * 2) as usize;
-                    let gain = mask.envelope_gain(relative);
-                    output[dst] *= gain;
-                    output[dst + 1] *= gain;
+                AudioRegion::validate_envelope(points, region.length)?;
+                for (i, pair) in span.chunks_exact_mut(2).enumerate() {
+                    let gain = AudioRegion::envelope_gain(points, relative + i as u64);
+                    pair[0] *= gain;
+                    pair[1] *= gain;
                 }
             }
-            item.region
-                .mix_into(&stereo, rate, &mut output, rate, start_frame)?;
+            region.mix_span(&stereo, span, relative)?;
         }
         Ok(output)
     }
@@ -229,44 +214,41 @@ pub struct AudioRegion {
 }
 
 impl AudioRegion {
-    fn validate(&self, source: &[f32]) -> Result<(), String> {
-        if !source.len().is_multiple_of(2) || !self.gain.is_finite() || self.length == 0 {
+    fn validate(&self, source_frames: u64) -> Result<(), String> {
+        if !self.gain.is_finite() || self.length == 0 {
             return Err("invalid stereo source or region".into());
         }
         let end = self
             .source_start
             .checked_add(self.length)
             .ok_or("source overflow")?;
-        if end > (source.len() / 2) as u64 || self.timeline_start.checked_add(self.length).is_none()
-        {
+        if end > source_frames || self.timeline_start.checked_add(self.length).is_none() {
             return Err("region exceeds source or timeline bounds".into());
         }
-        if self
-            .envelope
+        Self::validate_envelope(&self.envelope, self.length)
+    }
+
+    fn validate_envelope(points: &[(u64, f32)], length: u64) -> Result<(), String> {
+        if points
             .iter()
-            .any(|(at, value)| *at > self.length || !value.is_finite())
-            || self.envelope.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+            .any(|(at, value)| *at > length || !value.is_finite())
+            || points.windows(2).any(|pair| pair[0].0 >= pair[1].0)
         {
             return Err("invalid envelope points".into());
         }
         Ok(())
     }
 
-    fn envelope_gain(&self, frame: u64) -> f32 {
-        let Some(first) = self.envelope.first() else {
-            return 1.0;
-        };
-        if frame <= first.0 {
-            return first.1;
-        }
-        for pair in self.envelope.windows(2) {
-            if frame <= pair[1].0 {
-                let fraction = (frame - pair[0].0) as f64 / (pair[1].0 - pair[0].0) as f64;
-                return (pair[0].1 as f64 + fraction * (pair[1].1 as f64 - pair[0].1 as f64))
-                    as f32;
+    fn envelope_gain(points: &[(u64, f32)], frame: u64) -> f32 {
+        let index = points.partition_point(|(at, _)| *at < frame);
+        match (points[..index].last(), points.get(index)) {
+            (Some(a), Some(b)) => {
+                let fraction = (frame - a.0) as f64 / (b.0 - a.0) as f64;
+                (a.1 as f64 + fraction * (b.1 as f64 - a.1 as f64)) as f32
             }
+            (Some(p), None) | (None, Some(p)) => p.1,
+            _ => 1.0,
         }
-        self.envelope.last().unwrap().1
     }
 
     /// Add the region intersection to interleaved stereo output at an absolute frame.
@@ -279,7 +261,10 @@ impl AudioRegion {
         output_rate: u32,
         block_start: u64,
     ) -> Result<(), String> {
-        self.validate(source)?;
+        if !source.len().is_multiple_of(2) {
+            return Err("invalid stereo source".into());
+        }
+        self.validate((source.len() / 2) as u64)?;
         if source_rate == 0 || source_rate != output_rate || !output.len().is_multiple_of(2) {
             return Err("rate mismatch or invalid output".into());
         }
@@ -288,25 +273,41 @@ impl AudioRegion {
             .ok_or("block overflow")?;
         let start = block_start.max(self.timeline_start);
         let end = block_end.min(self.timeline_start + self.length);
-        // Check only this block, not the entire media file on every render call.
-        for frame in start..end {
-            let relative = frame - self.timeline_start;
-            let src = ((self.source_start + relative) * 2) as usize;
-            let dst = ((frame - block_start) * 2) as usize;
-            let gain = self.gain * self.envelope_gain(relative);
-            if !(output[dst] + source[src] * gain).is_finite()
-                || !(output[dst + 1] + source[src + 1] * gain).is_finite()
-            {
+        if start >= end {
+            return Ok(());
+        }
+        let relative = start - self.timeline_start;
+        let src = ((self.source_start + relative) * 2) as usize;
+        let dst = ((start - block_start) * 2) as usize;
+        let len = ((end - start) * 2) as usize;
+        self.mix_span(
+            &source[src..src + len],
+            &mut output[dst..dst + len],
+            relative,
+        )
+    }
+
+    // File reads, compound sources and in-memory blocks all retain the original
+    // envelope clock. Check the complete intersection before mutating a caller's buffer.
+    fn mix_span(&self, source: &[f32], output: &mut [f32], relative: u64) -> Result<(), String> {
+        let gains = (0..source.len() / 2)
+            .map(|i| self.gain * Self::envelope_gain(&self.envelope, relative + i as u64));
+        for ((dst, src), gain) in output
+            .chunks_exact(2)
+            .zip(source.chunks_exact(2))
+            .zip(gains.clone())
+        {
+            if !(dst[0] + src[0] * gain).is_finite() || !(dst[1] + src[1] * gain).is_finite() {
                 return Err("non-finite region mix".into());
             }
         }
-        for frame in start..end {
-            let relative = frame - self.timeline_start;
-            let src = ((self.source_start + relative) * 2) as usize;
-            let dst = ((frame - block_start) * 2) as usize;
-            let gain = self.gain * self.envelope_gain(relative);
-            output[dst] += source[src] * gain;
-            output[dst + 1] += source[src + 1] * gain;
+        for ((dst, src), gain) in output
+            .chunks_exact_mut(2)
+            .zip(source.chunks_exact(2))
+            .zip(gains)
+        {
+            dst[0] += src[0] * gain;
+            dst[1] += src[1] * gain;
         }
         Ok(())
     }
@@ -376,13 +377,30 @@ mod tests {
             nested.chunks_exact(2).map(|x| x[0]).collect::<Vec<_>>(),
             vec![0.0, 0.125, 0.1875, 0.25, 0.25, 0.0]
         );
-        assert!(
-            compound
-                .render_bounded(&root.join("state.json"), 0, 6, 8000, 10)
-                .is_err()
+        let path = root.join("state.json");
+        assert!(compound.render(&path, 3, 8000).is_err());
+        for start in 0..6 {
+            for end in start..=6 {
+                assert_eq!(
+                    compound
+                        .render_window(&path, start as u64, end - start, 8000)
+                        .unwrap(),
+                    nested[2 * start..2 * end]
+                );
+            }
+        }
+        // Six output frames and exactly four child frames are live.
+        assert_eq!(
+            compound.render_bounded(&path, 0, 6, 8000, 10).unwrap(),
+            nested
         );
+        assert!(compound.render_bounded(&path, 0, 6, 8000, 9).is_err());
         compound.regions[0].file = Some(root.join("source.wav"));
         assert!(compound.render(&root.join("state.json"), 6, 8000).is_err());
+        doc.regions[1].file = Some("missing.wav".into());
+        assert_eq!(doc.render_window(&path, 0, 2, 8000).unwrap(), rendered[..4]);
+        assert!(doc.render_window(&path, 1, 2, 8000).is_err());
+        doc.regions[1].file = Some("source.wav".into());
         doc.regions[1].underlay_envelope = Some(vec![(0, f32::NAN)]);
         assert!(doc.render(&root.join("state.json"), 8, 8000).is_err());
         std::fs::remove_file(root.join("source.wav")).unwrap();

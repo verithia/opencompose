@@ -72,9 +72,13 @@ describe("OpenSynth parameter catalog", () => {
     expect(controls.has("unison.width")).toBe(false);
   });
 
-  it("keeps no-op warp modes visible and marked", () => {    const plain = enumOptions("warpMode");
+  it("keeps no-op warp modes visible and marked", () => {
+    const plain = enumOptions("warpMode");
     const marked = enumOptions("warpMode", true);
     expect(marked).toHaveLength(70);
+    expect(marked[11].label).toBe("Remap 1 (no effect)");
+    expect(marked[57].label).toBe("Self PD");
+    expect(marked.slice(66).every((entry) => entry.label.endsWith("(partial)"))).toBe(true);
     expect(plain.filter((option) => option.label.includes("(no effect)"))).toHaveLength(0);
     expect(marked.filter((option) => option.label.includes("(no effect)"))).toHaveLength(35);
     expect(SYNTH_CATALOG.warpModes.options.filter((option) => option.status === "noOp")).toHaveLength(35);

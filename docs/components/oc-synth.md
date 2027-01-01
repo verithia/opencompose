@@ -29,7 +29,7 @@ The caller supplies the absolute frame interval and the shared sample pool.
 | Type | Role |
 |---|---|
 | [`DrumKit`](../api/oc_synth/drumkit/struct.DrumKit.html) | The pad grid: `Kit`, `Pad`, `Layer`, choke groups and round-robin banks. |
-| [`AudioRegion`](../api/oc_synth/audio_region/struct.AudioRegion.html) | A decoded sample-file region with its root note and loop settings. |
+| [`AudioRegion`](../api/oc_synth/audio_region/struct.AudioRegion.html) | A placed span of stereo audio with source offset, gain and envelope. |
 | `ScheduledCommand` | One time-ordered channel command handed to a voice engine. |
 | `PatchBinding` | A patch plus the program it is bound to, for a standalone render. |
 
@@ -51,3 +51,16 @@ does not depend on the engine, the host or a device crate.
 ## API
 
 [`api/oc_synth/`](../api/oc_synth/index.html).
+
+## Audio region windows
+
+Full-document rendering rejects output that would cut off the end of a region.
+A window can start at any frame, including zero. The renderer intersects every
+layer with the requested interval before opening its media. It translates that
+intersection to the file or nested document using the region's source offset.
+The shared stereo WAV reader seeks to that span. A missing source outside the
+window does not block playback of the window.
+
+Gain and underlay envelopes keep their positions relative to the original region.
+The nesting limit applies to the whole structure. The frame budget counts live
+output buffers along the active path, including the intersecting child windows.

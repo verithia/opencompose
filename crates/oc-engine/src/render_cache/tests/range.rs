@@ -1150,23 +1150,28 @@ fn range_render_windows_audio_region_tracks() {
     let full = cache
         .render_full(&project, Path::new("unused.sf2"), rate, &mut HashMap::new())
         .unwrap();
-    let mut range_cache = RenderCache::new();
-    range_cache.set_resource_root(Some(root.clone()));
-    let output = range_cache
-        .render_range(
-            &project,
-            Path::new("unused.sf2"),
-            rate,
-            &mut HashMap::new(),
-            RangeRenderRequest {
-                start_sample: 4_000,
-                end_sample: 8_000,
-                tracks: None,
-                stems: false,
-            },
-        )
-        .unwrap();
-    assert_eq!(output.audio, full[8_000..16_000]);
+    for (start_sample, end_sample) in [(0, 2000), (1, 2001), (4000, 8000)] {
+        let mut range_cache = RenderCache::new();
+        range_cache.set_resource_root(Some(root.clone()));
+        let output = range_cache
+            .render_range(
+                &project,
+                Path::new("unused.sf2"),
+                rate,
+                &mut HashMap::new(),
+                RangeRenderRequest {
+                    start_sample,
+                    end_sample,
+                    tracks: None,
+                    stems: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            output.audio,
+            full[2 * start_sample as usize..2 * end_sample as usize]
+        );
+    }
     let _ = std::fs::remove_dir_all(&root);
 }
 

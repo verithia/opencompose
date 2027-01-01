@@ -80,6 +80,9 @@ impl AudioEffect for TestTone {
     }
 
     fn set_param(&mut self, name: &str, value: f64) {
+        if !value.is_finite() {
+            return;
+        }
         match name {
             "frequency" | "freq" => self.frequency = value.clamp(20.0, 20000.0),
             "amplitude" | "amp" => self.amplitude = value.clamp(0.0, 1.0),

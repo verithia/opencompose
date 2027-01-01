@@ -72,6 +72,9 @@ impl AudioEffect for Tremolo {
     }
 
     fn set_param(&mut self, name: &str, value: f64) {
+        if !value.is_finite() {
+            return;
+        }
         match name {
             "rate" => self.rate = value.clamp(0.1, 20.0),
             "depth" => self.depth = value.clamp(0.0, 1.0),

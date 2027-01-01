@@ -689,3 +689,18 @@ It does not depend on the GUI, the CLI or the LSP.
 ## API
 
 [`api/oc_engine/`](../api/oc_engine/index.html).
+
+
+## Effect admission and offline leveler inspection
+
+The checked mixer factory rejects nonfinite settings before numeric conversion
+can turn them into valid enum indices. Live writes of nonfinite numbers leave
+the processor and its delay unchanged. The preset importer checks binary
+floating-point fields before JSON conversion can erase an invalid value.
+
+The leveler inspector can reproduce a static, audible, fully wet final insert.
+It resolves automation and controller targets against the original effect list.
+A lane or link controlling the leveler, an existing gain lane, bypass or a
+partial wet mix prevents a bake. The dry pass removes the leveler from a copy
+and reads the selected pre-fader tap. Other tracks keep their mix settings so
+an earlier compressor still receives the correct sidechain.

@@ -54,6 +54,9 @@ impl AudioEffect for StereoPan {
     }
 
     fn set_param(&mut self, name: &str, value: f64) {
+        if !value.is_finite() {
+            return;
+        }
         match name {
             "pan" => self.pan = value.clamp(-1.0, 1.0),
             "width" => self.width = value.clamp(0.0, 2.0),

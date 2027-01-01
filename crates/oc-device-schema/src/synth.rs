@@ -4119,7 +4119,12 @@ const WARP_MODES: SynthEnum = SynthEnum {
         opt(8, "ASYM +/-", WORK),
         opt(9, "Flip", WORK),
         opt(10, "DLM", WORK),
-        opt(11, "Remap 1", WORK),
+        opt_note(
+            11,
+            "Remap 1",
+            SupportStatus::NoOp,
+            "One cycle preserves the input phase.",
+        ),
         opt(12, "Remap 2", WORK),
         opt(13, "Remap 3", WORK),
         opt(14, "Remap 4", WORK),
@@ -4295,12 +4300,7 @@ const WARP_MODES: SynthEnum = SynthEnum {
             SupportStatus::NoOp,
             "Selectable; the readout is unchanged.",
         ),
-        opt_note(
-            57,
-            "Self PD",
-            SupportStatus::NoOp,
-            "Selectable; the readout is unchanged.",
-        ),
+        opt(57, "Self PD", WORK),
         opt_note(
             58,
             "AM OSC",
@@ -4349,10 +4349,30 @@ const WARP_MODES: SynthEnum = SynthEnum {
             SupportStatus::NoOp,
             "Selectable; the readout is unchanged.",
         ),
-        opt(66, "RM Noise", WORK),
-        opt(67, "RM Sub", WORK),
-        opt(68, "RM Filt1", WORK),
-        opt(69, "RM Filt2", WORK),
+        opt_note(
+            66,
+            "RM Noise",
+            PART,
+            "Applies a fixed gain of 1 - amount. No modulator is connected.",
+        ),
+        opt_note(
+            67,
+            "RM Sub",
+            PART,
+            "Applies a fixed gain of 1 - amount. No modulator is connected.",
+        ),
+        opt_note(
+            68,
+            "RM Filt1",
+            PART,
+            "Applies a fixed gain of 1 - amount. No modulator is connected.",
+        ),
+        opt_note(
+            69,
+            "RM Filt2",
+            PART,
+            "Applies a fixed gain of 1 - amount. No modulator is connected.",
+        ),
     ],
 };
 
@@ -6065,7 +6085,7 @@ mod tests {
                 .iter()
                 .filter(|option| option.status == SupportStatus::Working)
                 .count(),
-            35
+            31
         );
         assert_eq!(
             catalog
