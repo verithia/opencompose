@@ -1440,7 +1440,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "group": "filter",
       "unit": "none",
       "min": 0.0,
-      "max": 21.0,
+      "max": 22.0,
       "step": 1.0,
       "default": 0.0,
       "curve": "linear",
@@ -1654,7 +1654,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "group": "filter",
       "unit": "none",
       "min": 0.0,
-      "max": 21.0,
+      "max": 22.0,
       "step": 1.0,
       "default": 0.0,
       "curve": "linear",
@@ -4226,6 +4226,11 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 21,
         "label": "Damped Comb -",
+        "status": "working"
+      },
+      {
+        "id": 22,
+        "label": "All-pass",
         "status": "working"
       }
     ]

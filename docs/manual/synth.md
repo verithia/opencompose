@@ -295,6 +295,7 @@ Filter models (`filter.model`):
 - `16`/`17` Phase 48 P/N, eight all-pass stages
 - `18`/`19` Comb +/−
 - `20`/`21` Damped Comb +/−
+- `22` All-pass
 
 Select Peak mode (`4`) to change the level around the cutoff while passing
 the frequencies on either side. The two-pole and four-pole state-variable
@@ -305,6 +306,10 @@ Phase models move several notches with one cutoff control. P adds the shifted
 signal and N subtracts it. Changing polarity exchanges the peaks and nulls.
 Resonance feeds back the shifted signal. The low-pass, high-pass, band-pass
 and notch selector has no effect on these models.
+
+The all-pass model shifts phase around the cutoff while preserving signal
+magnitude. Its phase response is an approximation on import. Mode,
+resonance and variation do not affect the all-pass model.
 
 Comb cutoff sets the spacing of the resonances. Polarity moves the peaks by
 half that spacing. Resonance increases feedback. For the damped models,

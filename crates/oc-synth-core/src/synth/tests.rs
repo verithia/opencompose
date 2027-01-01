@@ -858,8 +858,8 @@ fn normalized_discrete_controls_reach_full_domain() {
     assert_eq!(patch.lfo_shape_type, super::LfoShapeType::RandomHold);
     assert_eq!(patch.filter_mode, super::FilterMode::Peak);
     assert_eq!(patch.filter2_mode, super::FilterMode::Peak);
-    assert_eq!(patch.filter_model, super::FilterModel::DampedCombNegative);
-    assert_eq!(patch.filter2_model, super::FilterModel::DampedCombNegative);
+    assert_eq!(patch.filter_model, super::FilterModel::AllPass);
+    assert_eq!(patch.filter2_model, super::FilterModel::AllPass);
     assert_eq!(patch.oscillator_quality, 2);
     assert_eq!(patch.unison_voices, MAX_UNISON_VOICES);
     assert_eq!((patch.step_division, patch.lfo_division), (5, 5));

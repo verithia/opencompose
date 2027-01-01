@@ -83,6 +83,7 @@ pub fn model(id: &str) -> FilterModel {
         return *model;
     }
     match upper.as_str() {
+        "ALLPASSES" => return FilterModel::AllPass,
         "COMBP" => return FilterModel::CombPositive,
         "COMBN" => return FilterModel::CombNegative,
         "COMBHL6P" => return FilterModel::DampedCombPositive,

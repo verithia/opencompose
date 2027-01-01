@@ -250,8 +250,18 @@ fn sourced_waveform_can_be_reaffirmed_by_automation_without_changing_its_audio()
 fn declared_comb_lane_matches_static_filter_in_offline_and_block_rendering() {
     use oc_engine::block_source::{BlockSource, StreamingSourcePreparation};
     let path = Path::new("unused.sf2");
-    let automated = project(Some(("filter.model", 1.0)), 0, 1);
-    let expected = render(&project(None, 21, 1));
+    let model = 21;
+    let highest_model = (oc_engine::dsp::schema::synth::synth_catalog()
+        .filter_models
+        .options
+        .len()
+        - 1) as f64;
+    let automated = project(
+        Some(("filter.model", f64::from(model) / highest_model)),
+        0,
+        1,
+    );
+    let expected = render(&project(None, model, 1));
     assert!(max_difference(&expected, &render(&automated)) < 1e-7);
 
     let events = oc_engine::interpret::try_interpret(&automated, &Default::default()).unwrap();
@@ -286,7 +296,7 @@ fn declared_comb_lane_matches_static_filter_in_offline_and_block_rendering() {
     .unwrap();
     with_plan.send(&parameter.event).unwrap();
 
-    let static_project = project(None, 21, 1);
+    let static_project = project(None, model, 1);
     let static_preset = &static_project.presets[0];
     let mut fixed = BlockSource::new(
         Some(static_preset),

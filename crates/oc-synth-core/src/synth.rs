@@ -204,6 +204,7 @@ pub enum FilterModel {
     CombNegative = 19,
     DampedCombPositive = 20,
     DampedCombNegative = 21,
+    AllPass = 22,
 }
 
 /// How the two filters are connected. `Serial` is Osc -> Filter 1 -> Filter 2;
@@ -748,6 +749,7 @@ impl FilterModel {
             19 => Self::CombNegative,
             20 => Self::DampedCombPositive,
             21 => Self::DampedCombNegative,
+            22 => Self::AllPass,
             _ => Self::Svf,
         }
     }
@@ -763,7 +765,7 @@ impl FilterModel {
             | Self::Moog24
             | Self::Phase24P
             | Self::Phase24N => 4,
-            Self::Svf | Self::Moog12 => 2,
+            Self::Svf | Self::Moog12 | Self::AllPass => 2,
             Self::Phase36P | Self::Phase36N => 6,
             Self::Phase48P | Self::Phase48N => 8,
             Self::CombPositive
@@ -5836,14 +5838,18 @@ struct PhaseCoefficients {
 impl PhaseCascade {
     fn process(&mut self, input: f64, c: PhaseCoefficients, stages: usize, sign: f64) -> f64 {
         let dry = input + c.resonance * self.feedback;
-        let mut wet = dry;
+        self.feedback = sign * self.shift(dry, c, stages);
+        0.5 * (dry + self.feedback)
+    }
+
+    fn shift(&mut self, input: f64, c: PhaseCoefficients, stages: usize) -> f64 {
+        let mut wet = input;
         for state in &mut self.states[..stages] {
             let next = c.reflection * wet + c.transmission * *state;
             *state = c.transmission * wet - c.reflection * *state;
             wet = next;
         }
-        self.feedback = sign * wet;
-        0.5 * (dry + self.feedback)
+        wet
     }
 }
 
@@ -6026,12 +6032,16 @@ impl FilterCoefficients {
             model,
             ..Self::default()
         };
-        if model.phase_parameters().is_some() {
-            // The phase pivot is half the cutoff. Convert its bilinear
-            // prewarp to a normalized two-port scattering coefficient.
-            let g = (angle * 0.5).tan();
+        if model == FilterModel::AllPass || model.phase_parameters().is_some() {
+            // The phaser pivot is half the cutoff. The dedicated all-pass has
+            // no dry sum or feedback and pivots at the cutoff itself.
+            let (pivot, resonance) = if model == FilterModel::AllPass {
+                (angle, 0.0)
+            } else {
+                (angle * 0.5, resonance.clamp(0.0, 0.95))
+            };
+            let g = pivot.tan();
             let reflection = (g - 1.0) / (g + 1.0);
-            let resonance = resonance.clamp(0.0, 0.95);
             coefficients.phase = PhaseCoefficients {
                 reflection,
                 transmission: (1.0 - reflection * reflection).max(0.0).sqrt(),
@@ -12161,6 +12171,7 @@ fn process_voice_filter(
         | FilterModel::CombNegative
         | FilterModel::DampedCombPositive
         | FilterModel::DampedCombNegative => svf.comb.process(input, coefficients.comb),
+        FilterModel::AllPass => svf.phase.shift(input, coefficients.phase, model.poles()),
         FilterModel::Phase24P
         | FilterModel::Phase24N
         | FilterModel::Phase36P

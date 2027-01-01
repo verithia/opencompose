@@ -45,12 +45,12 @@ use oc_synth_core::synth::filter_id::{mode as filter_mode, model as filter_model
 use oc_synth_core::synth::granular::{GrainWindow, GranularPatch};
 use oc_synth_core::synth::spectral::{SpectralPatch, SpectralWarp};
 use oc_synth_core::synth::{
-    CustomWavetable, FilterMode, FilterRouting, FxAuxiliary, FxModRoute, FxParam, LFO_POINT_BUSES,
-    LfoPointAssignment, LfoPointAxis, LfoRateState, LfoSettings, LfoShape, LfoShapeType,
-    LfoSyncGrid, MacroRouteError, MacroRouteGraph, ModDestination, ModRoute, ModSource,
-    NoteRatioPitch, SourceFilterRoute, SourceFilterTarget, SubShape, SynthFx, SynthFxType,
-    SynthPatch, VoiceFxRoute, VoiceFxRouting, VoiceOutput, VoiceSendTarget, WarpMode, Waveform,
-    mod_source_is_bipolar, modulation_auxiliary_depth,
+    CustomWavetable, FilterMode, FilterModel, FilterRouting, FxAuxiliary, FxModRoute, FxParam,
+    LFO_POINT_BUSES, LfoPointAssignment, LfoPointAxis, LfoRateState, LfoSettings, LfoShape,
+    LfoShapeType, LfoSyncGrid, MacroRouteError, MacroRouteGraph, ModDestination, ModRoute,
+    ModSource, NoteRatioPitch, SourceFilterRoute, SourceFilterTarget, SubShape, SynthFx,
+    SynthFxType, SynthPatch, VoiceFxRoute, VoiceFxRouting, VoiceOutput, VoiceSendTarget, WarpMode,
+    Waveform, mod_source_is_bipolar, modulation_auxiliary_depth,
 };
 use oc_synth_fx::{MAX_SYNTH_FX, RackFilterCutoff};
 
@@ -4917,6 +4917,18 @@ fn fx_cutoff(value: f64) -> f64 {
 }
 
 fn report_voice_filter_approximation(id: &str, diagnostics: &mut ImportDiagnostics) {
+    if filter_model(id) == FilterModel::AllPass {
+        diagnostics.record(
+            format!("voice-filter-model:{id}"),
+            format!("Voice Filter type '{id}' uses an approximate all-pass phase response. Resonance and variation are unavailable."),
+            ImportContext {
+                kind: ImportWarningKind::Approximation,
+                scope: ImportScope::Preset,
+                activity: ImportActivity::Active,
+            },
+        );
+        return;
+    }
     if filter_mode(id) == FilterMode::Peak {
         diagnostics.record(
             format!("voice-filter-model:{id}"),
@@ -5036,7 +5048,6 @@ fn seconds(value: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oc_synth_core::synth::FilterModel;
 
     fn malformed_container(payload: &[u8], declared: u32) -> Vec<u8> {
         let compressed = zstd::stream::encode_all(payload, 1).unwrap();
@@ -7164,6 +7175,30 @@ mod tests {
         let native: SynthPatch =
             serde_json::from_value(serde_json::to_value(&patch).unwrap()).unwrap();
         assert_eq!(native.fx[0].filter_cutoff, RackFilterCutoff::FullRange);
+    }
+
+    #[test]
+    fn all_pass_voice_filters_keep_their_model_through_project_params() {
+        let filter = json!({ "plainParams": {
+            "kParamEnable": 1.0, "kParamType": "Allpasses", "kParamReso": 50.0
+        }});
+        let preset = synthetic_preset(json!({
+            "VoiceFilter0": filter,
+            "VoiceFilter1": filter
+        }));
+        let mut diagnostics = ImportDiagnostics::default();
+        let patch = preset.to_synth_patch_diagnosed(None, &mut diagnostics);
+        let params = patch.to_project_params().unwrap();
+        let restored = crate::load_project_patch(&params, None).unwrap();
+        assert_eq!(restored.filter_model, FilterModel::AllPass);
+        assert_eq!(restored.filter2_model, FilterModel::AllPass);
+        assert!(diagnostics.warnings().iter().any(|warning| {
+            warning.class == "voice-filter-model:Allpasses"
+                && warning.context.kind == ImportWarningKind::Approximation
+                && warning
+                    .message
+                    .contains("Resonance and variation are unavailable")
+        }));
     }
 
     #[test]

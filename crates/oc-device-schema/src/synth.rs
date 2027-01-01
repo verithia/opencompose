@@ -4485,6 +4485,7 @@ const FILTER_MODELS: SynthEnum = SynthEnum {
         opt(19, "Comb -", WORK),
         opt(20, "Damped Comb +", WORK),
         opt(21, "Damped Comb -", WORK),
+        opt(22, "All-pass", WORK),
     ],
 };
 
@@ -6379,12 +6380,15 @@ mod tests {
             let param = find_param(key).unwrap();
             let models = find_enum(param.enum_id.unwrap()).unwrap();
             let domain = numeric_domain(key).unwrap();
-            assert_eq!((domain.min, domain.max, domain.default), (0.0, 21.0, 0.0));
+            assert_eq!(
+                (domain.min, domain.max, domain.default),
+                (0.0, (models.options.len() - 1) as f64, 0.0)
+            );
             assert_eq!(param.step, 1.0);
             for (index, model) in models.options.iter().enumerate() {
                 assert_eq!(model.id, index);
                 let normalized = domain.normalize_linear(model.id as f64).unwrap();
-                assert_eq!(normalized, model.id as f64 / 21.0);
+                assert_eq!(normalized, model.id as f64 / domain.max);
             }
         }
     }
@@ -6495,7 +6499,7 @@ mod tests {
         assert_eq!(catalog.mod_aux.options.len(), 46);
         assert_eq!(catalog.mod_learn_targets.len(), 77);
         assert_eq!(catalog.unmapped_mod_destinations.len(), 0);
-        assert_eq!(catalog.filter_models.options.len(), 22);
+        assert_eq!(catalog.filter_models.options.len(), 23);
         assert_eq!(catalog.filter_modes.options.len(), 5);
         assert_eq!(catalog.warp_modes.options.len(), 70);
         assert_eq!(catalog.waveforms.options.len(), 7);

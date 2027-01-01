@@ -71,6 +71,26 @@ fn magnitude_db(response: &[f64], frequencies: &[f64]) -> Vec<f64> {
 }
 
 #[test]
+fn all_pass_voice_filter_preserves_magnitude_and_moves_phase_with_cutoff() {
+    let frequencies = [40.0, 400.0, 1000.0, 8000.0, 16_000.0];
+    let render =
+        |cutoff| impulse_response(FilterModel::AllPass, FilterMode::LowPass, cutoff, 0.0, 8192);
+    let lower = render(200.0);
+    let higher = render(1000.0);
+    for impulse in [&lower, &higher] {
+        assert!(
+            magnitude_db(impulse, &frequencies)
+                .iter()
+                .all(|db| db.abs() < 1e-6)
+        );
+        assert!(impulse[8191].abs() < 1e-12);
+    }
+    // The impulse's leading sample is the product of both reflection terms.
+    // Moving the cutoff changes it while the transfer remains unit magnitude.
+    assert!((lower[0] - higher[0]).abs() > PROBE_AMPLITUDE * 0.1);
+}
+
+#[test]
 fn peak_filter_shapes_the_center_and_preserves_both_outer_bands() {
     let cutoff = 1000.0;
     let frequencies = [40.0, cutoff, 16_000.0];

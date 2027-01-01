@@ -27,6 +27,11 @@ responses. The four-pole variant applies its extra section only to the band
 signal, narrowing the peak while passing frequencies on both sides. The
 state-variable input trim still applies to the whole wet signal.
 
+## All-pass response
+
+Two normalized lattice sections shift the phase without changing magnitude.
+Cutoff places the phase transition. The sections have no feedback or dry sum.
+
 ## Comb filters
 
 A fractional-delay loop repeats the spectrum at intervals set by the cutoff.

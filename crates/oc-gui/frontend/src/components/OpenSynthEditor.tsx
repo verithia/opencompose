@@ -79,6 +79,7 @@ const UNISON_VOICES = Array.from({ length: 16 }, (_, index) => [index + 1, `${in
 // No-op warp ids stay visible and carry a status suffix instead of vanishing.
 const WARP_MODES = enumOptions("warpMode", true).map((option) => option.label);
 const FILTER_MODES = enumOptions("filterMode").map((option) => option.label);
+const ALL_PASS_FILTER = enumOptions("filterModel").find((option) => option.label === "All-pass")?.value;
 const FILTER_MODELS = enumOptions("filterModel").map((option) => option.label);
 const MOD_SOURCES = enumOptions("modSource").map((option) => option.label);
 const MOD_DESTINATIONS = enumOptions("modDestination").map((option) => option.label);
@@ -229,6 +230,7 @@ function FilterDisplay(props: { cutoff: number; resonance: number; mode: number;
   const phaseModel = () => PHASE_FILTER_PREVIEWS.get(props.model ?? 0);
   const combPolarity = () => COMB_FILTER_POLARITY.get(props.model ?? 0);
   const path = createMemo(() => {
+    if (props.model === ALL_PASS_FILTER) return "M0 26H100";
     const comb = combPolarity();
     if (comb) {
       // Show the first teeth with linear frequency spacing so the pattern
@@ -274,7 +276,7 @@ function FilterDisplay(props: { cutoff: number; resonance: number; mode: number;
     const name = props.label ?? "";
     const model = synthOptionLabel(FILTER_MODELS[props.model ?? 0] ?? FILTER_MODELS[0]);
     const mode = synthOptionLabel(FILTER_MODES[props.mode] ?? FILTER_MODES[0]);
-    return i18n.t((phaseModel() || combPolarity()) ? "synth.ui.modelFilterResponse" : "synth.ui.filterResponse", { name, model, mode }).trim();
+    return i18n.t((phaseModel() || combPolarity() || props.model === ALL_PASS_FILTER) ? "synth.ui.modelFilterResponse" : "synth.ui.filterResponse", { name, model, mode }).trim();
   };
   return (
     <svg class="synth-filter-display" viewBox="0 0 100 52" role="img" aria-label={responseLabel()}>
