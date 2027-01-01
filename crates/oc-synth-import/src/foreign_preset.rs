@@ -684,6 +684,11 @@ impl ForeignPreset {
             let filter_type = plain_str(filter, "kParamType").unwrap_or("L12");
             patch.filter_mode = filter_mode(filter_type);
             patch.filter_model = filter_model(filter_type);
+            if patch.filter_model.has_variation()
+                && let Some(variation) = plain_num(filter, "kParamVar")
+            {
+                patch.filter_variation = normalize_percent(variation);
+            }
             report_voice_filter_approximation(filter_type, diagnostics);
             // the preset's keytrack control is a 0/1 flag (every factory preset
             // writes exactly 1.0), and its origin is C1; the engine's legacy
@@ -719,6 +724,11 @@ impl ForeignPreset {
             let filter_type = plain_str(filter2, "kParamType").unwrap_or("L12");
             patch.filter2_mode = filter_mode(filter_type);
             patch.filter2_model = filter_model(filter_type);
+            if patch.filter2_model.has_variation()
+                && let Some(variation) = plain_num(filter2, "kParamVar")
+            {
+                patch.filter2_variation = normalize_percent(variation);
+            }
             report_voice_filter_approximation(filter_type, diagnostics);
         }
 
@@ -993,6 +1003,11 @@ impl ForeignPreset {
                     })
                     .and_then(|instance| {
                         mod_destination(destination_module, instance, destination_param)
+                    })
+                    .filter(|destination| match destination {
+                        ModDestination::FilterVariation => patch.filter_model.has_variation(),
+                        ModDestination::Filter2Variation => patch.filter2_model.has_variation(),
+                        _ => true,
                     })
                     .filter(|_| {
                         family_matches
@@ -3046,6 +3061,8 @@ fn mod_destination(module: &str, instance: i64, parameter: &str) -> Option<ModDe
             _ => None,
         },
         "VoiceFilter" => match (instance, parameter) {
+            (0, "kParamVar") => Some(ModDestination::FilterVariation),
+            (1, "kParamVar") => Some(ModDestination::Filter2Variation),
             (0, "kParamLevelOut") => Some(ModDestination::FilterOutputLevel),
             (1, "kParamLevelOut") => Some(ModDestination::Filter2OutputLevel),
             (1, "kParamWet") => Some(ModDestination::Filter2Wet),
@@ -4967,7 +4984,6 @@ mod tests {
         // Families the engine approximates still use the SVF, never a ladder.
         for id in [
             "Comb+",
-            "CombP",
             "FlangeP",
             "Phase",
             "Phase12P",
@@ -6461,6 +6477,51 @@ mod tests {
         // 0 = lowpass fallback (the engine has no shelf response). The old
         // leading-H rule selected 1 = highpass and removed the low end.
         assert_eq!(patch.fx[0].param("mode"), Some(0.0));
+    }
+
+    #[test]
+    fn comb_filter_models_import_their_variation_routes() {
+        let preset = synthetic_preset(json!({
+            "VoiceFilter0": { "plainParams": {
+                "kParamEnable": 1.0, "kParamType": "CombHL6P", "kParamVar": 37.0
+            } },
+            "VoiceFilter1": { "plainParams": {
+                "kParamEnable": 1.0, "kParamType": "CombHL6N", "kParamVar": 71.0
+            } },
+            "ModSlot0": {
+                "source": [25, 0],
+                "destModuleTypeString": "VoiceFilter",
+                "destModuleID": 0,
+                "destModuleParamName": "kParamVar",
+                "plainParams": { "kParamAmount": 50.0 }
+            },
+            "ModSlot1": {
+                "source": [26, 0],
+                "destModuleTypeString": "VoiceFilter",
+                "destModuleID": 1,
+                "destModuleParamName": "kParamVar",
+                "plainParams": { "kParamAmount": -20.0 }
+            }
+        }));
+        let patch = preset.to_synth_patch(None);
+        assert_eq!(patch.filter_model, FilterModel::DampedCombPositive);
+        assert_eq!(patch.filter2_model, FilterModel::DampedCombNegative);
+        assert_eq!(patch.filter_variation, 0.37);
+        assert_eq!(patch.filter2_variation, 0.71);
+        assert_eq!(patch.mod_routes.len(), 2);
+        assert_eq!(
+            patch.mod_routes[0].destination,
+            ModDestination::FilterVariation
+        );
+        assert_eq!(patch.mod_routes[0].amount, 0.5);
+        assert_eq!(
+            patch.mod_routes[1].destination,
+            ModDestination::Filter2Variation
+        );
+        assert_eq!(patch.mod_routes[1].amount, -0.2);
+
+        assert_eq!(filter_model("CombP"), FilterModel::CombPositive);
+        assert_eq!(filter_model("CombN"), FilterModel::CombNegative);
     }
 
     #[test]

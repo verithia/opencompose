@@ -2014,6 +2014,27 @@ const PARAMS: &[SynthParam] = &[
         aliases: &[],
     },
     SynthParam {
+        ids: &["filter.variation"],
+        label: "synth.param.filter_variation",
+        group: "filter",
+        unit: SynthUnit::Fraction,
+        min: UNIT_FRACTION.min,
+        max: UNIT_FRACTION.max,
+        step: 0.01,
+        default: 0.5,
+        curve: LIN,
+        dsp_normalization: None,
+        dsp_normalization_floor: None,
+        dsp_normalization_span: None,
+        dsp_runtime_bounds: None,
+        kind: CONT,
+        control: SLIDER,
+        status: WORK,
+        enum_id: None,
+        note: None,
+        aliases: &[],
+    },
+    SynthParam {
         ids: &["filter.level_out"],
         label: "synth.param.level_out",
         group: "filter",
@@ -2082,7 +2103,7 @@ const PARAMS: &[SynthParam] = &[
         group: "filter",
         unit: SynthUnit::None,
         min: 0.0,
-        max: 17.0,
+        max: (FILTER_MODELS.options.len() - 1) as f64,
         step: 1.0,
         default: 0.0,
         curve: LIN,
@@ -2245,6 +2266,27 @@ const PARAMS: &[SynthParam] = &[
         aliases: &[],
     },
     SynthParam {
+        ids: &["filter2.variation"],
+        label: "synth.param.filter_variation",
+        group: "filter",
+        unit: SynthUnit::Fraction,
+        min: UNIT_FRACTION.min,
+        max: UNIT_FRACTION.max,
+        step: 0.01,
+        default: 0.5,
+        curve: LIN,
+        dsp_normalization: None,
+        dsp_normalization_floor: None,
+        dsp_normalization_span: None,
+        dsp_runtime_bounds: None,
+        kind: CONT,
+        control: SLIDER,
+        status: WORK,
+        enum_id: None,
+        note: None,
+        aliases: &[],
+    },
+    SynthParam {
         ids: &["filter2.level_out"],
         label: "synth.param.level_out",
         group: "filter",
@@ -2313,7 +2355,7 @@ const PARAMS: &[SynthParam] = &[
         group: "filter",
         unit: SynthUnit::None,
         min: 0.0,
-        max: 17.0,
+        max: (FILTER_MODELS.options.len() - 1) as f64,
         step: 1.0,
         default: 0.0,
         curve: LIN,
@@ -4281,6 +4323,8 @@ const MOD_LEARN_TARGETS: &[ModLearnTarget] = &[
     ModLearnTarget::new("macro.6", 87),
     ModLearnTarget::new("macro.7", 88),
     ModLearnTarget::new("macro.8", 89),
+    ModLearnTarget::new("filter.variation", 90),
+    ModLearnTarget::new("filter2.variation", 91),
 ];
 
 /// Numeric ids follow `mod_destination_from_value`; every matrix destination has
@@ -4379,6 +4423,8 @@ const MOD_DESTINATIONS: SynthEnum = SynthEnum {
         opt(87, "Macro 6 Value", WORK),
         opt(88, "Macro 7 Value", WORK),
         opt(89, "Macro 8 Value", WORK),
+        opt(90, "Filter 1 Variation", WORK),
+        opt(91, "Filter 2 Variation", WORK),
     ],
 };
 
@@ -4406,6 +4452,10 @@ const FILTER_MODELS: SynthEnum = SynthEnum {
         opt(15, "Phaser 6-stage -", WORK),
         opt(16, "Phaser 8-stage +", WORK),
         opt(17, "Phaser 8-stage -", WORK),
+        opt(18, "Comb +", WORK),
+        opt(19, "Comb -", WORK),
+        opt(20, "Damped Comb +", WORK),
+        opt(21, "Damped Comb -", WORK),
     ],
 };
 
@@ -6377,17 +6427,17 @@ mod tests {
     }
 
     #[test]
-    fn both_voice_filters_expose_all_phaser_ids_in_the_numeric_domain() {
+    fn both_voice_filters_expose_all_model_ids_in_the_numeric_domain() {
         for key in ["filter.model", "filter2.model"] {
             let param = find_param(key).unwrap();
             let models = find_enum(param.enum_id.unwrap()).unwrap();
             let domain = numeric_domain(key).unwrap();
-            assert_eq!((domain.min, domain.max, domain.default), (0.0, 17.0, 0.0));
+            assert_eq!((domain.min, domain.max, domain.default), (0.0, 21.0, 0.0));
             assert_eq!(param.step, 1.0);
             for (index, model) in models.options.iter().enumerate() {
                 assert_eq!(model.id, index);
                 let normalized = domain.normalize_linear(model.id as f64).unwrap();
-                assert_eq!(normalized, model.id as f64 / 17.0);
+                assert_eq!(normalized, model.id as f64 / 21.0);
             }
         }
     }
@@ -6477,7 +6527,7 @@ mod tests {
     fn catalog_shape_is_pinned() {
         let catalog = synth_catalog();
         assert_eq!(catalog.version, 5);
-        assert_eq!(catalog.params.len(), 128);
+        assert_eq!(catalog.params.len(), 130);
         for (key, default) in [
             ("osc.a.waveform", 1.0),
             ("osc.b.waveform", 2.0),
@@ -6490,15 +6540,15 @@ mod tests {
             assert_eq!(param.ids, &[key]);
             assert_eq!(param.default, default, "{key}");
         }
-        assert_eq!(parameter_keys().len(), 1592);
+        assert_eq!(parameter_keys().len(), 1594);
         assert_eq!(catalog.families.len(), 7);
         assert_eq!(catalog.groups.len(), 12);
         assert_eq!(catalog.mod_sources.options.len(), 45);
-        assert_eq!(catalog.mod_destinations.options.len(), 90);
+        assert_eq!(catalog.mod_destinations.options.len(), 92);
         assert_eq!(catalog.mod_aux.options.len(), 46);
-        assert_eq!(catalog.mod_learn_targets.len(), 73);
+        assert_eq!(catalog.mod_learn_targets.len(), 75);
         assert_eq!(catalog.unmapped_mod_destinations.len(), 0);
-        assert_eq!(catalog.filter_models.options.len(), 18);
+        assert_eq!(catalog.filter_models.options.len(), 22);
         assert_eq!(catalog.filter_modes.options.len(), 4);
         assert_eq!(catalog.warp_modes.options.len(), 70);
         assert_eq!(catalog.waveforms.options.len(), 7);

@@ -1346,6 +1346,23 @@ export const SYNTH_CATALOG: SynthCatalog = {
     },
     {
       "ids": [
+        "filter.variation"
+      ],
+      "label": "synth.param.filter_variation",
+      "group": "filter",
+      "unit": "fraction",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "default": 0.5,
+      "curve": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
         "filter.level_out"
       ],
       "label": "synth.param.level_out",
@@ -1405,7 +1422,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "group": "filter",
       "unit": "none",
       "min": 0.0,
-      "max": 17.0,
+      "max": 21.0,
       "step": 1.0,
       "default": 0.0,
       "curve": "linear",
@@ -1542,6 +1559,23 @@ export const SYNTH_CATALOG: SynthCatalog = {
     },
     {
       "ids": [
+        "filter2.variation"
+      ],
+      "label": "synth.param.filter_variation",
+      "group": "filter",
+      "unit": "fraction",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "default": 0.5,
+      "curve": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
         "filter2.level_out"
       ],
       "label": "synth.param.level_out",
@@ -1601,7 +1635,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "group": "filter",
       "unit": "none",
       "min": 0.0,
-      "max": 17.0,
+      "max": 21.0,
       "step": 1.0,
       "default": 0.0,
       "curve": "linear",
@@ -2803,7 +2837,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "label": "synth.param.mod_destination",
           "unit": "none",
           "min": 0.0,
-          "max": 89.0,
+          "max": 91.0,
           "step": 1.0,
           "default": 0.0,
           "curve": "linear",
@@ -3802,6 +3836,16 @@ export const SYNTH_CATALOG: SynthCatalog = {
         "id": 89,
         "label": "Macro 8 Value",
         "status": "working"
+      },
+      {
+        "id": 90,
+        "label": "Filter 1 Variation",
+        "status": "working"
+      },
+      {
+        "id": 91,
+        "label": "Filter 2 Variation",
+        "status": "working"
       }
     ]
   },
@@ -4133,6 +4177,26 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 17,
         "label": "Phaser 8-stage -",
+        "status": "working"
+      },
+      {
+        "id": 18,
+        "label": "Comb +",
+        "status": "working"
+      },
+      {
+        "id": 19,
+        "label": "Comb -",
+        "status": "working"
+      },
+      {
+        "id": 20,
+        "label": "Damped Comb +",
+        "status": "working"
+      },
+      {
+        "id": 21,
+        "label": "Damped Comb -",
         "status": "working"
       }
     ]
@@ -5975,6 +6039,14 @@ export const SYNTH_CATALOG: SynthCatalog = {
     {
       "control": "macro.8",
       "destination": 89
+    },
+    {
+      "control": "filter.variation",
+      "destination": 90
+    },
+    {
+      "control": "filter2.variation",
+      "destination": 91
     }
   ],
   "unmappedModDestinations": []

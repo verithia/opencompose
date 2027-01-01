@@ -1,10 +1,7 @@
 # Voice filter character
 
-OpenSynth has four voice-filter models. Each is our own implementation of a
-well-known *principle* — a resonant state-variable core, a ladder, or a dirty
-ladder — not a reproduction of another instrument's coefficients. This file
-records the laws we chose and what they measure, so the next change can tell
-deliberate character from an accident.
+OpenSynth implements state-variable, ladder, phase and comb voice filters.
+Each model has its own response and resonance behavior.
 
 The goal is a filter that sounds right: a resonance knob that stays musical
 over its whole travel, a passband whose loudness does not move when resonance
@@ -21,6 +18,22 @@ does, slopes that match their names, and tails that always decay.
 | `Moog6/12/18/24` | `MgL6/12/18/24` | four-pole ladder, tapped after 1/2/3/4 stages |
 | `Ladder` | `LadderMg`/`LadderAcid`/`LadderEMS` | four-pole TPT ladder, linear feedback |
 | `DirtyLadder` | `DirtyMg` | same ladder with saturating stages |
+
+## Comb filters
+
+A fractional-delay loop repeats the spectrum at intervals set by the cutoff.
+Positive feedback peaks at whole multiples of the cutoff. Negative feedback
+shifts the peaks by half that spacing. Linear interpolation lets the delay
+move continuously with frequency modulation. Resonance sets the feedback gain,
+which stays below unity. The damped variants put a first-order high-pass and
+low-pass in the loop. Increasing Variation lowers the high-pass corner and
+raises the low-pass corner.
+
+The synth reserves delay history only for filter slots prepared with a comb
+model. Dedicated histories preserve the left and right signals. Note resets
+invalidate the history range and leave the reserved memory in place. Changing
+an unprepared slot to a comb model requires rebuilding the synth off the audio
+thread.
 
 ## Damping and the resonance ceiling
 

@@ -270,6 +270,7 @@ There are two filters, each with its own model and mode, plus a filter envelope.
 | `filter.level_out`, `filter2.level_out` | wet output faders, 0–2 with unity at 1 |
 | `filter.mode` | `0` low-pass, `1` band-pass, `2` high-pass, `3` notch |
 | `filter.model` | see below |
+| `filter.variation`, `filter2.variation` | feedback damping for damped comb models, 0–1 |
 | `filter.keytrack`, `filter.keytrack.origin` | cutoff follows pitch; origin in MIDI notes |
 | `filter.env.amount` | filter envelope depth, −8…+8 |
 | `filter.routing` | `0` serial (A→F1→F2), `1` parallel |
@@ -291,14 +292,22 @@ Filter models (`filter.model`):
 - `12`/`13` Phase 24 P/N, four all-pass stages
 - `14`/`15` Phase 36 P/N, six all-pass stages
 - `16`/`17` Phase 48 P/N, eight all-pass stages
+- `18`/`19` Comb +/−
+- `20`/`21` Damped Comb +/−
 
 Phase models move several notches with one cutoff control. P adds the shifted
 signal and N subtracts it. Changing polarity exchanges the peaks and nulls.
 Resonance feeds back the shifted signal. The low-pass, high-pass, band-pass
 and notch selector has no effect on these models.
 
-The editor offers all eighteen models on both filters. The resonance law, passband
-trim and measured slope of each family are in
+Comb cutoff sets the spacing of the resonances. Polarity moves the peaks by
+half that spacing. Resonance increases feedback. For the damped models,
+Variation opens the feedback bandwidth as you raise it. Use matrix destination
+`90` for Filter 1 Variation or `91` for Filter 2 Variation. The mode selector
+has no effect on comb responses.
+
+Both filters offer the same models. The resonance law, passband trim and
+measured slope of each family are in
 [Filter character](../filter-character.md).
 
 ## Envelopes

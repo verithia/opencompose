@@ -79,6 +79,13 @@ pub fn model(id: &str) -> FilterModel {
     {
         return *model;
     }
+    match upper.as_str() {
+        "COMBP" => return FilterModel::CombPositive,
+        "COMBN" => return FilterModel::CombNegative,
+        "COMBHL6P" => return FilterModel::DampedCombPositive,
+        "COMBHL6N" => return FilterModel::DampedCombNegative,
+        _ => {}
+    }
     if LADDER_FILTER_IDS.contains(&upper.as_str()) {
         return FilterModel::Ladder;
     }

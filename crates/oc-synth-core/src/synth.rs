@@ -36,6 +36,7 @@ pub const LOUDNESS_TRIM_PARAM: &str = "output.loudness_trim_db";
 /// Allocation-free arpeggiator lanes.
 pub mod arpeggiator;
 mod channel_symmetry;
+mod comb;
 /// Portable patch documents.
 pub mod document;
 /// Filter identifier mapping.
@@ -185,6 +186,10 @@ pub enum FilterModel {
     Phase36N = 15,
     Phase48P = 16,
     Phase48N = 17,
+    CombPositive = 18,
+    CombNegative = 19,
+    DampedCombPositive = 20,
+    DampedCombNegative = 21,
 }
 
 /// How the two filters are connected. `Serial` is Osc -> Filter 1 -> Filter 2;
@@ -689,6 +694,15 @@ impl WarpMode {
 }
 
 impl FilterModel {
+    fn is_comb(self) -> bool {
+        matches!(self, Self::CombPositive | Self::CombNegative) || self.has_variation()
+    }
+
+    /// Whether the model uses the voice filter Variation control.
+    pub fn has_variation(self) -> bool {
+        matches!(self, Self::DampedCombPositive | Self::DampedCombNegative)
+    }
+
     /// Numeric ABI: 0 = SVF (legacy), 1 = 4-pole ladder, 2 = dirty ladder,
     /// 3/4 = legacy ladders, 5 = 1-pole SVF tap, 6/7 = 3/4-pole SVF
     /// cascades, 8-11 = ladder taps at 6/12/18/24 dB/oct, 12-17 = phasers
@@ -712,6 +726,10 @@ impl FilterModel {
             15 => Self::Phase36N,
             16 => Self::Phase48P,
             17 => Self::Phase48N,
+            18 => Self::CombPositive,
+            19 => Self::CombNegative,
+            20 => Self::DampedCombPositive,
+            21 => Self::DampedCombNegative,
             _ => Self::Svf,
         }
     }
@@ -730,6 +748,10 @@ impl FilterModel {
             Self::Svf | Self::Moog12 => 2,
             Self::Phase36P | Self::Phase36N => 6,
             Self::Phase48P | Self::Phase48N => 8,
+            Self::CombPositive
+            | Self::CombNegative
+            | Self::DampedCombPositive
+            | Self::DampedCombNegative => 0,
         }
     }
 
@@ -981,6 +1003,8 @@ pub enum ModDestination {
     Macro6Value,
     Macro7Value,
     Macro8Value,
+    FilterVariation,
+    Filter2Variation,
 }
 
 impl ModDestination {
@@ -1605,6 +1629,10 @@ fn default_filter2_cutoff() -> f64 {
     FILTER_CUTOFF_HZ.default
 }
 
+fn default_filter_variation() -> f64 {
+    schema_discrete_default("filter.variation")
+}
+
 fn default_filter2_resonance() -> f64 {
     0.15
 }
@@ -1779,6 +1807,8 @@ pub struct SynthPatch {
     pub filter_cutoff: f64,
     pub filter_resonance: f64,
     pub filter_drive: f64,
+    #[serde(default = "default_filter_variation")]
+    pub filter_variation: f64,
     pub filter_mode: FilterMode,
     #[serde(default)]
     pub filter_model: FilterModel,
@@ -1830,6 +1860,8 @@ pub struct SynthPatch {
     pub filter2_resonance: f64,
     #[serde(default)]
     pub filter2_drive: f64,
+    #[serde(default = "default_filter_variation")]
+    pub filter2_variation: f64,
     #[serde(default = "default_filter2_mode")]
     pub filter2_mode: FilterMode,
     #[serde(default)]
@@ -2016,6 +2048,7 @@ impl Default for SynthPatch {
             filter_cutoff: FILTER_CUTOFF_HZ.default,
             filter_resonance: 0.15,
             filter_drive: 0.0,
+            filter_variation: default_filter_variation(),
             filter_mode: filter_mode_from_value(schema_discrete_default("filter.mode")),
             filter_model: FilterModel::from_value(schema_discrete_default("filter.model")),
             filter_wet: 1.0,
@@ -2043,6 +2076,7 @@ impl Default for SynthPatch {
             filter2_output_level: FILTER_OUTPUT_LEVEL.default,
             filter2_resonance: 0.15,
             filter2_drive: 0.0,
+            filter2_variation: default_filter_variation(),
             filter2_mode: filter_mode_from_value(schema_discrete_default("filter2.mode")),
             filter2_model: FilterModel::from_value(schema_discrete_default("filter2.model")),
             filter2_wet: 1.0,
@@ -2528,6 +2562,9 @@ impl SynthPatch {
             "unison.width" | "stereo_width" => self.stereo_width = schema_dsp_clamp(name, value),
             "filter.cutoff" | "cutoff" => self.filter_cutoff = schema_dsp_clamp(name, value),
             "filter.resonance" | "resonance" => self.filter_resonance = value.clamp(0.0, 1.0),
+            "filter.variation" => {
+                self.filter_variation = value.clamp(UNIT_FRACTION.min, UNIT_FRACTION.max)
+            }
             "filter.drive" => self.filter_drive = value.clamp(0.0, 1.0),
             "filter.wet" => self.filter_wet = value.clamp(0.0, 1.0),
             "filter.mode" => self.filter_mode = filter_mode_from_value(value),
@@ -2555,6 +2592,9 @@ impl SynthPatch {
             "filter2.level_out" => self.filter2_output_level = schema_dsp_clamp(name, value),
             "filter2.cutoff" => self.filter2_cutoff = schema_dsp_clamp(name, value),
             "filter2.resonance" => self.filter2_resonance = value.clamp(0.0, 1.0),
+            "filter2.variation" => {
+                self.filter2_variation = value.clamp(UNIT_FRACTION.min, UNIT_FRACTION.max)
+            }
             "filter2.drive" => self.filter2_drive = value.clamp(0.0, 1.0),
             "filter2.wet" => self.filter2_wet = value.clamp(0.0, 1.0),
             "filter2.mode" => self.filter2_mode = filter_mode_from_value(value),
@@ -4065,7 +4105,7 @@ fn mod_source_from_value(value: f64) -> ModSource {
 }
 
 /// Project-parameter destination order. Append entries to preserve stored ids.
-const MOD_DESTINATION_TABLE: [ModDestination; 90] = [
+const MOD_DESTINATION_TABLE: [ModDestination; 92] = [
     ModDestination::FilterCutoff,
     ModDestination::Pitch,
     ModDestination::OscillatorMix,
@@ -4156,6 +4196,8 @@ const MOD_DESTINATION_TABLE: [ModDestination; 90] = [
     ModDestination::Macro6Value,
     ModDestination::Macro7Value,
     ModDestination::Macro8Value,
+    ModDestination::FilterVariation,
+    ModDestination::Filter2Variation,
 ];
 
 fn mod_destination_value(destination: ModDestination) -> Option<u8> {
@@ -4377,6 +4419,34 @@ enum EnvStage {
 }
 
 impl Voice {
+    fn prepare_filter_history(&mut self, slots: CombLayout) {
+        for (filters, prepared) in [&mut self.filter, &mut self.filter2]
+            .into_iter()
+            .zip(slots.0)
+        {
+            if prepared {
+                for filter in filters {
+                    filter.comb.prepare();
+                }
+            }
+        }
+    }
+
+    fn restart(&mut self, channel: u8, note: u8, velocity: u8, age: u64) {
+        let source_voices = std::mem::take(&mut self.source_voices);
+        let mut filter = std::mem::take(&mut self.filter);
+        let mut filter2 = std::mem::take(&mut self.filter2);
+        for filter in filter.iter_mut().chain(&mut filter2) {
+            filter.reset();
+        }
+        *self = Self {
+            source_voices,
+            filter,
+            filter2,
+            ..Self::new(channel, note, velocity, age)
+        };
+    }
+
     fn new(channel: u8, note: u8, velocity: u8, age: u64) -> Self {
         let voice = Self {
             channel,
@@ -5213,12 +5283,14 @@ struct VoiceControls {
     wavetable_position_a: f64,
     oscillator_b_tuning: f64,
     filter_drive: f64,
+    filter_variation: f64,
     oscillator_c_level: f64,
     wavetable_position_b: f64,
     wavetable_position_c: f64,
     filter2_cutoff_octaves: f64,
     filter2_resonance: f64,
     filter2_drive: f64,
+    filter2_variation: f64,
     oscillator_a_level: f64,
     noise_level: f64,
     sub_level: f64,
@@ -5247,12 +5319,14 @@ impl VoiceControls {
             wavetable_position_a: patch.oscillator_a_wavetable_position,
             oscillator_b_tuning: patch.oscillator_b_semitones,
             filter_drive: patch.filter_drive,
+            filter_variation: patch.filter_variation,
             oscillator_c_level: slot(patch.oscillator_c_level),
             wavetable_position_b: patch.oscillator_b_wavetable_position,
             wavetable_position_c: patch.oscillator_c_wavetable_position,
             filter2_cutoff_octaves: 0.0,
             filter2_resonance: patch.filter2_resonance,
             filter2_drive: patch.filter2_drive,
+            filter2_variation: patch.filter2_variation,
             oscillator_a_level: slot(patch.oscillator_a_level),
             noise_level: slot(patch.noise_level),
             sub_level: slot(patch.sub_level),
@@ -5321,6 +5395,7 @@ impl VoiceControls {
 }
 
 pub struct OpenSynth {
+    comb_layout: CombLayout,
     voice_controls: VoiceControls,
     default_wavetable_reads: [Option<DefaultWavetableRead>; 3],
     arpeggiators: Option<[arpeggiator::Arpeggiator; 16]>,
@@ -5503,6 +5578,7 @@ struct StateVariableFilter {
     skirt_one: f64,
     skirt_two: f64,
     phase: PhaseCascade,
+    comb: comb::CombState,
 }
 
 /// A normalized lattice preserves energy even as the cutoff moves. Each
@@ -5535,6 +5611,15 @@ impl PhaseCascade {
 }
 
 impl StateVariableFilter {
+    fn reset(&mut self) {
+        let mut comb = std::mem::take(&mut self.comb);
+        comb.reset();
+        *self = Self {
+            comb,
+            ..Self::default()
+        };
+    }
+
     #[cfg(test)]
     fn lowpass(&mut self, input: f64, cutoff: f64, resonance: f64, sample_rate: f64) -> f64 {
         let cutoff = cutoff.clamp(
@@ -5651,6 +5736,7 @@ struct FilterCoefficients {
     moog_k: f64,
     moog_feedback: f64,
     phase: PhaseCoefficients,
+    comb: comb::CombCoefficients,
     input_gain: f64,
 }
 
@@ -5668,6 +5754,7 @@ impl Default for FilterCoefficients {
             moog_k: 0.0,
             moog_feedback: 0.0,
             phase: PhaseCoefficients::default(),
+            comb: comb::CombCoefficients::default(),
             input_gain: 1.0,
         }
     }
@@ -5719,6 +5806,26 @@ impl FilterCoefficients {
             coefficients.ladder_k = resonance * model.ladder_max_feedback();
         }
         coefficients
+    }
+
+    fn for_voice(
+        model: FilterModel,
+        cutoff: f64,
+        resonance: f64,
+        variation: f64,
+        sample_rate: f64,
+    ) -> Self {
+        if let Some(comb) =
+            comb::CombCoefficients::new(model, cutoff, resonance, variation, sample_rate)
+        {
+            Self {
+                model,
+                comb,
+                ..Self::default()
+            }
+        } else {
+            Self::new(model, cutoff, resonance, sample_rate)
+        }
     }
 }
 
@@ -6095,6 +6202,7 @@ impl OpenSynth {
         let sample_player = sources.sampler.take().map(PreparedSampler::into_sampler);
         let tempo = tempo.clamp(*PROJECT_TEMPO_BPM.start(), *PROJECT_TEMPO_BPM.end());
         let mut synth = Self {
+            comb_layout: CombLayout::new(&patch),
             arpeggiators: patch.arpeggiator.map(|settings| {
                 std::array::from_fn(|_| {
                     arpeggiator::Arpeggiator::new(settings, tempo, 48000)
@@ -6282,6 +6390,7 @@ impl OpenSynth {
     fn prepare_spare_voices(&mut self) {
         while self.spare_voices.len() < MAX_VOICES {
             let mut voice = Voice::new(0, 0, 0, 0);
+            voice.prepare_filter_history(self.comb_layout);
             voice.prepare_sources(&self.patch);
             self.spare_voices.push(voice);
         }
@@ -6306,17 +6415,12 @@ impl OpenSynth {
                 // Unreachable while the idle set is filled at construction and
                 // refilled on every voice removal; keep a working fallback.
                 let mut voice = Voice::new(channel, note, velocity, self.age);
+                voice.prepare_filter_history(self.comb_layout);
                 voice.prepare_sources(&self.patch);
                 voice
             }
         };
-        let sources = [
-            voice.source_voices[0].take(),
-            voice.source_voices[1].take(),
-            voice.source_voices[2].take(),
-        ];
-        voice = Voice::new(channel, note, velocity, self.age);
-        voice.source_voices = sources;
+        voice.restart(channel, note, velocity, self.age);
         voice.reset_sources(&self.patch);
         voice
     }
@@ -6626,15 +6730,7 @@ impl OpenSynth {
                 if self.patch.legato && voice.amplitude_stage != EnvStage::Release {
                     voice.age = self.age;
                 } else {
-                    // Keep the prebuilt engines; `Voice::new` resets every
-                    // scalar field, and the engines are re-seeded for this note.
-                    let sources = [
-                        voice.source_voices[0].take(),
-                        voice.source_voices[1].take(),
-                        voice.source_voices[2].take(),
-                    ];
-                    *voice = Voice::new(channel, note, velocity, self.age);
-                    voice.source_voices = sources;
+                    voice.restart(channel, note, velocity, self.age);
                     lay_out_voice_phases(
                         voice,
                         start_phase,
@@ -7255,7 +7351,9 @@ impl OpenSynth {
             let _ = self.set_mpe_config(config);
             return;
         }
-        if self.validate_waveform_edit(name, value).is_err() {
+        if !self.comb_layout.supports_parameter(name, value)
+            || self.validate_waveform_edit(name, value).is_err()
+        {
             return;
         }
         self.patch.set_signal_param(name, value);
@@ -7340,6 +7438,8 @@ impl OpenSynth {
                 | "filter.keytrack.origin"
                 | "filter2.cutoff"
                 | "filter2.resonance"
+                | "filter.variation"
+                | "filter2.variation"
         ) {
             self.invalidate_filter_coefficients();
         }
@@ -7992,6 +8092,8 @@ impl OpenSynth {
                             | ModDestination::Resonance
                             | ModDestination::Filter2Cutoff
                             | ModDestination::Filter2Resonance
+                            | ModDestination::FilterVariation
+                            | ModDestination::Filter2Variation
                     )
                 });
         self.invalidate_filter_coefficients();
@@ -8704,6 +8806,8 @@ impl OpenSynth {
                             ModDestination::Filter2Cutoff => {
                                 controls.filter2_cutoff_octaves += value
                             }
+                            ModDestination::FilterVariation => controls.filter_variation += value,
+                            ModDestination::Filter2Variation => controls.filter2_variation += value,
                             ModDestination::Filter2Resonance => controls.filter2_resonance += value,
                             ModDestination::Filter2Drive => controls.filter2_drive += value,
                             ModDestination::OscillatorALevel => {
@@ -8849,12 +8953,14 @@ impl OpenSynth {
                 wavetable_position_a,
                 oscillator_b_tuning,
                 filter_drive,
+                filter_variation,
                 oscillator_c_level,
                 wavetable_position_b,
                 wavetable_position_c,
                 filter2_cutoff_octaves,
                 filter2_resonance,
                 filter2_drive,
+                filter2_variation,
                 oscillator_a_level,
                 noise_level,
                 sub_level,
@@ -9504,12 +9610,16 @@ impl OpenSynth {
             let sample = sample_frame
                 .map(|sample| [sample.left / velocity_gain, sample.right / velocity_gain]);
             if filter_model_changed {
-                voice.filter = Default::default();
+                for filter in &mut voice.filter {
+                    filter.reset();
+                }
                 voice.filter_ladder = Default::default();
                 voice.filter_moog = Default::default();
             }
             if filter2_model_changed {
-                voice.filter2 = Default::default();
+                for filter in &mut voice.filter2 {
+                    filter.reset();
+                }
                 voice.filter2_ladder = Default::default();
                 voice.filter2_moog = Default::default();
             }
@@ -9522,8 +9632,13 @@ impl OpenSynth {
                 let octaves = cutoff_octaves + keytrack_octaves;
                 let cutoff =
                     FILTER_RUNTIME_BOUNDS.clamp(self.patch.filter_cutoff * 2f64.powf(octaves), sr);
-                voice.filter_coefficients =
-                    FilterCoefficients::new(self.patch.filter_model, cutoff, resonance, sr);
+                voice.filter_coefficients = FilterCoefficients::for_voice(
+                    self.patch.filter_model,
+                    cutoff,
+                    resonance,
+                    filter_variation,
+                    sr,
+                );
                 // Key tracking, expression and the dedicated filter envelope
                 // feed both filters. Matrix cutoff routes address individual filters.
                 if prepare_filter2 {
@@ -9534,10 +9649,11 @@ impl OpenSynth {
                             ),
                         sr,
                     );
-                    voice.filter2_coefficients = FilterCoefficients::new(
+                    voice.filter2_coefficients = FilterCoefficients::for_voice(
                         self.patch.filter2_model,
                         cutoff2,
                         filter2_resonance,
+                        filter2_variation,
                         sr,
                     );
                 }
@@ -11463,6 +11579,10 @@ fn process_voice_filter(
         drive_signal(input, drive) * coefficients.input_gain
     };
     match model {
+        FilterModel::CombPositive
+        | FilterModel::CombNegative
+        | FilterModel::DampedCombPositive
+        | FilterModel::DampedCombNegative => svf.comb.process(input, coefficients.comb),
         FilterModel::Phase24P
         | FilterModel::Phase24N
         | FilterModel::Phase36P
@@ -11521,9 +11641,29 @@ fn param_as_f64(value: &ParamValue) -> Option<f64> {
     }
 }
 
+/// Slots with delay storage reserved for comb processing.
+#[derive(Clone, Copy)]
+struct CombLayout([bool; 2]);
+
+impl CombLayout {
+    fn new(patch: &SynthPatch) -> Self {
+        Self([patch.filter_model.is_comb(), patch.filter2_model.is_comb()])
+    }
+
+    fn supports_parameter(self, name: &str, value: f64) -> bool {
+        let slot = match name {
+            "filter.model" => 0,
+            "filter2.model" => 1,
+            _ => return true,
+        };
+        self.0[slot] || !FilterModel::from_value(value).is_comb()
+    }
+}
+
 /// Admission snapshot of the source engines and rack prepared for audition.
 /// Admitted edits preserve the prepared source engines and rack types.
 pub struct LiveParameterLayout {
+    comb_layout: CombLayout,
     waveforms: [Waveform; 3],
     fx: [Option<SynthFxType>; fx::MAX_SYNTH_FX],
 }
@@ -11531,6 +11671,7 @@ pub struct LiveParameterLayout {
 impl LiveParameterLayout {
     pub fn new(patch: &SynthPatch) -> Self {
         Self {
+            comb_layout: CombLayout::new(patch),
             waveforms: patch.waveforms(),
             fx: std::array::from_fn(|index| patch.fx.get(index).map(|module| module.fx_type)),
         }
@@ -11540,7 +11681,8 @@ impl LiveParameterLayout {
         if name.starts_with("fx.") {
             parse_live_fx_parameter(name, |index| self.fx[index]).is_some()
         } else {
-            supports_live_voice_parameter(self.waveforms, name, value)
+            self.comb_layout.supports_parameter(name, value)
+                && supports_live_voice_parameter(self.waveforms, name, value)
         }
     }
 }

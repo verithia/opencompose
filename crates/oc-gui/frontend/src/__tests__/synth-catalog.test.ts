@@ -37,7 +37,7 @@ describe("OpenSynth parameter catalog", () => {
     expect(SYNTH_CATALOG.pluginId).toBe("builtin.open_synth");
     expect(SYNTH_CATALOG.waveforms.options.filter(option => option.requiresSource).map(option => option.id))
       .toEqual([5, 6]);
-    expect(SYNTH_CATALOG.params).toHaveLength(128);
+    expect(SYNTH_CATALOG.params).toHaveLength(130);
     for (const [key, value] of [["osc.a.waveform", 1], ["osc.b.waveform", 2], ["osc.c.waveform", 0],
       ["osc.a.level", 0.78], ["osc.b.level", 0], ["osc.c.level", 0]] as const) {
       expect(specForConcreteKey(key)?.ids).toEqual([key]);
@@ -45,17 +45,17 @@ describe("OpenSynth parameter catalog", () => {
     }
     expect(SYNTH_CATALOG.families).toHaveLength(7);
     expect(SYNTH_CATALOG.groups).toHaveLength(12);
-    expect(expandedKeys()).toHaveLength(1592);
-    expect(new Set(expandedKeys()).size).toBe(1592);
+    expect(expandedKeys()).toHaveLength(1594);
+    expect(new Set(expandedKeys()).size).toBe(1594);
     expect(SYNTH_CATALOG.modSources.options).toHaveLength(45);
     expect(SYNTH_CATALOG.modDestinations.options.map(option => option.id)).toEqual(
-      Array.from({ length: 90 }, (_, id) => id),
+      Array.from({ length: 92 }, (_, id) => id),
     );
     expect(SYNTH_CATALOG.modAux.options).toHaveLength(46);
-    expect(SYNTH_CATALOG.modLearnTargets).toHaveLength(73);
+    expect(SYNTH_CATALOG.modLearnTargets).toHaveLength(75);
     expect(SYNTH_CATALOG.unmappedModDestinations).toHaveLength(0);
     expect(SYNTH_CATALOG.filterModels.options.map(option => option.id)).toEqual(
-      Array.from({ length: 18 }, (_, id) => id),
+      Array.from({ length: 22 }, (_, id) => id),
     );
     expect(SYNTH_CATALOG.warpModes.options).toHaveLength(70);
     expect(SYNTH_CATALOG.waveforms.options).toHaveLength(7);
@@ -110,9 +110,13 @@ describe("OpenSynth parameter catalog", () => {
     expect(enumOptions("modDestination").slice(70, 80)).toEqual(
       Array.from({ length: 10 }, (_, slot) => ({ value: 70 + slot, label: `LFO ${slot + 1} Rate` })),
     );
-    expect(enumOptions("modDestination").slice(82)).toEqual(
+    expect(enumOptions("modDestination").slice(82, 90)).toEqual(
       Array.from({ length: 8 }, (_, slot) => ({ value: 82 + slot, label: `Macro ${slot + 1} Value` })),
     );
+    expect(enumOptions("modDestination").slice(90)).toEqual([
+      { value: 90, label: "Filter 1 Variation" },
+      { value: 91, label: "Filter 2 Variation" },
+    ]);
   });
 
   it("resolves the keys the editor and the bank write", () => {

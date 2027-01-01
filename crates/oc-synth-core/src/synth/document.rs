@@ -173,11 +173,11 @@ impl SynthPatch {
             "unison.detune" => detune_cents,
             "unison.voices" => unison_voices, "unison.width" => stereo_width,
             "filter.cutoff" => filter_cutoff, "filter.resonance" => filter_resonance,
-            "filter.drive" => filter_drive,
+            "filter.drive" => filter_drive, "filter.variation" => filter_variation,
             "filter.level_out" => filter_output_level,
             "filter.wet" => filter_wet,
             "filter2.cutoff" => filter2_cutoff, "filter2.resonance" => filter2_resonance,
-            "filter2.drive" => filter2_drive,
+            "filter2.drive" => filter2_drive, "filter2.variation" => filter2_variation,
             "filter2.level_out" => filter2_output_level,
             "filter2.wet" => filter2_wet,
             "filter.keytrack" => filter_keytrack,
@@ -580,7 +580,7 @@ pub(super) fn validate_signal_patch(p: &SynthPatch) -> Result<(), String> {
             oscillator_a_warp2_var, oscillator_b_warp2_var, oscillator_c_warp2_var,
             ring_mod_level, sub_level, noise_level, gain, voice_amp,
             sustain, stereo_width, filter_resonance, filter_drive, filter2_resonance,
-            filter2_drive, filter_wet, filter2_wet, filter_keytrack, filter_sustain, step_smoothing,
+            filter2_drive, filter_variation, filter2_variation, filter_wet, filter2_wet, filter_keytrack, filter_sustain, step_smoothing,
             oscillator_start_phase, oscillator_random_phase, amp_damping);
     range!(0.05, 0.95; oscillator_a_pulse_width, oscillator_b_pulse_width,
             oscillator_c_pulse_width);
@@ -1350,6 +1350,34 @@ mod tests {
         assert_eq!(
             restored.filter2_model,
             super::super::FilterModel::DirtyLadder
+        );
+    }
+
+    #[test]
+    fn comb_filter_controls_and_routes_round_trip_through_ocp() {
+        use super::super::{FilterModel, ModDestination};
+
+        let mut d = document();
+        assert!(d.patch.set_param("filter.model", 20.0));
+        assert!(d.patch.set_param("filter2.model", 21.0));
+        assert!(d.patch.set_param("filter.variation", 0.3));
+        assert!(d.patch.set_param("filter2.variation", 0.8));
+        assert!(d.patch.set_param("mod.1.destination", 90.0));
+        assert!(d.patch.set_param("mod.2.destination", 91.0));
+        let params = d.to_ocp_params().unwrap();
+        let mut restored = SynthPatch::default();
+        restored.apply_params(Some(&params));
+        assert_eq!(restored.filter_model, FilterModel::DampedCombPositive);
+        assert_eq!(restored.filter2_model, FilterModel::DampedCombNegative);
+        assert_eq!(restored.filter_variation, 0.3);
+        assert_eq!(restored.filter2_variation, 0.8);
+        assert_eq!(
+            restored.mod_routes[0].destination,
+            ModDestination::FilterVariation
+        );
+        assert_eq!(
+            restored.mod_routes[1].destination,
+            ModDestination::Filter2Variation
         );
     }
 

@@ -1,5 +1,10 @@
 /** OpenSynth editor copy. Engine parameter keys and enum values live in the catalog. */
 const rows = [
+  ["synth.param.filter_variation", "Variation", "变化", "變化", "バリエーション", "Variación"],
+  ["synth.option.combPositive", "Comb +", "梳状滤波 +", "梳狀濾波 +", "コムフィルター +", "Filtro peine +"],
+  ["synth.option.combNegative", "Comb -", "梳状滤波 -", "梳狀濾波 -", "コムフィルター -", "Filtro peine -"],
+  ["synth.option.dampedCombPositive", "Damped Comb +", "阻尼梳状滤波 +", "阻尼梳狀濾波 +", "減衰コムフィルター +", "Filtro peine amortiguado +"],
+  ["synth.option.dampedCombNegative", "Damped Comb -", "阻尼梳状滤波 -", "阻尼梳狀濾波 -", "減衰コムフィルター -", "Filtro peine amortiguado -"],
   ["synth.param.velocity_min", "Minimum velocity", "最低力度", "最低力度", "最小ベロシティ", "Velocidad mínima"],
   ["synth.param.velocity_max", "Maximum velocity", "最高力度", "最高力度", "最大ベロシティ", "Velocidad máxima"],
   ["synth.ui.ownerChanged", "The selected preset or project changed; this edit was canceled.", "所选音色或工程已更改；本次编辑已取消。", "所選音色或專案已變更；本次編輯已取消。", "選択したプリセットまたはプロジェクトが変更されたため、この編集をキャンセルしました。", "El preset o proyecto seleccionado ha cambiado; se canceló esta edición."],

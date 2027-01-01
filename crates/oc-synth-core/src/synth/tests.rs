@@ -1343,10 +1343,10 @@ fn filter_model_params_round_trip_through_physical_and_normalized_values() {
     assert_eq!(patch.filter_model, FilterModel::Ladder);
     assert_eq!(patch.filter2_model, FilterModel::DirtyLadder);
     // Every physical model id is reachable at its normalized position.
-    for model in 0..=17 {
-        patch.set_normalized_param("filter.model", f64::from(model) / 17.0);
+    for model in 0..=21 {
+        patch.set_normalized_param("filter.model", f64::from(model) / 21.0);
         assert_eq!(patch.filter_model as u8, model, "model {model}");
-        patch.set_normalized_param("filter2.model", f64::from(model) / 17.0);
+        patch.set_normalized_param("filter2.model", f64::from(model) / 21.0);
         assert_eq!(patch.filter2_model as u8, model, "filter 2 model {model}");
     }
     patch.set_param("filter.model", 99.0);

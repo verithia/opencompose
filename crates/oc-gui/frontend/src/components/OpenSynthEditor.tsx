@@ -217,9 +217,28 @@ const PHASE_FILTER_PREVIEWS = new Map<number, { stages: number; subtract: boolea
   [17, { stages: 8, subtract: true }],
 ]);
 
+const COMB_FILTER_POLARITY = new Map([
+  [18, 1], [19, -1], [20, 1], [21, -1],
+]);
+
+function isDampedComb(model: number): boolean {
+  return model === 20 || model === 21;
+}
+
 function FilterDisplay(props: { cutoff: number; resonance: number; mode: number; model?: number; label?: string }) {
   const phaseModel = () => PHASE_FILTER_PREVIEWS.get(props.model ?? 0);
+  const combPolarity = () => COMB_FILTER_POLARITY.get(props.model ?? 0);
   const path = createMemo(() => {
+    const comb = combPolarity();
+    if (comb) {
+      // Show the first teeth with linear frequency spacing so the pattern
+      // stays readable even when the complete spectrum has many more teeth.
+      return Array.from({ length: 101 }, (_, x) => {
+        const amplitude = comb * Math.cos(2 * Math.PI * (x / 25));
+        const y = (26 - 18 * props.resonance * amplitude).toFixed(2);
+        return `${x === 0 ? "M" : "L"}${x} ${y}`;
+      }).join(" ");
+    }
     const phase = phaseModel();
     if (phase) {
       // Approximate the magnitude of the dry signal mixed with the all-pass
@@ -249,7 +268,7 @@ function FilterDisplay(props: { cutoff: number; resonance: number; mode: number;
     const name = props.label ?? "";
     const model = synthOptionLabel(FILTER_MODELS[props.model ?? 0] ?? FILTER_MODELS[0]);
     const mode = synthOptionLabel(FILTER_MODES[props.mode] ?? FILTER_MODES[0]);
-    return i18n.t(phaseModel() ? "synth.ui.modelFilterResponse" : "synth.ui.filterResponse", { name, model, mode }).trim();
+    return i18n.t((phaseModel() || combPolarity()) ? "synth.ui.modelFilterResponse" : "synth.ui.filterResponse", { name, model, mode }).trim();
   };
   return (
     <svg class="synth-filter-display" viewBox="0 0 100 52" role="img" aria-label={responseLabel()}>
@@ -2414,6 +2433,9 @@ export function OpenSynthEditor(props: {
                     {Range({ name: "filter.cutoff", label: paramLabel("filter.cutoff") })}
                     {Range({ name: "filter.resonance", label: paramLabel("filter.resonance") })}
                     {Range({ name: "filter.drive", label: paramLabel("filter.drive") })}
+                    <Show when={isDampedComb(Math.round(value("filter.model", 0)))}>
+                      {CatalogRange("filter.variation")}
+                    </Show>
                     {Range({ name: "filter.keytrack", label: paramLabel("filter.keytrack") })}
                     {CatalogRange("filter.wet")}
                     {CatalogRange("filter.level_out")}
@@ -2431,6 +2453,9 @@ export function OpenSynthEditor(props: {
                     {Range({ name: "filter2.cutoff", label: paramLabel("filter2.cutoff") })}
                     {Range({ name: "filter2.resonance", label: paramLabel("filter2.resonance") })}
                     {Range({ name: "filter2.drive", label: paramLabel("filter2.drive") })}
+                    <Show when={isDampedComb(Math.round(value("filter2.model", 0)))}>
+                      {CatalogRange("filter2.variation")}
+                    </Show>
                     {CatalogRange("filter2.wet")}
                     {CatalogRange("filter2.level_out")}
                     {Toggle({ name: "filter2.enabled", label: paramLabel("filter2.enabled"), fallback: 0 })}

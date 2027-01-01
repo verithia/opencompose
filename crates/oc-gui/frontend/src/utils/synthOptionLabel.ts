@@ -24,10 +24,10 @@ export function synthOptionLabel(label: string): string {
   if (envelope) return i18n.t("synth.ui.env", { n: envelope[1] });
   if (label === "Amp Env") return i18n.t("synth.ui.ampEnv");
   if (label === "Filter Env") return i18n.t("synth.ui.filterEnv");
-  const filter = /^Filter ([12] )?(Cutoff|Resonance|Drive|Output Level)$/.exec(label);
+  const filter = /^Filter ([12] )?(Cutoff|Resonance|Drive|Variation|Output Level)$/.exec(label);
   if (filter) {
     const name = i18n.t(filter[1] === "2 " ? "synth.ui.secondFilter" : "synth.ui.filter");
-    const key = filter[2] === "Cutoff" ? "cutoff" : filter[2] === "Resonance" ? "resonance" : filter[2] === "Drive" ? "filter_drive" : "level_out";
+    const key = filter[2] === "Cutoff" ? "cutoff" : filter[2] === "Resonance" ? "resonance" : filter[2] === "Drive" ? "filter_drive" : filter[2] === "Variation" ? "filter_variation" : "level_out";
     return `${name} · ${i18n.t(`synth.param.${key}`)}`;
   }
   if (label === "Resonance") return i18n.t("synth.param.resonance");
