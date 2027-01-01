@@ -191,6 +191,8 @@ pub struct MissingSampleDiagnostic {
     pub line: usize,
     /// Raw `sample=` value authored in the SFZ file.
     pub sample: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trigger: Option<RegionTrigger>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -245,7 +247,7 @@ impl SamplerPatch {
         if !valid_sample_gain(self.gain) || !self.pan.is_finite() {
             return Err("sampler patch gain or pan is outside its finite control range".into());
         }
-        for region in &self.regions {
+        for region in self.regions.iter() {
             if !oc_device_schema::sampler::valid_release_shape(region.ampeg.release_shape) {
                 return Err("sampler release shape is outside its finite control range".into());
             }
@@ -501,7 +503,7 @@ pub(crate) fn decode_sample_with_frame_limit(
 
 // Check capacity before growing any one decoded asset, not after a whole
 // multi-region patch has been read. Distinguish an interrupted load from a
-// malformed file, which the ordinary sampler is allowed to skip.
+// malformed file, which rejects the sampler patch.
 struct DecodeBudget<'a> {
     samples: usize,
     frame_limit: Option<usize>,
@@ -564,6 +566,12 @@ fn decode_file(
     policy: DecodeChannelPolicy,
     budget: &mut DecodeBudget<'_>,
 ) -> Result<DecodedSample, String> {
+    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return Err(format!(
+            "sample '{}' must be a regular file",
+            path.display()
+        ));
+    }
     let extension = path
         .extension()
         .and_then(std::ffi::OsStr::to_str)
@@ -851,6 +859,8 @@ impl RawRegion {
         }
         fill!(
             sample,
+            sample_line,
+            sample_span,
             key,
             lokey,
             hikey,
@@ -937,6 +947,12 @@ pub fn rewrite_sfz_sample_paths(
         return Err("SFZ samples could not be relocated".into());
     }
     replacements.sort_unstable_by_key(|(span, _)| span.start);
+    if replacements
+        .windows(2)
+        .any(|pair| pair[0].0 == pair[1].0 && pair[0].1 != pair[1].1)
+    {
+        return Err("An inherited SFZ sample resolves to different assets across regions".into());
+    }
     replacements.dedup_by(|(left, _), (right, _)| left == right);
     let mut result = String::new();
     let mut rest = 0;
@@ -1017,6 +1033,7 @@ fn parse_sfz_text(
             }
             "global" => {
                 global = RawRegion::default();
+                group = RawRegion::default();
                 apply_opcodes(rest, &mut global, &mut diagnostics, line_number, offset)?;
                 Section::Global
             }
@@ -1029,8 +1046,6 @@ fn parse_sfz_text(
                 let mut region = RawRegion::default();
                 region.overlay(&global);
                 region.overlay(&group);
-                region.sample = None;
-                region.sample_line = None;
                 region.region_line = line_number;
                 apply_opcodes(rest, &mut region, &mut diagnostics, line_number, offset)?;
                 current = Some(region);
@@ -1101,27 +1116,18 @@ fn finish_region(
         diagnostics.push(format!("line {line_number}: <region> has no sample="));
         return;
     };
-    let Some(sample) = raw
+    let sample = raw
         .sample_span
         .as_ref()
-        .and_then(|span| resolve(raw_sample, span, control))
-    else {
-        diagnostics.push(format!(
-            "line {line_number}: sample '{raw_sample}' was not found under any search root"
-        ));
-        patch.missing_samples.push(MissingSampleDiagnostic {
-            line: line_number,
-            sample: raw_sample.to_owned(),
-        });
-        return;
-    };
+        .and_then(|span| resolve(raw_sample, span, control));
     let key = raw.key;
     let lokey = raw.lokey.or(key).unwrap_or(0);
     let hikey = raw.hikey.or(key).unwrap_or(127);
     let lovel = raw.lovel.unwrap_or(0);
     let hivel = raw.hivel.unwrap_or(127);
+    let resolved = sample.is_some();
     let region = SampleRegion {
-        sample,
+        sample: sample.unwrap_or_default(),
         lokey,
         hikey,
         lovel,
@@ -1161,13 +1167,25 @@ fn finish_region(
                 .unwrap_or(oc_device_schema::sampler::RELEASE_SHAPE.default),
         },
     };
-    if !RegionTrigger::from(&region).has_valid_ranges() {
+    let trigger = RegionTrigger::from(&region);
+    if !trigger.has_valid_ranges() {
         diagnostics.push(format!(
             "line {line_number}: inverted key/velocity zone ignored"
         ));
         return;
     }
-    patch.regions.push(region);
+    if resolved {
+        patch.regions.push(region);
+    } else {
+        diagnostics.push(format!(
+            "line {line_number}: sample '{raw_sample}' was not found under any search root"
+        ));
+        patch.missing_samples.push(MissingSampleDiagnostic {
+            line: line_number,
+            sample: raw_sample.to_owned(),
+            trigger: Some(trigger),
+        });
+    }
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -1773,10 +1791,22 @@ impl SampleVoice {
     }
 }
 
-/// Decoded, preallocated sampler. All heap growth happens in
-/// [`Sampler::from_patch`], never in [`Sampler::next_stereo`].
+/// Immutable region table and default controls for independent sample players.
+#[derive(Clone)]
+pub(crate) struct PreparedSampler {
+    regions: Arc<Vec<RuntimeRegion>>,
+    missing_triggers: Arc<Vec<RegionTrigger>>,
+    gain: f64,
+    mono: bool,
+    velocity_curve: VelocityCurve,
+    pan: f64,
+}
+
+/// Decoded, preallocated sampler. All heap growth happens during setup,
+/// never in [`Sampler::next_stereo`].
 pub struct Sampler {
-    regions: Vec<RuntimeRegion>,
+    regions: Arc<Vec<RuntimeRegion>>,
+    missing_triggers: Arc<Vec<RegionTrigger>>,
     voices: Vec<SampleVoice>,
     gain: f64,
     mono: bool,
@@ -1818,6 +1848,7 @@ pub struct SamplePool {
     sampler_stamps: HashMap<PathBuf, (PathBuf, FileStamp)>,
     loaded: Option<LoadedSampleEvidence>,
     ready_only: bool,
+    allow_missing_sfz_samples: bool,
 }
 
 impl SamplePool {
@@ -1925,6 +1956,20 @@ impl SamplePool {
         self.resident_bytes
     }
 
+    /// Permit unresolved SFZ regions for an explicitly requested partial export.
+    pub fn allow_missing_sfz_samples(&mut self) {
+        self.allow_missing_sfz_samples = true;
+    }
+
+    /// Drop retained decodes while keeping the request's admission policy.
+    pub fn clear_decodes(&mut self) {
+        *self = Self {
+            ready_only: self.ready_only,
+            allow_missing_sfz_samples: self.allow_missing_sfz_samples,
+            ..Self::default()
+        };
+    }
+
     /// A private pool that cannot read samples from disk on a miss.
     pub fn ready_kit_pool() -> Self {
         Self {
@@ -2026,36 +2071,45 @@ impl SamplePool {
     }
 }
 
-impl Sampler {
-    /// Build a sampler from a resolved patch, decoding each region.
-    pub fn from_patch(patch: &SamplerPatch) -> Result<Self, String> {
-        Self::from_patch_in(patch, &mut SamplePool::default())
-    }
+fn sampler_state_bytes(regions: usize, missing: usize, voices: usize) -> usize {
+    let shared_header = size_of::<Vec<RuntimeRegion>>() + 2 * size_of::<usize>();
+    regions
+        .saturating_mul(size_of::<RuntimeRegion>())
+        .saturating_add(missing.saturating_mul(size_of::<RegionTrigger>()))
+        .saturating_add(2 * shared_header)
+        .saturating_add(voices.saturating_mul(size_of::<SampleVoice>()))
+}
 
-    /// Build another independent instrument within the same offline render.
-    pub fn from_patch_in(patch: &SamplerPatch, pool: &mut SamplePool) -> Result<Self, String> {
+impl PreparedSampler {
+    pub(crate) fn from_patch_in(
+        patch: &SamplerPatch,
+        pool: &mut SamplePool,
+    ) -> Result<Self, String> {
         Self::try_from_patch_in(patch, pool, usize::MAX, &|| false)?
             .ok_or_else(|| "sampler exceeded available memory".into())
     }
 
-    /// Bound new voice/region state and additional decoded storage. Returning
-    /// None abandons the entire offline attempt, never just one audible zone.
-    pub fn try_from_patch_in(
+    fn try_from_patch_in(
         patch: &SamplerPatch,
         pool: &mut SamplePool,
         available_bytes: usize,
         stopped: &dyn Fn() -> bool,
     ) -> Result<Option<Self>, String> {
-        let state = patch
-            .regions
-            .len()
-            .saturating_mul(size_of::<RuntimeRegion>())
-            .saturating_add(MAX_VOICES * size_of::<SampleVoice>());
+        let state =
+            sampler_state_bytes(patch.regions.len(), patch.missing_samples.len(), MAX_VOICES);
         let Some(mut remaining) = available_bytes.checked_sub(state) else {
             return Ok(None);
         };
         if stopped() {
             return Ok(None);
+        }
+        if !pool.allow_missing_sfz_samples
+            && let Some(sample) = patch.missing_samples.first()
+        {
+            return Err(format!(
+                "line {}: sampler sample '{}' was not found",
+                sample.line, sample.sample
+            ));
         }
         patch.validate_audio_controls()?;
         for diagnostic in &patch.diagnostics {
@@ -2120,11 +2174,10 @@ impl Sampler {
                             if let Some(evidence) = pool.loaded.as_mut() {
                                 evidence.incomplete = true;
                             }
-                            log::warn!(
-                                "builtin.sampler: could not decode '{}': {error}",
+                            return Err(format!(
+                                "could not decode sampler sample '{}': {error}",
                                 spec.sample.display()
-                            );
-                            continue;
+                            ));
                         }
                     }
                 }
@@ -2132,11 +2185,10 @@ impl Sampler {
             pool.record_loaded(&spec.sample, false);
             let frames = sample.frame_count() as u64;
             if frames == 0 {
-                log::warn!(
-                    "builtin.sampler: sample '{}' is empty; skipped",
+                return Err(format!(
+                    "sampler sample '{}' is empty",
                     spec.sample.display()
-                );
-                continue;
+                ));
             }
             let end = spec.end.unwrap_or(frames).min(frames);
             let mut loop_start = spec.loop_start.unwrap_or(0).min(end.saturating_sub(1));
@@ -2171,18 +2223,60 @@ impl Sampler {
             return Err("sampler patch has no playable regions".into());
         }
         Ok(Some(Self {
-            regions,
-            voices: Vec::with_capacity(MAX_VOICES),
+            regions: Arc::new(regions),
+            missing_triggers: Arc::new(
+                patch
+                    .missing_samples
+                    .iter()
+                    .filter_map(|sample| sample.trigger)
+                    .collect(),
+            ),
             gain: patch.gain,
             mono: patch.mono,
             velocity_curve: patch.velocity_curve,
             pan: patch.pan.clamp(-1.0, 1.0),
+        }))
+    }
+
+    pub(crate) fn into_sampler(self) -> Sampler {
+        Sampler {
+            regions: self.regions,
+            missing_triggers: self.missing_triggers,
+            voices: Vec::with_capacity(MAX_VOICES),
+            gain: self.gain,
+            mono: self.mono,
+            velocity_curve: self.velocity_curve,
+            pan: self.pan,
             sample_rate: 0,
             pitch_bend: [0.0; 16],
             sustain: [false; 16],
             round_robin: 0,
             age: 0,
-        }))
+        }
+    }
+}
+
+impl Sampler {
+    /// Build a sampler from a resolved patch, decoding each region.
+    pub fn from_patch(patch: &SamplerPatch) -> Result<Self, String> {
+        Self::from_patch_in(patch, &mut SamplePool::default())
+    }
+
+    /// Build another independent instrument within the same offline render.
+    pub fn from_patch_in(patch: &SamplerPatch, pool: &mut SamplePool) -> Result<Self, String> {
+        PreparedSampler::from_patch_in(patch, pool).map(PreparedSampler::into_sampler)
+    }
+
+    /// Bound new voice/region state and additional decoded storage. Returning
+    /// None abandons the entire offline attempt, never just one audible zone.
+    pub fn try_from_patch_in(
+        patch: &SamplerPatch,
+        pool: &mut SamplePool,
+        available_bytes: usize,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Option<Self>, String> {
+        PreparedSampler::try_from_patch_in(patch, pool, available_bytes, stopped)
+            .map(|prepared| prepared.map(PreparedSampler::into_sampler))
     }
 
     /// Build a sampler from preset parameters and an optional root.
@@ -2214,7 +2308,10 @@ impl Sampler {
         // Pass 1 determines the round-robin cycle across every key/velocity-
         // matching region without truncating dense banks to `MAX_VOICES`.
         let Some(cycle) = SequenceCycle::for_note(
-            self.regions.iter().map(|region| region.trigger),
+            self.regions
+                .iter()
+                .map(|region| region.trigger)
+                .chain(self.missing_triggers.iter().copied()),
             note,
             velocity,
         ) else {
@@ -2779,8 +2876,11 @@ impl Sampler {
 
     /// Instrument storage in addition to the decoded sample pool.
     pub fn state_bytes(&self) -> usize {
-        self.regions.capacity() * size_of::<RuntimeRegion>()
-            + self.voices.capacity() * size_of::<SampleVoice>()
+        sampler_state_bytes(
+            self.regions.capacity(),
+            self.missing_triggers.capacity(),
+            self.voices.capacity(),
+        )
     }
 
     /// Certify identical channels for the lifetime of this decoded patch
@@ -4301,6 +4401,48 @@ default_path=Upright Piano Samples/\n\
         // share a pitch and note 2 differs.
         assert!((notes[0] - notes[2]).abs() < 5.0, "{notes:?}");
         assert!((notes[0] - notes[1]).abs() > 200.0, "{notes:?}");
+    }
+
+    #[test]
+    fn inherited_sfz_paths_follow_scope_and_keep_explicit_partial_round_robin_phase() {
+        let directory = TempDir::new("inherited-sfz");
+        write_loop_fixture(&directory.join("global.wav"), &[0.125]);
+        write_loop_fixture(&directory.join("group.wav"), &[0.25]);
+        write_loop_fixture(&directory.join("local.wav"), &[0.5]);
+        let source = "<global> sample=global.wav amp_veltrack=0
+            <region> key=60 seq_position=1
+            <region> key=60 seq_position=2 sample=absent.wav
+            <group> sample=group.wav
+            <region> key=61
+            <region> key=62 sample=local.wav
+            <global> sample=global.wav amp_veltrack=0
+            <region> key=63
+";
+        let patch = patch_from_sfz_text(source, std::slice::from_ref(&directory.0));
+        assert_eq!(patch.missing_samples.len(), 1);
+        assert_eq!(patch.regions.len(), 4);
+        assert!(Sampler::from_patch(&patch).is_err());
+        let mut pool = SamplePool::default();
+        pool.allow_missing_sfz_samples();
+        let mut sampler = Sampler::from_patch_in(&patch, &mut pool).unwrap();
+        let output = |sampler: &mut Sampler, key| {
+            sampler.note_on(0, key, 127);
+            sampler.next_stereo(8_000)
+        };
+        assert_eq!(output(&mut sampler, 60), [0.0; 2]);
+        assert_eq!(output(&mut sampler, 60), [0.125; 2]);
+        assert_eq!(output(&mut sampler, 61), [0.25; 2]);
+        assert_eq!(output(&mut sampler, 62), [0.5; 2]);
+        assert_eq!(output(&mut sampler, 63), [0.125; 2]);
+
+        let mut visits = Vec::new();
+        let rewritten = rewrite_sfz_sample_paths(source, |sample, _| {
+            visits.push(sample.to_owned());
+            Some(format!("media/{sample}"))
+        })
+        .unwrap();
+        assert!(visits.contains(&"global.wav".into()));
+        assert!(rewritten.contains(r#"<group> sample="media/group.wav""#));
     }
 
     #[test]

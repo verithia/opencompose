@@ -888,8 +888,11 @@ impl UndoStack {
             replay.source,
         )
         .map_err(|issue| issue.message)?;
-        if next.document.playback_gap.is_some()
-            && next.document.playback_gap != current.playback_gap
+        if let Some(gap) = &next.document.playback_gap
+            && !current
+                .playback_gap
+                .as_ref()
+                .is_some_and(|prior| gap.same_cause(prior))
         {
             return Err("The rewind would introduce a playback gap".into());
         }

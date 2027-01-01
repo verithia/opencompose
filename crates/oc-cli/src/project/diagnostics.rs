@@ -95,6 +95,41 @@ fn collect(
     super::report_version(doc.project.version.as_deref())?;
     if let Some(playback) = playback {
         let mut preflight_error = |error: &anyhow::Error| {
+            use authored::lowering::LowerError;
+            if let Some(LowerError::PlacementProcessing(gaps)) = error.downcast_ref::<LowerError>()
+            {
+                for gap in &gaps.placements {
+                    for &field in &gap.fields {
+                        let mut item = json!({
+                            "code": "project.placement_processing",
+                            "category": "playback",
+                            "severity": "error",
+                            "owner": gap.row,
+                            "placement": gap,
+                            "field": field,
+                            "hint": gap.hint(field),
+                            "message": gap.to_string(),
+                        });
+                        if let Some(span) = source_line(&doc, gap.placement_id.0)
+                            .and_then(|line| field.span(doc.source.text, line))
+                        {
+                            item["start"] = json!(span.start());
+                            item["end"] = json!(span.end());
+                        }
+                        diagnostics.push(item);
+                    }
+                }
+                if gaps.omitted > 0 {
+                    diagnostics.push(json!({
+                        "code": "project.placement_processing_omitted",
+                        "category": "playback",
+                        "severity": "error",
+                        "omitted": gaps.omitted,
+                        "message": format!("{} additional placements have unsupported processing.", gaps.omitted),
+                    }));
+                }
+                return;
+            }
             diagnostics.push(json!({
                 "code":"project.preflight", "category":"playback", "severity":"error",
                 "message":error.to_string()
@@ -259,6 +294,71 @@ mod tests {
             playback.then(PlaybackCheck::default).as_mut(),
             diagnostics,
         )
+    }
+
+    #[test]
+    fn placement_playback_diagnostics_locate_the_field_on_the_reused_clip_occurrence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("placement.ocp");
+        let base = r#"@ocp "0.1.0"
+@project "Placement"
+  tempo: 120
+@preset tone | source: builtin, plugin: "builtin.open_synth"
+@clip held
+  - part | preset: tone, vol: -16dB
+    @0 D4 4q v=80
+@track "A"
+  clip: held [0 - 4], name: first
+@track "🌊 B"
+  clip: held [4 - 8]"#;
+        for (option, field) in [
+            ("", None),
+            (", trim: -6dB", None),
+            (", fade_in: 1s", Some("fade_in")),
+            (", fade_out: 1s", Some("fade_out")),
+            (", stereo_offset: 0.003s", Some("stereo_offset")),
+            (", crossfade: 100ms", Some("crossfade")),
+        ] {
+            for alias in ["", ", name: \"quoted, fade_in: 1s\""] {
+                let text = format!("{base}{alias}{option} // outside the field");
+                std::fs::write(&path, &text).unwrap();
+                let mut diagnostics = Vec::new();
+                assert!(collect(&path, false, &mut diagnostics).is_ok());
+                let result = collect(&path, true, &mut diagnostics);
+                let Some(field) = field else {
+                    assert!(result.is_ok(), "{diagnostics:?}");
+                    continue;
+                };
+                assert!(result.is_err());
+                let [item] = diagnostics.as_slice() else {
+                    panic!("{diagnostics:?}");
+                };
+                let parsed = authored::parse(&text).unwrap();
+                let row = &parsed.tracks[1];
+                assert_eq!(item["code"], "project.placement_processing");
+                assert_eq!(item["owner"], row.name);
+                assert_eq!(item["placement"]["row_id"], row.id.0);
+                assert_eq!(item["placement"]["placement_id"], row.placements[0].id.0);
+                assert_eq!(
+                    item["placement"]["placement_name"],
+                    json!(row.placements[0].name)
+                );
+                assert_eq!(item["placement"]["clip"], "held");
+                assert_eq!(item["placement"]["clip_kind"], "instrument");
+                assert_eq!(item["field"], field);
+                let start = item["start"].as_u64().unwrap() as usize;
+                let end = item["end"].as_u64().unwrap() as usize;
+                assert_eq!(&text[start..end], &option[2..]);
+                assert_eq!(start, base.len() + alias.len() + 2);
+
+                std::fs::write(&path, format!("{base}{alias}{option}, mute")).unwrap();
+                diagnostics.clear();
+                assert!(
+                    collect(&path, true, &mut diagnostics).is_ok(),
+                    "{diagnostics:?}"
+                );
+            }
+        }
     }
 
     #[test]

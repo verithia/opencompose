@@ -479,6 +479,42 @@ fn detector_tap_resolves_the_shared_key_of_split_bus_and_master_inserts() {
 }
 
 #[test]
+fn row_print_keeps_upstream_placement_dependencies_and_refuses_the_detector() {
+    let doc = parse(
+        r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+  effects:
+    - duck | compression: ratio=4:1
+@preset q | source: builtin, plugin: "builtin.open_synth"
+@clip notes
+  - lead | preset: p
+    @0 A4 q
+@clip signal
+  - key | preset: q, routes: [key]
+    @0 A4 q
+@bus key | routes: [clip(notes).lead.out(main).fx(duck).sidechain1: {scope: placement(first)}]
+@track selected
+  clip: notes [0 - 1], name: first
+@track detector
+  clip: signal [0 - 1]
+@track unrelated
+  clip: notes [16 - 17], name: second, fade_out: 0.1s"#,
+    )
+    .unwrap();
+    let row = doc.tracks[0].id;
+    let caps = validation::Capabilities::default();
+    let scope = doc.row_print_scope(row, &caps).unwrap();
+    assert!(!scope.tracks[1].placements[0].muted);
+    assert!(scope.tracks[2].placements[0].muted);
+    assert!(matches!(
+        scope
+            .lower_with_contributions_and_capabilities(&caps)
+            .unwrap()
+            .into_row_print(row),
+        Err(PrintError::Detector)
+    ));
+}
+
+#[test]
 fn detector_tap_requires_one_live_clip_performance() {
     let source = r#"@preset p | source: builtin, plugin: "builtin.open_synth"
   effects:

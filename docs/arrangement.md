@@ -59,7 +59,9 @@ If the last instrument placement ends with a rest, playback and whole-project ex
 
 ## Split and trim without losing the source
 
-On an instrument placement, `trim: -6dB` scales each selected output before its inserts and fader. It affects every repeat of this placement and leaves other uses of the clip unchanged. The range is silence through 400% linear gain. Unity adds no processing. Instrument fades, crossfades and stereo offsets still require a playback check.
+On an instrument placement, `trim: -6dB` scales each selected output before its inserts and fader. It affects every repeat of this placement and leaves other uses of the clip unchanged. The range is silence through 400% linear gain. Unity adds no processing. Playback rejects `fade_in:`, `fade_out:`, `crossfade:` and `stereo_offset:` on instrument placements. To fade one use of a shared instrument clip, give the placement its own clip definition and automate that clip's instrument gain.
+
+Sample placements support trim, stereo offsets and boundary fades. Each fade curve needs a duration on the same edge. Take groups and take numbers describe sample takes. Use mute to silence a take. Playback rejects placement crossfades. On automation placements, adjust the lane's points instead of applying placement trim or fades.
 
 Suppose `walk` lasts 4q and its placement lasts 9q. The arrangement plays two full passes and one quarter of a third. To edit the second pass separately, split at 4q. The left use ends after 4q and the right starts from the same source position for 5q in total.
 

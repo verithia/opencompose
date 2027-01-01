@@ -157,6 +157,10 @@ fn bounce_sums_the_row_once_and_keeps_shared_samples_on_their_own_rows() {
 }
 
 fn bounce(root: &std::path::Path, name: &str, file: &str) -> Vec<f32> {
+    bounce_span(root, name, file, "1:1", "1:4")
+}
+
+fn bounce_span(root: &std::path::Path, name: &str, file: &str, from: &str, to: &str) -> Vec<f32> {
     let input = root.join("source.ocp");
     let output = root.join(file);
     let result = crate::ocp()
@@ -166,9 +170,9 @@ fn bounce(root: &std::path::Path, name: &str, file: &str) -> Vec<f32> {
             "--track",
             name,
             "--from",
-            "1:1",
+            from,
             "--to",
-            "1:4",
+            to,
             "--sample-rate",
             "48000",
             "-o",
@@ -290,4 +294,75 @@ fn bounce_retains_main_port_gain_but_excludes_the_mix_after_it() {
             .zip(quiet)
             .all(|(a, b)| (0.25 * a - b).abs() < 1e-6)
     );
+}
+
+#[test]
+fn bounce_isolates_placement_gaps_and_missing_samples_outside_the_selected_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let input = root.join("source.ocp");
+    let selected = r#"@ocp "0.1.0"
+@project "Scoped bounce"
+  tempo: 120
+@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip held
+  - v | preset: p
+    @0 D4 4q v=80
+@track "A"
+  clip: held [0 - 4], name: first
+"#;
+    std::fs::write(&input, selected).unwrap();
+    let reference = bounce_span(root, "A", "reference.wav", "1:1", "2:1");
+    assert!(reference.iter().any(|sample| sample.abs() > 0.01));
+    assert_eq!(reference.len(), 96_000 * 2);
+    let unrelated = r#"@preset bank | source: builtin, plugin: "builtin.sampler"
+  params: {sampler.sfz_file: "bank.sfz"}
+@clip sampler
+  - s | preset: bank
+    @0 D4 q
+@track "B"
+  clip: held [16 - 20], name: second, fade_in: 1s
+  clip: sampler [20 - 24]
+"#;
+    std::fs::write(root.join("bank.sfz"), "<region> key=62 sample=absent.wav").unwrap();
+    std::fs::write(&input, format!("{selected}{unrelated}")).unwrap();
+    assert_eq!(
+        bounce_span(root, "A", "scoped.wav", "1:1", "2:1"),
+        reference
+    );
+    let excerpt = bounce_span(root, "A", "excerpt.wav", "1:2", "2:1");
+    assert_eq!(excerpt, reference[24_000 * 2..]);
+
+    let output = root.join("failed.wav");
+    let failure = crate::ocp()
+        .arg("bounce")
+        .arg(&input)
+        .args(["--track", "B", "--from", "5:1", "--to", "6:1", "-o"])
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(!failure.status.success());
+    let error = String::from_utf8(failure.stderr).unwrap();
+    assert!(
+        error.contains("second") && error.contains("fade_in"),
+        "{error}"
+    );
+    assert!(!output.exists());
+
+    std::fs::write(
+        &input,
+        format!("{selected}{}", unrelated.replace(", fade_in: 1s", "")),
+    )
+    .unwrap();
+    let failure = crate::ocp()
+        .arg("bounce")
+        .arg(&input)
+        .args(["--track", "B", "--from", "6:1", "--to", "7:1", "-o"])
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(!failure.status.success());
+    let error = String::from_utf8(failure.stderr).unwrap();
+    assert!(error.contains("absent.wav"), "{error}");
+    assert!(!output.exists());
 }

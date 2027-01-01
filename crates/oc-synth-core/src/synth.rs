@@ -7,6 +7,7 @@
 //! renderer, not in the audio callback.
 
 use crate::midi_event::{MidiEvent, MidiMessage};
+use crate::sampler::{PreparedSampler, SamplePool};
 use oc_device_schema::midi::DEFAULT_BEND_RANGE_SEMITONES;
 use oc_device_schema::synth::{
     AMPLITUDE_FRACTION, BIPOLAR_MODULATION, FILTER_CUTOFF_HZ, FILTER_RUNTIME_BOUNDS, LFO_RATE_HZ,
@@ -5383,12 +5384,15 @@ fn svf_damping(resonance: f64, g: f64) -> f64 {
         .clamp(0.0, 2.0)
 }
 
-/// A source error that prevents an oscillator slot from being prepared.
+/// A source error that prevents part of a patch from being prepared.
 #[derive(Debug, PartialEq, Eq)]
-pub struct SynthSourcePreparationError {
-    /// Oscillator index in A/B/C order.
-    pub slot: usize,
-    pub cause: SynthSourceError,
+pub enum SynthSourcePreparationError {
+    Oscillator {
+        /// Oscillator index in A/B/C order.
+        slot: usize,
+        cause: SynthSourceError,
+    },
+    Sampler(String),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -5399,8 +5403,11 @@ pub enum SynthSourceError {
 
 impl std::fmt::Display for SynthSourcePreparationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let slot = oscillator_slot_label(self.slot);
-        let cause: &dyn std::fmt::Display = match &self.cause {
+        let (slot, cause) = match self {
+            Self::Oscillator { slot, cause } => (oscillator_slot_label(*slot), cause),
+            Self::Sampler(error) => return write!(f, "OpenSynth sample layer: {error}"),
+        };
+        let cause: &dyn std::fmt::Display = match cause {
             SynthSourceError::Granular(error) => error,
             SynthSourceError::Spectral(error) => error,
         };
@@ -5410,10 +5417,17 @@ impl std::fmt::Display for SynthSourcePreparationError {
 
 impl std::error::Error for SynthSourcePreparationError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(match &self.cause {
-            SynthSourceError::Granular(error) => error,
-            SynthSourceError::Spectral(error) => error,
-        })
+        match self {
+            Self::Oscillator {
+                cause: SynthSourceError::Granular(error),
+                ..
+            } => Some(error),
+            Self::Oscillator {
+                cause: SynthSourceError::Spectral(error),
+                ..
+            } => Some(error),
+            Self::Sampler(_) => None,
+        }
     }
 }
 
@@ -5421,11 +5435,13 @@ impl std::error::Error for SynthSourcePreparationError {
 struct PreparedSources {
     granular: [Option<Arc<granular::SourceSample>>; 3],
     spectral: spectral::PreparedSpectral,
+    sampler: Option<PreparedSampler>,
 }
 
 impl PreparedSources {
     fn prepare(
         patch: &SynthPatch,
+        pool: &mut SamplePool,
         on_error: impl Fn(SynthSourcePreparationError) -> Result<(), SynthSourcePreparationError>,
     ) -> Result<Self, SynthSourcePreparationError> {
         let spectral = spectral::PreparedSpectral::prepare(patch, &on_error)?;
@@ -5434,14 +5450,33 @@ impl PreparedSources {
             if waveform == Waveform::Granular {
                 match Self::prepare_granular_slot(patch, slot, &granular) {
                     Ok(source) => granular[slot] = Some(source),
-                    Err(error) => on_error(SynthSourcePreparationError {
+                    Err(error) => on_error(SynthSourcePreparationError::Oscillator {
                         slot,
                         cause: SynthSourceError::Granular(error),
                     })?,
                 }
             }
         }
-        Ok(Self { granular, spectral })
+        let mut sampler = None;
+        if let Some(patch) = &patch.sampler {
+            let prepared = if let Some(missing) = patch.missing_samples.first() {
+                Err(format!(
+                    "line {}: sample '{}' was not found",
+                    missing.line, missing.sample
+                ))
+            } else {
+                PreparedSampler::from_patch_in(patch, pool)
+            };
+            match prepared {
+                Ok(player) => sampler = Some(player),
+                Err(error) => on_error(SynthSourcePreparationError::Sampler(error))?,
+            }
+        }
+        Ok(Self {
+            granular,
+            spectral,
+            sampler,
+        })
     }
 
     fn prepare_granular_slot(
@@ -5499,7 +5534,15 @@ pub struct PreparedSynthPatch {
 impl PreparedSynthPatch {
     /// Resolve the patch's source assets off the render path.
     pub fn try_new(patch: SynthPatch) -> Result<Self, SynthSourcePreparationError> {
-        let sources = PreparedSources::prepare(&patch, Err)?;
+        Self::try_new_in(patch, &mut SamplePool::default())
+    }
+
+    /// Prepare a patch using the decoded sample pool for this graph build.
+    pub fn try_new_in(
+        patch: SynthPatch,
+        pool: &mut SamplePool,
+    ) -> Result<Self, SynthSourcePreparationError> {
+        let sources = PreparedSources::prepare(&patch, pool, Err)?;
         Ok(Self { patch, sources })
     }
 
@@ -5534,7 +5577,7 @@ impl OpenSynth {
     /// Build with a caller-supplied FX chain so an offline preview can reuse
     /// the rack's buffers instead of allocating them per render.
     fn new_with_fx_chain(patch: SynthPatch, tempo: f64, fx_chain: fx::SynthFxChain) -> Self {
-        let sources = PreparedSources::prepare(&patch, |error| {
+        let sources = PreparedSources::prepare(&patch, &mut SamplePool::default(), |error| {
             log::warn!("{error}");
             Ok(())
         })
@@ -5546,7 +5589,7 @@ impl OpenSynth {
         patch: SynthPatch,
         tempo: f64,
         fx_chain: fx::SynthFxChain,
-        sources: PreparedSources,
+        mut sources: PreparedSources,
     ) -> Self {
         let mut patch = patch;
         // File and project loaders reject invalid layouts. The infallible
@@ -5576,15 +5619,7 @@ impl OpenSynth {
         }
         // The sub shares the readout kernel and builds its mip pyramids up front.
         sub_osc::prepare();
-        let sample_player = patch.sampler.as_ref().and_then(|sampler_patch| {
-            match crate::sampler::Sampler::from_patch(sampler_patch) {
-                Ok(player) => Some(player),
-                Err(error) => {
-                    log::warn!("OpenSynth sample layer disabled: {error}");
-                    None
-                }
-            }
-        });
+        let sample_player = sources.sampler.take().map(PreparedSampler::into_sampler);
         let tempo = tempo.clamp(*PROJECT_TEMPO_BPM.start(), *PROJECT_TEMPO_BPM.end());
         let mut synth = Self {
             arpeggiators: patch.arpeggiator.map(|settings| {
@@ -9250,6 +9285,34 @@ pub fn try_render_track_window_with_history(
         cancel,
         None,
         || OpenSynth::try_new_with_tempo(patch, tempo).map_err(|error| error.to_string()),
+    )
+}
+
+/// Render an interval with an already prepared patch, advancing through
+/// any preceding audio to preserve voice and effect state.
+#[allow(clippy::too_many_arguments)]
+pub fn render_prepared_track(
+    events: &[&MidiEvent],
+    window: std::ops::Range<usize>,
+    sample_rate: u32,
+    prepared: PreparedSynthPatch,
+    tempo: f64,
+    clock: Option<&oc_dsl::timing::ProjectClock>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    pending_trim: Option<&dyn Fn() -> f64>,
+) -> Result<Vec<f32>, String> {
+    render_track_with_constructor(
+        events,
+        RenderSpan {
+            start: 0,
+            capture: window,
+        },
+        sample_rate,
+        tempo,
+        clock,
+        cancel,
+        pending_trim,
+        || Ok(prepared.into_instrument(tempo)),
     )
 }
 

@@ -169,20 +169,23 @@ fn load_patch_assets(
     }
     if let Some(value) = foreign {
         let file = path(value)?;
-        let content_root = content_root.and_then(|value| {
-            let ParamValue::String(text) = value else {
-                return None;
-            };
-            let path = std::path::PathBuf::from(text);
-            Some(if path.is_absolute() {
-                path
-            } else {
-                root.map(|root| root.join(&path)).unwrap_or(path)
-            })
-        });
-        let content_root = content_root.or_else(|| foreign_preset::infer_content_root(&file));
+        let content_root = if let Some(value) = content_root {
+            let directory = resolve_asset_path(value, root)?;
+            if !directory.is_dir() {
+                return Err(format!(
+                    "Synth content directory not found: {}",
+                    directory.display()
+                ));
+            }
+            Some(directory)
+        } else {
+            foreign_preset::infer_content_root(&file)
+                .or_else(|| file.parent().map(std::path::Path::to_path_buf))
+        };
         let preset = foreign_preset::ForeignPreset::load(&file)?;
-        patch = preset.to_synth_patch(content_root.as_deref());
+        patch = preset
+            .to_playable_synth_patch(content_root.as_deref())
+            .map_err(|error| format!("Synth asset '{}': {error}", file.display()))?;
     }
     if let Some(value) = wavetable {
         let file = path(value)?;

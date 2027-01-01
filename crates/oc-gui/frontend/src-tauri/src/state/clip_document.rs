@@ -383,6 +383,48 @@ pub struct PlaybackGap {
     pub owner: Option<String>,
     pub form: Option<String>,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub placements: Vec<authored::lowering::PlacementProcessing>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omitted_placements: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub placement_fields: Vec<PlacementFieldLocation>,
+}
+
+impl PlaybackGap {
+    pub(crate) fn same_cause(&self, other: &Self) -> bool {
+        // A truncated report cannot prove that its omitted causes survived an edit.
+        if self.omitted_placements.is_some() || other.omitted_placements.is_some() {
+            return false;
+        }
+        if self.placements.is_empty() || other.placements.is_empty() {
+            return self == other;
+        }
+        fn occurrence(
+            gap: &authored::lowering::PlacementProcessing,
+        ) -> (authored::TrackId, authored::PlacementId, authored::ClipId) {
+            (gap.row_id, gap.placement_id, gap.clip_id)
+        }
+        let previous: std::collections::BTreeMap<_, _> = other
+            .placements
+            .iter()
+            .map(|gap| (occurrence(gap), gap))
+            .collect();
+        self.placements.len() == other.placements.len()
+            && self.placements.iter().all(|gap| {
+                previous.get(&occurrence(gap)).is_some_and(|prior| {
+                    gap.fields == prior.fields && gap.clip_kind == prior.clip_kind
+                })
+            })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct PlacementFieldLocation {
+    pub placement_id: authored::PlacementId,
+    pub field: authored::lowering::PlacementProcessingField,
+    pub start: usize,
+    pub end: usize,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -969,19 +1011,31 @@ impl Candidate {
         let (score, playback_gap) = match lowered {
             Ok(score) => (score, None),
             Err(error) => {
-                let (code, owner, form) = match &error {
+                let (code, owner, form, placements, omitted_placements) = match &error {
                     LowerError::NotYetPlayable { owner, form } => (
                         "not_yet_playable",
                         Some(owner.clone()),
                         Some(format!("{form:?}")),
+                        Vec::new(),
+                        None,
                     ),
-                    _ => ("lowering_failed", None, None),
+                    LowerError::PlacementProcessing(report) => (
+                        "project.placement_processing",
+                        report.placements.first().map(|item| item.row.clone()),
+                        Some("PlacementProcessing".into()),
+                        report.placements.clone(),
+                        (report.omitted > 0).then_some(report.omitted),
+                    ),
+                    _ => ("lowering_failed", None, None, Vec::new(), None),
                 };
                 let gap = PlaybackGap {
                     code: code.into(),
                     owner,
                     form,
                     message: error.to_string(),
+                    placements,
+                    omitted_placements,
+                    placement_fields: Vec::new(),
                 };
                 // The UI still needs a title and a transport clock. There is
                 // deliberately no earlier score to start or export.

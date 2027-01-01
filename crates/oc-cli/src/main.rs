@@ -1509,6 +1509,7 @@ fn run() -> Result<()> {
                     .any(|preset| !preset.effects.is_empty());
 
             let export_options = |output_gain_db| oc_engine::render::RenderOptions {
+                allow_missing_sfz_samples: allow_partial,
                 resource_root: input.parent(),
                 output_gain_db,
                 minimum_duration_seconds,

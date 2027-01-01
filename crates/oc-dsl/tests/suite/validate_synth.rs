@@ -118,6 +118,47 @@ fn patches_and_points_share_native_units_and_ranges() {
 }
 
 #[test]
+fn named_synth_choices_lower_to_their_numeric_controls() {
+    let preset = format!("@preset p | source: {SYNTH}");
+    let project = format!(
+        r#"{preset}
+  params: {{waveform: sine, osc.b.waveform: "sQuAre", sub.waveform: "Round Rect", fx.1.type: "delay"}}
+@clip line
+  - inst | preset: p
+    @0 C4 q
+@track row
+  clip: line [0 - 2]"#
+    );
+    let score = valid(&project).lower().unwrap();
+    let params = &score.presets[0].params;
+    for (key, value) in [
+        ("osc.a.waveform", 0.),
+        ("osc.b.waveform", 2.),
+        ("sub.waveform", 1.),
+    ] {
+        assert!(
+            params
+                .iter()
+                .any(|(k, v)| k == key && v.as_f64() == Some(value))
+        );
+    }
+    assert!(params.iter().any(|(k, v)| k == "fx.1.type"
+        && matches!(v, oc_dsl::ast::ParamValue::String(name) if name == "delay")));
+    one(
+        &project.replace("sine", "invalid_mode"),
+        "authored.invalid_value",
+        "p",
+        "invalid_mode",
+    );
+    one(
+        &project.replace("sine", "granular"),
+        "authored.synth_missing_source",
+        "p",
+        "granular",
+    );
+}
+
+#[test]
 fn synth_invalid_values_name_the_owner_key_units_and_range() {
     let preset = format!("@preset p | source: {SYNTH}");
     let patch = format!("{preset}\n  params: {{cutoff: 20s}}");

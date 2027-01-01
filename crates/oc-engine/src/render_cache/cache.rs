@@ -219,6 +219,11 @@ impl RenderCache {
                 |media| Arc::clone(&media.kits),
             );
         }
+        if self.allow_missing_sfz_samples {
+            let mut pool = oc_synth::sampler::SamplePool::default();
+            pool.allow_missing_sfz_samples();
+            inputs.sample_pool = Arc::new(Mutex::new(pool));
+        }
         let result = self.render_scoped_inner(
             project,
             soundfont_path,
@@ -448,16 +453,8 @@ impl RenderCache {
                     .preset
                     .as_deref()
                     .and_then(|name| lane_project.presets.iter().find(|p| p.name == name))
-                    && (preset.source.as_deref() == Some("builtin")
-                        || preset
-                            .plugin
-                            .as_deref()
-                            .is_some_and(|id| id.starts_with("builtin.")))
                 {
-                    validate_builtin_plugin_id(
-                        preset.plugin.as_deref().unwrap_or("builtin.test_tone"),
-                    )
-                    .map_err(|error| {
+                    validate_builtin_preset(preset).map_err(|error| {
                         format!(
                             "Preset '{}' on track '{}': {error}",
                             preset.name, track.name
@@ -2286,7 +2283,9 @@ impl RenderCache {
                 BuiltinRenderContext {
                     source_windows: batch.and_then(|program| program.source_windows.as_deref()),
                     sample_pool: batch.map(|program| program.pool.as_ref()).or_else(|| {
-                        (self.capture_foreground_media.is_some() || self.eager_audition)
+                        (self.capture_foreground_media.is_some()
+                            || self.eager_audition
+                            || self.allow_missing_sfz_samples)
                             .then_some(inputs.sample_pool.as_ref())
                     }),
                     total_samples,

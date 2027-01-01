@@ -5,7 +5,7 @@ use crate::interpret::MidiMessage;
 use crate::soundfont::{SoundFontRenderer, SoundFontScoreScope};
 use oc_dsl::ast::{ParamValue, PresetDef, Project, ProjectProperties, Track};
 use oc_host::vst3_instance::{PreparedVst3Instance, Vst3Instance};
-use oc_synth::synth::OpenSynth;
+use oc_synth::synth::{OpenSynth, PreparedSynthPatch};
 use std::path::Path;
 
 mod state_paths;
@@ -364,8 +364,12 @@ impl BlockSource {
             let patch = oc_synth::synth::load_project_patch(params, root)?;
             let binding = oc_synth::native_performance::program_binding(params)?;
             return Ok(Self::Performance(Box::new(
-                oc_synth::native_performance::PerformanceRenderer::new(
-                    patch, commands, binding, tempo,
+                oc_synth::native_performance::PerformanceRenderer::new_in(
+                    patch,
+                    commands,
+                    binding,
+                    tempo,
+                    &mut assets.samples,
                 )?,
             )));
         }
@@ -710,8 +714,14 @@ impl BlockSource {
             }
             Some(oc_synth::synth::PLUGIN_ID) => {
                 let patch = oc_synth::synth::load_project_patch(params, root)?;
-                let synth = OpenSynth::try_new_with_tempo(patch, tempo)
-                    .map_err(|error| error.to_string())?;
+                let synth = match preparation {
+                    Some(prep) => {
+                        PreparedSynthPatch::try_new_in(patch, &mut prep.streaming.assets.samples)
+                            .map(|prepared| prepared.into_instrument(tempo))
+                    }
+                    None => OpenSynth::try_new_with_tempo(patch, tempo),
+                }
+                .map_err(|error| error.to_string())?;
                 Ok(Self::Synth(Box::new(synth)))
             }
             _ if crate::soundfont::is_streaming_source(preset) => {

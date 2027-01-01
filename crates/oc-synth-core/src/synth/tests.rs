@@ -1724,7 +1724,7 @@ fn prepared_granular_slots_share_sources_and_report_invalid_slots() {
     };
     assert_eq!(
         PreparedSynthPatch::try_new(missing).err(),
-        Some(SynthSourcePreparationError {
+        Some(SynthSourcePreparationError::Oscillator {
             slot: 1,
             cause: SynthSourceError::Granular(GranularSourceError::MissingSource)
         })
@@ -1735,7 +1735,7 @@ fn prepared_granular_slots_share_sources_and_report_invalid_slots() {
     let mut patch = source_patch(Waveform::Granular, &path);
     assert!(matches!(
         PreparedSynthPatch::try_new(patch.clone()).err(),
-        Some(SynthSourcePreparationError {
+        Some(SynthSourcePreparationError::Oscillator {
             slot: 0,
             cause: SynthSourceError::Granular(GranularSourceError::Decode(_))
         })
@@ -1746,7 +1746,7 @@ fn prepared_granular_slots_share_sources_and_report_invalid_slots() {
     patch.granular[1].as_mut().unwrap().density = f64::NAN;
     let error = PreparedSynthPatch::try_new(patch.clone()).err().unwrap();
     assert!(
-        matches!(error, SynthSourcePreparationError { slot: 1, cause: SynthSourceError::Granular(GranularSourceError::Settings(ref error)) } if error.contains("granular density"))
+        matches!(error, SynthSourcePreparationError::Oscillator { slot: 1, cause: SynthSourceError::Granular(GranularSourceError::Settings(ref error)) } if error.contains("granular density"))
     );
     patch.granular[1].as_mut().unwrap().density = 24.0;
     let prepared = PreparedSynthPatch::try_new(patch).unwrap();

@@ -9,13 +9,22 @@ use std::sync::Arc;
 /// prepared voice owns its samples and survives eviction of the lookup map.
 pub(super) fn finish_sample_preparation(pool: &mut oc_synth::sampler::SamplePool) {
     if pool.resident_bytes() > super::window::sampler::MAX_ASSET_BYTES {
-        *pool = Default::default();
+        pool.clear_decodes();
     }
 }
 
 /// Validate referenced built-ins before reusing a cached source buffer.
 /// Hosted built-ins use the host's factory as their authoritative registry.
-pub(super) fn validate_builtin_plugin_id(plugin_id: &str) -> Result<(), String> {
+pub(crate) fn validate_builtin_preset(preset: &PresetDef) -> Result<(), String> {
+    if preset.source.as_deref() != Some("builtin")
+        && !preset
+            .plugin
+            .as_deref()
+            .is_some_and(|id| id.starts_with("builtin."))
+    {
+        return Ok(());
+    }
+    let plugin_id = preset.plugin.as_deref().unwrap_or("builtin.test_tone");
     if matches!(
         plugin_id,
         oc_synth::synth::PLUGIN_ID
@@ -779,6 +788,17 @@ fn render_builtin_project_with_symmetry(
         let finish_trim = finish_trim
             .as_ref()
             .map(|finish| finish as &dyn Fn() -> f64);
+        let prepare = |patch: SynthPatch| {
+            let result = if let Some(pool) = sample_pool.filter(|_| patch.sampler.is_some()) {
+                let mut pool = pool.lock().unwrap_or_else(|error| error.into_inner());
+                let result = oc_synth::synth::PreparedSynthPatch::try_new_in(patch, &mut pool);
+                finish_sample_preparation(&mut pool);
+                result
+            } else {
+                oc_synth::synth::PreparedSynthPatch::try_new(patch)
+            };
+            result.map_err(|error| error.to_string())
+        };
         if let Some(window) = synth_window {
             if let Some(buffer) = oc_synth::synth::try_render_note_window(
                 events,
@@ -792,14 +812,15 @@ fn render_builtin_project_with_symmetry(
                 return Ok(output(buffer, latency, symmetry));
             }
             if matches!(window.history, DryHistory::SequentialNotes { .. }) {
-                let buffer = oc_synth::synth::try_render_track_window_with_history(
+                let buffer = oc_synth::synth::render_prepared_track(
                     events,
                     window.range.clone(),
                     sample_rate,
-                    patch,
+                    prepare(patch)?,
                     tempo,
                     clock,
                     cancel_flag,
+                    None,
                 )?;
                 return Ok(output(buffer, latency, symmetry));
             }
@@ -809,11 +830,11 @@ fn render_builtin_project_with_symmetry(
                 return Err("Independent synth window requires continuous history".into());
             }
         }
-        let mut buffer = oc_synth::synth::try_render_track_with_pending_trim(
+        let mut buffer = oc_synth::synth::render_prepared_track(
             events,
-            synth_window.map_or(total_samples, |window| window.range.end),
+            0..synth_window.map_or(total_samples, |window| window.range.end),
             sample_rate,
-            patch,
+            prepare(patch)?,
             tempo,
             clock,
             cancel_flag,

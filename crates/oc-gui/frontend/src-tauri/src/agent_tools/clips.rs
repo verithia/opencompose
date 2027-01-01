@@ -925,7 +925,11 @@ fn execute<'a>(
                     .candidate
                     .as_ref()
                     .and_then(|c| c.document.playback_gap.as_ref())
-                    && input.document.playback_gap.as_ref() != Some(gap)
+                    && !input
+                        .document
+                        .playback_gap
+                        .as_ref()
+                        .is_some_and(|prior| prior.same_cause(gap))
                 {
                     return Err(Issue::refusal("clip.playback", gap.message.clone()));
                 }

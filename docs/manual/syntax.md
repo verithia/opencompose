@@ -48,7 +48,7 @@ A key such as `effects:` opens a list below it. A sub-block can also have its ow
 | `@control_source`, `@control_link` | A named output tap, then one or more targets of a declared source or a MIDI controller |
 | `@bus`, `@master` | Return channels and the final output. Effect labels are local to a chain |
 
-Give a placement a unique `name:` to reference it from a group or sidechain. Its other fields are `offset:`, `loop:` or a count, `fade_in:`, `fade_out:`, `fade_in_curve:`, `fade_out_curve:`, `crossfade:`, `trim:`, `stereo_offset:`, `take_group:`, `take:` and `mute`. See [Arrangement](../arrangement.md).
+Give a placement a unique `name:` to reference it from a group or sidechain. Its other fields are `offset:`, `loop:` or a count, `fade_in:`, `fade_out:`, `fade_in_curve:`, `fade_out_curve:`, `crossfade:`, `trim:`, `stereo_offset:`, `take_group:`, `take:` and `mute`. `check` accepts these fields as placement syntax. Playback support depends on the [clip kind](../arrangement.md#split-and-trim-without-losing-the-source).
 
 ## Addresses
 

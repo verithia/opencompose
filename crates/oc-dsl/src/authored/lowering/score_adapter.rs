@@ -420,8 +420,8 @@ impl CheckedProject<'_> {
             if let Some(s) = project.controls.sources.first() {
                 return Err(gap(&s.name, PlaybackGap::ClipControlTap));
             }
-            if let Some(owner) = plan.placement_processing_gap {
-                return Err(gap(owner, PlaybackGap::PlacementProcessing));
+            if !plan.placement_processing.placements.is_empty() {
+                return Err(LowerError::PlacementProcessing(plan.placement_processing));
             }
         }
         // Rebuilt performances need their full windows, including rests and
@@ -610,8 +610,15 @@ fn device_params(
             } else if let Value::Array(items) = v {
                 budget.payload(items.len())?;
             }
-            // Preserve textual patch metadata, contour arrays, and bare loader settings.
+            // Resolve catalogue labels through the same owner as validation.
+            // Textual metadata and loader-specific names (such as rack types)
+            // still travel verbatim.
             let param = if plugin == Some(oc_device_schema::synth::SYNTH_PLUGIN_ID)
+                && matches!(v, Value::Text(_) | Value::Symbol(_))
+                && let Some(n) = synth_control::SynthControl::new(&key).and_then(|c| c.native(v))
+            {
+                ParamValue::Number(n)
+            } else if plugin == Some(oc_device_schema::synth::SYNTH_PLUGIN_ID)
                 && !matches!(v, Value::Text(_) | Value::Symbol(_) | Value::Array(_))
                 && (oc_device_schema::synth::numeric_domain(&key).is_some()
                     || !matches!(v, Value::Number(_) | Value::Bool(_)))
@@ -680,7 +687,13 @@ fn preset(
     };
     budget
         .payload(plugin.as_ref().map_or(0, String::len) + file.as_ref().map_or(0, String::len))?;
-    let parameters = device_params(&p.params, budget, plugin.as_deref())?;
+    let parameters = device_params(
+        &p.params,
+        budget,
+        p.source
+            .is_open_synth()
+            .then_some(oc_device_schema::synth::SYNTH_PLUGIN_ID),
+    )?;
     Ok(score::PresetDef {
         name: key.into(),
         source: Some(kind.token().into()),

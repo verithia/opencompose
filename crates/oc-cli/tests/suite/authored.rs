@@ -25,6 +25,22 @@ fn run(root: &Path, args: &[&str], ok: bool) -> Output {
     result
 }
 
+fn write_test_sample(path: &Path, frames: usize) {
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 44_100,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::create(path, spec).unwrap();
+    for index in 0..frames {
+        writer
+            .write_sample(if index % 8 < 4 { 8192_i16 } else { -8192_i16 })
+            .unwrap();
+    }
+    writer.finalize().unwrap();
+}
+
 #[test]
 fn playback_sampler_coverage_keeps_sparse_projects_valid() {
     let dir = tempfile::tempdir().unwrap();
@@ -48,8 +64,7 @@ fn playback_sampler_coverage_keeps_sparse_projects_valid() {
         "<region> key=65 sample=present.wav\n",
     )
     .unwrap();
-    // File presence alone is enough for coverage preflight.
-    fs::write(root.join("present.wav"), b"RIFF").unwrap();
+    write_test_sample(&root.join("present.wav"), 64);
     let check = run(root, &["check", "--json", "song.ocp"], true);
     let check: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
     assert_eq!(check["diagnostics"], serde_json::json!([]));
@@ -89,6 +104,129 @@ fn playback_sampler_coverage_keeps_sparse_projects_valid() {
     assert_eq!(result["valid"], false);
     assert_eq!(result["diagnostics"][0]["code"], "sampler.missing_sample");
     assert_eq!(result["diagnostics"][0]["sample"], "present.wav");
+}
+
+#[test]
+fn playback_sampler_rejects_invalid_assets_before_publishing_a_render() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = r#"@project "Sample sources"
+  tempo: 120
+@preset Keys | source: builtin, plugin: "builtin.sampler"
+  params: {sampler.sfz_file: "keys.sfz"}
+@clip phrase
+  - mapped | preset: Keys
+    @0 C4 q v=96
+    @2 C4 q v=96
+@track Keys
+  clip: phrase [0 - 4]
+"#;
+    fs::write(root.join("song.ocp"), source).unwrap();
+    fs::write(
+        root.join("keys.sfz"),
+        "<global> sample=present.wav
+<region> key=60 seq_position=1
+<region> key=60 seq_position=2 sample=fault.wav
+",
+    )
+    .unwrap();
+    write_test_sample(&root.join("present.wav"), 4_410);
+    let fault = root.join("fault.wav");
+    let render_args = [
+        "render",
+        "song.ocp",
+        "-o",
+        "mix.wav",
+        "--no-dither",
+        "--no-loudness-normalisation",
+        "--tail-seconds",
+        "0",
+        "--sample-format",
+        "i16",
+    ];
+    for case in ["malformed", "empty", "directory"] {
+        match case {
+            "malformed" => fs::write(&fault, b"not audio").unwrap(),
+            "empty" => write_test_sample(&fault, 0),
+            "directory" => fs::create_dir(&fault).unwrap(),
+            _ => unreachable!(),
+        }
+        run(root, &["check", "--json", "song.ocp"], true);
+        let result = run(root, &["validate", "--json", "song.ocp"], false);
+        let result: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        let diagnostics = result["diagnostics"].as_array().unwrap();
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic["severity"] == "error"
+                    && diagnostic["message"].as_str().is_some_and(|message| {
+                        message.contains("Track 'Keys', preset 'Keys'")
+                            && message.contains("fault.wav")
+                    })
+            }),
+            "{result}"
+        );
+        let failed = run(root, &render_args, false);
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("fault.wav"));
+        assert!(!root.join("mix.wav").exists());
+        if case == "directory" {
+            fs::remove_dir(&fault).unwrap();
+        } else {
+            fs::remove_file(&fault).unwrap();
+        }
+    }
+
+    let mut partial = render_args.to_vec();
+    partial.push("--allow-partial");
+    assert!(String::from_utf8_lossy(&run(root, &partial, true).stderr).contains("Partial export"));
+    let audio = hound::WavReader::open(root.join("mix.wav")).unwrap();
+    let rate = audio.spec().sample_rate as usize;
+    let samples: Vec<_> = audio
+        .into_samples::<i32>()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(samples[..rate / 5].iter().all(|sample| *sample == 0));
+    assert!(
+        samples[rate * 2..rate * 2 + rate / 5]
+            .iter()
+            .any(|sample| *sample != 0)
+    );
+}
+
+#[test]
+fn playback_sampler_import_reports_project_preset_and_content_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = r#"@project "Imported source"
+@preset Keys | source: builtin, plugin: "builtin.open_synth"
+  params: {serum_file: "oscillator.SerumPreset", serum_root: "missing-content"}
+@clip phrase
+  - mapped | preset: Keys
+    @0 C4 q v=96
+@track Keys
+  clip: phrase [0 - 4]
+"#;
+    fs::write(root.join("song.ocp"), source).unwrap();
+    for missing in ["oscillator.SerumPreset", "missing-content"] {
+        run(root, &["check", "--json", "song.ocp"], true);
+        let result = run(root, &["validate", "--json", "song.ocp"], false);
+        let result: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        let findings = result["diagnostics"].as_array().unwrap();
+        assert!(
+            findings.iter().any(|finding| {
+                finding["severity"] == "error"
+                    && finding["message"].as_str().is_some_and(|message| {
+                        message.contains("Track 'Keys', preset 'Keys'") && message.contains(missing)
+                    })
+            }),
+            "{result}"
+        );
+        let failed = run(root, &["render", "song.ocp", "-o", "mix.wav"], false);
+        assert!(String::from_utf8_lossy(&failed.stderr).contains(missing));
+        assert!(!root.join("mix.wav").exists());
+        if missing == "oscillator.SerumPreset" {
+            fs::write(root.join(missing), b"placeholder").unwrap();
+        }
+    }
 }
 
 #[test]
@@ -476,4 +614,64 @@ fn formatting_cannot_let_new_precision_hints_displace_semantic_warnings() {
         run(dir.path(), &["fmt", "song.ocp"], true).stdout,
         saved.as_bytes()
     );
+}
+
+#[test]
+fn playback_checks_active_builtin_identity_and_renders_the_selected_waveform() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let write = |id: &str, waveform: &str| {
+        let project = SOURCE.replace(
+            "source: soundfont\n  program: 0",
+            &format!(
+                r#"source: builtin
+  plugin: "{id}"
+  params: {{osc.a.waveform: {waveform}, output.loudness_trim_db: 0}}"#
+            ),
+        );
+        fs::write(root.join("tone.ocp"), project).unwrap();
+    };
+    write("builtin.unavailable", "0");
+    run(root, &["check", "--json", "tone.ocp"], true);
+    let failure = run(root, &["validate", "--json", "tone.ocp"], false);
+    let report = String::from_utf8(failure.stdout).unwrap();
+    assert!(
+        report.contains("builtin.unavailable") && report.contains("piano"),
+        "{report}"
+    );
+
+    let synth = "builtin.open_synth";
+    write(synth, "granular");
+    run(root, &["check", "--json", "tone.ocp"], true);
+    let failure = run(root, &["validate", "--json", "tone.ocp"], false);
+    assert!(String::from_utf8_lossy(&failure.stdout).contains("granular"));
+    let render = |waveform: &str| {
+        write(synth, waveform);
+        let file = format!("{waveform}.wav");
+        run(
+            root,
+            &[
+                "render",
+                "tone.ocp",
+                "-o",
+                &file,
+                "--sample-format",
+                "i16",
+                "--no-dither",
+                "--no-loudness-normalisation",
+                "--tail-seconds",
+                "0",
+            ],
+            true,
+        );
+        hound::WavReader::open(root.join(file))
+            .unwrap()
+            .into_samples::<i16>()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    let sine = render("sine");
+    assert!(sine.iter().any(|s| *s != 0));
+    assert_eq!(sine, render("0"));
+    assert!(sine != render("saw"));
 }

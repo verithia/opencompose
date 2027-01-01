@@ -214,8 +214,12 @@ Project validation warns about these choices. **(partial)** on RM means the
 amount controls gain only. These modes have no modulation source.
 
 Granular and spectral oscillators require a loaded patch containing the sample
-for that oscillator. The waveform selection alone leaves that slot silent.
-Authored validation warns when the project declares no patch source.
+for that oscillator. Authored validation warns when the project declares no
+patch source. Playback refuses a missing required source and identifies the
+oscillator. For controls with named options you can write the catalogue label
+(case insensitive) or its numeric ID. For example, `osc.a.waveform: sine` and
+`osc.a.waveform: 0` select the same waveform. Quote labels containing spaces.
+Unknown labels fail validation.
 
 Sub-oscillator keys are `sub.level`, `sub.semitones`, `sub.fine`, `sub.pan`,
 `sub.waveform` (`0` sine, `1` round rect, `2` triangle, `3` saw, `4` square,
@@ -437,7 +441,9 @@ browser:
 The engine maps the preset when the project loads. `serum_file` therefore stays
 the source of truth for state the numeric parameters cannot hold: custom
 wavetables, sample layers and the arpeggiator. Keep the file where the project
-can find it. If the file has moved, the project reports a load error.
+can find it. If you set `serum_root`, it must point to an existing directory.
+Playback validation and render report a load error when a required sample or
+named wavetable cannot be loaded.
 
 How the mapping behaves:
 
