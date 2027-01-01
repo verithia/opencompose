@@ -6312,6 +6312,52 @@ fn fx_parameter_modulation_changes_rendered_output() {
 }
 
 #[test]
+fn amp_envelope_opens_rack_output_and_trim_offsets_sum_before_squaring() {
+    const RATE: u32 = 48_000;
+    let render = |base, offsets: &[f64]| {
+        let mut fx = SynthFx::new(SynthFxType::Utils);
+        fx.set_param("level_out", base);
+        let patch = SynthPatch {
+            attack: 0.0,
+            sustain: 1.0,
+            unison_voices: 1,
+            fx: vec![fx],
+            fx_mod_routes: offsets
+                .iter()
+                .map(|&amount| FxModRoute {
+                    source: ModSource::AmpEnvelope,
+                    fx_index: 0,
+                    parameter: FxParam::LevelOut,
+                    amount,
+                    bipolar: false,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut synth = OpenSynth::new(patch);
+        synth.prepare_live_parameters(RATE);
+        let mut output = [0.0; 1024];
+        let allocations = crate::test_alloc::operations(|| {
+            synth.note_on(0, 60, 96);
+            for sample in &mut output {
+                *sample = synth.next_stereo(RATE)[0];
+            }
+        });
+        assert_eq!(allocations, 0);
+        output
+    };
+    let closed = render(0.0, &[]);
+    let modulated = render(0.0, &[0.8, -0.1]);
+    let reversed = render(0.0, &[-0.1, 0.8]);
+    let unity_or_higher = render((2.0_f64 * (0.8 - 0.1)).powi(2), &[]);
+    assert!(closed.iter().all(|sample| *sample == 0.0));
+    assert_eq!(modulated[0], 0.0);
+    assert!(modulated[512..].iter().any(|sample| sample.abs() > 0.01));
+    assert_eq!(modulated, reversed);
+    assert_eq!(modulated[512..], unity_or_higher[512..]);
+}
+
+#[test]
 fn sweet_bass_style_fx_routes_stay_finite_and_in_range() {
     let mut patch = SynthPatch::default();
     let mut distortion = SynthFx::new(SynthFxType::Distortion);

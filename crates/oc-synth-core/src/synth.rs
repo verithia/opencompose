@@ -17,9 +17,9 @@ use crate::sampler::{PreparedSampler, SamplePool};
 use oc_device_schema::midi::DEFAULT_BEND_RANGE_SEMITONES;
 use oc_device_schema::synth::{
     AMPLITUDE_FRACTION, BIPOLAR_MODULATION, FILTER_CUTOFF_HZ, FILTER_OUTPUT_LEVEL,
-    FILTER_RUNTIME_BOUNDS, LFO_RATE_HZ, MOD_ROUTE_PITCH_RANGE, NATIVE_PITCH_OFFSET,
-    OSC_VELOCITY_RANGE, STEP_RATE_HZ, TUNING_FINE, TUNING_REFERENCE_HZ, TUNING_TRANSPOSE,
-    UNISON_DETUNE_HALF_SPAN, UNIT_FRACTION,
+    FILTER_RUNTIME_BOUNDS, FX_OUTPUT_GAIN_MAX, LFO_RATE_HZ, MOD_ROUTE_PITCH_RANGE,
+    NATIVE_PITCH_OFFSET, OSC_VELOCITY_RANGE, OUTPUT_FADER, STEP_RATE_HZ, TUNING_FINE,
+    TUNING_REFERENCE_HZ, TUNING_TRANSPOSE, UNISON_DETUNE_HALF_SPAN, UNIT_FRACTION,
 };
 use oc_dsl::ast::ParamValue;
 use oc_dsl::timing::{PROJECT_TEMPO_BPM, valid_tempo};
@@ -1249,7 +1249,7 @@ pub enum FxParam {
     Freq1,
     /// EQ high-band frequency in Hz (`high_freq`), modulated in octaves.
     Freq2,
-    /// Post-mix module output trim (`level_out`), 0..1 in the imported encoding.
+    /// Post-mix module output trim (`level_out`), modulated in the fader coordinate.
     LevelOut,
     /// Distortion tone-filter bandwidth in octaves (`bw`); 0 is the one-pole tone.
     Bandwidth,
@@ -1370,6 +1370,7 @@ impl FxParam {
         match self {
             FxParam::Gain1 | FxParam::Gain2 => 24.0,
             FxParam::Bandwidth => 8.0,
+            FxParam::LevelOut => OUTPUT_FADER.max - OUTPUT_FADER.min,
             FxParam::Shift | FxParam::Balance | FxParam::Reso1 | FxParam::Reso2 => 100.0,
             FxParam::Range => 5_000.0,
             FxParam::Width => 800.0,
@@ -1385,7 +1386,8 @@ impl FxParam {
 
     fn range(self) -> (f64, f64) {
         match self {
-            FxParam::Wet | FxParam::Depth | FxParam::Drive | FxParam::LevelOut => (0.0, 1.0),
+            FxParam::Wet | FxParam::Depth | FxParam::Drive => (0.0, 1.0),
+            FxParam::LevelOut => (0.0, FX_OUTPUT_GAIN_MAX),
             FxParam::Feedback => (0.0, 0.95),
             FxParam::Gain1 | FxParam::Gain2 => (-24.0, 24.0),
             FxParam::Freq1 | FxParam::Freq2 => (20.0, 20_000.0),
@@ -1406,10 +1408,15 @@ impl FxParam {
         }
     }
 
-    /// Apply a unit modulation amount to a base value. Linear parameters add
-    /// `amount * scale`; frequency parameters sweep `amount * 4` octaves.
+    /// Apply a unit modulation amount in the parameter's control coordinate.
     fn apply(self, base: f64, modulation: f64) -> f64 {
-        let value = if self.is_logarithmic() {
+        let value = if self == FxParam::LevelOut {
+            if modulation == 0.0 {
+                return base;
+            }
+            let level = base.max(0.0).sqrt() + modulation * self.modulation_scale();
+            level.clamp(OUTPUT_FADER.min, OUTPUT_FADER.max).powi(2)
+        } else if self.is_logarithmic() {
             base * 2f64.powf(modulation * 4.0)
         } else {
             base + modulation * self.modulation_scale()
@@ -7899,6 +7906,8 @@ impl OpenSynth {
         let mut newest: Option<&Voice> = None;
         let mut aftertouch = self.channel_pressure.iter().copied().fold(0.0, f64::max);
         for voice in &self.voices {
+            values[ModSource::AmpEnvelope as usize] =
+                values[ModSource::AmpEnvelope as usize].max(voice.amplitude_level);
             values[ModSource::FilterEnvelope as usize] =
                 values[ModSource::FilterEnvelope as usize].max(voice.filter_level);
             values[ModSource::Env3 as usize] =
@@ -7938,6 +7947,7 @@ impl OpenSynth {
         }
         self.fx_chain.reset_modulation();
         let sources = self.fx_modulation_sources();
+        let mut output_offsets = [None; fx::MAX_SYNTH_FX];
         for route_index in 0..self.compiled_fx_mod_route_count {
             let route = self.compiled_fx_mod_routes[route_index];
             let source_enum = MOD_SOURCE_TABLE[route.source as usize];
@@ -7945,15 +7955,30 @@ impl OpenSynth {
             if route.bipolar && !mod_source_is_bipolar(source_enum) {
                 source = source * 2.0 - 1.0;
             }
-            let name = route.parameter.native_name();
-            let Some(base) = self.fx_chain.module_value(route.fx_index as usize, name) else {
-                continue;
-            };
-            self.fx_chain.set_module_param(
-                route.fx_index as usize,
-                name,
-                route.parameter.apply(base, source * route.amount),
-            );
+            let fx_index = route.fx_index as usize;
+            let offset = source * route.amount;
+            if route.parameter == FxParam::LevelOut {
+                // Add every route in the fader coordinate before clamping or squaring.
+                *output_offsets[fx_index].get_or_insert(0.0) += offset;
+            } else {
+                let name = route.parameter.native_name();
+                if let Some(base) = self.fx_chain.module_value(fx_index, name) {
+                    self.fx_chain.set_module_param(
+                        fx_index,
+                        name,
+                        route.parameter.apply(base, offset),
+                    );
+                }
+            }
+        }
+        let name = FxParam::LevelOut.native_name();
+        for (index, offset) in output_offsets.into_iter().enumerate() {
+            if let Some(offset) = offset
+                && let Some(base) = self.fx_chain.module_value(index, name)
+            {
+                self.fx_chain
+                    .set_module_param(index, name, FxParam::LevelOut.apply(base, offset));
+            }
         }
     }
 

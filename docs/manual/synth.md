@@ -585,6 +585,9 @@ How the mapping behaves:
   **Delay Balance** controls, **Retrig** (a rack after the voices receives no note
   events), **Beat Sync** for other rack effects, and some
   multiband compressor controls.
+- Rack modulation uses the highest current envelope value across active
+  voices. Routes to an effect’s output level add their offsets in the fader
+  coordinate before it is squared to obtain linear gain.
 - Reverb uses the OpenSynth algorithm and applies the mapped pre-delay where
   available.
 - Per-source bus sends collapse to the loudest send, because the rack after the

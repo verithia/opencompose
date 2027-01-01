@@ -349,12 +349,16 @@ pub const FILTER_CUTOFF_HZ: SynthNumericDomain = SynthNumericDomain {
     max: 20_000.0,
     default: 12_000.0,
 };
-/// Voice filter output fader; the square of this value is linear wet gain.
-pub const FILTER_OUTPUT_LEVEL: SynthNumericDomain = SynthNumericDomain {
+/// Output fader coordinate; its square is linear gain.
+pub const OUTPUT_FADER: SynthNumericDomain = SynthNumericDomain {
     min: 0.0,
     max: 2.0,
     default: 1.0,
 };
+/// Voice filter wet output uses the fader coordinate.
+pub const FILTER_OUTPUT_LEVEL: SynthNumericDomain = OUTPUT_FADER;
+/// Rack output trim is stored as linear gain.
+pub const FX_OUTPUT_GAIN_MAX: f64 = OUTPUT_FADER.max * OUTPUT_FADER.max;
 /// Free-running LFO rate range.
 pub const LFO_RATE_HZ: SynthNumericDomain = SynthNumericDomain {
     min: 0.0,
@@ -4846,6 +4850,19 @@ const FX_FILTER_MODES: &[SynthEnumOption] = &[
     opt(3, "Notch", WORK),
 ];
 
+const FX_LEVEL_OUT_PARAM: FxParamSpec = FxParamSpec {
+    key: "level_out",
+    label: "synth.param.level_out",
+    unit: SynthUnit::Fraction,
+    min: 0.0,
+    max: FX_OUTPUT_GAIN_MAX,
+    step: 0.01,
+    default: 1.0,
+    kind: CONT,
+    control: NONE,
+    options: &[],
+};
+
 const DRIVE_PARAMS: &[FxParamSpec] = &[
     FxParamSpec {
         key: "drive",
@@ -4895,18 +4912,7 @@ const DRIVE_PARAMS: &[FxParamSpec] = &[
         control: SLIDER,
         options: &[],
     },
-    FxParamSpec {
-        key: "level_out",
-        label: "synth.param.level_out",
-        unit: SynthUnit::Fraction,
-        min: 0.0,
-        max: 2.0,
-        step: 0.01,
-        default: 1.0,
-        kind: CONT,
-        control: NONE,
-        options: &[],
-    },
+    FX_LEVEL_OUT_PARAM,
 ];
 
 const COMPRESSOR_PARAMS: &[FxParamSpec] = &[
@@ -4970,18 +4976,7 @@ const COMPRESSOR_PARAMS: &[FxParamSpec] = &[
         control: SLIDER,
         options: &[],
     },
-    FxParamSpec {
-        key: "level_out",
-        label: "synth.param.level_out",
-        unit: SynthUnit::Fraction,
-        min: 0.0,
-        max: 2.0,
-        step: 0.01,
-        default: 1.0,
-        kind: CONT,
-        control: NONE,
-        options: &[],
-    },
+    FX_LEVEL_OUT_PARAM,
 ];
 
 const EQ3_PARAMS: &[FxParamSpec] = &[
@@ -5045,18 +5040,7 @@ const EQ3_PARAMS: &[FxParamSpec] = &[
         control: SLIDER,
         options: &[],
     },
-    FxParamSpec {
-        key: "level_out",
-        label: "synth.param.level_out",
-        unit: SynthUnit::Fraction,
-        min: 0.0,
-        max: 2.0,
-        step: 0.01,
-        default: 1.0,
-        kind: CONT,
-        control: NONE,
-        options: &[],
-    },
+    FX_LEVEL_OUT_PARAM,
 ];
 
 const DELAY_PARAMS: &[FxParamSpec] = &[
@@ -5120,18 +5104,7 @@ const DELAY_PARAMS: &[FxParamSpec] = &[
         control: SLIDER,
         options: &[],
     },
-    FxParamSpec {
-        key: "level_out",
-        label: "synth.param.level_out",
-        unit: SynthUnit::Fraction,
-        min: 0.0,
-        max: 2.0,
-        step: 0.01,
-        default: 1.0,
-        kind: CONT,
-        control: NONE,
-        options: &[],
-    },
+    FX_LEVEL_OUT_PARAM,
     FxParamSpec {
         key: "time_right",
         label: "synth.param.time",
@@ -5255,18 +5228,7 @@ const REVERB_PARAMS: &[FxParamSpec] = &[
         control: SLIDER,
         options: &[],
     },
-    FxParamSpec {
-        key: "level_out",
-        label: "synth.param.level_out",
-        unit: SynthUnit::Fraction,
-        min: 0.0,
-        max: 2.0,
-        step: 0.01,
-        default: 1.0,
-        kind: CONT,
-        control: NONE,
-        options: &[],
-    },
+    FX_LEVEL_OUT_PARAM,
 ];
 
 const CHORUS_PARAMS: &[FxParamSpec] = &[
@@ -5318,18 +5280,7 @@ const CHORUS_PARAMS: &[FxParamSpec] = &[
         control: SLIDER,
         options: &[],
     },
-    FxParamSpec {
-        key: "level_out",
-        label: "synth.param.level_out",
-        unit: SynthUnit::Fraction,
-        min: 0.0,
-        max: 2.0,
-        step: 0.01,
-        default: 1.0,
-        kind: CONT,
-        control: NONE,
-        options: &[],
-    },
+    FX_LEVEL_OUT_PARAM,
 ];
 
 const DISTORTION_PARAMS: &[FxParamSpec] = &[
@@ -5381,18 +5332,7 @@ const DISTORTION_PARAMS: &[FxParamSpec] = &[
         control: SLIDER,
         options: &[],
     },
-    FxParamSpec {
-        key: "level_out",
-        label: "synth.param.level_out",
-        unit: SynthUnit::Fraction,
-        min: 0.0,
-        max: 2.0,
-        step: 0.01,
-        default: 1.0,
-        kind: CONT,
-        control: NONE,
-        options: &[],
-    },
+    FX_LEVEL_OUT_PARAM,
 ];
 
 const PHASER_PARAMS: &[FxParamSpec] = &[
@@ -5444,18 +5384,7 @@ const PHASER_PARAMS: &[FxParamSpec] = &[
         control: SLIDER,
         options: &[],
     },
-    FxParamSpec {
-        key: "level_out",
-        label: "synth.param.level_out",
-        unit: SynthUnit::Fraction,
-        min: 0.0,
-        max: 2.0,
-        step: 0.01,
-        default: 1.0,
-        kind: CONT,
-        control: NONE,
-        options: &[],
-    },
+    FX_LEVEL_OUT_PARAM,
 ];
 
 const FLANGER_PARAMS: &[FxParamSpec] = &[
@@ -5507,18 +5436,7 @@ const FLANGER_PARAMS: &[FxParamSpec] = &[
         control: SLIDER,
         options: &[],
     },
-    FxParamSpec {
-        key: "level_out",
-        label: "synth.param.level_out",
-        unit: SynthUnit::Fraction,
-        min: 0.0,
-        max: 2.0,
-        step: 0.01,
-        default: 1.0,
-        kind: CONT,
-        control: NONE,
-        options: &[],
-    },
+    FX_LEVEL_OUT_PARAM,
 ];
 
 const FILTER_FX_PARAMS: &[FxParamSpec] = &[
@@ -5559,18 +5477,7 @@ const FILTER_FX_PARAMS: &[FxParamSpec] = &[
         control: SLIDER,
         options: &[],
     },
-    FxParamSpec {
-        key: "level_out",
-        label: "synth.param.level_out",
-        unit: SynthUnit::Fraction,
-        min: 0.0,
-        max: 2.0,
-        step: 0.01,
-        default: 1.0,
-        kind: CONT,
-        control: NONE,
-        options: &[],
-    },
+    FX_LEVEL_OUT_PARAM,
     FxParamSpec {
         key: "drive",
         label: "synth.param.drive",

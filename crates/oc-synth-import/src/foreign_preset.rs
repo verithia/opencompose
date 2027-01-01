@@ -4496,7 +4496,7 @@ fn voice_filter_output_level(filter: Option<&Value>, diagnostics: &mut ImportDia
 }
 
 fn preset_output_fader(value: Option<f64>) -> f64 {
-    2.0 * value.unwrap_or(0.5).clamp(0.0, 1.0)
+    oc_device_schema::synth::OUTPUT_FADER.max * value.unwrap_or(0.5).clamp(0.0, 1.0)
 }
 
 /// Macro 1..8 are source ids 25..32 and store 0..100.
