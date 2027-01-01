@@ -187,7 +187,7 @@ impl<'a> GraphProject<'a> {
         }
     }
 
-    fn mixer(project: &'a Project) -> Self {
+    pub(crate) fn mixer(project: &'a Project) -> Self {
         Self {
             project,
             preset_effects: PresetEffects::Mixer,
@@ -691,6 +691,7 @@ impl HostedProgress {
 enum GraphBuildMode {
     BestEffort,
     Checked,
+    Offline,
     BuiltinsOnly,
 }
 
@@ -735,13 +736,14 @@ impl EffectChain {
         effects: &[oc_dsl::ast::Effect],
         sample_rate: u32,
     ) -> Result<Self, String> {
-        Self::try_from_effects_with_resources(effects, sample_rate, None)
+        Self::try_from_effects_with_resources(effects, sample_rate, None, false)
     }
 
     pub(crate) fn try_from_effects_with_resources(
         effects: &[oc_dsl::ast::Effect],
         sample_rate: u32,
         resource_root: Option<&Path>,
+        offline: bool,
     ) -> Result<Self, String> {
         build_effect_chain(
             effects,
@@ -750,7 +752,11 @@ impl EffectChain {
             EffectChainBuild {
                 project: None,
                 sample_rate,
-                mode: GraphBuildMode::Checked,
+                mode: if offline {
+                    GraphBuildMode::Offline
+                } else {
+                    GraphBuildMode::Checked
+                },
                 properties: &oc_dsl::ast::ProjectProperties::default(),
                 owner: "",
                 place: "",
@@ -2217,6 +2223,24 @@ impl AudioGraph {
             source_latencies,
             resource_root,
             live,
+        )
+    }
+
+    /// Offline processors must know their execution mode during construction,
+    /// before the first parameter write or silent latency probe.
+    pub(crate) fn try_from_offline_view(
+        view: GraphProject<'_>,
+        sample_rate: u32,
+        source_latencies: &[u32],
+        resource_root: Option<&Path>,
+    ) -> Result<Self, String> {
+        Self::build_project(
+            view,
+            sample_rate,
+            source_latencies,
+            GraphBuildMode::Offline,
+            GraphLiveInputs::default(),
+            resource_root,
         )
     }
 
@@ -4910,6 +4934,7 @@ fn build_effect_chain_selection<'a>(
             root: resource_root,
             transport: transport.as_ref(),
             slot: Some((owner, index)),
+            offline: mode == GraphBuildMode::Offline,
         };
         let params = effect_device_params(effect);
         if effect.bypass && !slot_lanes(index, Some(SlotControl::Enabled)) {

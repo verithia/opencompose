@@ -381,6 +381,9 @@ pub enum PluginCategory {
     Instrument,
     Effect,
     Analyzer,
+    /// A shell directory supplies a name and ID. Validate the requested
+    /// role against the selected device when its instance opens.
+    ShellChild,
     Other,
 }
 
@@ -705,6 +708,9 @@ pub fn effect_plugin_selector(reference: &str) -> (Option<PluginFormat>, &str) {
             .is_some_and(|extension| extension == "component")
     {
         return (Some(PluginFormat::Au), reference);
+    }
+    if reference.starts_with(vst2::shell::PREFIX) {
+        return (Some(PluginFormat::Vst2), reference);
     }
     if parse_vst3_class_selector(reference).is_some() {
         return (Some(PluginFormat::Vst3), reference);

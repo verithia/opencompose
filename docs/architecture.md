@@ -124,6 +124,20 @@ including the value to restore when a lane ends.
 
 ## 4. Mix through the graph
 
+### Native plugin lifetime
+
+A VST2 load carries the installation, optional shell child and rendering
+mode into the entry callback. Offline graphs and source lanes set the mode
+before activation so processors can apply controls synchronously. It
+survives worker changes, stopped probes and resets. Streaming instances
+continue to distinguish UI calls from realtime processing.
+
+A VST3 instance retains the factory until its component has terminated.
+On Windows the factory and derived interfaces share a lifetime for the
+successful `InitDll` call. After the final healthy interface release, the
+host calls the matching `ExitDll` when exported and keeps the library
+mapped. A native fault quarantines the session, including its exit call.
+
 ### Insert control order
 
 The [VST2 host](vst2.md) resolves explicit insert controls against the

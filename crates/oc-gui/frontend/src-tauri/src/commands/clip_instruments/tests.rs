@@ -257,6 +257,11 @@ fn catalog_omits_effects_missing_paths_and_ambiguous_plugin_ids() {
             ..entry.clone()
         },
     ];
+    let mut shell = entry.clone();
+    shell.format = PluginFormat::Vst2;
+    shell.category = PluginCategory::ShellChild;
+    shell.id = "vst2:shell:41424344".into();
+    assert_eq!(plugins(std::slice::from_ref(&shell))[0].id, shell.id);
     assert_eq!(plugins(&entries).len(), 2);
     entries.push(PluginInfo {
         id: "ONE".into(),

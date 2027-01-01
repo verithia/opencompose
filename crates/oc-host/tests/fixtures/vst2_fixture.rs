@@ -92,6 +92,12 @@ struct VstMidiEvent {
 }
 
 struct Fixture {
+    #[cfg(shell_mode)]
+    next_child: usize,
+    #[cfg(shell_mode)]
+    entry_level: isize,
+    #[cfg(shell_mode)]
+    child: i32,
     host: HostCallback,
     effect: *mut AEffect,
     params: [f32; 2],
@@ -348,7 +354,14 @@ unsafe extern "C" fn dispatcher(
 ) -> isize {
     let fixture = unsafe { &mut *((*effect).object as *mut Fixture) };
     match opcode {
-        0 => 1, // effOpen
+        0 => {
+            #[cfg(shell_mode)]
+            // SAFETY: effOpen receives our live fixture descriptor.
+            unsafe {
+                (*effect).num_params = 2;
+            }
+            1
+        }
         #[cfg(exit_on_close_mode)]
         1 => std::process::exit(79),
         #[cfg(not(exit_on_close_mode))]
@@ -456,6 +469,18 @@ unsafe extern "C" fn dispatcher(
                 1
             }
         }
+        #[cfg(shell_mode)]
+        70 => {
+            if fixture.next_child >= 2 {
+                return 0;
+            }
+            let id = [0x41424344i32, -2][fixture.next_child];
+            fixture.next_child += 1;
+            fixture.store_name(ptr, "Twin");
+            id as isize
+        }
+        #[cfg(shell_mode)]
+        35 if fixture.child == 0 => 10,
         35 => {
             #[cfg(any(instrument_mode, multi_out_mode))]
             {
@@ -516,6 +541,8 @@ unsafe extern "C" fn dispatcher(
             fixture.authored_setter_action = value as u32;
             1
         }
+        #[cfg(shell_mode)]
+        10005 => fixture.entry_level,
         10002 => fixture.authored_setter_calls as isize,
         10003 => fixture.authored_alternate_calls as isize,
         10004 => {
@@ -647,11 +674,43 @@ pub unsafe extern "C" fn VSTPluginMain(host: HostCallback) -> *mut AEffect {
         effect.num_outputs = 8;
     }
     effect.unique_id = 0x4f43_4632;
+    #[cfg(shell_mode)]
+    // SAFETY: The entry caller provides a live host callback. Both queries
+    // are synchronous and the feature string is static and NUL terminated.
+    let child = unsafe {
+        if host(
+            std::ptr::null_mut(),
+            37,
+            0,
+            0,
+            c"shellCategory".as_ptr().cast_mut().cast(),
+            0.0,
+        ) != 1
+        {
+            return std::ptr::null_mut();
+        }
+        host(std::ptr::null_mut(), 2, 0, 0, std::ptr::null_mut(), 0.0) as i32
+    };
+    #[cfg(shell_mode)]
+    if matches!(child, 0x41424344 | -2) {
+        effect.unique_id = child;
+        effect.num_params = 1;
+    }
     effect.version = 100;
     let effect_pointer = &mut *effect as *mut AEffect;
     let fixture = Box::new(Fixture {
         host,
         effect: effect_pointer,
+        #[cfg(shell_mode)]
+        next_child:0,
+        #[cfg(shell_mode)]
+        // SAFETY: VST2 allows the live entry callback to query its execution level before returning a descriptor.
+        entry_level: unsafe {host(std::ptr::null_mut(),23,0,0,std::ptr::null_mut(),0.0)},
+        #[cfg(shell_mode)]
+        child,
+        #[cfg(shell_mode)]
+        params:if child == -2 {[0.25,0.0]}else{[0.5,0.0]},
+        #[cfg(not(shell_mode))]
         params: [0.5, 0.0],
         #[cfg(program_bank_mode)]
         program_index: 0,

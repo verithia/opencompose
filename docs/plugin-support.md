@@ -13,9 +13,10 @@ has been tested with. Design provenance is not recorded in this chapter; see
 ## How a hosted plugin becomes a device
 
 1. **Scan.** The scanner enumerates the platform's plugin directories and writes
-   a stable id per bundle: `vst3:`/`vst2:` plus a lowercased name, the CLAP
-   descriptor id, the AudioComponent description, or the LV2 URI. A project
-   addresses the plugin by that id.
+   one entry per device. A VST3 class has a class ID. A standalone VST2
+   device uses a name-based ID. A VST2 shell lists each child by its own
+   four-byte ID. CLAP uses the descriptor ID, AU the AudioComponent
+   description and LV2 the plugin URI.
 2. **Inventory.** On load the host calls the plugin's parameter API
    (`getParameterInfo` for VST3) once per parameter and records the id, the name,
    the step count and the default. Units are not a separate field in VST3; the
@@ -131,6 +132,19 @@ about their meaning:
   the process, because rendering is not sandboxed; scanning is.
 
 A plugin graduates to *verified* when the host has been measured against it.
+
+## Choosing a device inside a VST2 shell
+
+Rescan the plugin folder, then choose the child by name in the instrument
+or effect browser. Scanning reads the directory without opening each child.
+The shell supplies names and IDs only. The browser offers the children in
+both pickers and the host checks the selected device's actual ports on load.
+
+Use the scanned ID in a project, for example `vst2:shell:41424344`. The eight
+hex digits identify one child. When several installations export the same
+ID, use the complete selector from the scan, including the `@path` suffix.
+A path alone cannot choose a child. If the selected child is missing, the
+host refuses to apply its saved state to a sibling.
 
 ## What "verified" means
 

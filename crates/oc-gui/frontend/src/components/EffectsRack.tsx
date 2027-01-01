@@ -1,3 +1,4 @@
+import { pluginMatchesRole } from "../stores/pluginRole";
 /**
  * Effect chain for a track/bus/master. The add menu lists the built-in devices
  * and the scanned plugin effects; existing plugin effects keep their raw
@@ -90,7 +91,7 @@ export function EffectsRack(props: {
     void scanPlugins(false)
       .then((found) => setPlugins(
         found
-          .filter((plugin) => plugin.category === "Effect")
+          .filter((plugin) => pluginMatchesRole(plugin, "Effect"))
           .map(({ id, name, vendor, format }) => ({ id, name, vendor, format })),
       ))
       // A failed scan leaves the built-in devices; the plugin browser reports it.

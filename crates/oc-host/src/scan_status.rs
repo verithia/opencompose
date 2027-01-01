@@ -346,7 +346,7 @@ pub fn merge_inventory(
         }
     }
 
-    crate::plugin_identity::qualify_vst3_installations(&mut plugins);
+    crate::plugin_identity::qualify_installations(&mut plugins);
     InventorySnapshot {
         generation,
         roots,

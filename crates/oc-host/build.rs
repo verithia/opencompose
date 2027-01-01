@@ -10,7 +10,8 @@ use std::process::Command;
 
 const VST2_CALLBACK_CAPACITY: usize = 1024;
 
-const VARIANTS: [(&str, &str); 8] = [
+const VARIANTS: [(&str, &str); 9] = [
+    ("shell", "OpenCompose Shell Fixture"),
     ("gain", "OpenCompose Gain Fixture"),
     ("sidechain", "OpenCompose Sidechain Fixture"),
     ("program_bank", "OpenCompose Program Bank Fixture"),

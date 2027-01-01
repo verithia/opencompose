@@ -58,28 +58,56 @@ pub fn vst3_load_selector(info: &PluginInfo) -> &str {
     }
 }
 
-/// A published VST3 descriptor carries its installation qualifier when needed.
+/// A published descriptor carries its installation qualifier when needed.
 pub fn persisted_plugin_selector(info: &PluginInfo) -> String {
     info.id.clone()
 }
 
-pub(crate) fn qualify_vst3_installations(plugins: &mut [PluginInfo]) {
+/// Qualify only classes installed in multiple bundles. A sibling in the
+/// same library is a distinct class, even when both display names match.
+pub(crate) fn qualify_installations(plugins: &mut [PluginInfo]) {
     use std::collections::{HashMap, HashSet};
-    let mut paths: HashMap<_, HashSet<_>> = HashMap::new();
-    for info in plugins.iter() {
-        if let Some(class) = parse_vst3_class_selector(&info.id) {
-            paths
-                .entry(class.cid)
-                .or_default()
-                .insert(info.path.clone());
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    enum Class {
+        Vst2(crate::vst2::shell::ShellId),
+        Vst3([u8; 16]),
+    }
+    fn identity(plugin: &PluginInfo) -> Option<(Class, bool)> {
+        match plugin.format {
+            PluginFormat::Vst2 => crate::vst2::shell::parse(&plugin.id)
+                .map(|(id, path)| (Class::Vst2(id), path.is_some())),
+            PluginFormat::Vst3 => parse_vst3_class_selector(&plugin.id)
+                .map(|id| (Class::Vst3(id.cid), id.bundle.is_some())),
+            _ => None,
         }
     }
-    for info in plugins {
-        if let Some(class) = parse_vst3_class_selector(&info.id)
-            && class.bundle.is_none()
-            && paths[&class.cid].len() > 1
+
+    let mut first = HashMap::new();
+    let mut duplicates = HashSet::new();
+    for info in plugins.iter() {
+        if let Some((id, _)) = identity(info)
+            && *first.entry(id).or_insert(&info.path) != &info.path
         {
-            info.id = format!("{}#{}", info.id, bundle_key(Path::new(&info.path)));
+            duplicates.insert(id);
+        }
+    }
+    if duplicates.is_empty() {
+        return;
+    }
+    for info in plugins {
+        if let Some((id, false)) = identity(info)
+            && duplicates.contains(&id)
+        {
+            match id {
+                Class::Vst2(_) => {
+                    info.id.push('@');
+                    info.id.push_str(&info.path);
+                }
+                Class::Vst3(_) => {
+                    info.id.push('#');
+                    info.id.push_str(&bundle_key(Path::new(&info.path)));
+                }
+            }
         }
     }
 }

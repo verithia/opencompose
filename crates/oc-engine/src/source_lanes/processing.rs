@@ -20,10 +20,21 @@ pub fn effect_chain_with_resources(
     sample_rate: u32,
     resource_root: Option<&Path>,
 ) -> Result<crate::graph::EffectChain, String> {
+    build_effect_chain(project, lane, sample_rate, resource_root, false)
+}
+
+pub(crate) fn build_effect_chain(
+    project: &Project,
+    lane: &Track,
+    sample_rate: u32,
+    resource_root: Option<&Path>,
+    offline: bool,
+) -> Result<crate::graph::EffectChain, String> {
     let chain = crate::graph::EffectChain::try_from_effects_with_resources(
         &super::effects(project, lane),
         sample_rate,
         resource_root,
+        offline,
     )?;
     if chain.has_sidechain() {
         return Err("Source effect sidechains must be placed on the parent mixer track".into());

@@ -55,6 +55,8 @@ impl BridgedVst3Insert {
         let state = setup.state.unwrap_or_default();
         let init = Init {
             version: VST3_VERSION,
+            child: None,
+            offline: false,
             role: Role::Insert,
             plugin: setup
                 .path

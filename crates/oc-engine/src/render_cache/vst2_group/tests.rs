@@ -3,6 +3,8 @@ use oc_host::preset_parameters::ParameterWriteDomain;
 use oc_host::vst2::{Vst2AuthoredClaim, Vst2AuthoredInput};
 fn plan() -> Vst2OwnedAuthoredPlan {
     Vst2OwnedAuthoredPlan {
+        child: None,
+        offline: false,
         path: "controlled-native-source".into(),
         sample_rate: 48_000,
         max_frames: 512,
@@ -20,6 +22,9 @@ fn vst2_group_shared_initialization_refuses_state_and_track_parameter_loss() {
     let left = plan();
     let mut right = plan();
     assert!(require_shared_initialization(&left, &right).is_ok());
+    right.child = std::num::NonZeroI32::new(1);
+    assert!(require_shared_initialization(&left, &right).is_err());
+    right = plan();
     right.parameters[0].native_value = Some(0.75);
     assert!(require_shared_initialization(&left, &right).is_err());
     right = plan();

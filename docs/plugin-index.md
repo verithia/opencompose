@@ -321,6 +321,10 @@ that format when the download contains exactly one plugin:
 | `lv2` | `Name.lv2` bundle | the plugin URI from `manifest.ttl`, e.g. `https://…` or `urn:…` |
 | `standalone` | a runnable application | not addressable from a project |
 
+Leave `plugin_id` unset for a VST2 shell. After installation the host
+[scans its children](plugin-support.md#choosing-a-device-inside-a-vst2-shell)
+and supplies the individual selectors.
+
 `plugin_id` is optional and follows the same rules: a `vst2:`/`vst3:` prefix plus
 a lowercase slug, or an absolute URI for `lv2`. LV2 URIs are read from
 `manifest.ttl`, so they are recorded when the download ships one plugin; a VST2 id

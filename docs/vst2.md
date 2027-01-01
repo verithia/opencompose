@@ -13,10 +13,11 @@ VST3 and AudioUnit. A VST2 plugin is a first-class preset source and effect:
     - plugin("vst2.vst2:comp_3"):
 ```
 
-The `plugin:` value is the same identifier any other format uses: the scanner
-id (`vst2:<name>`), the bundle path, the bundle basename or the display name.
-The effect form prefixes the id with `vst2.` so the renderer knows which host
-to call, exactly like `vst3.` and `clap.` effects.
+A standalone device accepts its scan ID (`vst2:<name>`), bundle path,
+basename or an unambiguous display name. Use the `vst2.` prefix on effects
+to specify the format. A shell child has a format-qualified ID of its own,
+for example `plugin("vst2:shell:41424344")`. Use the same ID in the
+instrument preset's `plugin:` field.
 
 ## Search paths
 
@@ -88,6 +89,15 @@ Scanner metadata: display name, vendor, product, VST version, parameter count,
 channel counts, category (`effGetPlugCategory`, with `inputs == 0` and the
 synth flag as fallback) and a state fingerprint in `state_abi`.
 
+For a shell, the scanner asks the directory for each child ID and name
+without instantiating its children. It rejects duplicate IDs and more
+than 4,096 entries. The directory itself cannot be inserted. On selection,
+the host answers `audioMasterCurrentId` with the requested ID from entry
+onward and checks the opened descriptor before restoring any state.
+A child can publish its parameters during `effOpen`. See
+[child selection](plugin-support.md#choosing-a-device-inside-a-vst2-shell)
+for duplicate installations.
+
 ## Streaming and offline rendering
 
 Native-architecture VST2 plugins process in the host. Use a qualified output entry such as `- drums.out4 | routes: [room]` to route an auxiliary pair. See [Multi-output instruments](multi-output-routing.md).
@@ -142,8 +152,6 @@ pairs requested by the project.
 - **One stereo sidechain.** Four-input effects can take a separate stereo
   key on channels 3 and 4. Without a route that input receives silence.
 - **Float32 only.** The double-precision entry point is detected but not used.
-- **Shell plugins are unsupported.** One bundle is one plugin; the host reports
-  no current shell id.
 - **Block-quantized automation.** VST2 has no sample-accurate parameter events;
   an automation change lands at the start of the block it falls in.
 - **Playback trust boundary.** Scanning is crash-isolated, but a plugin that

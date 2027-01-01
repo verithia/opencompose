@@ -685,3 +685,118 @@ fn module_lifetime_pins_closed_instance() {
     // pinned code outlive synchronous CLOSE of this callable-code probe.
     unsafe { close_effect(effect, dispatcher, &host, false) };
 }
+
+#[test]
+fn shell_siblings_keep_their_own_callback_and_audio() {
+    let path = fixture("OpenCompose Shell Fixture").expect("shell fixture");
+    let inventory = scan::scan_bundle(&path).unwrap();
+    assert_eq!(inventory.len(), 2);
+    for (index, id) in ["vst2:shell:41424344", "vst2:shell:fffffffe"]
+        .into_iter()
+        .enumerate()
+    {
+        let info = &inventory[index];
+        assert_eq!(info.id, id);
+        assert_eq!(info.name, "Twin");
+        assert_eq!(
+            crate::effect_plugin_selector(id),
+            (Some(PluginFormat::Vst2), id)
+        );
+        let query = crate::resolution::PluginQuery::parse(id).unwrap();
+        assert_eq!(
+            crate::resolution::resolve_plugin(&inventory, &query, PluginFormat::Vst2)
+                .unwrap()
+                .id,
+            id
+        );
+    }
+    let mut siblings = inventory
+        .iter()
+        .map(|info| Vst2Instance::load_target(Vst2Target::from_info(info), 48_000, 64).unwrap())
+        .collect::<Vec<_>>();
+    for (instance, value) in siblings.iter_mut().zip([0.25, 0.125]) {
+        assert_eq!(instance.param_count(), 2);
+        assert_eq!(
+            host_opcode(
+                &instance.host,
+                abi::host_op::CURRENT_ID,
+                0,
+                std::ptr::null_mut(),
+                0.0
+            ) as i32,
+            instance.host.child.unwrap().get()
+        );
+        let mut block = constant(64, 0.25);
+        instance
+            .process_effect_into(&mut block, 48000, None)
+            .unwrap();
+        assert!(block.iter().all(|&x| x == value));
+    }
+    let other = path.with_file_name("other.dll");
+    let mut duplicate = inventory[0].clone();
+    duplicate.path = other.display().to_string();
+    let mut both = inventory.clone();
+    both.push(duplicate);
+    crate::plugin_identity::qualify_installations(&mut both);
+    assert!(both[0].id.ends_with(&both[0].path));
+    assert_eq!(both[1].id, inventory[1].id);
+    let resolve = |id: &str| {
+        let query = crate::resolution::PluginQuery::parse(id).unwrap();
+        crate::resolution::resolve_plugin(&both, &query, PluginFormat::Vst2)
+    };
+    for selector in [
+        path.to_str().unwrap(),
+        "Twin",
+        "vst2:shell:41424344",
+        "vst2:shell:00000000",
+        "vst2:shell:123",
+        "vst2:shell:00000001",
+    ] {
+        assert!(resolve(selector).is_none(), "{selector}");
+    }
+    let qualified = format!("{}@{}", inventory[0].id, path.display());
+    assert_eq!(resolve(&qualified).unwrap().path, inventory[0].path);
+    assert!(Vst2Instance::load(&path, 48000, 64).is_err());
+    let bad = Vst2Target::new(&path, "vst2:shell:48484848");
+    assert!(
+        Vst2Instance::load_prepared_target(bad, 48000, 64, |_| panic!(
+            "wrong child received state"
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn offline_level_is_visible_at_entry_and_survives_the_insert_probe() {
+    let path = fixture_or_skip!("OpenCompose Shell Fixture");
+    for offline in [true, false] {
+        let target = Vst2Target {
+            offline,
+            ..Vst2Target::new(&path, "vst2:shell:41424344")
+        };
+        let mut device = Vst2Instance::load_prepared_target(target, 44100, 512, |d| {
+            d.prepare_insert_controls(&[("Gain".into(), 0.0)], true, None)
+        })
+        .unwrap();
+        let expected = if offline {
+            abi::process_level::OFFLINE
+        } else {
+            abi::process_level::USER
+        };
+        assert_eq!(
+            device.dispatch(10005, 0, 0, std::ptr::null_mut()),
+            expected as isize
+        );
+        device.reset();
+        assert_eq!(
+            host_opcode(
+                &device.host,
+                abi::host_op::GET_CURRENT_PROCESS_LEVEL,
+                0,
+                std::ptr::null_mut(),
+                0.0
+            ),
+            expected as isize
+        );
+    }
+}

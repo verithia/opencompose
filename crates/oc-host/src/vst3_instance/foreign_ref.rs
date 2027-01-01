@@ -246,11 +246,20 @@ impl Drop for InitializationGuard {
 
 /// Callback backing must remain live when any foreign owner is quarantined.
 pub(super) struct HostBacking {
+    #[cfg(any(windows, test))]
+    pub module_exit: Option<unsafe extern "C" fn() -> bool>,
     pub host: ManuallyDrop<Option<ComWrapper<Vst3Host>>>,
     pub failure: Arc<Vst3Failure>,
 }
 impl Drop for HostBacking {
     fn drop(&mut self) {
+        // This Arc is shared by the factory and every derived interface.
+        // Release the logical module session only after the last Release.
+        // Quarantine also forbids ExitDll and retains the callback owner.
+        #[cfg(any(windows, test))]
+        if let Some(exit) = self.module_exit {
+            let _ = module_loader::exit_symbol(exit as *mut c_void, &self.failure);
+        }
         if !self.failure.failed() {
             // SAFETY: all foreign refs declared after this backing were retired
             // without a native failure; this releases the owned host exactly once.

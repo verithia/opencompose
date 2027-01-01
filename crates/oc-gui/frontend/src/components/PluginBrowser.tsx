@@ -1,3 +1,4 @@
+import { pluginMatchesRole } from "../stores/pluginRole";
 import { createSignal, createMemo, onCleanup, onMount, For, Show, type JSX } from "solid-js";
 import { listen } from "@tauri-apps/api/event";
 import { store } from "../stores/project";
@@ -154,7 +155,7 @@ export function PluginBrowser() {
     const cat = categoryFilter();
     return plugins().filter((p) => {
       if (fmt !== "all" && p.format !== fmt) return false;
-      if (cat !== "all" && p.category !== cat) return false;
+      if (cat !== "all" && !pluginMatchesRole(p, cat)) return false;
       if (q && !p.name.toLowerCase().includes(q) && !p.vendor.toLowerCase().includes(q)) return false;
       return true;
     });
@@ -210,7 +211,7 @@ export function PluginBrowser() {
 
   /** Add a track using this plugin as its instrument */
   const handleAddTrack = async (plugin: PluginInfo) => {
-    if (plugin.category !== "Instrument" || addingTrack()) return;
+    if (!pluginMatchesRole(plugin, "Instrument") || addingTrack()) return;
     const source = ({ Vst3: "vst3", Vst2: "vst2", Clap: "clap", Au: "au", Lv2: "lv2", Internal: "builtin" } as Record<string, string>)[plugin.format];
     if (!source) return;
     setAddingTrack(true);
@@ -226,7 +227,7 @@ export function PluginBrowser() {
   /** Insert this effect into the selected track's FX chain. */
   const handleAddEffect = async (plugin: PluginInfo) => {
     const index = store.selectedTrackIndex();
-    if (plugin.category !== "Effect" || index === null || addingEffect()) return;
+    if (!pluginMatchesRole(plugin, "Effect") || index === null || addingEffect()) return;
     setAddingEffect(plugin.id);
     setEffectError(null);
     try {
@@ -459,14 +460,14 @@ export function PluginBrowser() {
           {(plugin) => (
             <div
               class="plugin-item"
-              role={plugin.category === "Instrument" ? "button" : "group"}
-              tabIndex={plugin.category === "Instrument" ? 0 : undefined}
-              aria-label={plugin.category === "Instrument"
+              role={pluginMatchesRole(plugin, "Instrument") ? "button" : "group"}
+              tabIndex={pluginMatchesRole(plugin, "Instrument") ? 0 : undefined}
+              aria-label={pluginMatchesRole(plugin, "Instrument")
                 ? i18n.t("plugin.addTrackFrom", { name: plugin.name })
                 : i18n.t("plugin.effectRow", { name: plugin.name })}
               {...useTooltip(() => plugin.path || plugin.id)}
-              aria-disabled={plugin.category === "Instrument" ? addingTrack() : undefined}
-              onDblClick={() => void handleAddTrack(plugin)}
+              aria-disabled={pluginMatchesRole(plugin, "Instrument") ? addingTrack() : undefined}
+              onDblClick={(event) => { if (!(event.target as Element).closest("button")) void handleAddTrack(plugin); }}
               onContextMenu={(event) => {
                 event.preventDefault();
                 openContextMenu({
@@ -474,7 +475,7 @@ export function PluginBrowser() {
                   y: event.clientY,
                   items: [
                     { type: "heading", label: plugin.name },
-                    ...(plugin.category === "Instrument"
+                    ...(pluginMatchesRole(plugin, "Instrument")
                       ? [{
                         label: i18n.t("browse.addTrack"),
                         onSelect: () => void handleAddTrack(plugin),
@@ -495,7 +496,7 @@ export function PluginBrowser() {
                 });
               }}
               onKeyDown={(event) => {
-                if (plugin.category !== "Instrument") return;
+                if (event.target !== event.currentTarget || !pluginMatchesRole(plugin, "Instrument")) return;
                 if (event.key !== "Enter" && event.key !== " ") return;
                 event.preventDefault();
                 if (!event.repeat) void handleAddTrack(plugin);
@@ -507,7 +508,7 @@ export function PluginBrowser() {
                 <div class="plugin-item-vendor">{plugin.vendor || "OpenCompose"}</div>
               </div>
               <span class="plugin-item-format">{pluginFormatLabel(plugin.format)}</span>
-              <Show when={plugin.category === "Effect"}>
+              <Show when={pluginMatchesRole(plugin, "Effect")}>
                 <button
                   class="toolbar-btn plugin-item-add"
                   style={{ width: "auto", padding: "0 8px", "font-size": "var(--font-size-sm)" }}

@@ -123,7 +123,10 @@ fn plugins(inventory: &[PluginInfo]) -> Vec<Plugin> {
         .iter()
         .filter(|p| {
             p.format != PluginFormat::Internal
-                && p.category == PluginCategory::Instrument
+                && matches!(
+                    p.category,
+                    PluginCategory::Instrument | PluginCategory::ShellChild
+                )
                 && !p.id.trim().is_empty()
                 && !p.name.trim().is_empty()
                 && !ambiguous.contains(&key(p))
@@ -322,7 +325,11 @@ pub(super) fn build_new_preset(
             let snapshot = snapshot.ok_or_else(stale_inventory)?;
             let info = oc_host::resolve_inventory_selector(&snapshot.plugins, format, &plugin_id)
                 .filter(|info| {
-                    snapshot.bundle_available(info) && info.category == PluginCategory::Instrument
+                    snapshot.bundle_available(info)
+                        && matches!(
+                            info.category,
+                            PluginCategory::Instrument | PluginCategory::ShellChild
+                        )
                 })
                 .ok_or_else(stale_inventory)?;
             if !Path::new(&info.path).exists() {

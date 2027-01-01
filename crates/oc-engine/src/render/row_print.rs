@@ -19,7 +19,12 @@ pub fn row_print_tail_seconds(
             }
         }
         RowTaps::Processed(inserts) => {
-            let graph = AudioGraph::try_from_project_with_resources(score, rate, &[], root, None)?;
+            let graph = AudioGraph::try_from_offline_view(
+                crate::graph::GraphProject::mixer(score),
+                rate,
+                &[],
+                root,
+            )?;
             if graph.track_chains.len() != inserts.len() {
                 return Err("Source and insert counts differ".into());
             }

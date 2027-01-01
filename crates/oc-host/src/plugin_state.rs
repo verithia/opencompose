@@ -329,6 +329,16 @@ fn state_identity_from_selectors(
     if stored == expected {
         return Some(true);
     }
+    if format == PluginFormat::Vst2
+        && [stored, expected]
+            .iter()
+            .any(|id| id.starts_with(crate::vst2::shell::PREFIX))
+    {
+        // Installation qualifiers disambiguate lookup. A bank belongs to the
+        // child, and must never fall back to a normalized display name.
+        let child = |selector: &str| crate::vst2::shell::parse(selector).map(|(id, _)| id);
+        return Some(child(stored).is_some_and(|id| Some(id) == child(expected)));
+    }
     if format != PluginFormat::Vst3 {
         return Some(identifier_key(stored) == identifier_key(expected));
     }
@@ -624,6 +634,20 @@ pub fn apply_vst2_to_vst3_migration(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shell_state_matches_only_the_selected_child() {
+        let accepts = |stored| {
+            super::state_identity_from_selectors(
+                super::PluginFormat::Vst2,
+                stored,
+                "vst2:shell:41424344@/plugins/devices.vst",
+            )
+        };
+        assert_eq!(accepts("vst2:shell:41424344"), Some(true));
+        assert_eq!(accepts("vst2:shell:41424345"), Some(false));
+        assert_eq!(accepts("vst2:devices"), Some(false));
+    }
+
     use oc_dsl::ast::{ParamValue, PresetDef};
 
     use super::*;

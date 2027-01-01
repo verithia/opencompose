@@ -161,7 +161,20 @@ fn enter_symbol(
     }
 }
 
-fn exit_symbol(exit: *mut c_void, failure: &Vst3Failure) -> Result<(), String> {
+/// # Safety
+/// A non-null symbol must be the resident module's bool(void) exit export.
+#[cfg(any(windows, test))]
+unsafe fn module_exit_callback(symbol: *mut c_void) -> Option<unsafe extern "C" fn() -> bool> {
+    std::ptr::NonNull::new(symbol).map(|pointer| {
+        // SAFETY: the loader verified a non-null export with this ABI. The
+        // callback remains behind the same native exception barrier as entry.
+        unsafe {
+            std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> bool>(pointer.as_ptr())
+        }
+    })
+}
+
+pub(super) fn exit_symbol(exit: *mut c_void, failure: &Vst3Failure) -> Result<(), String> {
     healthy(failure)?;
     // SAFETY: fixed ModuleExit/ExitDll/bundleExit exports all have bool(void)
     // ABI; the module remains loaded and completed entry successfully.
@@ -216,6 +229,7 @@ const EXIT_NAME: &CStr = c"ModuleExit";
 pub(super) fn load_factory(
     path: &Path,
     failure: &Arc<Vst3Failure>,
+    host: Option<ComWrapper<Vst3Host>>,
 ) -> Result<(Vst3ForeignRef<IPluginFactory>, *mut c_void), String> {
     healthy(failure)?;
     let binary = crate::bundle::binary_path(path).ok_or_else(|| {
@@ -261,7 +275,23 @@ pub(super) fn load_factory(
                 drop(factory);
                 return Err(error);
             }
-            Ok((factory, handle))
+            // Keep the library mapped as before. On Windows InitDll also
+            // acquires a logical session, which must end before process exit.
+            let backing = Arc::new(HostBacking {
+                host: ManuallyDrop::new(host),
+                failure: Arc::clone(failure),
+                #[cfg(all(test, not(windows)))]
+                module_exit: None,
+                #[cfg(windows)]
+                module_exit: if entered {
+                    // SAFETY: the successful loader reference remains resident.
+                    // ExitDll has the bool(void) ABI used by the guarded shim.
+                    unsafe { module_exit_callback(symbol(handle, EXIT_NAME)) }
+                } else {
+                    None
+                },
+            });
+            Ok((factory.with_backing(backing), handle))
         }
         Err(error) => {
             #[cfg(target_os = "macos")]

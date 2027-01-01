@@ -27,7 +27,7 @@ pub fn inspect_plugin_parameters(info: &PluginInfo) -> Result<PluginParameterInv
     let class = if info.format == PluginFormat::Vst3 {
         crate::vst3_load_selector(info)
     } else {
-        &info.name
+        &info.id
     };
     match ScanRuntime::for_bundle(path, info.format) {
         ScanRuntime::Native => load(path, format, class),
@@ -90,7 +90,8 @@ fn query_helper(
 fn load(path: &Path, format: &str, class: &str) -> Result<PluginParameterInventory, String> {
     match format {
         "vst2" => {
-            let instance = Vst2Instance::load(path, 48_000, 512)?;
+            let instance =
+                Vst2Instance::load_target(crate::vst2::Vst2Target::new(path, class), 48_000, 512)?;
             Ok(PluginParameterInventory::Vst2(instance.get_params()))
         }
         "vst3" => {

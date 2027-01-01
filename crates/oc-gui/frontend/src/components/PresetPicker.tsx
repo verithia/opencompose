@@ -1,3 +1,4 @@
+import { pluginMatchesRole } from "../stores/pluginRole";
 /**
  * PresetPicker — macOS Launchpad-style grid for choosing a new preset.
  *
@@ -112,7 +113,7 @@ export function PresetPicker(props: PresetPickerProps) {
     setScanError(null);
     try {
       const plugins = await api.scanPlugins(rescan);
-      setClapPlugins(plugins.filter((p) => p.category === "Instrument"));
+      setClapPlugins(plugins.filter((p) => pluginMatchesRole(p, "Instrument")));
     } catch (e) { setScanError(String(e)); }
     setScanning(false);
   };

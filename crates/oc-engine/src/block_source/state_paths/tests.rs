@@ -30,10 +30,17 @@ fn bytes(project: &Project, root: Option<&Path>) -> Vec<u8> {
         Some("test.instrument"),
         &preset.name,
     );
-    streaming_vst2_request(Path::new("unused"), &params, &context, root, 48_000, 4096)
-        .unwrap()
-        .state
-        .unwrap()
+    streaming_vst2_request(
+        Path::new("unused").into(),
+        &params,
+        &context,
+        root,
+        48_000,
+        4096,
+    )
+    .unwrap()
+    .state
+    .unwrap()
 }
 
 #[test]

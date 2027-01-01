@@ -14,6 +14,8 @@ fn counts(count: Count) -> [u64; 9] {
 fn plan(fixture: &Fixture, names: Vec<String>, points: usize) -> Vst2RuntimePreparationPlan {
     Vst2RuntimePreparationPlan {
         plugin: Vst2OwnedAuthoredPlan {
+            child: None,
+            offline: false,
             path: fixture.path.clone(),
             sample_rate: 48_000,
             max_frames: 64,

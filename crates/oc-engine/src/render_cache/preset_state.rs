@@ -193,7 +193,7 @@ pub(crate) fn vst2_bridge_parameters(
 }
 
 pub(crate) fn streaming_vst2_request(
-    path: &Path,
+    target: oc_host::vst2::Vst2Target<'_>,
     params: &[(String, ParamValue)],
     context: &PluginStateContext<'_>,
     resource_root: Option<&Path>,
@@ -214,7 +214,9 @@ pub(crate) fn streaming_vst2_request(
         })
         .collect();
     Ok(Vst2OwnedAuthoredPlan {
-        path: path.to_path_buf(),
+        child: target.child,
+        offline: target.offline,
+        path: target.path.to_path_buf(),
         sample_rate,
         max_frames,
         state,

@@ -15,6 +15,7 @@ pub(crate) use source_inserts::{SourceInsertLanes, SourceInsertOptions, process_
 
 #[cfg(feature = "plugin-host")]
 pub(crate) use processing::align;
+pub(crate) use processing::build_effect_chain;
 pub use processing::{effect_chain, effect_chain_with_resources};
 
 use std::borrow::Cow;
