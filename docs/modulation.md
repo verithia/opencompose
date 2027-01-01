@@ -222,7 +222,7 @@ voice destinations in the current sample.
 
 ### LFO rate modulation
 
-Routes can target the Hz control of LFO 1 through LFO 10. The rate changes on
+Routes can target the rate of LFO 1 through LFO 10. The rate changes on
 the shared instrument clock, so each sounding voice hears the same resulting
 LFO. Choose a macro, an LFO, the step modulator or the mod wheel for either
 input. The mod wheel uses the highest value across MIDI channels. Routes
@@ -230,15 +230,22 @@ with a per-note source have no effect.
 
 After polarity, auxiliary scaling, curve and slew, add the route signals in
 octaves. A total of +1 doubles the base rate and −1 halves it. OpenSynth
-clamps the result to the rate control's range and then applies the ×10 switch.
-A zero base rate stays stopped. Tempo-synced LFOs keep their selected division.
+clamps a free-running rate to the rate control's range and then applies the
+×10 switch. A zero free-running rate stays stopped. In sync mode the offset
+scales the rate from the current tempo and the selected straight, dotted or
+triplet division. The selected division stays in place, and the ×10 switch
+applies only in free-running mode.
 
 Each sample advances the current phase by the effective rate. Adjusting a
 rate or route leaves the phase in place. Note retrigger retains its usual
 phase reset. Rate routes read LFO source values from the preceding sample,
-including when an LFO modulates its own rate. When you import supported rate
-routes, OpenSynth retains the signed normalized amount and reports that its
-octave-based response is an approximation.
+including when an LFO modulates its own rate. Imported synced routes can
+retain a rhythmic grid. Their summed modulation shifts the grid position
+and picks a division at each step. That division still follows the current
+tempo. Changing the selected sync division in OpenSynth switches that LFO
+to continuous octave modulation. Imported free-rate routes can retain a
+normalized rate control. Their sum shifts the control position before it
+maps to Hz. A positive offset can start a clock whose authored rate is zero.
 
 ### Macro modulation
 

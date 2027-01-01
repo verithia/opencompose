@@ -106,6 +106,9 @@ impl SynthPatch {
                     "sample sources require a native state document, not numeric export".into(),
                 );
             }
+            if p.lfo_rate_states.iter().any(Option::is_some) {
+                return Err("LFO rate state requires a native state document".into());
+            }
             if p.lfo_path_y.iter().any(Option::is_some) {
                 return Err("LFO path Y requires a native state document".into());
             }
@@ -613,6 +616,13 @@ pub(super) fn validate_signal_patch(p: &SynthPatch) -> Result<(), String> {
         || p.step_division > 5
     {
         return Err("invalid discrete control".into());
+    }
+    if p.lfo_rate_states
+        .iter()
+        .flatten()
+        .any(|state| !state.is_valid())
+    {
+        return Err("invalid LFO sync grid position".into());
     }
     for (values, lo) in [(&p.macros[..], 0.0), (&p.step_values[..], -1.0)] {
         if values

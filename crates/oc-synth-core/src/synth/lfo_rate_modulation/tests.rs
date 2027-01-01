@@ -141,9 +141,9 @@ fn lfo_rate_integrates_previous_lfo_output_without_jumping_phase() {
 }
 
 #[test]
-fn lfo_rate_leaves_synced_stopped_and_per_voice_routes_ineffective() {
+fn lfo_rate_leaves_stopped_and_per_voice_routes_ineffective() {
     for (sync, hz, source, auxiliary) in [
-        (true, 5.0, ModSource::Macro1, None),
+        (true, 5.0, ModSource::AmpEnvelope, None),
         (false, 0.0, ModSource::Macro1, None),
         (false, 5.0, ModSource::AmpEnvelope, None),
         (false, 5.0, ModSource::Macro1, Some(ModSource::Velocity)),
@@ -158,6 +158,125 @@ fn lfo_rate_leaves_synced_stopped_and_per_voice_routes_ineffective() {
             ..rate(source, 1.0)
         });
         assert_eq!(render(patch), unrouted);
+    }
+}
+
+#[test]
+fn lfo_rate_synced_pcm_matches_clock_from_legacy_and_straight_divisions() {
+    for sync_div in [
+        None,
+        Some(
+            LFO_SYNC_DIVISIONS
+                .iter()
+                .position(|&beats| beats == 1.0)
+                .unwrap(),
+        ),
+    ] {
+        let mut synced = patch();
+        synced.lfo_rate = 0.0; // The unused free clock may be stopped.
+        synced.lfo_rate_x10 = true;
+        synced.lfo_sync = true;
+        synced.lfo_division = 2;
+        synced.lfo_sync_div = sync_div;
+        let unrouted = render(synced.clone());
+        synced.mod_routes.push(rate(ModSource::Constant, 1.0));
+        let output = render(synced);
+        let mut expected = patch();
+        expected.lfo_rate = 4.0; // 120 BPM, one beat per cycle, doubled.
+        assert_eq!(output, render(expected));
+        assert_ne!(output, unrouted);
+    }
+}
+
+#[test]
+fn lfo_rate_synced_dotted_and_triplet_clocks_follow_live_tempo() {
+    let mut patch = patch();
+    patch.lfo_sync = true;
+    patch.lfo_sync_div = Some(
+        LFO_SYNC_DIVISIONS
+            .iter()
+            .position(|&beats| beats == 1.5)
+            .unwrap(),
+    );
+    patch.extra_lfos[8].sync = true;
+    patch.extra_lfos[8].sync_div = Some(
+        LFO_SYNC_DIVISIONS
+            .iter()
+            .position(|&beats| beats == 2.0 / 3.0)
+            .unwrap(),
+    );
+    patch.mod_routes = vec![
+        rate(ModSource::ModWheel, 1.0),
+        ModRoute {
+            destination: ModDestination::Lfo10Rate,
+            ..rate(ModSource::ModWheel, -1.0)
+        },
+    ];
+    let mut synth = OpenSynth::new(patch);
+    voice_on(&mut synth);
+    for (tempo, wheel, dotted_hz, triplet_hz) in [
+        (90.0, 0, 1.0, 2.25),
+        (90.0, 127, 2.0, 1.125),
+        (150.0, 127, 2.5 / 1.5 * 2.0, 1.875),
+        (150.0, 0, 2.5 / 1.5, 3.75),
+    ] {
+        let dotted_phase = synth.lfo_phase_accumulator;
+        let triplet_phase = synth.extra_lfo_phase_accumulators[8];
+        synth.set_tempo(tempo, SR).unwrap();
+        synth.set_mod_wheel(0, wheel);
+        assert_eq!(synth.lfo_phase_accumulator, dotted_phase);
+        assert_eq!(synth.extra_lfo_phase_accumulators[8], triplet_phase);
+        synth.next_stereo(SR);
+        assert_eq!(
+            synth.lfo_phase_accumulator.wrapping_sub(dotted_phase),
+            phase_increment_scaled(dotted_hz, INV_SR)
+        );
+        assert_eq!(
+            synth.extra_lfo_phase_accumulators[8].wrapping_sub(triplet_phase),
+            phase_increment_scaled(triplet_hz, INV_SR)
+        );
+    }
+}
+
+#[test]
+fn lfo_rate_source_grid_steps_without_phase_jumps_and_matches_rendered_pcm() {
+    for (step, dotted, triplet, expected) in [
+        (21, false, false, [2.0, 4.0, 16.0, 0.5, 0.125]),
+        (22, true, false, [8.0 / 3.0, 8.0, 32.0, 2.0 / 3.0, 0.25]),
+        (23, false, true, [3.0, 8.0, 32.0, 1.0, 0.25]),
+    ] {
+        let mut preset = patch();
+        preset.lfo_sync = true;
+        preset.lfo_rate_states[0] =
+            LfoSyncGrid::new(f64::from(step) / 42.0, dotted, triplet).map(LfoRateState::SyncGrid);
+        preset.mod_routes.push(rate(ModSource::Macro1, 0.25));
+        let mut live = OpenSynth::new(preset.clone());
+        voice_on(&mut live);
+        for ((macro_value, depth), hz) in [
+            (0.0, 0.25),
+            (0.5, 0.25),
+            (1.0, 0.25),
+            (0.5, -0.25),
+            (1.0, -0.25),
+        ]
+        .into_iter()
+        .zip(expected)
+        {
+            let phase = live.lfo_phase_accumulator;
+            live.set_param("macro.1", macro_value);
+            live.set_param("mod.1.amount", depth);
+            assert_eq!(live.lfo_phase_accumulator, phase);
+            live.next_stereo(SR);
+            assert_eq!(
+                live.lfo_phase_accumulator.wrapping_sub(phase),
+                phase_increment_scaled(hz, INV_SR)
+            );
+            preset.macros[0] = macro_value;
+            preset.mod_routes[0].amount = depth;
+            let mut reference = patch();
+            reference.lfo_rate = hz;
+            assert_eq!(render(preset.clone()), render(reference));
+        }
     }
 }
 
@@ -226,57 +345,101 @@ fn clock_notes() -> [MidiEvent; 2] {
 }
 
 #[test]
+fn lfo_rate_source_free_clock_can_start_from_zero_and_stop_again() {
+    let mut imported = patch();
+    imported.lfo_rate = 0.0;
+    imported.lfo_rate_states[0] = Some(LfoRateState::NormalizedFree);
+    imported.mod_routes.push(rate(ModSource::Macro1, 1.0));
+    let mut live = OpenSynth::new(imported.clone());
+    voice_on(&mut live);
+    for (value, hz) in [(0.0, 0.0), (0.5, 6.25), (1.0, 100.0), (0.0, 0.0)] {
+        let phase = live.lfo_phase_accumulator;
+        live.set_param("macro.1", value);
+        live.next_stereo(SR);
+        assert_eq!(
+            live.lfo_phase_accumulator.wrapping_sub(phase),
+            phase_increment_scaled(hz, INV_SR)
+        );
+        imported.macros[0] = value;
+        let mut reference = patch();
+        reference.lfo_rate = hz;
+        assert_eq!(render(imported.clone()), render(reference));
+    }
+    live.set_param("lfo.rate", 0.25);
+    live.set_param("mod.1.amount", -1.0);
+    live.set_param("macro.1", 1.0);
+    let phase = live.lfo_phase_accumulator;
+    live.next_stereo(SR);
+    assert_eq!(live.lfo_phase_accumulator, phase);
+}
+
+fn straight_grid() -> Option<LfoRateState> {
+    LfoSyncGrid::new(0.5, false, false).map(LfoRateState::SyncGrid)
+}
+
+#[test]
 fn lfo_rate_seek_replays_dynamic_history() {
-    let patch = clock_patch();
-    let notes = clock_notes();
-    let events = [&notes[0], &notes[1]];
-    let range = 1_600..3_900;
-    let full = render_track_with_patch(&events, 4_000, SR, patch.clone(), 120.0);
-    assert_ne!(
-        full,
-        render_track_with_patch(
+    for (sync, grid) in [(false, None), (true, None), (true, straight_grid())] {
+        let mut patch = clock_patch();
+        patch.lfo_sync = sync;
+        patch.lfo_division = 2;
+        patch.lfo_rate_states[0] = grid;
+        patch.mod_routes[0].amount = 0.25;
+        let notes = clock_notes();
+        let events = [&notes[0], &notes[1]];
+        let range = 1_600..3_900;
+        let full = render_track_with_patch(&events, 4_000, SR, patch.clone(), 120.0);
+        assert_ne!(
+            full,
+            render_track_with_patch(
+                &events,
+                4_000,
+                SR,
+                {
+                    let mut unrouted = patch.clone();
+                    unrouted.mod_routes.clear();
+                    unrouted
+                },
+                120.0
+            )
+        );
+        let seek = try_render_track_window_with_history(
             &events,
-            4_000,
+            range.clone(),
             SR,
-            {
-                let mut unrouted = patch.clone();
-                unrouted.mod_routes.clear();
-                unrouted
-            },
-            120.0
+            patch.clone(),
+            120.0,
+            None,
+            None,
         )
-    );
-    let seek = try_render_track_window_with_history(
-        &events,
-        range.clone(),
-        SR,
-        patch.clone(),
-        120.0,
-        None,
-        None,
-    )
-    .unwrap();
-    assert_eq!(seek, full[range.start * 2..range.end * 2]);
-    assert!(
-        try_render_note_window(&events, range.clone(), &patch, SR, 120.0, None, None)
-            .unwrap()
-            .is_none()
-    );
+        .unwrap();
+        assert_eq!(seek, full[range.start * 2..range.end * 2]);
+        assert!(
+            try_render_note_window(&events, range.clone(), &patch, SR, 120.0, None, None)
+                .unwrap()
+                .is_none()
+        );
+    }
 }
 
 #[test]
 fn lfo_rate_seek_keeps_bulk_clock_for_steady_routes() {
-    let mut patch = patch();
-    let notes = clock_notes();
-    let events = [&notes[0], &notes[1]];
-    let range = 1_600..3_900;
-    patch.macros[0] = 1.0;
-    patch.mod_routes = vec![rate(ModSource::Macro1, 1.0)];
-    let full = render_track_with_patch(&events, 4_000, SR, patch.clone(), 120.0);
-    let seek = try_render_note_window(&events, range.clone(), &patch, SR, 120.0, None, None)
-        .unwrap()
-        .expect("a steady rate route can use the closed-form seek");
-    assert_eq!(seek, full[range.start * 2..range.end * 2]);
+    for (sync, grid) in [(false, None), (true, None), (true, straight_grid())] {
+        let mut patch = patch();
+        patch.lfo_sync = sync;
+        patch.lfo_division = 2;
+        patch.lfo_rate_states[0] = grid;
+        let notes = clock_notes();
+        let events = [&notes[0], &notes[1]];
+        let range = 1_600..3_900;
+        patch.macros[0] = 1.0;
+        patch.mod_routes = vec![rate(ModSource::Macro1, 1.0)];
+        let full = render_track_with_patch(&events, 4_000, SR, patch.clone(), 120.0);
+        let seek = try_render_note_window(&events, range.clone(), &patch, SR, 120.0, None, None)
+            .unwrap()
+            .expect("a steady rate route can use the closed-form seek");
+        assert_eq!(seek, full[range.start * 2..range.end * 2]);
+    }
 }
 
 #[test]

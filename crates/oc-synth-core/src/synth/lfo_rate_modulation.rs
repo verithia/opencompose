@@ -1,4 +1,4 @@
-//! Global routes into frequency increments for the free-running LFO clocks.
+//! Global routes into frequency increments for shared LFO clocks.
 
 use super::*;
 
@@ -16,7 +16,7 @@ const LFO_RATE_DESTINATIONS: [ModDestination; 10] = [
 ];
 
 impl ModDestination {
-    /// Free-running rate destination for a zero-based LFO slot.
+    /// Rate destination for a zero-based LFO slot.
     pub fn lfo_rate(slot: usize) -> Option<Self> {
         LFO_RATE_DESTINATIONS.get(slot).copied()
     }
@@ -83,6 +83,115 @@ impl ModRoute {
     }
 }
 
+/// A retained rhythmic selector position and its available timing variants.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LfoSyncGrid {
+    position: f64,
+    dotted: bool,
+    triplet: bool,
+}
+
+impl LfoSyncGrid {
+    /// Build a grid from a normalized position in slow-to-fast order.
+    pub fn new(position: f64, dotted: bool, triplet: bool) -> Option<Self> {
+        (0.0..=1.0).contains(&position).then_some(Self {
+            position,
+            dotted,
+            triplet,
+        })
+    }
+
+    pub(super) fn is_valid(self) -> bool {
+        (0.0..=1.0).contains(&self.position)
+    }
+
+    /// Resolve the beat duration at a signed offset from the authored position.
+    pub fn beats(self, offset: f64) -> f64 {
+        const STRAIGHT: [f64; 15] = [
+            128.0, 64.0, 32.0, 16.0, 8.0, 4.0, 2.0, 1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125,
+            0.015625, 0.0078125,
+        ];
+        const LAST_POSITION: f64 = (LFO_SYNC_DIVISIONS.len() - 1) as f64;
+        let step = ((self.position + offset).clamp(0.0, 1.0) * LAST_POSITION).round() as usize;
+        let factor = match step % 3 {
+            2 if self.triplet => 2.0 / 3.0,
+            1 | 2 if self.dotted => 0.75,
+            _ => 1.0,
+        };
+        STRAIGHT[step / 3] * factor
+    }
+}
+
+/// Rate control law retained by a source-backed or portable patch.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum LfoRateState {
+    NormalizedFree,
+    SyncGrid(LfoSyncGrid),
+}
+
+impl LfoRateState {
+    pub(super) fn is_valid(self) -> bool {
+        match self {
+            Self::NormalizedFree => true,
+            Self::SyncGrid(grid) => grid.is_valid(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum LfoClockRate {
+    Free {
+        hz: f64,
+        x10: bool,
+    },
+    NormalizedFree {
+        hz: f64,
+        position: f64,
+        x10: bool,
+    },
+    Synced {
+        hz: f64,
+    },
+    Grid {
+        grid: LfoSyncGrid,
+        beats_per_second: f64,
+    },
+}
+
+impl LfoClockRate {
+    pub(super) fn normalized_free(hz: f64, x10: bool) -> Self {
+        Self::NormalizedFree {
+            hz,
+            position: (hz / LFO_RATE_HZ.max).sqrt().sqrt(),
+            x10,
+        }
+    }
+
+    fn is_stopped(self) -> bool {
+        matches!(self, Self::Free { hz: 0.0, .. })
+    }
+
+    pub(super) fn effective_hz(self, offset: f64) -> f64 {
+        match self {
+            Self::Free { hz, x10 } => free_lfo_rate(hz * offset.exp2(), x10),
+            Self::NormalizedFree { hz, position, x10 } => {
+                let hz = if offset == 0.0 {
+                    hz
+                } else {
+                    let position = (position + offset).clamp(0.0, 1.0);
+                    position.powi(4) * LFO_RATE_HZ.max
+                };
+                free_lfo_rate(hz, x10)
+            }
+            Self::Synced { hz } => hz * offset.exp2(),
+            Self::Grid {
+                grid,
+                beats_per_second,
+            } => beats_per_second / grid.beats(offset),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct LfoRateRoute {
     compiled_index: u8,
@@ -95,8 +204,7 @@ pub(super) struct LfoRateModulation {
     count: usize,
     source_mask: u64,
     ticks: bool,
-    base: [f64; 10],
-    rate_x10: [bool; 10],
+    clocks: [LfoClockRate; 10],
     slew: [f64; MAX_MOD_ROUTES],
 }
 
@@ -107,8 +215,10 @@ impl Default for LfoRateModulation {
             count: 0,
             source_mask: 0,
             ticks: false,
-            base: [0.0; 10],
-            rate_x10: [false; 10],
+            clocks: [LfoClockRate::Free {
+                hz: 0.0,
+                x10: false,
+            }; 10],
             slew: [0.0; MAX_MOD_ROUTES],
         }
     }
@@ -144,28 +254,12 @@ impl LfoRateModulation {
         !self.ticks && self.source_mask & (1 << ModSource::ModWheel as u32) != 0
     }
 
-    pub(super) fn prepare(&mut self, patch: &SynthPatch, routes: &[CompiledModRoute]) {
+    pub(super) fn prepare(&mut self, clocks: [LfoClockRate; 10], routes: &[CompiledModRoute]) {
         self.source_mask = 0;
         self.ticks = false;
-        if self.count == 0 {
-            return;
-        }
-        let clocks = std::iter::once((patch.lfo_rate, patch.lfo_sync, patch.lfo_rate_x10)).chain(
-            patch
-                .extra_lfos
-                .iter()
-                .map(|lfo| (lfo.rate, lfo.sync, lfo.rate_x10)),
-        );
-        for (slot, (base, sync, x10)) in clocks.enumerate() {
-            self.base[slot] = if sync {
-                0.0
-            } else {
-                free_lfo_rate(base, false)
-            };
-            self.rate_x10[slot] = x10;
-        }
+        self.clocks = clocks;
         for rate_route in &self.routes[..self.count] {
-            if self.base[rate_route.slot as usize] == 0.0 {
+            if self.clocks[rate_route.slot as usize].is_stopped() {
                 continue;
             }
             let route = &routes[rate_route.compiled_index as usize];
@@ -186,7 +280,7 @@ impl LfoRateModulation {
     ) {
         let mut offsets = [0.0; 10];
         for rate_route in &self.routes[..self.count] {
-            if self.base[rate_route.slot as usize] == 0.0 {
+            if self.clocks[rate_route.slot as usize].is_stopped() {
                 continue;
             }
             let route = &routes[rate_route.compiled_index as usize];
@@ -202,9 +296,8 @@ impl LfoRateModulation {
             if offset == 0.0 || !offset.is_finite() {
                 continue;
             }
-            // A full-scale offset of one doubles the physical rate. The
-            // authored rate stays intact and the x10 switch follows the clamp.
-            let hz = free_lfo_rate(self.base[slot] * offset.exp2(), self.rate_x10[slot]);
+            // Scale the resolved clock without changing its authored setting.
+            let hz = self.clocks[slot].effective_hz(offset);
             increments[slot] = phase_increment_scaled(hz, inv_sr);
         }
     }

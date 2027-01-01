@@ -352,7 +352,7 @@ The routes are `mod.1` … `mod.64`. Each one has these fields:
 | Field | Meaning |
 |---|---|
 | `mod.N.source` | `0` LFO 1, `1` filter envelope, `2` velocity, `3`–`6` macro 1–4, `7` keytrack, `8` aftertouch, `9` mod wheel, `10` step sequencer, `11`–`19` LFO 2–10, `20` env 3, `21` env 4, `22`–`25` macro 5–8, `26` amp envelope, `27` pitch bend, `28` timbre (CC74), `29`–`38` LFO 1–10 path Y, `39`–`40` note random 1–2, `41`–`42` alternate 1–2, `43` constant, `44` note number |
-| `mod.N.destination` | `0` filter cutoff, `1` global pitch, `2` oscillator mix, `3` resonance, `4` stereo width, `5` pulse width A, `6` ring mod level, `7` wavetable position A, `8` oscillator B tuning, `9` filter drive, `10` oscillator C level, `11` wavetable position C, `12`–`14` filter 2 cutoff/resonance/drive, `15` voice amp, `16`–`21` warp and warp-2 amounts A/B/C, `22` wavetable position B, `23`–`34` source density/position/morph/bend A/B/C, `35` oscillator A level, `36` noise level, `37` sub level, `38` filter wet, `39` filter 2 wet, `40`–`42` oscillator pitch A/B/C, `43`–`45` oscillator fine tune A/B/C, `46`–`48` oscillator pan A/B/C, `49`–`64` Env 1–4 attack/decay/sustain/release in groups of four, `65`–`67` oscillator A/B/C unison detune, `68` sub pitch, `69` sub fine tune, `70`–`79` LFO 1–10 free rates, `80` filter 1 output level, `81` filter 2 output level, `82`–`89` macro 1–8 values |
+| `mod.N.destination` | `0` filter cutoff, `1` global pitch, `2` oscillator mix, `3` resonance, `4` stereo width, `5` pulse width A, `6` ring mod level, `7` wavetable position A, `8` oscillator B tuning, `9` filter drive, `10` oscillator C level, `11` wavetable position C, `12`–`14` filter 2 cutoff/resonance/drive, `15` voice amp, `16`–`21` warp and warp-2 amounts A/B/C, `22` wavetable position B, `23`–`34` source density/position/morph/bend A/B/C, `35` oscillator A level, `36` noise level, `37` sub level, `38` filter wet, `39` filter 2 wet, `40`–`42` oscillator pitch A/B/C, `43`–`45` oscillator fine tune A/B/C, `46`–`48` oscillator pan A/B/C, `49`–`64` Env 1–4 attack/decay/sustain/release in groups of four, `65`–`67` oscillator A/B/C unison detune, `68` sub pitch, `69` sub fine tune, `70`–`79` LFO 1–10 rates, `80` filter 1 output level, `81` filter 2 output level, `82`–`89` macro 1–8 values |
 | `mod.N.amount` | −1…1 |
 | `mod.N.pitch_range` | 0…96 semitones (default `12`; full-scale depth for global pitch, oscillator pitch A/B/C and sub pitch) |
 | `mod.N.bipolar` | recenter a unipolar source on zero |
@@ -387,10 +387,11 @@ linearly to level. Attack and decay map cubically to 0–10 seconds, and release
 maps cubically to 0–20 seconds. An envelope that modulates itself or another
 envelope uses the preceding sample's output.
 
-LFO rate destinations change the shared free-rate clock. Use an LFO, step
-modulator, macro or mod wheel as either input. A route signal of +1 doubles
-the Hz rate and −1 halves it. Rate changes retain the current phase. A
-stopped LFO stays stopped, and synced LFOs use their transport divisions.
+LFO rate destinations change the shared clock. Use an LFO, step modulator,
+macro or mod wheel as either input. A route signal of +1 doubles the rate
+and −1 halves it. In sync mode, the multiplier applies to the rate calculated
+from the current tempo and selected division, including dotted and triplet
+values. Rate changes retain the current phase. A free rate of zero stays stopped.
 
 A route to a macro adds its signal to the macro's authored value and clamps
 the result to 0–1. Other routes can read that effective value, including
@@ -553,10 +554,14 @@ How the mapping behaves:
 - The rack filter applies drive to the wet input. Different filter models
   may share an OpenSynth implementation. Review the reported approximations
   before relying on a particular resonance or distortion character.
-- Free-rate LFO routes with global sources retain the original signed
-  normalized amount and use OpenSynth's octave-based rate law. Import
-  diagnostics mark this mapping as an approximation and report omitted
-  routes for tempo-synced or stopped LFOs and per-voice sources.
+- LFO rate routes with global sources retain their signed normalized depth.
+  Synced routes shift position on the imported rhythmic grid, including its
+  dotted and triplet settings. Free-rate routes shift the normalized control
+  before it maps to Hz, so a positive offset can start an LFO set to zero.
+  Keep the source-backed preset or a native patch document to retain these
+  rate controls. Editing the selected sync division switches that LFO to
+  OpenSynth's octave-based rate modulation. Import diagnostics report
+  omitted routes with per-voice sources.
 - Macro value routes with global sources use an additive offset. Import
   diagnostics mark this mapping as an approximation and report per-voice
   or cyclic macro routes separately.

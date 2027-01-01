@@ -6,7 +6,8 @@
 //! Threading: [`OpenSynth`] is single-threaded; track parallelism lives in the
 //! renderer, not in the audio callback.
 
-use self::lfo_rate_modulation::LfoRateModulation;
+use self::lfo_rate_modulation::{LfoClockRate, LfoRateModulation};
+pub use self::lfo_rate_modulation::{LfoRateState, LfoSyncGrid};
 use self::macro_modulation::MacroModulation;
 use self::matrix_targets::{
     EnvelopeModulation, EnvelopeRouteGroup, OscillatorModulation, UnisonDetune,
@@ -394,6 +395,10 @@ impl LfoShape {
     pub fn square() -> Self {
         Self::from_points(&[0.0, 0.5, 0.5, 1.0], &[1.0, 1.0, 0.0, 0.0], &[0.5; 4])
     }
+}
+
+fn no_lfo_rate_states(grids: &[Option<LfoRateState>; 10]) -> bool {
+    grids.iter().all(Option::is_none)
 }
 
 fn no_path_coordinates(paths: &[Option<Arc<LfoShape>>; 10]) -> bool {
@@ -1875,6 +1880,9 @@ pub struct SynthPatch {
     /// rate, retriggering, and fade between its two outputs.
     #[serde(default, skip_serializing_if = "no_path_coordinates")]
     pub lfo_path_y: [Option<Arc<LfoShape>>; 10],
+    /// Source-backed control law for each LFO rate target.
+    #[serde(default, skip_serializing_if = "no_lfo_rate_states")]
+    pub lfo_rate_states: [Option<LfoRateState>; 10],
     pub step_rate: f64,
     pub step_sync: bool,
     pub step_division: usize,
@@ -2057,6 +2065,7 @@ impl Default for SynthPatch {
             lfo_rate_x10: schema_discrete_default("lfo.rate_x10") >= 0.5,
             extra_lfos: std::array::from_fn(|_| LfoSettings::default()),
             lfo_path_y: Default::default(),
+            lfo_rate_states: Default::default(),
             step_rate: STEP_RATE_HZ.default,
             step_sync: schema_discrete_default("step.sync") >= 0.5,
             step_division: schema_discrete_default("step.division") as usize,
@@ -2354,6 +2363,12 @@ impl SynthPatch {
         self.fx = chain;
     }
 
+    fn clear_lfo_sync_grid(&mut self, slot: usize) {
+        if matches!(self.lfo_rate_states[slot], Some(LfoRateState::SyncGrid(_))) {
+            self.lfo_rate_states[slot] = None;
+        }
+    }
+
     fn set_fx_param(&mut self, slot: usize, field: &str, value: f64) {
         let Some(index) = slot.checked_sub(1) else {
             return;
@@ -2560,7 +2575,13 @@ impl SynthPatch {
             "lfo.retrigger" => self.lfo_retrigger = value >= 0.5,
             "lfo.sync" => self.lfo_sync = value >= 0.5,
             "lfo.division" => self.lfo_division = schema_discrete_index(name, value),
-            "lfo.sync_div" => self.lfo_sync_div = Some(schema_discrete_index(name, value)),
+            "lfo.sync_div" => {
+                let division = Some(schema_discrete_index(name, value));
+                if self.lfo_sync_div != division {
+                    self.clear_lfo_sync_grid(0);
+                    self.lfo_sync_div = division;
+                }
+            }
             "lfo.smooth" => self.lfo_smooth = schema_dsp_clamp(name, value),
             "lfo.rise" => self.lfo_rise = schema_dsp_clamp(name, value),
             "lfo.delay" => self.lfo_delay = schema_dsp_clamp(name, value),
@@ -2618,7 +2639,13 @@ impl SynthPatch {
                         "sync" => settings.sync = value >= 0.5,
                         "retrigger" => settings.retrigger = value >= 0.5,
                         "division" => settings.division = schema_discrete_index(name, value),
-                        "sync_div" => settings.sync_div = Some(schema_discrete_index(name, value)),
+                        "sync_div" => {
+                            let division = Some(schema_discrete_index(name, value));
+                            if settings.sync_div != division {
+                                settings.sync_div = division;
+                                self.clear_lfo_sync_grid(index + 1);
+                            }
+                        }
                         "smooth" => settings.smooth = schema_dsp_clamp(name, value),
                         "rise" => settings.rise = schema_dsp_clamp(name, value),
                         "delay" => settings.delay = schema_dsp_clamp(name, value),
@@ -7882,10 +7909,10 @@ impl OpenSynth {
 
     fn rebuild_modulator_increments(&mut self, sample_rate: u32) {
         let inv_sr = 1.0 / sample_rate as f64;
-        self.modulator_increments[0] = phase_increment_scaled(self.lfo_rate(), inv_sr);
-        for index in 0..9 {
-            self.modulator_increments[index + 1] =
-                phase_increment_scaled(self.extra_lfo_rate(index), inv_sr);
+        let clocks = std::array::from_fn(|slot| self.lfo_clock_rate(slot));
+        for (slot, clock) in clocks.iter().enumerate() {
+            self.modulator_increments[slot] =
+                phase_increment_scaled(clock.effective_hz(0.0), inv_sr);
         }
         self.modulator_increments[10] = phase_increment_scaled(self.step_rate() / 16.0, inv_sr);
         let sr = sample_rate as f64;
@@ -7894,7 +7921,7 @@ impl OpenSynth {
             route.slew_down = slew_coefficient(route.slew_down_seconds, sr);
         }
         self.lfo_rate_modulation
-            .prepare(&self.patch, &self.compiled_mod_routes);
+            .prepare(clocks, &self.compiled_mod_routes);
         if !self.macro_modulation.needs_ticks() {
             self.refresh_effective_macros();
         }
@@ -8197,20 +8224,36 @@ impl OpenSynth {
         }
     }
 
-    fn lfo_rate(&self) -> f64 {
-        if self.patch.lfo_sync {
-            synced_lfo_rate(self.tempo, self.patch.lfo_division, self.patch.lfo_sync_div)
+    fn lfo_clock_rate(&self, slot: usize) -> LfoClockRate {
+        let (hz, x10, sync, division, sync_div) = if slot == 0 {
+            (
+                self.patch.lfo_rate,
+                self.patch.lfo_rate_x10,
+                self.patch.lfo_sync,
+                self.patch.lfo_division,
+                self.patch.lfo_sync_div,
+            )
         } else {
-            free_lfo_rate(self.patch.lfo_rate, self.patch.lfo_rate_x10)
-        }
-    }
-
-    fn extra_lfo_rate(&self, index: usize) -> f64 {
-        let settings = &self.patch.extra_lfos[index];
-        if settings.sync {
-            synced_lfo_rate(self.tempo, settings.division, settings.sync_div)
+            let lfo = &self.patch.extra_lfos[slot - 1];
+            (lfo.rate, lfo.rate_x10, lfo.sync, lfo.division, lfo.sync_div)
+        };
+        if sync {
+            if let Some(LfoRateState::SyncGrid(grid)) = self.patch.lfo_rate_states[slot] {
+                return LfoClockRate::Grid {
+                    grid,
+                    beats_per_second: self.tempo / 60.0,
+                };
+            }
+            LfoClockRate::Synced {
+                hz: synced_lfo_rate(self.tempo, division, sync_div),
+            }
         } else {
-            free_lfo_rate(settings.rate, settings.rate_x10)
+            let hz = free_lfo_rate(hz, false);
+            if self.patch.lfo_rate_states[slot] == Some(LfoRateState::NormalizedFree) {
+                LfoClockRate::normalized_free(hz, x10)
+            } else {
+                LfoClockRate::Free { hz, x10 }
+            }
         }
     }
 

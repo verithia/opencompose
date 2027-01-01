@@ -44,10 +44,10 @@ use oc_synth_core::synth::filter_id::{mode as filter_mode, model as filter_model
 use oc_synth_core::synth::granular::{GrainWindow, GranularPatch};
 use oc_synth_core::synth::spectral::{SpectralPatch, SpectralWarp};
 use oc_synth_core::synth::{
-    CustomWavetable, FilterMode, FilterRouting, FxModRoute, FxParam, LfoSettings, LfoShape,
-    LfoShapeType, MacroRouteError, MacroRouteGraph, ModDestination, ModRoute, ModSource,
-    SourceFilterRoute, SourceFilterTarget, SubShape, SynthFx, SynthFxType, SynthPatch, WarpMode,
-    Waveform, mod_source_is_bipolar,
+    CustomWavetable, FilterMode, FilterRouting, FxModRoute, FxParam, LfoRateState, LfoSettings,
+    LfoShape, LfoShapeType, LfoSyncGrid, MacroRouteError, MacroRouteGraph, ModDestination,
+    ModRoute, ModSource, SourceFilterRoute, SourceFilterTarget, SubShape, SynthFx, SynthFxType,
+    SynthPatch, WarpMode, Waveform, mod_source_is_bipolar,
 };
 use oc_synth_fx::MAX_SYNTH_FX;
 
@@ -954,15 +954,20 @@ impl ForeignPreset {
                 (destination_module, destination_param),
                 ("LFO", "kParamRate")
             );
-            if lfo_rate_route
-                && let Some(slot) = route
-                    .destination_instance
-                    .and_then(|slot| usize::try_from(slot).ok())
-                    .filter(|&slot| ModDestination::lfo_rate(slot).is_some())
-                && let Some((code, message)) =
-                    lfo_rate_route_warning(&patch, slot, source, auxiliary)
+            let lfo_rate_slot = lfo_rate_route
+                .then_some(route.destination_instance)
+                .flatten()
+                .and_then(|slot| usize::try_from(slot).ok())
+                .filter(|&slot| ModDestination::lfo_rate(slot).is_some());
+            if lfo_rate_slot.is_some()
+                && (!source.can_modulate_lfo_rate()
+                    || auxiliary.is_some_and(|source| !source.can_modulate_lfo_rate()))
             {
-                diagnostics.record(code, message, context);
+                diagnostics.record(
+                    "mod-lfo-rate:source-scope",
+                    "An LFO clock needs global modulation sources; the per-voice route is omitted.",
+                    context,
+                );
                 continue;
             }
             let macro_value_route =
@@ -1112,6 +1117,15 @@ impl ForeignPreset {
                 diagnostics.record(class, message, context);
                 continue;
             }
+            if let Some(slot) = lfo_rate_slot {
+                let module = data.get(format!("LFO{slot}"));
+                let rate_state = if lfo_sync(module) {
+                    LfoRateState::SyncGrid(lfo_sync_grid(module))
+                } else {
+                    LfoRateState::NormalizedFree
+                };
+                patch.lfo_rate_states[slot] = Some(rate_state);
+            }
             if let Some(message) = oscillator_control
                 .map(OscillatorRouteControl::approximation)
                 .or_else(|| {
@@ -1124,9 +1138,6 @@ impl ForeignPreset {
                 .or_else(|| {
                     envelope_route_approximation(destination_module, destination_param)
                 })
-                .or_else(|| lfo_rate_route.then_some(
-                    "The signed LFO rate amount follows the OpenSynth octave-based rate law on a shared clock."
-                ))
                 .or_else(|| macro_value_route.then_some(
                     "Macro modulation adds the signed normalized depth to the shared macro value."
                 ))
@@ -2451,23 +2462,18 @@ fn lfo_sync_div(module: Option<&Value>) -> Option<usize> {
     Some(best)
 }
 
-/// The synced rate knob is 43 positions over 32 bars .. 1/256; the quarter
-/// note sits at the centre, and dotted/triplet flags shift the step.
 fn lfo_division_beats(module: Option<&Value>) -> f64 {
-    let rate = plain_num(module, "kParamRate").unwrap_or(6.25);
-    let normalized = (rate / 100.0).clamp(0.0, 1.0);
-    let step = (42.0 * normalized.powf(0.25)).round().clamp(0.0, 42.0) as i32;
-    let mut beats = 2f64.powi(7 - step / 3);
-    if step % 3 == 1 && flag(module, "kParamDotted", false) {
-        beats *= 0.75;
-    } else if step % 3 == 2 {
-        if flag(module, "kParamTriplets", false) {
-            beats *= 2.0 / 3.0;
-        } else if flag(module, "kParamDotted", false) {
-            beats *= 0.75;
-        }
-    }
-    beats
+    lfo_sync_grid(module).beats(0.0)
+}
+
+fn lfo_sync_grid(module: Option<&Value>) -> LfoSyncGrid {
+    let position = (lfo_rate(module) / 100.0).powf(0.25);
+    LfoSyncGrid::new(
+        position,
+        flag(module, "kParamDotted", false),
+        flag(module, "kParamTriplets", false),
+    )
+    .expect("preset rate has a finite normalized value")
 }
 
 fn lfo_phase(module: Option<&Value>) -> f64 {
@@ -2960,40 +2966,6 @@ fn envelope_route_approximation(module: &str, parameter: &str) -> Option<&'stati
             Some("Envelope time modulation follows the OpenSynth control curve.")
         }
         _ => None,
-    }
-}
-
-fn lfo_rate_route_warning(
-    patch: &SynthPatch,
-    slot: usize,
-    source: ModSource,
-    auxiliary: Option<ModSource>,
-) -> Option<(&'static str, &'static str)> {
-    let (sync, rate) = if slot == 0 {
-        (patch.lfo_sync, patch.lfo_rate)
-    } else {
-        let lfo = &patch.extra_lfos[slot - 1];
-        (lfo.sync, lfo.rate)
-    };
-    if sync {
-        Some((
-            "mod-lfo-rate:sync",
-            "A tempo-synced LFO keeps its division; the rate route is omitted.",
-        ))
-    } else if !source.can_modulate_lfo_rate()
-        || auxiliary.is_some_and(|source| !source.can_modulate_lfo_rate())
-    {
-        Some((
-            "mod-lfo-rate:source-scope",
-            "An LFO clock needs global modulation sources; the per-voice route is omitted.",
-        ))
-    } else if rate == 0.0 {
-        Some((
-            "mod-lfo-rate:stopped",
-            "A stopped LFO keeps its zero rate; the route is omitted.",
-        ))
-    } else {
-        None
     }
 }
 
@@ -5487,6 +5459,17 @@ mod tests {
                 },
                 "flex": [{ "numPoints": 1, "xVals": [0.0, 1.0], "yVals": [0.0, 1.0] }]
             },
+            "LFO1": { "plainParams": { "kParamRate": 6.25, "kParamBeatSync": 1.0 } },
+            "ModSlot1": {
+                "source": [25, 0], "destModuleTypeString": "LFO",
+                "destModuleID": 0, "destModuleParamName": "kParamRate",
+                "plainParams": { "kParamAmount": 25.0 }
+            },
+            "ModSlot2": {
+                "source": [25, 0], "destModuleTypeString": "LFO",
+                "destModuleID": 1, "destModuleParamName": "kParamRate",
+                "plainParams": { "kParamAmount": 25.0 }
+            },
             "FXRack0": { "FX": [{ "FXConv": {
                 "embeddedIR": [[0.5, 0.0], [0.0, 0.25]], "sampleRate": 48_000
             } }] },
@@ -5510,6 +5493,18 @@ mod tests {
         assert!(patch.source_filter_routes.is_some());
         assert!(patch.fx[0].impulse.is_some());
         assert_eq!(restored.lfo_path_y, patch.lfo_path_y);
+        assert!(patch.lfo_rate_states[..2].iter().all(Option::is_some));
+        assert_eq!(restored.lfo_rate_states, patch.lfo_rate_states);
+        let state = serde_json::to_vec(&restored).unwrap();
+        let restored_state: SynthPatch = serde_json::from_slice(&state).unwrap();
+        assert_eq!(restored_state.lfo_rate_states, patch.lfo_rate_states);
+        for (slot, key) in ["lfo.sync_div", "lfo2.sync_div"].into_iter().enumerate() {
+            let mut edited = params.clone();
+            edited.iter_mut().find(|(name, _)| name == key).unwrap().1 = ParamValue::Number(0.0);
+            let edited_patch = crate::load_project_patch(&edited, Some(&root)).unwrap();
+            assert!(edited_patch.lfo_rate_states[slot].is_none());
+            assert!(edited_patch.lfo_rate_states[1 - slot].is_some());
+        }
         assert_eq!(
             serde_json::to_value(restored.mod_routes[0]).unwrap(),
             serde_json::to_value(patch.mod_routes[0]).unwrap(),
@@ -7153,8 +7148,12 @@ mod tests {
         missing_slot.as_object_mut().unwrap().remove("destModuleID");
         let data = json!({
             "LFO0": { "plainParams": { "kParamRate": 6.25, "kParamBeatSync": 0.0 } },
-            "LFO1": { "plainParams": { "kParamRate": 6.25, "kParamBeatSync": 1.0 } },
+            "LFO1": { "plainParams": {
+                "kParamRate": (23.0_f64 / 42.0).powi(4) * 100.0,
+                "kParamBeatSync": 1.0, "kParamTriplets": 1.0
+            } },
             "LFO2": { "plainParams": { "kParamRate": 0.0, "kParamBeatSync": 0.0 } },
+            "LFO3": { "plainParams": { "kParamRate": 0.0, "kParamBeatSync": 1.0 } },
             "LFO9": { "plainParams": { "kParamRate": 3.5, "kParamBeatSync": 0.0 } },
             "ModSlot0": route(0, [7, 25], -12.5),
             "ModSlot1": route(9, [32, 0], 87.5),
@@ -7164,10 +7163,11 @@ mod tests {
             "ModSlot5": route(2, [25, 0], 50.0),
             "ModSlot6": route(10, [25, 0], 50.0),
             "ModSlot7": missing_slot,
+            "ModSlot8": route(3, [25, 0], 50.0),
         });
         let mut diagnostics = ImportDiagnostics::default();
         let patch = synthetic_preset(data).to_synth_patch_diagnosed(None, &mut diagnostics);
-        assert_eq!(patch.mod_routes.len(), 2);
+        assert_eq!(patch.mod_routes.len(), 5);
         let first = patch.mod_routes[0];
         assert_eq!(first.destination, ModDestination::Lfo1Rate);
         assert_eq!(first.source, ModSource::Lfo2);
@@ -7180,19 +7180,27 @@ mod tests {
         assert_eq!(last.amount, 0.875);
         assert!(last.auxiliary.is_none() && !last.auxiliary_inverted);
         assert!(patch.extra_lfos[0].sync);
+        let synced = patch.mod_routes[2];
+        assert_eq!(synced.destination, ModDestination::Lfo2Rate);
+        assert_eq!(synced.source, ModSource::Macro1);
+        assert_eq!(synced.amount, 0.5);
+        let divisions = oc_synth_core::synth::LFO_SYNC_DIVISIONS;
+        assert_eq!(divisions[patch.extra_lfos[0].sync_div.unwrap()], 2.0 / 3.0);
+        assert_eq!(divisions[patch.extra_lfos[2].sync_div.unwrap()], 128.0);
+        assert_eq!(patch.mod_routes[3].destination, ModDestination::Lfo3Rate);
+        assert_eq!(patch.mod_routes[4].destination, ModDestination::Lfo4Rate);
+        assert_eq!(patch.lfo_rate_states[0], Some(LfoRateState::NormalizedFree));
+        assert_eq!(patch.lfo_rate_states[2], Some(LfoRateState::NormalizedFree));
+        let Some(LfoRateState::SyncGrid(grid)) = patch.lfo_rate_states[1] else {
+            panic!("expected a retained triplet grid");
+        };
+        assert_eq!(grid.beats(0.125), 0.25);
         for (class, kind, count) in [
-            (
-                "mod-depth:LFO.kParamRate",
-                ImportWarningKind::Approximation,
-                2,
-            ),
-            ("mod-lfo-rate:sync", ImportWarningKind::Unsupported, 1),
             (
                 "mod-lfo-rate:source-scope",
                 ImportWarningKind::Unsupported,
                 2,
             ),
-            ("mod-lfo-rate:stopped", ImportWarningKind::Unsupported, 1),
             ("mod-dest:LFO.kParamRate", ImportWarningKind::Unsupported, 2),
         ] {
             assert!(
@@ -7251,6 +7259,7 @@ mod tests {
                 (ModDestination::envelope_attack(0).unwrap(), 0.02),
                 (ModDestination::envelope_decay(2).unwrap(), 0.04),
                 (ModDestination::envelope_sustain(1).unwrap(), 0.08),
+                (ModDestination::Lfo1Rate, 0.75),
                 (ModDestination::Pitch, -0.5),
                 (ModDestination::SubPitch, 0.25),
                 (ModDestination::SubFineTune, -0.75),
@@ -7259,8 +7268,8 @@ mod tests {
         assert_eq!(patch.mod_routes[1].pitch_range, 12.0);
         assert_eq!(patch.mod_routes[3].pitch_range, 24.0);
         assert_eq!(patch.mod_routes[4].pitch_range, 48.0);
-        assert_eq!(patch.mod_routes[8].pitch_range, 24.0);
-        assert_eq!(patch.mod_routes[9].pitch_range, 48.0);
+        assert_eq!(patch.mod_routes[9].pitch_range, 24.0);
+        assert_eq!(patch.mod_routes[10].pitch_range, 48.0);
         assert!(patch.mod_routes.iter().all(|route| route.bipolar));
         for (class, kind, activity) in [
             (
@@ -7282,11 +7291,6 @@ mod tests {
                 "mod-dest:SampleOsc.kParamPan",
                 ImportWarningKind::Unsupported,
                 ImportActivity::Active,
-            ),
-            (
-                "mod-lfo-rate:sync",
-                ImportWarningKind::Unsupported,
-                ImportActivity::Unknown,
             ),
         ] {
             assert!(
