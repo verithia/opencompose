@@ -4073,6 +4073,7 @@ fn fx_mod_param(fx_type: SynthFxType, parameter: &str) -> Option<FxParam> {
         (SynthFxType::Multiband, "kParamGain0") => FxParam::Band1Makeup,
         (SynthFxType::Multiband, "kParamGain1") => FxParam::Band2Makeup,
         (SynthFxType::Multiband, "kParamGain2") => FxParam::Band3Makeup,
+        (SynthFxType::Multiband, "kParamThresh") => FxParam::MultibandThreshold,
         (_, "kParamLevelOut") => FxParam::LevelOut,
         _ => return None,
     };
@@ -4231,7 +4232,7 @@ fn import_fx_mod_routes(
             continue;
         }
         let bipolar = flag(Some(module), "kParamBipolar", false);
-        // Center a unipolar input without doubling the gain sweep. The
+        // Center a unipolar input without doubling the fader sweep. The
         // engine's bipolar coordinate has twice the centered input's span.
         let amount = if bipolar
             && !mod_source_is_bipolar(source)
@@ -4242,11 +4243,31 @@ fn import_fx_mod_routes(
                     | FxParam::Band1Makeup
                     | FxParam::Band2Makeup
                     | FxParam::Band3Makeup
+                    | FxParam::MultibandThreshold
             ) {
             amount * 0.5
         } else {
             amount
         };
+        if parameter == FxParam::MultibandThreshold
+            && [
+                "band1_ratio_below",
+                "band2_ratio_below",
+                "band3_ratio_below",
+            ]
+            .into_iter()
+            .any(|key| {
+                imported.modules[fx_index]
+                    .param(key)
+                    .is_some_and(|ratio| ratio > 1.0)
+            })
+        {
+            diagnostics.record(
+                "fx-threshold-route:multiband:upward",
+                "Global threshold modulation moves the down-compression knees. Upward compression uses the individual band thresholds.",
+                ImportContext { kind: ImportWarningKind::Approximation, ..context },
+            );
+        }
         routes.push(FxModRoute {
             auxiliary,
             source,
@@ -4775,9 +4796,11 @@ fn preset_fx_params(
             let ratio = number("kParamRatio").map(|value| value.clamp(1.0, 20.0));
             let ratio_below = number("kParamRatioBelow").map(preset_multiband_ratio_below);
             let global_threshold = number("kParamThresh");
-            let threshold_scale = global_threshold
-                .filter(|value| *value >= 0.0)
-                .map_or(1.0, |value| (2.0 * percent_or_normalized(value)).powi(2));
+            let threshold_fader = global_threshold.filter(|value| *value >= 0.0).map_or(
+                oc_synth_fx::MULTIBAND_THRESHOLD_MIDPOINT,
+                percent_or_normalized,
+            );
+            set("global_threshold", Some(threshold_fader));
             let mut upward_enabled = false;
             set(
                 "makeup",
@@ -4791,13 +4814,7 @@ fn preset_fx_params(
                 let threshold = number(&format!("kParamThreshUD{index}"))
                     .map(preset_multiband_threshold)
                     .unwrap_or(MULTIBAND_DEFAULT_THRESHOLD_DB);
-                // Scale the headroom above each band's down knee. The midpoint
-                // preserves its individual threshold, and the endpoints stay
-                // within the device's supported detector range.
-                let upper = oc_dsp::multiband::MAX_THRESHOLD_DB;
-                let down_threshold = (upper - (upper - threshold) * threshold_scale)
-                    .clamp(oc_dsp::multiband::MIN_THRESHOLD_DB, upper);
-                set(&format!("band{band}_threshold"), Some(down_threshold));
+                set(&format!("band{band}_threshold"), Some(threshold));
                 set(
                     &format!("band{band}_threshold_below"),
                     Some(threshold - MULTIBAND_DEADBAND_DB),
@@ -4819,7 +4836,7 @@ fn preset_fx_params(
                 set(&format!("band{band}_attack"), attack);
                 set(&format!("band{band}_release"), release);
             }
-            if upward_enabled && threshold_scale != 1.0 {
+            if upward_enabled && threshold_fader != oc_synth_fx::MULTIBAND_THRESHOLD_MIDPOINT {
                 diagnostics.record(
                     "fx-threshold:multiband:upward",
                     "Global multiband threshold changes the down-compression knees. Upward compression uses the individual band thresholds.",
@@ -10356,23 +10373,66 @@ mod tests {
         let (changed, changed_warning) = import(Some(0.75));
         let (open, _) = import(Some(0.0));
         let (closed, _) = import(Some(1.0));
-        let upper = oc_dsp::multiband::MAX_THRESHOLD_DB;
-        let floor = oc_dsp::multiband::MIN_THRESHOLD_DB;
         assert!(!default_warning);
         assert!(!neutral_warning);
         assert!(changed_warning);
-        for (down, up) in [
-            ("band1_threshold", "band1_threshold_below"),
-            ("band2_threshold", "band2_threshold_below"),
-        ] {
-            let start = default.fx[0].param(down).unwrap();
-            assert_eq!(neutral.fx[0].param(down), Some(start));
-            assert_eq!(open.fx[0].param(down), Some(upper));
-            assert_eq!(closed.fx[0].param(down), Some(floor));
-            let expected = (upper - 2.25 * (upper - start)).max(floor);
-            assert!((changed.fx[0].param(down).unwrap() - expected).abs() < 1e-9);
-            assert_eq!(changed.fx[0].param(up), default.fx[0].param(up));
+        for (patch, fader) in [(neutral, 0.5), (changed, 0.75), (open, 0.0), (closed, 1.0)] {
+            assert_eq!(patch.fx[0].param("global_threshold"), Some(fader));
+            for key in [
+                "band1_threshold",
+                "band1_threshold_below",
+                "band2_threshold",
+                "band2_threshold_below",
+            ] {
+                assert_eq!(patch.fx[0].param(key), default.fx[0].param(key));
+            }
         }
+    }
+
+    #[test]
+    fn imported_multiband_threshold_routes_match_the_authored_fader() {
+        let render = |data: Value| {
+            let patch = synthetic_preset(data).to_synth_patch(None);
+            let mut synth = oc_synth_core::synth::OpenSynth::new(patch);
+            synth.note_on(0, 77, 96);
+            (0..8_192)
+                .map(|_| synth.next_stereo(48_000))
+                .collect::<Vec<_>>()
+        };
+        let data = json!({
+            "Oscillator0": {"plainParams": {"kParamVolume": 0.4}},
+            "FXRack0": {"FX": [{"FXComp": {"plainParams": {
+                "kParamMultiband": 1.0, "kParamThresh": 0.5, "kParamRatio": 4.0,
+                "kParamAttack": 1.0, "kParamThreshUD0": 40.0
+            }}}]},
+            "Macro0": {"plainParams": {"kParamValue": 100.0}},
+            "ModSlot0": {
+                "source": [25, 0], "destModuleTypeString": "FXComp", "destModuleID": 0,
+                "destModuleParamName": "kParamThresh", "plainParams": {"kParamAmount": 75.0}
+            },
+            "ModSlot1": {
+                "source": [25, 0], "destModuleTypeString": "FXComp", "destModuleID": 0,
+                "destModuleParamName": "kParamThresh", "plainParams": {"kParamAmount": -50.0}
+            }
+        });
+        let routed = render(data.clone());
+        let mut fixed = data;
+        fixed.as_object_mut().unwrap().remove("ModSlot0");
+        fixed.as_object_mut().unwrap().remove("ModSlot1");
+        let key = &mut fixed["FXRack0"]["FX"][0]["FXComp"]["plainParams"]["kParamThresh"];
+        *key = json!(0.25);
+        let open = render(fixed.clone());
+        fixed["FXRack0"]["FX"][0]["FXComp"]["plainParams"]["kParamThresh"] = json!(0.75);
+        let compressed = render(fixed);
+        assert_eq!(routed, compressed);
+        let energy = |samples: &[[f32; 2]]| {
+            samples[4_096..]
+                .iter()
+                .map(|[left, right]| left * left + right * right)
+                .sum::<f32>()
+        };
+        assert!(energy(&open) > 10.0 * energy(&compressed));
+        assert!(energy(&compressed) > 1e-6);
     }
 
     #[test]

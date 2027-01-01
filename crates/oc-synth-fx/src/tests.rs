@@ -2926,6 +2926,48 @@ fn reset_restores_fresh_output_for_every_effect_without_heap_operations() {
 }
 
 #[test]
+fn multiband_global_threshold_updates_down_knees_in_place() {
+    let mut routed = SynthFx::new(SynthFxType::Multiband);
+    for (name, value) in [
+        ("band1_threshold", -23.0),
+        ("band1_threshold_below", -36.0),
+        ("band1_ratio", 4.0),
+        ("band1_ratio_below", 2.0),
+        ("band1_range", 60.0),
+        ("band2_threshold", -13.0),
+        ("band2_threshold_below", -28.0),
+        ("band2_ratio", 4.0),
+        ("band2_ratio_below", 2.0),
+        ("band2_range", 60.0),
+    ] {
+        routed.set_param(name, value);
+    }
+    let mut fixed = routed.clone();
+    // A patch without the fader entry still addresses its authored knees.
+    fixed.params.retain(|(name, _)| name != "global_threshold");
+    let ceiling = oc_dsp::multiband::MAX_THRESHOLD_DB;
+    fixed.set_param("band1_threshold", ceiling - 2.25 * (ceiling + 23.0));
+    fixed.set_param("band2_threshold", ceiling - 2.25 * (ceiling + 13.0));
+    let mut live = SynthFxChain::new();
+    live.sync_from_patch(&[routed]);
+    let mut authored = SynthFxChain::new();
+    authored.sync_from_patch(&[fixed]);
+    let operations = crate::test_alloc::operations(|| {
+        live.set_module_param(0, "global_threshold", 0.75);
+        for frame in 0..8_192 {
+            let time = frame as f64 / 48_000.0;
+            let input = 0.2 * (std::f64::consts::TAU * 75.0 * time).sin()
+                + 0.05 * (std::f64::consts::TAU * 800.0 * time).sin();
+            assert_eq!(
+                live.process(input, input, 48_000.0),
+                authored.process(input, input, 48_000.0)
+            );
+        }
+    });
+    assert_eq!(operations, 0);
+}
+
+#[test]
 fn reset_discards_an_observed_tail_and_is_idempotent() {
     let mut chain = SynthFxChain::new();
     let fx = [

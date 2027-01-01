@@ -3018,7 +3018,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "label": "synth.param.fxmod_parameter",
           "unit": "none",
           "min": 0.0,
-          "max": 30.0,
+          "max": 31.0,
           "step": 1.0,
           "default": 0.0,
           "curve": "linear",
@@ -4967,6 +4967,11 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 30,
         "label": "Band 3 Makeup",
+        "status": "working"
+      },
+      {
+        "id": 31,
+        "label": "Multiband Threshold",
         "status": "working"
       }
     ]

@@ -4871,6 +4871,7 @@ const FX_PARAM_KINDS: SynthEnum = SynthEnum {
         opt(28, "Band 1 Makeup", WORK),
         opt(29, "Band 2 Makeup", WORK),
         opt(30, "Band 3 Makeup", WORK),
+        opt(31, "Multiband Threshold", WORK),
     ],
 };
 

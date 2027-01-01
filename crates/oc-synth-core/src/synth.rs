@@ -1328,11 +1328,13 @@ pub enum FxParam {
     Band2Makeup,
     /// High-band multiband compressor makeup in dB.
     Band3Makeup,
+    /// Downward compression threshold fader shared by the multiband detector knees.
+    MultibandThreshold,
 }
 
 impl FxParam {
     /// Physical order; also the numeric `fxmod.N.parameter` ABI.
-    pub const ALL: [FxParam; 31] = [
+    pub const ALL: [FxParam; 32] = [
         FxParam::Wet,
         FxParam::Feedback,
         FxParam::Depth,
@@ -1364,6 +1366,7 @@ impl FxParam {
         FxParam::Band1Makeup,
         FxParam::Band2Makeup,
         FxParam::Band3Makeup,
+        FxParam::MultibandThreshold,
     ];
 
     /// Native `SynthFx` parameter name. This is a lookup key, not the patch
@@ -1401,6 +1404,7 @@ impl FxParam {
             FxParam::Band1Makeup => "band1_makeup",
             FxParam::Band2Makeup => "band2_makeup",
             FxParam::Band3Makeup => "band3_makeup",
+            FxParam::MultibandThreshold => "global_threshold",
         }
     }
 
@@ -1437,9 +1441,11 @@ impl FxParam {
 
     fn range(self) -> (f64, f64) {
         match self {
-            FxParam::Wet | FxParam::Depth | FxParam::Drive | FxParam::ReverbSize => {
-                (UNIT_FRACTION.min, UNIT_FRACTION.max)
-            }
+            FxParam::Wet
+            | FxParam::Depth
+            | FxParam::Drive
+            | FxParam::ReverbSize
+            | FxParam::MultibandThreshold => (UNIT_FRACTION.min, UNIT_FRACTION.max),
             FxParam::LevelOut => (0.0, FX_OUTPUT_GAIN_MAX),
             FxParam::Feedback => (0.0, 0.95),
             FxParam::Gain1 | FxParam::Gain2 => (-24.0, 24.0),
@@ -1491,7 +1497,7 @@ fn fx_param_from_value(value: f64) -> FxParam {
     FxParam::ALL.get(index).copied().unwrap_or_default()
 }
 
-const FULL_SWEEP_FX_PARAMS: [FxParam; 8] = [
+const FULL_SWEEP_FX_PARAMS: [FxParam; 9] = [
     FxParam::Cutoff,
     FxParam::Freq1,
     FxParam::Freq2,
@@ -1500,6 +1506,7 @@ const FULL_SWEEP_FX_PARAMS: [FxParam; 8] = [
     FxParam::Band1Makeup,
     FxParam::Band2Makeup,
     FxParam::Band3Makeup,
+    FxParam::MultibandThreshold,
 ];
 
 /// A live depth multiplier for an effect-rack modulation route.

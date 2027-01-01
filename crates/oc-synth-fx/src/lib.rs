@@ -25,6 +25,8 @@ use std::f64::consts::{PI, TAU};
 /// Largest number of modules one synth rack can hold.
 pub const MAX_SYNTH_FX: usize = 16;
 pub(crate) const MAX_FX_VALUE_SLOTS: usize = 40;
+/// Neutral position of the rack multiband downward threshold fader.
+pub const MULTIBAND_THRESHOLD_MIDPOINT: f64 = 0.5;
 /// Largest sample rate the preallocated time-effect buffers are sized for.
 pub const MAX_FX_SAMPLE_RATE: f64 = 96_000.0;
 /// Shortest rack Delay time exposed in seconds.
@@ -423,7 +425,7 @@ impl SynthFxType {
                 ("tone", 0.0),
             ],
             // Three-band compander over the oc-dsp device. `range` stays 0 so a
-            // freshly inserted band is neutral; each band's makeup is static.
+            // freshly inserted band is neutral.
             SynthFxType::Multiband => &[
                 ("band_count", 1.0),
                 ("slope", 1.0),
@@ -464,6 +466,7 @@ impl SynthFxType {
                 ("band3_release", 100.0),
                 ("band3_knee", 6.0),
                 ("band3_makeup", 0.0),
+                ("global_threshold", MULTIBAND_THRESHOLD_MIDPOINT),
             ],
         }
     }
@@ -1663,9 +1666,25 @@ impl MultibandState {
         }
         self.cached = *values;
         self.configured = true;
+        let threshold_slot = fx_param_slot(SynthFxType::Multiband, "global_threshold")
+            .expect("multiband defines a global threshold");
+        // Scale the distance from each down knee to the detector ceiling.
+        // The midpoint preserves the per-band knees on native and saved racks.
+        let threshold_scale =
+            (values[threshold_slot].clamp(0.0, 1.0) / MULTIBAND_THRESHOLD_MIDPOINT).powi(2);
+        let threshold_ceiling = oc_dsp::multiband::MAX_THRESHOLD_DB;
         for (slot, (name, _)) in SynthFxType::Multiband.default_params().iter().enumerate() {
             match *name {
-                "level_out" => {}
+                "level_out" | "global_threshold" => {}
+                "band1_threshold" | "band2_threshold" | "band3_threshold" => {
+                    let threshold = values[slot];
+                    let knee = if threshold_scale == 1.0 {
+                        threshold
+                    } else {
+                        threshold_ceiling - (threshold_ceiling - threshold) * threshold_scale
+                    };
+                    compressor.set_param(name, knee);
+                }
                 "makeup" => compressor.set_wet_makeup_db(values[slot].min(MAX_FX_STATIC_GAIN_DB)),
                 _ => compressor.set_param(name, clamp_static_gain(name, values[slot])),
             }
