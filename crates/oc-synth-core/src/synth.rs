@@ -2293,6 +2293,14 @@ impl SynthPatch {
                 continue;
             };
             let mut module = SynthFx::new(fx_type);
+            if fx_type == SynthFxType::Conv
+                && let Some(source) = self
+                    .fx
+                    .get(index)
+                    .filter(|source| source.fx_type == fx_type)
+            {
+                module.impulse = source.impulse.clone();
+            }
             module.enabled = enabled[index].unwrap_or(true);
             for (name, value) in std::mem::take(&mut values[index]) {
                 if module.param(&name).is_some() {

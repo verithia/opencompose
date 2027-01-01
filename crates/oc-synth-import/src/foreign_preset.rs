@@ -5234,6 +5234,84 @@ mod tests {
     }
 
     #[test]
+    fn source_backed_project_overrides_keep_non_numeric_patch_state() {
+        use oc_dsl::ast::ParamValue;
+
+        let preset = synthetic_preset(json!({
+            "component": "processor",
+            "Oscillator0": { "plainParams": {} },
+            "RoutingSlot0": { "plainParams": { "kParamRoutingDest": "kRoutingDestDirect" } },
+            "LFO0": {
+                "plainParams": { "kParamType": "Path" },
+                "pathData": {
+                    "numPoints": 3, "isOpen": false,
+                    "xVals": [0.0, 0.8, 0.3], "yVals": [0.6, 0.0, 0.9]
+                }
+            },
+            "ModSlot0": {
+                "source": [39, 6], "destModuleTypeString": "Oscillator",
+                "destModuleID": 0, "destModuleParamName": "kParamVolume",
+                "plainParams": {
+                    "kParamAmount": 50.0, "kParamBipolar": 1.0, "kParamMainCurveData": 1.0
+                },
+                "flex": [{ "numPoints": 1, "xVals": [0.0, 1.0], "yVals": [0.0, 1.0] }]
+            },
+            "FXRack0": { "FX": [{ "FXConv": {
+                "embeddedIR": [[0.5, 0.0], [0.0, 0.25]], "sampleRate": 48_000
+            } }] },
+        }));
+        let root = oc_test_support::temp_dir("opencompose-synth-import", "source-backed-overrides");
+        let file = "fixture.SerumPreset";
+        std::fs::write(root.join(file), preset.to_vst3_state().unwrap()).unwrap();
+        let patch = preset.to_synth_patch(Some(&root));
+        let mut params = patch.to_project_params().unwrap();
+        params.push(("serum_file".into(), ParamValue::String(file.into())));
+        let amplitude = params
+            .iter_mut()
+            .find(|(key, _)| key == "osc.a.level")
+            .unwrap();
+        amplitude.1 = ParamValue::Number(0.3);
+
+        let restored = crate::load_project_patch(&params, Some(&root)).unwrap();
+        assert_eq!(restored.oscillator_a_level, 0.3);
+        assert!(patch.lfo_path_y[0].is_some());
+        assert!(patch.mod_routes[0].input_curves[0].is_some());
+        assert!(patch.source_filter_routes.is_some());
+        assert!(patch.fx[0].impulse.is_some());
+        assert_eq!(restored.lfo_path_y, patch.lfo_path_y);
+        assert_eq!(
+            serde_json::to_value(restored.mod_routes[0]).unwrap(),
+            serde_json::to_value(patch.mod_routes[0]).unwrap(),
+        );
+        assert_eq!(restored.source_filter_routes, patch.source_filter_routes);
+        assert_eq!(restored.fx[0].impulse, patch.fx[0].impulse);
+
+        let render = |patch| {
+            let mut synth =
+                oc_synth_core::synth::OpenSynth::try_new_with_tempo(patch, 120.0).unwrap();
+            synth.note_on(0, 60, 96);
+            (0..1024)
+                .map(|_| synth.next_stereo(48_000))
+                .collect::<Vec<_>>()
+        };
+        let reopened = render(restored);
+        let mut expected = patch;
+        expected.oscillator_a_level = 0.3;
+        assert!(reopened.iter().flatten().any(|sample| sample.abs() > 1e-4));
+        assert_eq!(reopened, render(expected));
+
+        let effect_type = params
+            .iter_mut()
+            .find(|(key, _)| key == "fx.1.type")
+            .unwrap();
+        effect_type.1 = ParamValue::Number(SynthFxType::Delay.index() as f64);
+        let replaced = crate::load_project_patch(&params, Some(&root)).unwrap();
+        assert_eq!(replaced.fx[0].fx_type, SynthFxType::Delay);
+        assert!(replaced.fx[0].impulse.is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn convolution_import_reads_ir_assets_and_bypasses_a_missing_reference() {
         let root = oc_test_support::temp_dir("opencompose-synth-import", "impulse-media");
         let directory = root.join("Impulses");

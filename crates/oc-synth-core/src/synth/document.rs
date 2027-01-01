@@ -59,9 +59,8 @@ impl SynthPatch {
         self.numeric_params(true)
     }
 
-    /// Numeric export for a project preset that keeps its source file. State the
-    /// numeric ABI cannot carry (custom tables, arpeggiator) is rebuilt from that
-    /// file at load, so it is not a reason to refuse the export.
+    /// Numeric export for a project preset that keeps its source file.
+    /// The loader restores asset-backed state before applying these controls.
     pub fn to_project_params(&self) -> Result<Vec<(String, oc_dsl::ast::ParamValue)>, String> {
         self.validate_state()?;
         self.numeric_params(false)
@@ -106,6 +105,21 @@ impl SynthPatch {
                 return Err(
                     "sample sources require a native state document, not numeric export".into(),
                 );
+            }
+            if p.lfo_path_y.iter().any(Option::is_some) {
+                return Err("LFO path Y requires a native state document".into());
+            }
+            if p.mod_routes
+                .iter()
+                .any(|route| route.input_curves.iter().any(Option::is_some))
+            {
+                return Err("modulation input curves require a native state document".into());
+            }
+            if p.source_filter_routes.is_some() {
+                return Err("per-source filter routes require a native state document".into());
+            }
+            if p.fx.iter().any(|effect| effect.impulse.is_some()) {
+                return Err("convolution impulses require a native state document".into());
             }
         }
         let mut values = Vec::new();
@@ -304,19 +318,25 @@ impl SynthPatch {
                 continue;
             }
             for (field, value) in [
-                ("source", route.source as u8 as f64),
+                ("source", f64::from(super::mod_source_value(route.source))),
                 ("destination", destination.unwrap_or_default() as f64),
                 ("amount", route.amount),
+                ("bipolar", f64::from(u8::from(route.bipolar))),
+                (
+                    "aux",
+                    route.auxiliary.map_or(0.0, |source| {
+                        f64::from(super::mod_source_value(source)) + 1.0
+                    }),
+                ),
+                ("aux_invert", f64::from(u8::from(route.auxiliary_inverted))),
+                ("curve", route.curve),
+                ("slew_up", route.slew_up),
+                ("slew_down", route.slew_down),
+                ("pitch_range", route.pitch_range),
             ] {
                 values.push((
                     format!("mod.{}.{field}", index + 1),
                     oc_dsl::ast::ParamValue::Number(value),
-                ));
-            }
-            if (route.pitch_range - 12.0).abs() > f64::EPSILON {
-                values.push((
-                    format!("mod.{}.pitch_range", index + 1),
-                    oc_dsl::ast::ParamValue::Number(route.pitch_range),
                 ));
             }
         }
@@ -897,6 +917,77 @@ mod tests {
             restored.mod_routes[2].destination,
             super::super::ModDestination::SourceBendC
         );
+    }
+
+    #[test]
+    fn numeric_export_roundtrips_modulation_route_controls() {
+        use crate::synth::{ModDestination, ModRoute, ModSource};
+        let mut d = document();
+        d.patch.mod_routes[0] = ModRoute {
+            source: ModSource::NoteRandom2,
+            destination: ModDestination::Pitch,
+            amount: -0.3,
+            bipolar: true,
+            auxiliary: Some(ModSource::Constant),
+            auxiliary_inverted: true,
+            curve: 0.4,
+            slew_up: 0.017,
+            slew_down: 0.033,
+            pitch_range: 7.0,
+            ..ModRoute::default()
+        };
+        let params = d.to_ocp_params().unwrap();
+        let mut restored = SynthPatch::default();
+        restored.try_apply_params(&params).unwrap();
+        assert_eq!(
+            serde_json::to_value(d.patch.mod_routes[0]).unwrap(),
+            serde_json::to_value(restored.mod_routes[0]).unwrap(),
+        );
+    }
+
+    #[test]
+    fn native_document_retains_state_that_numeric_export_cannot_represent() {
+        use crate::synth::{LfoShape, ModInputCurve, SourceFilterRoute, SynthFx, SynthFxType};
+        use std::sync::Arc;
+
+        let mut path = SynthPatch::default();
+        path.lfo_path_y[0] = Some(Arc::new(LfoShape::saw()));
+        let mut flex = SynthPatch::default();
+        flex.mod_routes[0].input_curves[0] = ModInputCurve::from_points(&[[0.0, 1.0], [1.0, 0.0]]);
+        let routing = SynthPatch {
+            source_filter_routes: Some([SourceFilterRoute::default(); 5]),
+            ..SynthPatch::default()
+        };
+        let mut conv = SynthFx::new(SynthFxType::Conv);
+        conv.impulse = Some(Arc::new(
+            oc_synth_fx::ConvolutionImpulse::new(48_000, vec![0.5, 0.0], vec![0.0, 0.25]).unwrap(),
+        ));
+        let impulse = SynthPatch {
+            fx: vec![conv],
+            ..SynthPatch::default()
+        };
+        for (patch, message) in [
+            (path, "LFO path Y"),
+            (flex, "modulation input curves"),
+            (routing, "per-source filter routes"),
+            (impulse, "convolution impulses"),
+        ] {
+            let d = PatchDocument {
+                patch,
+                ..document()
+            };
+            assert!(d.to_ocp_params().unwrap_err().contains(message));
+            assert!(d.patch.to_ocp_params().unwrap_err().contains(message));
+            assert!(d.patch.to_project_params().is_ok());
+            let before = d.to_json().unwrap();
+            assert_eq!(
+                PatchDocument::from_json(&before)
+                    .unwrap()
+                    .to_json()
+                    .unwrap(),
+                before
+            );
+        }
     }
 
     #[test]
