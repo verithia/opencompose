@@ -1375,7 +1375,10 @@ impl ForeignPreset {
                 && matches!(
                     (module.fx_type, route.parameter),
                     (SynthFxType::Filter, FxParam::Cutoff)
-                        | (SynthFxType::Eq3, FxParam::Freq1 | FxParam::Freq2)
+                        | (
+                            SynthFxType::Eq3,
+                            FxParam::Freq1 | FxParam::Freq2 | FxParam::Gain1 | FxParam::Gain2
+                        )
                 )
             {
                 module.filter_cutoff = RackFilterCutoff::FullRange;
@@ -7196,10 +7199,12 @@ mod tests {
     }
 
     #[test]
-    fn source_backed_eq_uses_the_full_sweep_for_each_frequency_destination() {
+    fn source_backed_eq_uses_the_full_sweep_for_frequency_and_gain_destinations() {
         for (key, parameter) in [
             ("kParamFreq1", FxParam::Freq1),
             ("kParamFreq2", FxParam::Freq2),
+            ("kParamGain1", FxParam::Gain1),
+            ("kParamGain2", FxParam::Gain2),
         ] {
             let patch = synthetic_preset(json!({
                 "FXRack0": {"FX": [{"FXEQ": {"plainParams": {

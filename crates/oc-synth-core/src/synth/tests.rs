@@ -11444,3 +11444,37 @@ fn full_range_eq_sweeps_each_frequency_in_its_own_control_domain() {
     assert!(native_energy > 0.0);
     assert!(full_energy > 2.0 * native_energy);
 }
+
+#[test]
+fn full_range_eq_gain_routes_sum_before_clamping_each_band() {
+    let mut effect = SynthFx::new(SynthFxType::Eq3);
+    effect.set_param("high", 6.0);
+    let mut patch = SynthPatch {
+        fx: vec![effect],
+        ..SynthPatch::default()
+    };
+    patch.macros[0] = 1.0;
+    for (parameter, amount) in [
+        (FxParam::Gain1, -0.25),
+        (FxParam::Gain2, 0.75),
+        (FxParam::Gain2, -0.5),
+    ] {
+        patch.fx_mod_routes.push(FxModRoute {
+            source: ModSource::Macro1,
+            parameter,
+            amount,
+            ..FxModRoute::default()
+        });
+    }
+    for (domain, low, high) in [
+        (fx::RackFilterCutoff::Native, -6.0, 12.0),
+        (fx::RackFilterCutoff::FullRange, -12.0, 18.0),
+    ] {
+        patch.fx[0].filter_cutoff = domain;
+        let mut synth = OpenSynth::new(patch.clone());
+        synth.note_on(0, 69, 96);
+        synth.next_stereo(48_000);
+        assert_eq!(synth.fx_chain.module_value(0, "low"), Some(low));
+        assert_eq!(synth.fx_chain.module_value(0, "high"), Some(high));
+    }
+}

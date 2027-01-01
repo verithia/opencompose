@@ -572,7 +572,7 @@ impl ImpulseTiming {
     }
 }
 
-/// Frequency control domain prepared with a rack filter or EQ.
+/// Modulation control domain prepared with a rack filter or EQ.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RackFilterCutoff {
     #[default]
