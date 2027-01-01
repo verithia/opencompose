@@ -1270,6 +1270,24 @@ export const SYNTH_CATALOG: SynthCatalog = {
     },
     {
       "ids": [
+        "filter.level_out"
+      ],
+      "label": "synth.param.level_out",
+      "group": "filter",
+      "unit": "ratio",
+      "min": 0.0,
+      "max": 2.0,
+      "step": 0.01,
+      "default": 1.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
         "filter.wet"
       ],
       "label": "synth.param.wet",
@@ -1441,6 +1459,24 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "step": 0.01,
       "default": 0.0,
       "curve": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "filter2.level_out"
+      ],
+      "label": "synth.param.level_out",
+      "group": "filter",
+      "unit": "ratio",
+      "min": 0.0,
+      "max": 2.0,
+      "step": 0.01,
+      "default": 1.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
       "kind": "continuous",
       "control": "slider",
       "status": "working",
@@ -2691,7 +2727,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "label": "synth.param.mod_destination",
           "unit": "none",
           "min": 0.0,
-          "max": 79.0,
+          "max": 81.0,
           "step": 1.0,
           "default": 0.0,
           "curve": "linear",
@@ -3559,6 +3595,16 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 79,
         "label": "LFO 10 Rate",
+        "status": "working"
+      },
+      {
+        "id": 80,
+        "label": "Filter 1 Output Level",
+        "status": "working"
+      },
+      {
+        "id": 81,
+        "label": "Filter 2 Output Level",
         "status": "working"
       }
     ]
@@ -5320,6 +5366,10 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "destination": 38
     },
     {
+      "control": "filter.level_out",
+      "destination": 80
+    },
+    {
       "control": "filter2.cutoff",
       "destination": 12
     },
@@ -5334,6 +5384,10 @@ export const SYNTH_CATALOG: SynthCatalog = {
     {
       "control": "filter2.wet",
       "destination": 39
+    },
+    {
+      "control": "filter2.level_out",
+      "destination": 81
     },
     {
       "control": "osc.a.level",

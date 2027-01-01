@@ -2369,6 +2369,7 @@ export function OpenSynthEditor(props: {
                     {Range({ name: "filter.drive", label: paramLabel("filter.drive") })}
                     {Range({ name: "filter.keytrack", label: paramLabel("filter.keytrack") })}
                     {CatalogRange("filter.wet")}
+                    {CatalogRange("filter.level_out")}
                     {Range({ name: "filter.env.amount", label: paramLabel("filter.env.amount") })}
                   </div>
                 </article>
@@ -2384,6 +2385,7 @@ export function OpenSynthEditor(props: {
                     {Range({ name: "filter2.resonance", label: paramLabel("filter2.resonance") })}
                     {Range({ name: "filter2.drive", label: paramLabel("filter2.drive") })}
                     {CatalogRange("filter2.wet")}
+                    {CatalogRange("filter2.level_out")}
                     {Toggle({ name: "filter2.enabled", label: paramLabel("filter2.enabled"), fallback: 0 })}
                     <ValueSelect name="filter.routing" label={paramLabel("filter.routing")} options={[[0, "Serial"], [1, "Parallel"]]} fallback={0} compact={true} />
                   </div>

@@ -275,6 +275,18 @@ describe("catalog-driven synth controls", () => {
     await waitFor(() => expect(calls).toContainEqual(["osc.a.warp_var", "0.5"]));
   });
 
+  it("commits each filter output level from the catalog range", async () => {
+    const calls = setup();
+    openFilterPage();
+    for (const key of ["filter.level_out", "filter2.level_out"]) {
+      const input = openSynthRange(control(key)!);
+      expect(input).toBeTruthy();
+      fireEvent.input(input!, { target: { value: "0.25" } });
+      fireEvent.change(input!, { target: { value: "0.25" } });
+      await waitFor(() => expect(calls).toContainEqual([key, "0.5"]));
+    }
+  });
+
   it("offers all twelve filter models", () => {
     setup();
     openFilterPage();

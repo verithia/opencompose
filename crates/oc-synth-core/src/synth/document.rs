@@ -154,9 +154,11 @@ impl SynthPatch {
             "unison.voices" => unison_voices, "unison.width" => stereo_width,
             "filter.cutoff" => filter_cutoff, "filter.resonance" => filter_resonance,
             "filter.drive" => filter_drive,
+            "filter.level_out" => filter_output_level,
             "filter.wet" => filter_wet,
             "filter2.cutoff" => filter2_cutoff, "filter2.resonance" => filter2_resonance,
             "filter2.drive" => filter2_drive,
+            "filter2.level_out" => filter2_output_level,
             "filter2.wet" => filter2_wet,
             "filter.keytrack" => filter_keytrack,
             "filter.keytrack.origin" => filter_keytrack_origin,
@@ -1229,6 +1231,45 @@ mod tests {
             restored.filter2_model,
             super::super::FilterModel::DirtyLadder
         );
+    }
+
+    #[test]
+    fn filter_output_levels_and_routes_round_trip_through_ocp_parameters() {
+        use super::super::{ModDestination, ModRoute, ModSource};
+
+        let mut d = document();
+        d.patch.filter_output_level = 0.625;
+        d.patch.filter2_output_level = 1.5;
+        d.patch.mod_routes.clear();
+        for destination in [
+            ModDestination::FilterOutputLevel,
+            ModDestination::Filter2OutputLevel,
+        ] {
+            d.patch.mod_routes.push(ModRoute {
+                source: ModSource::Macro1,
+                destination,
+                amount: 0.5,
+                ..ModRoute::default()
+            });
+        }
+        let params = d.to_ocp_params().unwrap();
+        let mut restored = SynthPatch::default();
+        restored.apply_params(Some(&params));
+        assert_eq!(restored.filter_output_level, 0.625);
+        assert_eq!(restored.filter2_output_level, 1.5);
+        for (actual, expected) in restored.mod_routes.iter().zip(&d.patch.mod_routes) {
+            assert_eq!(actual.source, expected.source);
+            assert_eq!(actual.destination, expected.destination);
+            assert_eq!(actual.amount, expected.amount);
+        }
+
+        let mut published_fields = serde_json::to_value(&d.patch).unwrap();
+        let object = published_fields.as_object_mut().unwrap();
+        object.remove("filter_output_level");
+        object.remove("filter2_output_level");
+        let restored: SynthPatch = serde_json::from_value(published_fields).unwrap();
+        assert_eq!(restored.filter_output_level, 1.0);
+        assert_eq!(restored.filter2_output_level, 1.0);
     }
 
     #[test]

@@ -14,9 +14,9 @@ use crate::midi_event::{MidiEvent, MidiMessage};
 use crate::sampler::{PreparedSampler, SamplePool};
 use oc_device_schema::midi::DEFAULT_BEND_RANGE_SEMITONES;
 use oc_device_schema::synth::{
-    AMPLITUDE_FRACTION, BIPOLAR_MODULATION, FILTER_CUTOFF_HZ, FILTER_RUNTIME_BOUNDS, LFO_RATE_HZ,
-    MOD_ROUTE_PITCH_RANGE, NATIVE_PITCH_OFFSET, STEP_RATE_HZ, TUNING_FINE, TUNING_REFERENCE_HZ,
-    TUNING_TRANSPOSE, UNISON_DETUNE_HALF_SPAN, UNIT_FRACTION,
+    AMPLITUDE_FRACTION, BIPOLAR_MODULATION, FILTER_CUTOFF_HZ, FILTER_OUTPUT_LEVEL,
+    FILTER_RUNTIME_BOUNDS, LFO_RATE_HZ, MOD_ROUTE_PITCH_RANGE, NATIVE_PITCH_OFFSET, STEP_RATE_HZ,
+    TUNING_FINE, TUNING_REFERENCE_HZ, TUNING_TRANSPOSE, UNISON_DETUNE_HALF_SPAN, UNIT_FRACTION,
 };
 use oc_dsl::ast::ParamValue;
 use oc_dsl::timing::{PROJECT_TEMPO_BPM, valid_tempo};
@@ -874,6 +874,8 @@ pub enum ModDestination {
     Lfo8Rate,
     Lfo9Rate,
     Lfo10Rate,
+    FilterOutputLevel,
+    Filter2OutputLevel,
 }
 
 impl ModDestination {
@@ -1378,6 +1380,10 @@ fn default_filter_routing() -> FilterRouting {
     }
 }
 
+fn default_filter_output_level() -> f64 {
+    FILTER_OUTPUT_LEVEL.default
+}
+
 fn default_filter2_cutoff() -> f64 {
     FILTER_CUTOFF_HZ.default
 }
@@ -1550,6 +1556,9 @@ pub struct SynthPatch {
     /// Wet/dry mix of the filter section. The preset stores 0..100; 1.0 is fully wet.
     #[serde(default = "default_filter_wet")]
     pub filter_wet: f64,
+    /// Fader for the wet branch with unity at 1.
+    #[serde(default = "default_filter_output_level")]
+    pub filter_output_level: f64,
     pub filter_keytrack: f64,
     /// MIDI note whose pitch is the un-keytracked cutoff. The preset's keytrack
     /// origin is C1 (32); 60 preserves the legacy engine behavior.
@@ -1598,6 +1607,8 @@ pub struct SynthPatch {
     pub filter2_model: FilterModel,
     #[serde(default = "default_filter_wet")]
     pub filter2_wet: f64,
+    #[serde(default = "default_filter_output_level")]
+    pub filter2_output_level: f64,
     #[serde(default = "default_filter_routing")]
     pub filter_routing: FilterRouting,
     /// Per-source filter targets (A, B, C, noise, sub). `None` keeps the
@@ -1788,6 +1799,8 @@ impl Default for SynthPatch {
             env4_curve: schema_dsp_default("env4.curve"),
             filter2_enabled: schema_discrete_default("filter2.enabled") >= 0.5,
             filter2_cutoff: FILTER_CUTOFF_HZ.default,
+            filter_output_level: FILTER_OUTPUT_LEVEL.default,
+            filter2_output_level: FILTER_OUTPUT_LEVEL.default,
             filter2_resonance: 0.15,
             filter2_drive: 0.0,
             filter2_mode: filter_mode_from_value(schema_discrete_default("filter2.mode")),
@@ -2268,6 +2281,8 @@ impl SynthPatch {
             "env4.release" => self.env4_release = schema_dsp_clamp(name, value),
             "env4.curve" => self.env4_curve = schema_dsp_clamp(name, value),
             "filter2.enabled" => self.filter2_enabled = value >= 0.5,
+            "filter.level_out" => self.filter_output_level = schema_dsp_clamp(name, value),
+            "filter2.level_out" => self.filter2_output_level = schema_dsp_clamp(name, value),
             "filter2.cutoff" => self.filter2_cutoff = schema_dsp_clamp(name, value),
             "filter2.resonance" => self.filter2_resonance = value.clamp(0.0, 1.0),
             "filter2.drive" => self.filter2_drive = value.clamp(0.0, 1.0),
@@ -3776,7 +3791,7 @@ fn mod_source_from_value(value: f64) -> ModSource {
 }
 
 /// Project-parameter destination order. Append entries to preserve stored ids.
-const MOD_DESTINATION_TABLE: [ModDestination; 80] = [
+const MOD_DESTINATION_TABLE: [ModDestination; 82] = [
     ModDestination::FilterCutoff,
     ModDestination::Pitch,
     ModDestination::OscillatorMix,
@@ -3857,6 +3872,8 @@ const MOD_DESTINATION_TABLE: [ModDestination; 80] = [
     ModDestination::Lfo8Rate,
     ModDestination::Lfo9Rate,
     ModDestination::Lfo10Rate,
+    ModDestination::FilterOutputLevel,
+    ModDestination::Filter2OutputLevel,
 ];
 
 fn mod_destination_value(destination: ModDestination) -> Option<u8> {
@@ -4881,6 +4898,12 @@ impl LfoRuntime {
     }
 }
 
+fn clamp_filter_output_level(value: f64) -> f64 {
+    FILTER_OUTPUT_LEVEL
+        .clamp(value)
+        .unwrap_or(FILTER_OUTPUT_LEVEL.default)
+}
+
 /// Starting values for the voice matrix, shared across oscillators and notes.
 #[derive(Clone, Copy, Default)]
 struct VoiceControls {
@@ -4903,6 +4926,8 @@ struct VoiceControls {
     sub_level: f64,
     filter_wet: f64,
     filter2_wet: f64,
+    filter_output_level: f64,
+    filter2_output_level: f64,
     warp_a: f64,
     warp2_a: f64,
     warp_b: f64,
@@ -4935,6 +4960,8 @@ impl VoiceControls {
             sub_level: slot(patch.sub_level),
             filter_wet: patch.filter_wet,
             filter2_wet: patch.filter2_wet,
+            filter_output_level: clamp_filter_output_level(patch.filter_output_level),
+            filter2_output_level: clamp_filter_output_level(patch.filter2_output_level),
             warp_a: patch.oscillator_a_warp_amount,
             warp2_a: patch.oscillator_a_warp2_amount,
             warp_b: patch.oscillator_b_warp_amount,
@@ -4984,6 +5011,8 @@ impl VoiceControls {
             .clamp(AMPLITUDE_FRACTION.min, AMPLITUDE_FRACTION.max);
         self.filter_wet = self.filter_wet.clamp(0.0, 1.0);
         self.filter2_wet = self.filter2_wet.clamp(0.0, 1.0);
+        self.filter_output_level = clamp_filter_output_level(self.filter_output_level);
+        self.filter2_output_level = clamp_filter_output_level(self.filter2_output_level);
         self.warp_a = self.warp_a.clamp(UNIT_FRACTION.min, UNIT_FRACTION.max);
         self.warp2_a = self.warp2_a.clamp(UNIT_FRACTION.min, UNIT_FRACTION.max);
         self.warp_b = self.warp_b.clamp(UNIT_FRACTION.min, UNIT_FRACTION.max);
@@ -7142,6 +7171,9 @@ impl OpenSynth {
             // Pre-scale units so the voice loop is a plain multiply-add.
             let scale = match route.destination {
                 ModDestination::FilterCutoff | ModDestination::Filter2Cutoff => 11.4,
+                ModDestination::FilterOutputLevel | ModDestination::Filter2OutputLevel => {
+                    FILTER_OUTPUT_LEVEL.max - FILTER_OUTPUT_LEVEL.min
+                }
                 ModDestination::Pitch
                 | ModDestination::OscillatorAPitch
                 | ModDestination::OscillatorBPitch
@@ -8231,6 +8263,12 @@ impl OpenSynth {
                             ModDestination::SubLevel => controls.sub_level += value,
                             ModDestination::FilterWet => controls.filter_wet += value,
                             ModDestination::Filter2Wet => controls.filter2_wet += value,
+                            ModDestination::FilterOutputLevel => {
+                                controls.filter_output_level += value
+                            }
+                            ModDestination::Filter2OutputLevel => {
+                                controls.filter2_output_level += value
+                            }
                             // VoiceAmp's centre is 0.5; a bipolar route spans
                             // half the range, a unipolar route the full range.
                             ModDestination::VoiceAmp => {
@@ -8346,6 +8384,8 @@ impl OpenSynth {
                 sub_level,
                 filter_wet,
                 filter2_wet,
+                filter_output_level,
+                filter2_output_level,
                 warp_a,
                 warp2_a,
                 warp_b,
@@ -8354,6 +8394,8 @@ impl OpenSynth {
                 warp2_c,
             } = controls;
             let dynamic_warp_a;
+            let filter_gain = filter_output_level * filter_output_level;
+            let filter2_gain = filter2_output_level * filter2_output_level;
             let warp_a_params = if !FIXED && self.warp_a_modulated {
                 dynamic_warp_a = WarpParams::new(
                     self.patch.oscillator_a_warp_mode,
@@ -9087,9 +9129,9 @@ impl OpenSynth {
                     self.patch.filter_mode,
                 );
                 let mut out_left =
-                    filter1_input[0] + (filter1_left - filter1_input[0]) * filter_wet;
-                let mut out_right =
-                    filter1_input[1] + (filter1_right - filter1_input[1]) * filter_wet;
+                    filter1_input[0] + (filter_gain * filter1_left - filter1_input[0]) * filter_wet;
+                let mut out_right = filter1_input[1]
+                    + (filter_gain * filter1_right - filter1_input[1]) * filter_wet;
                 if !FIXED && self.patch.filter2_enabled {
                     let serial = self.patch.filter_routing == FilterRouting::Serial;
                     let filter2_input = if serial {
@@ -9115,10 +9157,10 @@ impl OpenSynth {
                         voice.filter2_coefficients,
                         self.patch.filter2_mode,
                     );
-                    let filter2_left =
-                        filter2_input[0] + (filter2_left - filter2_input[0]) * filter2_wet;
-                    let filter2_right =
-                        filter2_input[1] + (filter2_right - filter2_input[1]) * filter2_wet;
+                    let filter2_left = filter2_input[0]
+                        + (filter2_gain * filter2_left - filter2_input[0]) * filter2_wet;
+                    let filter2_right = filter2_input[1]
+                        + (filter2_gain * filter2_right - filter2_input[1]) * filter2_wet;
                     if serial {
                         out_left = filter2_left;
                         out_right = filter2_right;
@@ -9160,9 +9202,10 @@ impl OpenSynth {
                     voice.filter_coefficients,
                     self.patch.filter_mode,
                 );
-                filtered_left = filter1_input[0] + (filtered_left - filter1_input[0]) * filter_wet;
-                filtered_right =
-                    filter1_input[1] + (filtered_right - filter1_input[1]) * filter_wet;
+                filtered_left = filter1_input[0]
+                    + (filter_gain * filtered_left - filter1_input[0]) * filter_wet;
+                filtered_right = filter1_input[1]
+                    + (filter_gain * filtered_right - filter1_input[1]) * filter_wet;
                 if !FIXED && self.patch.filter2_enabled {
                     // Serial feeds F1's output into F2; parallel feeds both
                     // filters from the oscillator mix and averages them.
@@ -9189,10 +9232,10 @@ impl OpenSynth {
                         voice.filter2_coefficients,
                         self.patch.filter2_mode,
                     );
-                    let filter2_left =
-                        filter2_input_left + (filter2_left - filter2_input_left) * filter2_wet;
-                    let filter2_right =
-                        filter2_input_right + (filter2_right - filter2_input_right) * filter2_wet;
+                    let filter2_left = filter2_input_left
+                        + (filter2_gain * filter2_left - filter2_input_left) * filter2_wet;
+                    let filter2_right = filter2_input_right
+                        + (filter2_gain * filter2_right - filter2_input_right) * filter2_wet;
                     match self.patch.filter_routing {
                         FilterRouting::Serial => {
                             filtered_left = filter2_left;

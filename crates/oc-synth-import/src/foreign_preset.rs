@@ -647,6 +647,7 @@ impl ForeignPreset {
             patch.filter_resonance = normalize_percent(resonance);
             let drive = plain_num(filter, "kParamDrive").unwrap_or(0.0);
             patch.filter_drive = normalize_percent(drive);
+            patch.filter_output_level = voice_filter_output_level(filter, diagnostics);
             patch.filter_wet = plain_num(filter, "kParamWet")
                 .map(|wet| (wet / 100.0).clamp(0.0, 1.0))
                 .unwrap_or(1.0);
@@ -680,6 +681,7 @@ impl ForeignPreset {
             patch.filter2_resonance = normalize_percent(resonance);
             let drive = plain_num(filter2, "kParamDrive").unwrap_or(0.0);
             patch.filter2_drive = normalize_percent(drive);
+            patch.filter2_output_level = voice_filter_output_level(filter2, diagnostics);
             patch.filter2_wet = plain_num(filter2, "kParamWet")
                 .map(|wet| (wet / 100.0).clamp(0.0, 1.0))
                 .unwrap_or(1.0);
@@ -978,6 +980,13 @@ impl ForeignPreset {
             };
             if let Some(message) = oscillator_control
                 .map(OscillatorRouteControl::approximation)
+                .or_else(|| {
+                    matches!(
+                        destination,
+                        ModDestination::FilterOutputLevel | ModDestination::Filter2OutputLevel
+                    )
+                    .then_some("Filter output modulation uses the full squared wet-level fader range at full depth.")
+                })
                 .or_else(|| {
                     envelope_route_approximation(
                         destination_module,
@@ -2782,6 +2791,8 @@ fn mod_destination(module: &str, instance: i64, parameter: &str) -> Option<ModDe
             _ => None,
         },
         "VoiceFilter" => match (instance, parameter) {
+            (0, "kParamLevelOut") => Some(ModDestination::FilterOutputLevel),
+            (1, "kParamLevelOut") => Some(ModDestination::Filter2OutputLevel),
             (1, "kParamWet") => Some(ModDestination::Filter2Wet),
             (0, "kParamWet") => Some(ModDestination::FilterWet),
             (1, "kParamFreq") => Some(ModDestination::Filter2Cutoff),
@@ -3876,8 +3887,28 @@ fn structural_fx_param(key: &str) -> bool {
 /// the preset's `kParamLevelOut` output trim is `4 * LO^2`: 0.5 (the controller
 /// default) is unity and 1.0 is +12 dB. Missing keys keep unity.
 fn preset_level_out(value: Option<f64>) -> f64 {
-    let lo = value.unwrap_or(0.5).clamp(0.0, 1.0);
-    4.0 * lo * lo
+    let level = preset_output_fader(value);
+    level * level
+}
+
+fn voice_filter_output_level(filter: Option<&Value>, diagnostics: &mut ImportDiagnostics) -> f64 {
+    let value = plain_num(filter, "kParamLevelOut");
+    if value.is_some_and(|level| level != 0.5) {
+        diagnostics.record(
+            "filter-level:VoiceFilter.kParamLevelOut",
+            "Voice filter output uses a squared wet-level fader inferred from the preset output trim.",
+            ImportContext {
+                kind: ImportWarningKind::Approximation,
+                scope: ImportScope::Preset,
+                activity: ImportActivity::Active,
+            },
+        );
+    }
+    preset_output_fader(value)
+}
+
+fn preset_output_fader(value: Option<f64>) -> f64 {
+    2.0 * value.unwrap_or(0.5).clamp(0.0, 1.0)
 }
 
 /// Macro 1..8 are source ids 25..32 and store 0..100.
@@ -5649,6 +5680,55 @@ mod tests {
             ModDestination::Filter2Cutoff
         );
         assert!((patch.mod_routes[0].amount - 0.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn imports_filter_output_level_for_both_filters_with_qualified_depth() {
+        let mut data = serde_json::json!({
+            "VoiceFilter0": { "plainParams": { "kParamEnable": 1.0, "kParamLevelOut": 0.0 } },
+            "VoiceFilter1": { "plainParams": { "kParamEnable": 1.0, "kParamLevelOut": 0.75 } }
+        });
+        for (slot, instance, parameter) in [
+            (0, 0, "kParamLevelOut"),
+            (1, 1, "kParamLevelOut"),
+            (2, 1, "kParamVar"),
+            (3, 1, "kParamStereo"),
+            (4, 1, "kParamX"),
+            (5, 1, "kParamY"),
+        ] {
+            data[format!("ModSlot{slot}")] = serde_json::json!({
+                "source": [25, 0], "destModuleTypeString": "VoiceFilter",
+                "destModuleID": instance, "destModuleParamName": parameter,
+                "plainParams": { "kParamAmount": 25.0 }
+            });
+        }
+        let mut diagnostics = ImportDiagnostics::default();
+        let patch = synthetic_preset(data).to_synth_patch_diagnosed(None, &mut diagnostics);
+        assert_eq!(patch.filter_output_level, 0.0);
+        assert_eq!(patch.filter2_output_level, 1.5);
+        assert_eq!(patch.mod_routes.len(), 2);
+        assert_eq!(
+            patch.mod_routes[0].destination,
+            ModDestination::FilterOutputLevel
+        );
+        assert_eq!(
+            patch.mod_routes[1].destination,
+            ModDestination::Filter2OutputLevel
+        );
+        assert_eq!(patch.mod_routes[0].amount, 0.25);
+        assert_eq!(patch.mod_routes[1].amount, 0.25);
+        let warnings = diagnostics.warnings();
+        assert!(warnings.iter().any(|warning| {
+            warning.class == "mod-depth:VoiceFilter.kParamLevelOut"
+                && warning.context.kind == ImportWarningKind::Approximation
+                && warning.count == 2
+        }));
+        for parameter in ["kParamVar", "kParamStereo", "kParamX", "kParamY"] {
+            assert!(warnings.iter().any(|warning| {
+                warning.class == format!("mod-dest:VoiceFilter.{parameter}")
+                    && warning.context.kind == ImportWarningKind::Unsupported
+            }));
+        }
     }
 
     #[test]

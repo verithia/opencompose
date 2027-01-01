@@ -620,3 +620,127 @@ fn polyphony_peak_stays_below_the_output_ceiling() {
         "the polyphony sweep went silent at {lowest:+.2} dBFS"
     );
 }
+
+#[test]
+fn filter_output_level_scales_resonant_wet_signal_without_touching_dry_signal() {
+    let mut patch = SynthPatch {
+        oscillator_a_waveform: Waveform::Sine,
+        filter_cutoff: 440.0,
+        filter_resonance: 1.0,
+        gain: 0.025,
+        ..stage_patch()
+    };
+    let render = |patch: &SynthPatch| render_notes(patch, &[69], 0.06);
+    let dry = render(&patch);
+    patch.filter_wet = 1.0;
+    let wet = render(&patch);
+    assert!(rms_dbfs(&wet) > rms_dbfs(&dry) + 2.0);
+
+    patch.filter_output_level = 0.5;
+    let attenuated = render(&patch);
+    assert!((rms_dbfs(&attenuated) - rms_dbfs(&wet) + 12.0412).abs() < 0.001);
+
+    patch.filter_wet = 0.5;
+    let mixed = render(&patch);
+    for ((mixed, dry), wet) in mixed.iter().zip(&dry).zip(&wet) {
+        assert!((mixed - (0.5 * dry + 0.125 * wet)).abs() < 1e-7);
+    }
+
+    patch.filter_output_level = 0.0;
+    let half_dry = render(&patch);
+    for (mixed, dry) in half_dry.iter().zip(&dry) {
+        assert!((mixed - 0.5 * dry).abs() < 1e-7);
+    }
+    patch.filter_wet = 1.0;
+    assert!(render(&patch).iter().all(|sample| *sample == 0.0));
+    patch.filter_wet = 0.0;
+    assert_eq!(render(&patch), dry);
+
+    patch.filter_wet = 1.0;
+    patch.filter_output_level = 2.0;
+    let boosted = render(&patch);
+    assert!((rms_dbfs(&boosted) - rms_dbfs(&wet) - 12.0412).abs() < 0.001);
+    assert!(peak_dbfs(&boosted) < -15.0);
+
+    patch.source_filter_routes = Some(
+        [SourceFilterRoute {
+            target: SourceFilterTarget::Bypass,
+            ..SourceFilterRoute::default()
+        }; 5],
+    );
+    assert_eq!(render(&patch), dry);
+}
+
+#[test]
+fn filter_output_level_routes_apply_to_each_filter_in_serial_and_parallel() {
+    let patch = SynthPatch {
+        gain: 0.025,
+        filter_wet: 1.0,
+        filter2_enabled: true,
+        filter2_wet: 1.0,
+        filter_cutoff: 750.0,
+        filter2_cutoff: 1_500.0,
+        ..stage_patch()
+    };
+    let render = |patch: &SynthPatch| render_notes(patch, &[60], 0.05);
+    for route_sources in [false, true] {
+        for routing in [FilterRouting::Serial, FilterRouting::Parallel] {
+            for (is_first, destination) in [
+                (true, ModDestination::FilterOutputLevel),
+                (false, ModDestination::Filter2OutputLevel),
+            ] {
+                let mut modulated = patch.clone();
+                modulated.filter_routing = routing;
+                if route_sources {
+                    let mut routes = [SourceFilterRoute::default(); 5];
+                    if routing == FilterRouting::Parallel {
+                        routes[0].target = SourceFilterTarget::Both;
+                        routes[0].balance = 0.5;
+                    }
+                    modulated.source_filter_routes = Some(routes);
+                }
+                let neutral = render(&modulated);
+                modulated.mod_routes.push(ModRoute {
+                    source: ModSource::Macro1,
+                    destination,
+                    amount: -1.0,
+                    ..ModRoute::default()
+                });
+                assert_eq!(render(&modulated), neutral);
+                modulated.macros[0] = 1.0;
+                let muted = render(&modulated);
+                let mut static_patch = modulated.clone();
+                static_patch.mod_routes.clear();
+                if is_first {
+                    static_patch.filter_output_level = 0.0;
+                } else {
+                    static_patch.filter2_output_level = 0.0;
+                }
+                assert_eq!(muted, render(&static_patch));
+                if routing == FilterRouting::Serial {
+                    assert!(muted.iter().all(|sample| *sample == 0.0));
+                } else {
+                    assert!(rms_dbfs(&muted).is_finite());
+                    assert_ne!(muted, neutral);
+                }
+
+                // Dry and disabled filter paths ignore their faders.
+                if is_first {
+                    modulated.filter_wet = 0.0;
+                } else {
+                    modulated.filter2_wet = 0.0;
+                }
+                let dry = render(&modulated);
+                modulated.macros[0] = 0.0;
+                assert_eq!(render(&modulated), dry);
+                if !is_first {
+                    modulated.filter2_wet = 1.0;
+                    modulated.filter2_enabled = false;
+                    let disabled = render(&modulated);
+                    modulated.macros[0] = 1.0;
+                    assert_eq!(render(&modulated), disabled);
+                }
+            }
+        }
+    }
+}

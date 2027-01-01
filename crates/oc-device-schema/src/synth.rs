@@ -343,6 +343,12 @@ pub const FILTER_CUTOFF_HZ: SynthNumericDomain = SynthNumericDomain {
     max: 20_000.0,
     default: 12_000.0,
 };
+/// Voice filter output fader; the square of this value is linear wet gain.
+pub const FILTER_OUTPUT_LEVEL: SynthNumericDomain = SynthNumericDomain {
+    min: 0.0,
+    max: 2.0,
+    default: 1.0,
+};
 /// Free-running LFO rate range.
 pub const LFO_RATE_HZ: SynthNumericDomain = SynthNumericDomain {
     min: 0.0,
@@ -1918,6 +1924,27 @@ const PARAMS: &[SynthParam] = &[
         aliases: &[],
     },
     SynthParam {
+        ids: &["filter.level_out"],
+        label: "synth.param.level_out",
+        group: "filter",
+        unit: SynthUnit::Ratio,
+        min: FILTER_OUTPUT_LEVEL.min,
+        max: FILTER_OUTPUT_LEVEL.max,
+        step: 0.01,
+        default: FILTER_OUTPUT_LEVEL.default,
+        curve: LIN,
+        dsp_normalization: Some(SynthDspLaw::Linear),
+        dsp_normalization_floor: None,
+        dsp_normalization_span: None,
+        dsp_runtime_bounds: None,
+        kind: CONT,
+        control: SLIDER,
+        status: WORK,
+        enum_id: None,
+        note: None,
+        aliases: &[],
+    },
+    SynthParam {
         ids: &["filter.wet"],
         label: "synth.param.wet",
         group: "filter",
@@ -2117,6 +2144,27 @@ const PARAMS: &[SynthParam] = &[
         default: 0.0,
         curve: LIN,
         dsp_normalization: None,
+        dsp_normalization_floor: None,
+        dsp_normalization_span: None,
+        dsp_runtime_bounds: None,
+        kind: CONT,
+        control: SLIDER,
+        status: WORK,
+        enum_id: None,
+        note: None,
+        aliases: &[],
+    },
+    SynthParam {
+        ids: &["filter2.level_out"],
+        label: "synth.param.level_out",
+        group: "filter",
+        unit: SynthUnit::Ratio,
+        min: FILTER_OUTPUT_LEVEL.min,
+        max: FILTER_OUTPUT_LEVEL.max,
+        step: 0.01,
+        default: FILTER_OUTPUT_LEVEL.default,
+        curve: LIN,
+        dsp_normalization: Some(SynthDspLaw::Linear),
         dsp_normalization_floor: None,
         dsp_normalization_span: None,
         dsp_runtime_bounds: None,
@@ -4042,10 +4090,12 @@ const MOD_LEARN_TARGETS: &[ModLearnTarget] = &[
     ModLearnTarget::new("filter.resonance", 3),
     ModLearnTarget::new("filter.drive", 9),
     ModLearnTarget::new("filter.wet", 38),
+    ModLearnTarget::new("filter.level_out", 80),
     ModLearnTarget::new("filter2.cutoff", 12),
     ModLearnTarget::new("filter2.resonance", 13),
     ModLearnTarget::new("filter2.drive", 14),
     ModLearnTarget::new("filter2.wet", 39),
+    ModLearnTarget::new("filter2.level_out", 81),
     ModLearnTarget::new("osc.a.level", 35),
     ModLearnTarget::new("osc.a.pulse_width", 5),
     ModLearnTarget::new("osc.a.wavetable_position", 7),
@@ -4188,6 +4238,8 @@ const MOD_DESTINATIONS: SynthEnum = SynthEnum {
         opt(77, "LFO 8 Rate", WORK),
         opt(78, "LFO 9 Rate", WORK),
         opt(79, "LFO 10 Rate", WORK),
+        opt(80, "Filter 1 Output Level", WORK),
+        opt(81, "Filter 2 Output Level", WORK),
     ],
 };
 
@@ -6179,7 +6231,7 @@ mod tests {
     fn catalog_shape_is_pinned() {
         let catalog = synth_catalog();
         assert_eq!(catalog.version, 5);
-        assert_eq!(catalog.params.len(), 122);
+        assert_eq!(catalog.params.len(), 124);
         for (key, default) in [
             ("osc.a.waveform", 1.0),
             ("osc.b.waveform", 2.0),
@@ -6192,13 +6244,13 @@ mod tests {
             assert_eq!(param.ids, &[key]);
             assert_eq!(param.default, default, "{key}");
         }
-        assert_eq!(parameter_keys().len(), 1580);
+        assert_eq!(parameter_keys().len(), 1582);
         assert_eq!(catalog.families.len(), 7);
         assert_eq!(catalog.groups.len(), 12);
         assert_eq!(catalog.mod_sources.options.len(), 29);
-        assert_eq!(catalog.mod_destinations.options.len(), 80);
+        assert_eq!(catalog.mod_destinations.options.len(), 82);
         assert_eq!(catalog.mod_aux.options.len(), 30);
-        assert_eq!(catalog.mod_learn_targets.len(), 62);
+        assert_eq!(catalog.mod_learn_targets.len(), 64);
         assert_eq!(catalog.unmapped_mod_destinations.len(), 0);
         assert_eq!(catalog.filter_models.options.len(), 12);
         assert_eq!(catalog.filter_modes.options.len(), 4);

@@ -259,12 +259,17 @@ There are two filters, each with its own model and mode, plus a filter envelope.
 | `filter.cutoff` | 20 Hz–20 kHz |
 | `filter.resonance` | 0–1 |
 | `filter.drive`, `filter.wet` | pre-filter saturation drive, dry/wet |
+| `filter.level_out`, `filter2.level_out` | wet output faders, 0–2 with unity at 1 |
 | `filter.mode` | `0` low-pass, `1` band-pass, `2` high-pass, `3` notch |
 | `filter.model` | see below |
 | `filter.keytrack`, `filter.keytrack.origin` | cutoff follows pitch; origin in MIDI notes |
 | `filter.env.amount` | filter envelope depth, −8…+8 |
 | `filter.routing` | `0` serial (A→F1→F2), `1` parallel |
 | `filter2.*` | second filter; `filter2.enabled` (0/1) switches it on |
+
+Each output fader applies its squared value to the filtered signal before the
+wet/dry mix. At full wet, a level of 0 mutes that filter branch. With serial
+routing, filter 1 feeds its mixed output into filter 2.
 
 Filter models (`filter.model`):
 
@@ -331,7 +336,7 @@ The routes are `mod.1` … `mod.64`. Each one has these fields:
 | Field | Meaning |
 |---|---|
 | `mod.N.source` | `0` LFO 1, `1` filter envelope, `2` velocity, `3`–`6` macro 1–4, `7` keytrack, `8` aftertouch, `9` mod wheel, `10` step sequencer, `11`–`19` LFO 2–10, `20` env 3, `21` env 4, `22`–`25` macro 5–8, `26` amp envelope, `27` pitch bend, `28` timbre (CC74) |
-| `mod.N.destination` | `0` filter cutoff, `1` global pitch, `2` oscillator mix, `3` resonance, `4` stereo width, `5` pulse width A, `6` ring mod level, `7` wavetable position A, `8` oscillator B tuning, `9` filter drive, `10` oscillator C level, `11` wavetable position C, `12`–`14` filter 2 cutoff/resonance/drive, `15` voice amp, `16`–`21` warp and warp-2 amounts A/B/C, `22` wavetable position B, `23`–`34` source density/position/morph/bend A/B/C, `35` oscillator A level, `36` noise level, `37` sub level, `38` filter wet, `39` filter 2 wet, `40`–`42` oscillator pitch A/B/C, `43`–`45` oscillator fine tune A/B/C, `46`–`48` oscillator pan A/B/C, `49`–`64` Env 1–4 attack/decay/sustain/release in groups of four, `65`–`67` oscillator A/B/C unison detune, `68` sub pitch, `69` sub fine tune, `70`–`79` LFO 1–10 free rates |
+| `mod.N.destination` | `0` filter cutoff, `1` global pitch, `2` oscillator mix, `3` resonance, `4` stereo width, `5` pulse width A, `6` ring mod level, `7` wavetable position A, `8` oscillator B tuning, `9` filter drive, `10` oscillator C level, `11` wavetable position C, `12`–`14` filter 2 cutoff/resonance/drive, `15` voice amp, `16`–`21` warp and warp-2 amounts A/B/C, `22` wavetable position B, `23`–`34` source density/position/morph/bend A/B/C, `35` oscillator A level, `36` noise level, `37` sub level, `38` filter wet, `39` filter 2 wet, `40`–`42` oscillator pitch A/B/C, `43`–`45` oscillator fine tune A/B/C, `46`–`48` oscillator pan A/B/C, `49`–`64` Env 1–4 attack/decay/sustain/release in groups of four, `65`–`67` oscillator A/B/C unison detune, `68` sub pitch, `69` sub fine tune, `70`–`79` LFO 1–10 free rates, `80` filter 1 output level, `81` filter 2 output level |
 | `mod.N.amount` | −1…1 |
 | `mod.N.pitch_range` | 0…96 semitones (default `12`; full-scale depth for global pitch, oscillator pitch A/B/C and sub pitch) |
 | `mod.N.bipolar` | recenter a unipolar source on zero |
@@ -339,7 +344,10 @@ The routes are `mod.1` … `mod.64`. Each one has these fields:
 | `mod.N.slew_up`, `mod.N.slew_down` | one-pole rise/fall in seconds |
 | `mod.N.aux`, `mod.N.aux_invert` | second source that multiplies the route depth: `0` none, `1`–`29` the source ids above plus one; `aux_invert` negates it |
 
-Every modulation destination (`0`–`79`) has a stable numeric id shared by `.ocp`
+Filter output modulation adds up to two fader units at full depth before
+clamping the fader to 0–2.
+
+Each voice destination has a stable numeric id shared by `.ocp`
 project routes, macro learn, and the editor's destination menu.
 
 Choose the oscillator A, B or C pitch target to tune that oscillator within
@@ -355,7 +363,7 @@ A route signal of +1 adds 100 cents to the distance from the center pitch to
 the outermost voice. OpenSynth clamps that distance to 0–100 cents. Use at
 least two unison voices to hear the change. Granular and spectral sources use
 separate engines without this unison control. For the destination selector's
-normalized automation, the current full range maps ID 0 to 0 and ID 79 to 1.
+normalized automation, the current full range maps ID 0 to 0 and the final destination ID to 1.
 
 You can modulate attack, decay, sustain and release independently on all four
 envelopes. Depth adds to the knob position in its 0–1 range. Sustain maps

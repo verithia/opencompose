@@ -519,10 +519,13 @@ fn matrix_targets_recompute_release_bounds_and_skip_static_lifetime_proofs_only_
 #[test]
 fn matrix_targets_render_release_and_reset_without_allocating() {
     let mut patch = test_patch();
+    patch.filter2_enabled = true;
     patch.mod_routes = vec![
         route(ModDestination::OscillatorAPitch, 0.2),
         route(ModDestination::OscillatorBFineTune, 0.1),
         route(ModDestination::OscillatorCPan, -0.4),
+        route(ModDestination::FilterOutputLevel, -0.1),
+        route(ModDestination::Filter2OutputLevel, 0.1),
         route(ModDestination::Env1Attack, 0.08),
         ModRoute {
             source: ModSource::FilterEnvelope,
@@ -540,11 +543,14 @@ fn matrix_targets_render_release_and_reset_without_allocating() {
         },
     ];
     let mut synth = OpenSynth::new(patch);
+    synth.prepare_live_parameters(RATE);
     let mut first = [[0.0; 2]; 4096];
     let mut second = [[0.0; 2]; 4096];
     let allocations = crate::test_alloc::operations(|| {
         for buffer in [&mut first, &mut second] {
             synth.reset();
+            synth.set_live_parameter("filter.level_out", 0.9);
+            synth.set_live_parameter("filter2.level_out", 0.8);
             synth.note_on(0, 60, 127);
             for (index, frame) in buffer.iter_mut().enumerate() {
                 if index == 512 {

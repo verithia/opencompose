@@ -37,7 +37,7 @@ describe("OpenSynth parameter catalog", () => {
     expect(SYNTH_CATALOG.pluginId).toBe("builtin.open_synth");
     expect(SYNTH_CATALOG.waveforms.options.filter(option => option.requiresSource).map(option => option.id))
       .toEqual([5, 6]);
-    expect(SYNTH_CATALOG.params).toHaveLength(122);
+    expect(SYNTH_CATALOG.params).toHaveLength(124);
     for (const [key, value] of [["osc.a.waveform", 1], ["osc.b.waveform", 2], ["osc.c.waveform", 0],
       ["osc.a.level", 0.78], ["osc.b.level", 0], ["osc.c.level", 0]] as const) {
       expect(specForConcreteKey(key)?.ids).toEqual([key]);
@@ -45,14 +45,14 @@ describe("OpenSynth parameter catalog", () => {
     }
     expect(SYNTH_CATALOG.families).toHaveLength(7);
     expect(SYNTH_CATALOG.groups).toHaveLength(12);
-    expect(expandedKeys()).toHaveLength(1580);
-    expect(new Set(expandedKeys()).size).toBe(1580);
+    expect(expandedKeys()).toHaveLength(1582);
+    expect(new Set(expandedKeys()).size).toBe(1582);
     expect(SYNTH_CATALOG.modSources.options).toHaveLength(29);
     expect(SYNTH_CATALOG.modDestinations.options.map(option => option.id)).toEqual(
-      Array.from({ length: 80 }, (_, id) => id),
+      Array.from({ length: 82 }, (_, id) => id),
     );
     expect(SYNTH_CATALOG.modAux.options).toHaveLength(30);
-    expect(SYNTH_CATALOG.modLearnTargets).toHaveLength(62);
+    expect(SYNTH_CATALOG.modLearnTargets).toHaveLength(64);
     expect(SYNTH_CATALOG.unmappedModDestinations).toHaveLength(0);
     expect(SYNTH_CATALOG.filterModels.options).toHaveLength(12);
     expect(SYNTH_CATALOG.warpModes.options).toHaveLength(70);
@@ -77,7 +77,7 @@ describe("OpenSynth parameter catalog", () => {
     for (const [control, destination] of [["osc.a.pan", 46], ["osc.b.pan", 47], ["osc.c.pan", 48],
       ["amp.attack", 49], ["filter_env.decay", 54], ["env3.sustain", 59], ["env4.release", 64],
       ["osc.a.detune", 65], ["osc.b.detune", 66], ["osc.c.detune", 67],
-      ["osc.b.semitones", 41], ["sub.semitones", 68], ["sub.fine", 69], ["tuning.transpose", 1],
+      ["osc.b.semitones", 41], ["sub.semitones", 68], ["sub.fine", 69], ["filter.level_out", 80], ["filter2.level_out", 81], ["tuning.transpose", 1],
       ["lfo.rate", 70], ["lfo2.rate", 71], ["lfo10.rate", 79]] as const) {
       expect(SYNTH_CATALOG.modLearnTargets).toContainEqual({ control, destination });
     }
