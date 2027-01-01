@@ -250,6 +250,16 @@ to continuous octave modulation. Imported free-rate routes can retain a
 normalized rate control. Their sum shifts the control position before it
 maps to Hz. A positive offset can start a clock whose authored rate is zero.
 
+### Imported LFO point modulation
+
+A point assignment connects a shared modulation route to one point on a
+drawn LFO curve or geometric path. Path assignments offset its X and Y
+coordinates. Curve assignments offset the point's timing, value or the bend
+of its outgoing segment. Moving curve times stay within neighboring
+intervals, so interpolation keeps a defined point order. LFO inputs read the
+preceding sample, including when a path changes its own coordinates. Keep the
+source-backed preset or a native patch document to retain the assignments.
+
 ### Macro modulation
 
 Macro 1 through Macro 8 are destinations on the shared instrument matrix.

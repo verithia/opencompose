@@ -56,7 +56,10 @@ pub use oc_synth_fx::{SynthFx, SynthFxType};
 mod filter_response;
 #[cfg(test)]
 mod levels;
+mod lfo_point_modulation;
 mod lfo_rate_modulation;
+pub use self::lfo_point_modulation::{LFO_POINT_BUSES, LfoPointAssignment, LfoPointAxis};
+use self::lfo_point_modulation::{LfoPointModulation, PointOffsets};
 mod macro_modulation;
 pub use macro_modulation::{MacroRouteError, MacroRouteGraph};
 mod matrix_targets;
@@ -400,6 +403,10 @@ impl LfoShape {
     pub fn square() -> Self {
         Self::from_points(&[0.0, 0.5, 0.5, 1.0], &[1.0, 1.0, 0.0, 0.0], &[0.5; 4])
     }
+}
+
+fn no_lfo_point_assignments(assignments: &[Option<LfoPointAssignment>; LFO_POINT_BUSES]) -> bool {
+    assignments.iter().all(Option::is_none)
 }
 
 fn no_lfo_rate_states(grids: &[Option<LfoRateState>; 10]) -> bool {
@@ -993,6 +1000,7 @@ pub enum ModDestination {
     Lfo8Rate,
     Lfo9Rate,
     Lfo10Rate,
+    LfoPointBus(u8),
     FilterOutputLevel,
     Filter2OutputLevel,
     Macro1Value,
@@ -1922,6 +1930,8 @@ pub struct SynthPatch {
     /// Source-backed control law for each LFO rate target.
     #[serde(default, skip_serializing_if = "no_lfo_rate_states")]
     pub lfo_rate_states: [Option<LfoRateState>; 10],
+    #[serde(default, skip_serializing_if = "no_lfo_point_assignments")]
+    pub lfo_point_assignments: [Option<LfoPointAssignment>; LFO_POINT_BUSES],
     pub step_rate: f64,
     pub step_sync: bool,
     pub step_division: usize,
@@ -2107,6 +2117,7 @@ impl Default for SynthPatch {
             extra_lfos: std::array::from_fn(|_| LfoSettings::default()),
             lfo_path_y: Default::default(),
             lfo_rate_states: Default::default(),
+            lfo_point_assignments: Default::default(),
             step_rate: STEP_RATE_HZ.default,
             step_sync: schema_discrete_default("step.sync") >= 0.5,
             step_division: schema_discrete_default("step.division") as usize,
@@ -2402,6 +2413,34 @@ impl SynthPatch {
             chain.push(module);
         }
         self.fx = chain;
+    }
+
+    fn lfo_point_assignment(&self, bus: u8) -> Option<LfoPointAssignment> {
+        let assignment = self
+            .lfo_point_assignments
+            .get(bus as usize)
+            .copied()
+            .flatten()?;
+        let lane = usize::from(assignment.lane);
+        let (shape_type, shape) = if lane == 0 {
+            (self.lfo_shape_type, &self.lfo_shape)
+        } else {
+            let lfo = self.extra_lfos.get(lane - 1)?;
+            (lfo.shape_type, &lfo.shape)
+        };
+        let point = usize::from(assignment.point);
+        let valid = point < shape.points.min(LFO_SHAPE_POINTS)
+            && match (shape_type, assignment.axis) {
+                (
+                    LfoShapeType::Curve,
+                    LfoPointAxis::Time | LfoPointAxis::Y | LfoPointAxis::Bend,
+                ) => true,
+                (LfoShapeType::Path, LfoPointAxis::X | LfoPointAxis::Y) => self.lfo_path_y[lane]
+                    .as_ref()
+                    .is_some_and(|second| point < second.points.min(LFO_SHAPE_POINTS)),
+                _ => false,
+            };
+        valid.then_some(assignment)
     }
 
     fn clear_lfo_sync_grid(&mut self, slot: usize) {
@@ -5477,6 +5516,7 @@ pub struct OpenSynth {
     envelope_route_group_count: usize,
     envelope_modulation: EnvelopeModulation,
     lfo_rate_modulation: LfoRateModulation,
+    lfo_point_modulation: LfoPointModulation,
     macro_modulation: MacroModulation,
     dynamic_voice_controls: bool,
     /// Patch-rate warp parameters; the voice loop reuses them unless a route
@@ -6295,6 +6335,7 @@ impl OpenSynth {
             envelope_route_group_count: 0,
             envelope_modulation: EnvelopeModulation::default(),
             lfo_rate_modulation: LfoRateModulation::default(),
+            lfo_point_modulation: LfoPointModulation::default(),
             macro_modulation: MacroModulation::default(),
             dynamic_voice_controls: false,
             warp_a_base: WarpParams::new(WarpMode::Off, 0.0, 0.0, WarpMode::Off, 0.0, 0.0),
@@ -7112,6 +7153,7 @@ impl OpenSynth {
         });
         self.lfo_runtime.fill(LfoRuntime::default());
         self.lfo_rate_modulation.reset();
+        self.lfo_point_modulation.reset();
         self.macro_modulation.reset(&self.patch);
         for index in 0..10 {
             self.reset_lfo_runtime(index);
@@ -7655,6 +7697,7 @@ impl OpenSynth {
         self.dynamic_voice_controls = false;
         self.compiled_mod_route_count = 0;
         self.lfo_rate_modulation.clear_routes();
+        self.lfo_point_modulation.clear_routes();
         self.macro_modulation.clear_routes();
         let mut macro_graph = MacroRouteGraph::default();
         for (index, route) in self
@@ -7664,10 +7707,20 @@ impl OpenSynth {
             .take(MAX_MOD_ROUTES)
             .enumerate()
         {
+            let point_bus = match route.destination {
+                ModDestination::LfoPointBus(bus) => self
+                    .patch
+                    .lfo_point_assignment(bus)
+                    .map(|assignment| (bus, assignment.lane)),
+                _ => None,
+            };
             let lfo_slot = route.destination.lfo_rate_slot();
             let macro_slot = route.destination.macro_slot();
             if route.amount == 0.0
-                || (lfo_slot.is_some() && !route.supports_lfo_rate_sources())
+                || ((lfo_slot.is_some() || point_bus.is_some())
+                    && !route.supports_lfo_rate_sources())
+                || (matches!(route.destination, ModDestination::LfoPointBus(_))
+                    && point_bus.is_none())
                 || (macro_slot.is_some() && macro_graph.try_add(*route).is_err())
             {
                 continue;
@@ -7734,12 +7787,18 @@ impl OpenSynth {
                 self.macro_modulation
                     .add_route(slot, self.compiled_mod_route_count);
             }
+            let compiled_index = self.compiled_mod_route_count;
             self.compiled_mod_route_count += 1;
             let mut sources = 1 << (route.source as usize);
             if let Some(auxiliary) = route.auxiliary {
                 sources |= 1 << (auxiliary as usize);
             }
             self.active_source_mask |= sources;
+            if let Some((bus, lane)) = point_bus {
+                self.lfo_point_modulation
+                    .add_route(compiled_index, index, bus, lane, sources);
+                continue;
+            }
             if lfo_slot.is_some() || macro_slot.is_some() {
                 continue;
             }
@@ -7765,7 +7824,10 @@ impl OpenSynth {
         let mut first = 0;
         while first < self.compiled_mod_route_count {
             let destination = self.compiled_mod_routes[first].destination;
-            if destination.lfo_rate_slot().is_some() || destination.macro_slot().is_some() {
+            if destination.lfo_rate_slot().is_some()
+                || destination.macro_slot().is_some()
+                || matches!(destination, ModDestination::LfoPointBus(_))
+            {
                 first += 1;
                 continue;
             }
@@ -8100,7 +8162,8 @@ impl OpenSynth {
             let runtime = &mut self.lfo_runtime[index];
             runtime.triangle = shape.is_triangle();
             runtime.smooth_coeff = smoothing_coefficient(smooth, MAX_LFO_SMOOTH_SECONDS, sr);
-            runtime.direct_triangle = self.patch.lfo_path_y[index].is_none()
+            runtime.direct_triangle = !self.lfo_point_modulation.moves_lane(index)
+                && self.patch.lfo_path_y[index].is_none()
                 && runtime.triangle
                 && matches!(kind, LfoShapeType::Curve | LfoShapeType::Path)
                 && bend == 0.0
@@ -8330,7 +8393,7 @@ impl OpenSynth {
             self.rebuild_modulator_increments(sample_rate);
         }
         let inv_sr = 1.0 / sample_rate.max(1) as f64;
-        if self.global_modulation_needs_ticks() {
+        if self.global_modulation_needs_ticks() || self.lfo_point_modulation.is_active() {
             // Route sources need the same phase, fade and slew history during
             // silence as they do when voices are producing audio.
             for _ in 0..frames {
@@ -8512,6 +8575,7 @@ impl OpenSynth {
 
     /// Shape each running LFO for the current sample.
     fn update_lfo_runtime(&mut self, inv_sample_rate: f64, increments: &[u64; 11], mut lanes: u16) {
+        self.update_lfo_point_modulation();
         while lanes != 0 {
             let index = lanes.trailing_zeros() as usize;
             lanes &= lanes - 1;
@@ -8560,8 +8624,18 @@ impl OpenSynth {
             let second = self.patch.lfo_path_y[index]
                 .as_ref()
                 .filter(|_| shape_type == LfoShapeType::Path);
+            let offsets = self.lfo_point_modulation.moves_lane(index).then(|| {
+                self.lfo_point_modulation
+                    .shape(&self.patch.lfo_point_assignments, index)
+            });
+            let offsets = offsets.as_ref().filter(|offsets| offsets.is_active());
             let shaped = match shape_type {
-                LfoShapeType::Path if second.is_some() => path_shape_value(shape, phase),
+                LfoShapeType::Path if second.is_some() => {
+                    path_shape_value_with(shape, phase, offsets, LfoPointAxis::X)
+                }
+                LfoShapeType::Curve if offsets.is_some() => {
+                    curve_shape_value_with(shape, phase, offsets)
+                }
                 // A three-point path uses the same linear segments as a
                 // straight curve. Keep the exact interpolation order at 0.5.
                 LfoShapeType::Curve | LfoShapeType::Path if self.lfo_runtime[index].triangle => {
@@ -8587,7 +8661,8 @@ impl OpenSynth {
                 runtime.smooth_coeff
             };
             if let Some(second) = second {
-                let target = 0.5 + (path_shape_value(second, phase) - 0.5) * fade;
+                let value = path_shape_value_with(second, phase, offsets, LfoPointAxis::Y);
+                let target = 0.5 + (value - 0.5) * fade;
                 runtime.path_y += (target - runtime.path_y) * smooth;
             } else {
                 runtime.path_y = 0.0;
@@ -8936,7 +9011,8 @@ impl OpenSynth {
                             | ModDestination::Lfo7Rate
                             | ModDestination::Lfo8Rate
                             | ModDestination::Lfo9Rate
-                            | ModDestination::Lfo10Rate => {
+                            | ModDestination::Lfo10Rate
+                            | ModDestination::LfoPointBus(_) => {
                                 debug_assert!(false, "global route in the voice matrix");
                             }
                             // Envelope routes run before their stages advance.
@@ -9969,11 +10045,20 @@ fn triangle_value(phase: f64) -> f64 {
 /// Locate the segment of a cyclic shape that contains `phase`. Returns the
 /// breakpoint indices and the local position in `[0, 1]`.
 #[inline]
-fn shape_segment(shape: &LfoShape, phase: f64) -> (usize, usize, f64) {
+fn shape_segment(
+    shape: &LfoShape,
+    phase: f64,
+    offsets: Option<&PointOffsets>,
+) -> (usize, usize, f64) {
+    let time = |point| {
+        offsets.map_or(f64::from(shape.x[point]), |offsets| {
+            offsets.time(shape, point)
+        })
+    };
     let points = shape.points.clamp(2, LFO_SHAPE_POINTS);
     let phase = wrap_unit(phase);
-    let first = shape.x[0] as f64;
-    let last = shape.x[points - 1] as f64;
+    let first = time(0);
+    let last = time(points - 1);
     if phase >= last || phase < first {
         // Wrap from the last breakpoint to the first one a cycle later.
         let base = if phase >= last { last } else { last - 1.0 };
@@ -9989,17 +10074,17 @@ fn shape_segment(shape: &LfoShape, phase: f64) -> (usize, usize, f64) {
     let mut high = points - 1;
     while high - low > 1 {
         let middle = (low + high) / 2;
-        if shape.x[middle] as f64 <= phase {
+        if time(middle) <= phase {
             low = middle;
         } else {
             high = middle;
         }
     }
-    let span = shape.x[high] as f64 - shape.x[low] as f64;
+    let span = time(high) - time(low);
     let u = if span <= 0.0 {
         0.0
     } else {
-        ((phase - shape.x[low] as f64) / span).clamp(0.0, 1.0)
+        ((phase - time(low)) / span).clamp(0.0, 1.0)
     };
     (low, high, u)
 }
@@ -10008,33 +10093,58 @@ fn shape_segment(shape: &LfoShape, phase: f64) -> (usize, usize, f64) {
 /// bend the segment toward the two endpoints.
 #[inline]
 fn curve_shape_value(shape: &LfoShape, phase: f64) -> f64 {
-    let (low, high, u) = shape_segment(shape, phase);
-    let bend = shape.curve[low].clamp(0.0, 1.0) as f64;
+    curve_shape_value_with(shape, phase, None)
+}
+
+fn curve_shape_value_with(shape: &LfoShape, phase: f64, offsets: Option<&PointOffsets>) -> f64 {
+    let (low, high, u) = shape_segment(shape, phase, offsets);
+    let bend = offsets.map_or(f64::from(shape.curve[low].clamp(0.0, 1.0)), |offsets| {
+        offsets.bend(shape, low)
+    });
     let ratio = curve_ratio(bend);
     let u = if ratio == 1.0 {
         u
     } else {
         (ratio.powf(u) - 1.0) / (ratio - 1.0)
     };
-    let y0 = shape.y[low] as f64;
-    let y1 = shape.y[high] as f64;
+    let y = |point| {
+        offsets.map_or(f64::from(shape.y[point]), |offsets| {
+            offsets.coordinate(shape, point, LfoPointAxis::Y)
+        })
+    };
+    let y0 = y(low);
+    let y1 = y(high);
     (y0 + (y1 - y0) * u).clamp(0.0, 1.0)
 }
 
 /// Cyclic Catmull-Rom through the active breakpoints; smoother than `Curve`.
 #[inline]
 fn path_shape_value(shape: &LfoShape, phase: f64) -> f64 {
+    path_shape_value_with(shape, phase, None, LfoPointAxis::X)
+}
+
+fn path_shape_value_with(
+    shape: &LfoShape,
+    phase: f64,
+    offsets: Option<&PointOffsets>,
+    axis: LfoPointAxis,
+) -> f64 {
     let points = shape.points.clamp(2, LFO_SHAPE_POINTS);
-    let (low, high, u) = shape_segment(shape, phase);
+    let (low, high, u) = shape_segment(shape, phase, None);
+    let y = |point| {
+        offsets.map_or(f64::from(shape.y[point]), |offsets| {
+            offsets.coordinate(shape, point, axis)
+        })
+    };
     if points < 4 {
-        let y0 = shape.y[low] as f64;
-        let y1 = shape.y[high] as f64;
+        let y0 = y(low);
+        let y1 = y(high);
         return (y0 + (y1 - y0) * u).clamp(0.0, 1.0);
     }
-    let previous = shape.y[(low + points - 1) % points] as f64;
-    let first = shape.y[low] as f64;
-    let second = shape.y[high] as f64;
-    let next = shape.y[(high + 1) % points] as f64;
+    let previous = y((low + points - 1) % points);
+    let first = y(low);
+    let second = y(high);
+    let next = y((high + 1) % points);
     let u2 = u * u;
     let u3 = u2 * u;
     let value = 0.5

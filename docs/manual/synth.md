@@ -563,6 +563,11 @@ How the mapping behaves:
 - The rack filter applies drive to the wet input. Different filter models
   may share an OpenSynth implementation. Review the reported approximations
   before relying on a particular resonance or distortion character.
+- Imported LFO point routes with global sources can move the X and Y
+  coordinates of geometric paths and the timing, value or outgoing bend
+  of curve points. Timing changes preserve the order of adjacent points.
+  Keep the source-backed preset or a native patch document to retain point
+  assignments. Import diagnostics identify unsupported assignments.
 - LFO rate routes with global sources retain their signed normalized depth.
   Synced routes shift position on the imported rhythmic grid, including its
   dotted and triplet settings. Free-rate routes shift the normalized control

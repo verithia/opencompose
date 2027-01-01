@@ -235,6 +235,7 @@ impl OpenSynth {
     // its original history.
     fn can_seek_note_clock(&self) -> bool {
         !self.global_modulation_needs_ticks()
+            && !self.lfo_point_modulation.is_active()
             && self.lfo_runtime.iter().enumerate().all(|(lane, runtime)| {
                 if self.lfo_lanes & (1 << lane) == 0 {
                     return true;

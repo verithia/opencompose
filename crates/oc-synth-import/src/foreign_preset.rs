@@ -44,11 +44,11 @@ use oc_synth_core::synth::filter_id::{mode as filter_mode, model as filter_model
 use oc_synth_core::synth::granular::{GrainWindow, GranularPatch};
 use oc_synth_core::synth::spectral::{SpectralPatch, SpectralWarp};
 use oc_synth_core::synth::{
-    CustomWavetable, FilterMode, FilterRouting, FxModRoute, FxParam, LfoRateState, LfoSettings,
-    LfoShape, LfoShapeType, LfoSyncGrid, MacroRouteError, MacroRouteGraph, ModDestination,
-    ModRoute, ModSource, SourceFilterRoute, SourceFilterTarget, SubShape, SynthFx, SynthFxType,
-    SynthPatch, WarpMode, Waveform, macro_mod_source, mod_source_is_bipolar,
-    modulation_auxiliary_depth,
+    CustomWavetable, FilterMode, FilterRouting, FxModRoute, FxParam, LFO_POINT_BUSES,
+    LfoPointAssignment, LfoPointAxis, LfoRateState, LfoSettings, LfoShape, LfoShapeType,
+    LfoSyncGrid, MacroRouteError, MacroRouteGraph, ModDestination, ModRoute, ModSource,
+    SourceFilterRoute, SourceFilterTarget, SubShape, SynthFx, SynthFxType, SynthPatch, WarpMode,
+    Waveform, macro_mod_source, mod_source_is_bipolar, modulation_auxiliary_depth,
 };
 use oc_synth_fx::MAX_SYNTH_FX;
 
@@ -816,6 +816,7 @@ impl ForeignPreset {
         }
 
         patch.lfo_path_y = lfo_paths.map(|path| path.map(|[_, y]| std::sync::Arc::new(y)));
+        let point_assignments = lfo_point_assignments(data, &patch);
 
         // ---- macros / voice / global -------------------------------------
         for index in 0..8 {
@@ -961,6 +962,32 @@ impl ForeignPreset {
                 );
                 continue;
             };
+            let lfo_point_route =
+                (destination_module, destination_param) == ("LFOPointModBus", "kParamValue");
+            let lfo_point_bus = lfo_point_route
+                .then_some(route.destination_instance)
+                .flatten()
+                .and_then(|bus| usize::try_from(bus).ok())
+                .filter(|&bus| point_assignments.get(bus).is_some_and(Option::is_some));
+            if lfo_point_route && lfo_point_bus.is_none() {
+                diagnostics.record(
+                    "mod-lfo-point:assignment",
+                    "An LFO point route needs a valid point and axis assignment.",
+                    context,
+                );
+                continue;
+            }
+            if lfo_point_route
+                && (!source.can_modulate_lfo_rate()
+                    || auxiliary.is_some_and(|source| !source.can_modulate_lfo_rate()))
+            {
+                diagnostics.record(
+                    "mod-lfo-point:source-scope",
+                    "An LFO point route needs global modulation sources.",
+                    context,
+                );
+                continue;
+            }
             let lfo_rate_route = matches!(
                 (destination_module, destination_param),
                 ("LFO", "kParamRate")
@@ -994,7 +1021,9 @@ impl ForeignPreset {
                 mapped_samples[index]
                     && source_mode.is_some_and(|kind| route.targets_sample_level(index, kind))
             });
-            let destination = if let Some(index) = sample_level {
+            let destination = if let Some(bus) = lfo_point_bus {
+                Some(ModDestination::LfoPointBus(bus as u8))
+            } else if let Some(index) = sample_level {
                 oscillator_level_destination(index as i64)
             } else {
                 route
@@ -1131,6 +1160,9 @@ impl ForeignPreset {
                 };
                 diagnostics.record(class, message, context);
                 continue;
+            }
+            if let Some(bus) = lfo_point_bus {
+                patch.lfo_point_assignments[bus] = point_assignments[bus];
             }
             if let Some(slot) = lfo_rate_slot {
                 let module = data.get(format!("LFO{slot}"));
@@ -2598,6 +2630,92 @@ fn geometric_lfo_path(module: &Value) -> Option<[LfoShape; 2]> {
         }
     }
     Some(shapes)
+}
+
+fn lfo_point_assignments(
+    data: &Value,
+    patch: &SynthPatch,
+) -> [Option<LfoPointAssignment>; LFO_POINT_BUSES] {
+    let mut assignments = [None; LFO_POINT_BUSES];
+    let mut seen = 0u16;
+    let Some(rows) = data.get("lfoPointModAssignments").and_then(Value::as_array) else {
+        return assignments;
+    };
+    for row in rows.iter().take(LFO_POINT_BUSES) {
+        let Some(bus) = row
+            .get("busID")
+            .and_then(number_as_i64)
+            .and_then(|bus| usize::try_from(bus).ok())
+            .filter(|&bus| bus < LFO_POINT_BUSES)
+        else {
+            continue;
+        };
+        // Ambiguous bus IDs disable the affected route.
+        if seen & (1 << bus) != 0 {
+            assignments[bus] = None;
+            continue;
+        }
+        seen |= 1 << bus;
+        assignments[bus] = lfo_point_assignment(row, data, patch);
+    }
+    assignments
+}
+
+fn lfo_point_assignment(
+    row: &Value,
+    data: &Value,
+    patch: &SynthPatch,
+) -> Option<LfoPointAssignment> {
+    let lane = usize::try_from(row.get("lfoID").and_then(number_as_i64)?).ok()?;
+    let point = u16::try_from(row.get("pointID").and_then(number_as_i64)?).ok()?;
+    let kind = row.get("lfoType").and_then(number_as_i64)?;
+    let axis = row.get("target").and_then(number_as_i64)?;
+    let (shape_type, shape) = if lane == 0 {
+        (patch.lfo_shape_type, &patch.lfo_shape)
+    } else {
+        let lfo = patch.extra_lfos.get(lane - 1)?;
+        (lfo.shape_type, &lfo.shape)
+    };
+    if usize::from(point) >= shape.points {
+        return None;
+    }
+    let axis = match (kind, shape_type, axis) {
+        (1, LfoShapeType::Path, 0 | 1) if patch.lfo_path_y[lane].is_some() => {
+            if axis == 0 {
+                LfoPointAxis::X
+            } else {
+                LfoPointAxis::Y
+            }
+        }
+        (0, LfoShapeType::Curve, 0..=2) => {
+            let module = data.get(format!("LFO{lane}"))?;
+            let raw = module.get("curveData")?;
+            let xs = raw.get("xVals")?.as_array()?;
+            // Only keep identities that survive normalization in place.
+            if xs.len() < shape.points
+                || !xs[..shape.points]
+                    .iter()
+                    .zip(&shape.x)
+                    .all(|(raw, &value)| {
+                        raw.as_f64()
+                            .is_some_and(|x| x.clamp(0.0, 1.0) as f32 == value)
+                    })
+            {
+                return None;
+            }
+            match axis {
+                0 => LfoPointAxis::Time,
+                1 => LfoPointAxis::Y,
+                _ => LfoPointAxis::Bend,
+            }
+        }
+        _ => return None,
+    };
+    Some(LfoPointAssignment {
+        lane: lane as u8,
+        point,
+        axis,
+    })
 }
 
 fn shape_from_data(data: &Value) -> Option<LfoShape> {
@@ -7233,6 +7351,118 @@ mod tests {
                 "{class}"
             );
         }
+    }
+
+    #[test]
+    fn import_lfo_point_modulation_keeps_sparse_assignments_and_reports_unusable_routes() {
+        use oc_dsl::ast::ParamValue;
+
+        let route = |bus, source| {
+            json!({
+                "source": [source, 26],
+                "destModuleTypeString": "LFOPointModBus",
+                "destModuleID": bus,
+                "destModuleParamName": "kParamValue",
+                "plainParams": {"kParamAmount": 25.0}
+            })
+        };
+        let preset = synthetic_preset(json!({
+            "LFO0": {
+                "plainParams": {"kParamType": "Path"},
+                "pathData": {"isOpen": false, "xVals": [0.2, 0.4, 0.3], "yVals": [0.1, 0.8, 0.9]}
+            },
+            "LFO2": {
+                "plainParams": {"kParamType": "Curve"},
+                "curveData": {"numPoints": 3, "xVals": [0.0, 0.5, 0.5, 1.0], "yVals": [1.0, 0.0, 1.0, 1.0]}
+            },
+            "lfoPointModAssignments": [
+                {"busID": 12, "lfoID": 0, "lfoType": 1, "pointID": 2, "target": 0},
+                {"busID": 4, "lfoID": 0, "lfoType": 1, "pointID": 1, "target": 1},
+                {"busID": 7, "lfoID": 2, "lfoType": 0, "pointID": 1, "target": 2},
+                {"busID": 11, "lfoID": 0, "lfoType": 1, "pointID": 0, "target": 2}
+            ],
+            "ModSlot0": route(12, 39),
+            "ModSlot1": route(4, 16),
+            "ModSlot2": route(7, 25),
+            "ModSlot3": route(11, 25),
+            "ModSlot4": route(15, 25),
+            "ModSlot5": {
+                "source": [25, 0], "destModuleTypeString": "Macro",
+                "destModuleID": 2, "destModuleParamName": "kParamValue",
+                "plainParams": {"kParamAmount": 25.0}
+            }
+        }));
+        let mut diagnostics = ImportDiagnostics::default();
+        let patch = preset.to_synth_patch_diagnosed(None, &mut diagnostics);
+        assert_eq!(patch.mod_routes.len(), 3);
+        assert_eq!(
+            patch.mod_routes[0].destination,
+            ModDestination::LfoPointBus(12)
+        );
+        assert_eq!(patch.mod_routes[0].source, ModSource::LfoY);
+        assert_eq!(patch.mod_routes[0].auxiliary, Some(ModSource::Macro2));
+        assert_eq!(
+            patch.lfo_point_assignments[12],
+            Some(LfoPointAssignment {
+                lane: 0,
+                point: 2,
+                axis: LfoPointAxis::X
+            })
+        );
+        assert_eq!(
+            patch.lfo_point_assignments[7],
+            Some(LfoPointAssignment {
+                lane: 2,
+                point: 1,
+                axis: LfoPointAxis::Bend
+            })
+        );
+        assert!(patch.lfo_point_assignments[4].is_none());
+        for (code, count) in [
+            ("mod-lfo-point:assignment", 2),
+            ("mod-lfo-point:source-scope", 1),
+        ] {
+            assert!(
+                diagnostics
+                    .warnings()
+                    .iter()
+                    .any(|warning| { warning.class == code && warning.count == count }),
+                "{code}"
+            );
+        }
+        assert!(patch.to_ocp_params().is_err());
+        let root =
+            oc_test_support::temp_dir("opencompose-synth-import", "source-backed-point-route");
+        let file = "fixture.SerumPreset";
+        std::fs::write(root.join(file), preset.to_vst3_state().unwrap()).unwrap();
+        let mut edited = patch.clone();
+        edited.mod_routes[0].amount = 0.0;
+        let mut project = edited.to_project_params().unwrap();
+        assert!(!project.iter().any(|(key, _)| key == "mod.1.destination"));
+        project.push(("serum_file".into(), ParamValue::String(file.into())));
+        project
+            .iter_mut()
+            .find(|(key, _)| key == "osc.a.level")
+            .unwrap()
+            .1 = ParamValue::Number(0.3);
+        project
+            .iter_mut()
+            .find(|(key, _)| key == "mod.3.amount")
+            .unwrap()
+            .1 = ParamValue::Number(0.4);
+        let reopened = crate::load_project_patch(&project, Some(&root)).unwrap();
+        assert_eq!(reopened.oscillator_a_level, 0.3);
+        assert_eq!(reopened.lfo_point_assignments, patch.lfo_point_assignments);
+        assert_eq!(
+            reopened.mod_routes[0].destination,
+            ModDestination::LfoPointBus(12)
+        );
+        assert_eq!(reopened.mod_routes[0].amount, 0.0);
+        assert_eq!(
+            reopened.mod_routes[2].destination,
+            ModDestination::Macro3Value
+        );
+        assert_eq!(reopened.mod_routes[2].amount, 0.4);
     }
 
     #[test]
