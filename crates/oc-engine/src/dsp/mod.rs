@@ -44,6 +44,8 @@ fn utility_gain_is_exact_and_zero_silences() {
     let mut samples = [1.0, -1.0, 0.25, -0.25];
     gain.process(&mut samples, 48000);
     assert_eq!(samples, [0.5, -0.5, 0.125, -0.125]);
+    gain.set_param("factor", f64::MAX);
+    assert_eq!(gain.get_param("factor"), Some(0.5));
     gain.set_param("factor", 0.0);
     gain.process(&mut samples, 48000);
     assert_eq!(samples, [0.0; 4]);
@@ -59,7 +61,9 @@ impl AudioEffect for LinearGain {
     }
     fn set_param(&mut self, name: &str, value: f64) {
         match name {
-            "factor" if value.is_finite() && value >= 0.0 => self.factor = value,
+            "factor" if (0.0..=oc_dsp::schema::MAX_GAIN_FACTOR).contains(&value) => {
+                self.factor = value
+            }
             "mix" if (0.0..=1.0).contains(&value) => self.mix = value,
             _ => {}
         }
@@ -490,6 +494,14 @@ fn limiter_oversampling_and_release_styles_reach_the_dsp() {
     assert!(
         try_create_effect(
             &E::Limiter,
+            &[("oversampling".into(), P::Number(4.25))],
+            48000
+        )
+        .is_err()
+    );
+    assert!(
+        try_create_effect(
+            &E::Limiter,
             &[("oversampling".into(), P::String("32x".into()))],
             48000
         )
@@ -503,6 +515,54 @@ fn limiter_oversampling_and_release_styles_reach_the_dsp() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn nonfinite_writes_preserve_mixer_state_and_signal() {
+    use oc_dsl::ast::EffectType;
+    for device in oc_dsp::schema::DEVICES {
+        let effect = EffectType::from_name(device.id).unwrap();
+        let make = || try_create_effect(&effect, &[], 48_000).unwrap();
+        let mut control = make();
+        let mut subject = make();
+        for processor in [&mut control, &mut subject] {
+            processor.prepare_block(128).unwrap();
+            processor.process(&mut [0.125; 256], 48_000);
+        }
+        for param in device.params {
+            let before = subject.get_param(param.id);
+            for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let invalid = [(param.id.to_owned(), oc_dsl::ast::ParamValue::Number(value))];
+                assert!(
+                    try_create_effect(&effect, &invalid, 48_000).is_err(),
+                    "static {}.{} {value}",
+                    device.id,
+                    param.id
+                );
+                subject.set_param(param.id, value);
+                assert_eq!(
+                    subject.get_param(param.id),
+                    before,
+                    "{}.{} {value}",
+                    device.id,
+                    param.id
+                );
+            }
+        }
+        assert_eq!(
+            subject.latency_samples(),
+            control.latency_samples(),
+            "{}",
+            device.id
+        );
+        for _ in 0..4 {
+            let mut actual = [0.25; 256];
+            let mut expected = actual;
+            subject.process(&mut actual, 48_000);
+            control.process(&mut expected, 48_000);
+            assert!(actual == expected, "signal changed on {}", device.id);
+        }
+    }
 }
 
 #[test]
@@ -1358,6 +1418,9 @@ pub(crate) fn typed_builtin_value(
     value: &oc_dsl::ast::ParamValue,
 ) -> Option<f64> {
     use oc_dsl::ast::{EffectType as E, ParamValue as P};
+    if value.as_f64().is_some_and(|number| !number.is_finite()) {
+        return None;
+    }
     match (effect_type, name, value) {
         // Static bare numbers retain the native DSP convention except for
         // controls whose project syntax explicitly takes bare percentage points.
@@ -1419,10 +1482,10 @@ pub(crate) fn typed_builtin_value(
                 _ => None,
             }
         }
-        (E::Limiter, "oversampling", P::Number(number)) => match number.round() as i32 {
-            0 | 4 => Some(0.0),
-            1 | 8 => Some(1.0),
-            2 | 16 => Some(2.0),
+        (E::Limiter, "oversampling", P::Number(number)) => match *number {
+            0.0 | 4.0 => Some(0.0),
+            1.0 | 8.0 => Some(1.0),
+            2.0 | 16.0 => Some(2.0),
             _ => None,
         },
         (
@@ -2064,10 +2127,16 @@ pub(crate) fn create_effect_with_resources(
         .collect();
 
     match effect_type {
-        EffectType::Gain => Box::new(LinearGain {
-            factor: param_map.get("factor").copied().unwrap_or(1.0),
-            mix: param_map.get("mix").copied().unwrap_or(1.0),
-        }),
+        EffectType::Gain => {
+            let mut gain = LinearGain {
+                factor: 1.0,
+                mix: 1.0,
+            };
+            for (name, value) in param_map {
+                gain.set_param(name, value);
+            }
+            Box::new(gain)
+        }
         EffectType::Saturator => {
             let mut fx = saturator::Saturator::new();
             for name in ["drive", "mix"] {

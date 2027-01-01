@@ -63,6 +63,9 @@ impl AudioEffect for Bitcrusher {
     }
 
     fn set_param(&mut self, name: &str, value: f64) {
+        if !value.is_finite() {
+            return;
+        }
         match name {
             "bits" => self.bits = (value as u32).clamp(1, 16),
             "downsample" | "rate" => self.downsample = (value as u32).clamp(1, 64),

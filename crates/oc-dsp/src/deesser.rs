@@ -1101,6 +1101,9 @@ impl AudioEffect for DeEsser {
     }
 
     fn set_param(&mut self, name: &str, value: f64) {
+        if !value.is_finite() {
+            return;
+        }
         match name {
             "threshold" => self.threshold_db = value.clamp(-60.0, 0.0),
             "threshold_mode" => self.relative = value >= 0.5,

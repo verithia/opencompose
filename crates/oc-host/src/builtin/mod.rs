@@ -154,4 +154,23 @@ mod tests {
             Some("opencompose:builtin.audio_regions:document-v2")
         );
     }
+    #[test]
+    fn nonfinite_writes_preserve_internal_controls() {
+        for (id, keys) in [
+            ("builtin.gain", &["gain_db"][..]),
+            ("builtin.tremolo", &["rate", "depth", "shape"]),
+            ("builtin.bitcrusher", &["bits", "downsample", "mix"]),
+            ("builtin.stereo_pan", &["pan", "width"]),
+            ("builtin.test_tone", &["frequency", "amplitude", "waveform"]),
+        ] {
+            let mut device = super::create_builtin(id).unwrap();
+            for &key in keys {
+                let before = device.get_param(key).unwrap();
+                for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                    device.set_param(key, value);
+                    assert_eq!(device.get_param(key), Some(before), "{id}.{key} {value}");
+                }
+            }
+        }
+    }
 }

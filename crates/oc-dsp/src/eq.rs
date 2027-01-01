@@ -82,6 +82,9 @@ impl AudioEffect for ParametricEq {
     }
 
     fn set_param(&mut self, name: &str, value: f64) {
+        if !value.is_finite() {
+            return;
+        }
         match name {
             "low_freq" => {
                 self.low

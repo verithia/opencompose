@@ -94,7 +94,20 @@ pub(super) fn validate_cbor(bytes: &[u8]) -> Result<(), String> {
                 _ => return Err("invalid preset CBOR header".into()),
             };
             match major {
-                0 | 1 | 7 => {}
+                // JSON conversion maps a nonfinite float to null, losing the
+                // distinction between invalid and missing preset parameters.
+                7 => {
+                    let finite = match info {
+                        25 => raw & 0x7c00 != 0x7c00, // binary16 exponent
+                        26 => f32::from_bits(raw as u32).is_finite(),
+                        27 => f64::from_bits(raw).is_finite(),
+                        _ => true,
+                    };
+                    if !finite {
+                        return Err("preset CBOR contains a nonfinite number".into());
+                    }
+                }
+                0 | 1 => {}
                 2 | 3 => {
                     let size = usize::try_from(raw).map_err(|_| "CBOR string length overflow")?;
                     if major == 2 {
@@ -138,6 +151,21 @@ pub(super) fn validate_cbor(bytes: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cbor_preflight_checks_floats_before_json_conversion() {
+        for bytes in [
+            &[0xf9, 0x7c, 0x00][..],
+            &[0xf9, 0xfe, 0x01],
+            &[0xfa, 0xff, 0x80, 0, 0],
+            &[0xfb, 0x7f, 0xf8, 0, 0, 0, 0, 0, 1],
+        ] {
+            let nested = [&[0x9f, 0xc1][..], bytes, &[0xff]].concat();
+            assert!(validate_cbor(&nested).unwrap_err().contains("nonfinite"));
+        }
+        // Large finite half, integer and opaque bytes with the same bit patterns.
+        validate_cbor(&[0x83, 0xf9, 0x7b, 0xff, 0x19, 0x7c, 0, 0x43, 0xf9, 0x7c, 0]).unwrap();
+    }
+
     #[test]
     fn cbor_preflight_rejects_depth_counts_and_byte_expansion_before_allocation() {
         let mut nested = vec![0x81; MAX_DEPTH + 2];
