@@ -67,6 +67,7 @@ mod note_window;
 mod preview;
 mod sub_osc;
 mod sub_shapes;
+mod voice_fx_routing;
 #[cfg(test)]
 mod warp_attribution;
 #[cfg(test)]
@@ -78,6 +79,8 @@ pub use preview::{
     PREVIEW_SAMPLE_RATE, WaveformPreview, WaveformPreviewer, waveform_preview,
 };
 pub use sub_osc::SubShape;
+use voice_fx_routing::VoiceFxFrame;
+pub use voice_fx_routing::{VoiceFxRoute, VoiceFxRouting, VoiceOutput};
 /// Maximum simultaneous OpenSynth voices.
 pub const MAX_VOICES: usize = 32;
 /// Most per-voice traces one preview returns; the rest are summed only.
@@ -1892,6 +1895,9 @@ pub struct SynthPatch {
     /// carry source routing slots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_filter_routes: Option<[SourceFilterRoute; 5]>,
+    /// Independent routes to the effects buses and output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_fx_routing: Option<VoiceFxRouting>,
     pub lfo_rate: f64,
     pub lfo_pitch_cents: f64,
     /// Curve points edited by `lfo.curve.N` and used by LFO 1's curve selector.
@@ -2099,6 +2105,7 @@ impl Default for SynthPatch {
             filter2_wet: 1.0,
             filter_routing: default_filter_routing(),
             source_filter_routes: None,
+            voice_fx_routing: None,
             lfo_rate: LFO_RATE_HZ.default,
             lfo_pitch_cents: 0.0,
             lfo_retrigger: schema_discrete_default("lfo.retrigger") >= 0.5,
@@ -4481,7 +4488,51 @@ enum EnvStage {
     Release,
 }
 
+#[derive(Clone, Copy)]
+struct RoutedFilterStage {
+    drive: f64,
+    gain: f64,
+    wet: f64,
+    mode: FilterMode,
+}
+
 impl Voice {
+    fn process_routed_filter(
+        &mut self,
+        index: usize,
+        signal: [f64; 2],
+        stage: RoutedFilterStage,
+    ) -> [f64; 2] {
+        let (filters, ladders, moogs, coefficients) = if index == 0 {
+            (
+                &mut self.filter,
+                &mut self.filter_ladder,
+                &mut self.filter_moog,
+                self.filter_coefficients,
+            )
+        } else {
+            (
+                &mut self.filter2,
+                &mut self.filter2_ladder,
+                &mut self.filter2_moog,
+                self.filter2_coefficients,
+            )
+        };
+        std::array::from_fn(|channel| {
+            let input = signal[channel];
+            let wet = process_voice_filter(
+                &mut filters[channel],
+                &mut ladders[channel],
+                &mut moogs[channel],
+                input,
+                stage.drive,
+                coefficients,
+                stage.mode,
+            );
+            input + (stage.gain * wet - input) * stage.wet
+        })
+    }
+
     fn prepare_filter_history(&mut self, slots: CombLayout) {
         for (filters, prepared) in [&mut self.filter, &mut self.filter2]
             .into_iter()
@@ -6418,6 +6469,21 @@ impl OpenSynth {
         synth.patch.fx.reserve(fx::MAX_SYNTH_FX);
         synth.fx_chain.set_tempo(synth.tempo);
         synth.fx_chain.sync_from_patch(&synth.patch.fx);
+        synth
+            .fx_chain
+            .prepare_direct_output(
+                synth
+                    .patch
+                    .voice_fx_routing
+                    .as_ref()
+                    .is_some_and(|routing| {
+                        routing
+                            .sources
+                            .iter()
+                            .chain(&routing.filters)
+                            .any(|route| route.output == VoiceOutput::Direct)
+                    }),
+            );
         synth.refresh_fx_mod_routes();
         synth.refresh_mpe_config();
         for index in 0..10 {
@@ -8564,6 +8630,7 @@ impl OpenSynth {
             && self.sampled_oscillators == [false; 3]
             && self.arpeggiators.is_none()
             && self.patch.source_filter_routes.is_none()
+            && self.patch.voice_fx_routing.is_none()
             && self
                 .patch
                 .waveforms()
@@ -8695,16 +8762,22 @@ impl OpenSynth {
         } else {
             self.voice_frame::<false>(sample_rate)
         };
-        // Rack processing also applies when the voice topology is fixed.
-        if self.fx_chain.is_active() {
+        if self.patch.voice_fx_routing.is_some() {
+            self.fx_chain.process_with_sends(
+                frame.rack,
+                frame.sends,
+                frame.direct,
+                f64::from(sample_rate),
+            )
+        } else if self.fx_chain.is_active() {
             self.fx_chain
-                .process(frame[0], frame[1], f64::from(sample_rate))
+                .process(frame.rack[0], frame.rack[1], f64::from(sample_rate))
         } else {
-            frame
+            frame.rack
         }
     }
 
-    fn voice_frame<const FIXED: bool>(&mut self, sample_rate: u32) -> [f64; 2] {
+    fn voice_frame<const FIXED: bool>(&mut self, sample_rate: u32) -> VoiceFxFrame {
         self.rendered_frames = self.rendered_frames.wrapping_add(1);
         if !FIXED && self.arpeggiators.is_some() {
             if self.arp_sample_rate != sample_rate {
@@ -8756,6 +8829,7 @@ impl OpenSynth {
         }
         let mut left = 0.0;
         let mut right = 0.0;
+        let mut buses = VoiceFxFrame::default();
         // Routes read a unipolar source. Direct vibrato uses its centred value.
         let lfo_pitch =
             (2.0 * self.lfo_runtime[0].output - 1.0) * self.patch.lfo_pitch_cents / 100.0;
@@ -9786,122 +9860,111 @@ impl OpenSynth {
                 unison_left * a_gain * (1.0 - pan_a.max(0.0)),
                 unison_right * a_gain * (1.0 + pan_a.min(0.0)),
             ];
+            let stages = [
+                RoutedFilterStage {
+                    drive: filter_drive,
+                    gain: filter_gain,
+                    wet: filter_wet,
+                    mode: self.patch.filter_mode,
+                },
+                RoutedFilterStage {
+                    drive: filter2_drive,
+                    gain: filter2_gain,
+                    wet: filter2_wet,
+                    mode: self.patch.filter2_mode,
+                },
+            ];
             let mut voice_left;
             let mut voice_right;
-            if !FIXED && let Some(routes) = self.patch.source_filter_routes.as_ref() {
-                // One shared router for every source; ring mod belongs to A.
-                let mut filter1 = [0.0; 2];
-                let mut filter2 = [0.0; 2];
+            if !FIXED
+                && (self.patch.source_filter_routes.is_some()
+                    || self.patch.voice_fx_routing.is_some())
+            {
+                let routes = self.patch.source_filter_routes.as_ref();
+                let fx_routes = self.patch.voice_fx_routing.as_ref();
+                // Preserve the summing order within each destination, including
+                // sample layers and ring modulation that enter alongside A.
+                let sources = [
+                    (0, Some(source_a)),
+                    (0, sample),
+                    (1, Some([signal_b_left, signal_b_right])),
+                    (4, Some([signal_sub_left, signal_sub_right])),
+                    (2, Some([signal_c_left, signal_c_right])),
+                    (3, Some([signal_noise, signal_noise])),
+                    (0, Some([signal_ring, signal_ring])),
+                ];
+                let mut voice_buses = VoiceFxFrame::default();
+                let mut filter_inputs = [[0.0; 2]; 2];
                 let mut dry = [0.0; 2];
-                add_routed_source(routes[0], source_a, &mut filter1, &mut filter2, &mut dry);
-                // Unassigned sample layers retain the original A filter route.
-                if let Some(sample) = sample {
-                    add_routed_source(routes[0], sample, &mut filter1, &mut filter2, &mut dry);
+                for (index, signal) in sources {
+                    let Some(signal) = signal else { continue };
+                    let route =
+                        routes.map_or_else(SourceFilterRoute::default, |routes| routes[index]);
+                    if let Some(fx_routes) = fx_routes {
+                        let fx_route = fx_routes.sources[index];
+                        voice_buses.add_sends(signal, fx_route);
+                        if route.target == SourceFilterTarget::Bypass {
+                            voice_buses.add_output(signal, fx_route.output);
+                            continue;
+                        }
+                    }
+                    let [filter1, filter2] = &mut filter_inputs;
+                    add_routed_source(route, signal, filter1, filter2, &mut dry);
                 }
-                add_routed_source(
-                    routes[1],
-                    [signal_b_left, signal_b_right],
-                    &mut filter1,
-                    &mut filter2,
-                    &mut dry,
-                );
-                add_routed_source(
-                    routes[4],
-                    [signal_sub_left, signal_sub_right],
-                    &mut filter1,
-                    &mut filter2,
-                    &mut dry,
-                );
-                add_routed_source(
-                    routes[2],
-                    [signal_c_left, signal_c_right],
-                    &mut filter1,
-                    &mut filter2,
-                    &mut dry,
-                );
-                add_routed_source(
-                    routes[3],
-                    [signal_noise, signal_noise],
-                    &mut filter1,
-                    &mut filter2,
-                    &mut dry,
-                );
-                add_routed_source(
-                    routes[0],
-                    [signal_ring, signal_ring],
-                    &mut filter1,
-                    &mut filter2,
-                    &mut dry,
-                );
-                // A disabled second filter folds its send into filter 1 so no
-                // source is silently dropped.
                 if !self.patch.filter2_enabled {
+                    let [filter1, filter2] = &mut filter_inputs;
                     filter1[0] += filter2[0];
                     filter1[1] += filter2[1];
-                    filter2 = [0.0; 2];
+                    *filter2 = [0.0; 2];
                 }
-                let filter1_input = filter1;
-                let filter1_left = process_voice_filter(
-                    &mut voice.filter[0],
-                    &mut voice.filter_ladder[0],
-                    &mut voice.filter_moog[0],
-                    filter1_input[0],
-                    filter_drive,
-                    voice.filter_coefficients,
-                    self.patch.filter_mode,
-                );
-                let filter1_right = process_voice_filter(
-                    &mut voice.filter[1],
-                    &mut voice.filter_ladder[1],
-                    &mut voice.filter_moog[1],
-                    filter1_input[1],
-                    filter_drive,
-                    voice.filter_coefficients,
-                    self.patch.filter_mode,
-                );
-                let mut out_left =
-                    filter1_input[0] + (filter_gain * filter1_left - filter1_input[0]) * filter_wet;
-                let mut out_right = filter1_input[1]
-                    + (filter_gain * filter1_right - filter1_input[1]) * filter_wet;
-                if !FIXED && self.patch.filter2_enabled {
-                    let serial = self.patch.filter_routing == FilterRouting::Serial;
-                    let filter2_input = if serial {
-                        [filter2[0] + out_left, filter2[1] + out_right]
+                if let Some(fx_routes) = fx_routes {
+                    let order = if fx_routes.filters[1].output == VoiceOutput::OtherFilter {
+                        [1, 0]
                     } else {
-                        filter2
+                        [0, 1]
                     };
-                    let filter2_left = process_voice_filter(
-                        &mut voice.filter2[0],
-                        &mut voice.filter2_ladder[0],
-                        &mut voice.filter2_moog[0],
-                        filter2_input[0],
-                        filter2_drive,
-                        voice.filter2_coefficients,
-                        self.patch.filter2_mode,
-                    );
-                    let filter2_right = process_voice_filter(
-                        &mut voice.filter2[1],
-                        &mut voice.filter2_ladder[1],
-                        &mut voice.filter2_moog[1],
-                        filter2_input[1],
-                        filter2_drive,
-                        voice.filter2_coefficients,
-                        self.patch.filter2_mode,
-                    );
-                    let filter2_left = filter2_input[0]
-                        + (filter2_gain * filter2_left - filter2_input[0]) * filter2_wet;
-                    let filter2_right = filter2_input[1]
-                        + (filter2_gain * filter2_right - filter2_input[1]) * filter2_wet;
-                    if serial {
-                        out_left = filter2_left;
-                        out_right = filter2_right;
-                    } else {
-                        out_left += filter2_left;
-                        out_right += filter2_right;
+                    for index in order {
+                        let signal = if index == 0 || self.patch.filter2_enabled {
+                            voice.process_routed_filter(index, filter_inputs[index], stages[index])
+                        } else {
+                            filter_inputs[index]
+                        };
+                        let route = fx_routes.filters[index];
+                        voice_buses.add_sends(signal, route);
+                        if route.output == VoiceOutput::OtherFilter {
+                            filter_inputs[1 - index][0] += signal[0];
+                            filter_inputs[1 - index][1] += signal[1];
+                        } else {
+                            voice_buses.add_output(signal, route.output);
+                        }
                     }
+                    let amplitude = velocity_gain * voice_amp * voice.amplitude_level;
+                    buses.sum_voice(&voice_buses, amplitude);
+                    voice_left = voice_buses.rack[0];
+                    voice_right = voice_buses.rack[1];
+                } else {
+                    let [mut out_left, mut out_right] =
+                        voice.process_routed_filter(0, filter_inputs[0], stages[0]);
+                    if self.patch.filter2_enabled {
+                        let serial = self.patch.filter_routing == FilterRouting::Serial;
+                        let mut input = filter_inputs[1];
+                        if serial {
+                            input[0] += out_left;
+                            input[1] += out_right;
+                        }
+                        let [filter2_left, filter2_right] =
+                            voice.process_routed_filter(1, input, stages[1]);
+                        if serial {
+                            out_left = filter2_left;
+                            out_right = filter2_right;
+                        } else {
+                            out_left += filter2_left;
+                            out_right += filter2_right;
+                        }
+                    }
+                    voice_left = out_left + dry[0];
+                    voice_right = out_right + dry[1];
                 }
-                voice_left = out_left + dry[0];
-                voice_right = out_right + dry[1];
             } else {
                 // Legacy global routing: all sources share the same filter path.
                 let mono_left =
@@ -9997,7 +10060,8 @@ impl OpenSynth {
         if sample_owner_count > 0 || tuned_samples {
             self.prune_sample_owners();
         }
-        [left, right]
+        buses.rack = [left, right];
+        buses
     }
 
     #[inline]

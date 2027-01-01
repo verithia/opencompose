@@ -3834,6 +3834,8 @@ pub struct SynthFxChain {
     timing: RackTiming,
     branch_delays: [[BranchDelay; MAX_FX_BRANCHES]; MAX_SYNTH_FX],
     timing_dirty: bool,
+    direct_delay: BranchDelay,
+    direct_enabled: bool,
     drives: [DriveState; MAX_SYNTH_FX],
     distortions: [DistortionState; MAX_SYNTH_FX],
     compressors: [CompressorState; MAX_SYNTH_FX],
@@ -3872,6 +3874,8 @@ impl SynthFxChain {
             timing: RackTiming::default(),
             branch_delays: std::array::from_fn(|_| std::array::from_fn(|_| BranchDelay::default())),
             timing_dirty: false,
+            direct_delay: BranchDelay::default(),
+            direct_enabled: false,
             drives: [DriveState::default(); MAX_SYNTH_FX],
             distortions: std::array::from_fn(|_| DistortionState::new()),
             compressors: std::array::from_fn(|_| CompressorState::default()),
@@ -4007,6 +4011,7 @@ impl SynthFxChain {
         for delay in self.branch_delays.iter_mut().flatten() {
             delay.reset();
         }
+        self.direct_delay.reset();
         self.input_silence = u64::MAX;
         self.refresh_timing();
     }
@@ -4233,6 +4238,15 @@ impl SynthFxChain {
         }
     }
 
+    /// Reserve latency alignment for a direct path at configuration time.
+    pub fn prepare_direct_output(&mut self, enabled: bool) {
+        self.direct_enabled = enabled;
+        self.direct_delay.reset();
+        if enabled {
+            self.prepare_branch_delays();
+        }
+    }
+
     fn prepare_branch_delays(&mut self) {
         // Export supports up to 192 kHz. Larger negotiated rates are prepared
         // at their actual rate on the same control-plane path.
@@ -4240,6 +4254,9 @@ impl SynthFxChain {
         let capacity = self
             .layout
             .measure(&self.modules[..self.count], sr, TimingMode::Capacity);
+        if self.direct_enabled {
+            self.direct_delay.prepare(capacity.total.latency);
+        }
         for (delay, branch) in self
             .branch_delays
             .iter_mut()
@@ -4266,6 +4283,9 @@ impl SynthFxChain {
             if previous != next {
                 delay.reset();
             }
+        }
+        if timing.total.latency != self.timing.total.latency {
+            self.direct_delay.reset();
         }
         self.tail_samples = timing.total.bounded_duration(self.sample_rate) as u64;
         self.timing = timing;
@@ -4294,21 +4314,68 @@ impl SynthFxChain {
     /// Process one stereo sample. Returns the input untouched when the chain is
     /// empty so a patch without FX is bit-identical to the pre-rack engine.
     pub fn process(&mut self, left: f64, right: f64, sample_rate: f64) -> [f64; 2] {
+        self.process_frame([left, right], None, [0.0; 2], sample_rate)
+    }
+
+    /// Feed independent stereo signals into the first parallel rack's send branches.
+    pub fn process_with_sends(
+        &mut self,
+        main: [f64; 2],
+        sends: [[f64; 2]; 2],
+        direct: [f64; 2],
+        sample_rate: f64,
+    ) -> [f64; 2] {
+        self.process_frame(main, Some(sends), direct, sample_rate)
+    }
+
+    fn process_frame(
+        &mut self,
+        main: [f64; 2],
+        sends: Option<[[f64; 2]; 2]>,
+        direct: [f64; 2],
+        sample_rate: f64,
+    ) -> [f64; 2] {
         if self.count == 0 {
-            return [left, right];
+            return if self.direct_enabled {
+                [main[0] + direct[0], main[1] + direct[1]]
+            } else {
+                main
+            };
         }
         let sr = sample_rate.max(8_000.0);
         self.prepare_sample_rate(sr);
         if self.timing_dirty {
             self.refresh_timing();
         }
-        if left != 0.0 || right != 0.0 {
+        if main != [0.0; 2]
+            || direct != [0.0; 2]
+            || sends.is_some_and(|sends| sends != [[0.0; 2]; 2])
+        {
             self.input_silence = 0;
         } else {
             self.input_silence = self.input_silence.saturating_add(1);
         }
-        let (left, right) = self.process_range(0, self.count, left, right, sr);
-        [left, right]
+        let (start, left, right) = if let Some([send1, send2]) = sends
+            && self.modules[0].fx_type == SynthFxType::ParallelRack
+        {
+            let (left, right) = if self.modules[0].enabled {
+                self.process_parallel(0, [main, send1, send2], sr)
+            } else {
+                (main[0], main[1])
+            };
+            (self.layout.0[0].end, left, right)
+        } else {
+            (0, main[0], main[1])
+        };
+        let (left, right) = self.process_range(start, self.count, left, right, sr);
+        if self.direct_enabled {
+            let direct = self
+                .direct_delay
+                .process((direct[0], direct[1]), self.timing.total.latency);
+            [left + direct.0, right + direct.1]
+        } else {
+            [left, right]
+        }
     }
 
     fn level_out(module: &FxModule) -> f64 {
@@ -4380,7 +4447,9 @@ impl SynthFxChain {
                     SynthFxType::Split => self.process_split(index, left, right, sr),
                     SynthFxType::Split3 => self.process_split3(index, left, right, sr),
                     SynthFxType::SplitMs => self.process_split_ms(index, left, right, sr),
-                    SynthFxType::ParallelRack => self.process_parallel(index, left, right, sr),
+                    SynthFxType::ParallelRack => {
+                        self.process_parallel(index, [[left, right]; 3], sr)
+                    }
                     _ => self.process_module(index, left, right, sr),
                 };
             }
@@ -4462,9 +4531,14 @@ impl SynthFxChain {
         ((mid.0 + side.0) * level_out, (mid.1 - side.1) * level_out)
     }
 
-    fn process_parallel(&mut self, index: usize, left: f64, right: f64, sr: f64) -> (f64, f64) {
+    fn process_parallel(
+        &mut self,
+        index: usize,
+        inputs: [[f64; 2]; PARALLEL_BRANCHES],
+        sr: f64,
+    ) -> (f64, f64) {
         let mut out = (0.0, 0.0);
-        for band in 0..PARALLEL_BRANCHES {
+        for (band, [left, right]) in inputs.into_iter().enumerate() {
             let branch = self.process_branch(index, band, (left, right), sr);
             // Trim the return after the effects. Moving this gain to the
             // send would change the drive into nonlinear processors.

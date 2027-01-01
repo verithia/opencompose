@@ -94,7 +94,9 @@ require the trim before processing starts.
 
 - Realtime: no allocation, no locks and no threads after construction. The
   renderer parallelises across tracks; it never parallelises a voice.
-- The FX rack runs after the voice sum and before the output soft clip. A new
+- The FX rack runs after the voice sums and before the output soft clip.
+  A patch with per-source sends accumulates each rack bus independently.
+  A new
   effect belongs in `oc-synth-fx`, not here.
 - Do not add hosting. Loading a plugin, scanning a bundle or drawing a plugin
   editor belongs in `oc-host`.

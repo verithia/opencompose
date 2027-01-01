@@ -121,8 +121,8 @@ impl SynthPatch {
             if p.squared_sustain_controls {
                 return Err("squared sustain controls require a native state document".into());
             }
-            if p.source_filter_routes.is_some() {
-                return Err("per-source filter routes require a native state document".into());
+            if p.source_filter_routes.is_some() || p.voice_fx_routing.is_some() {
+                return Err("per-source signal routes require a native state document".into());
             }
             if p.fx.iter().any(|effect| effect.impulse.is_some()) {
                 return Err("convolution impulses require a native state document".into());
@@ -578,6 +578,23 @@ pub(super) fn validate_signal_patch(p: &SynthPatch) -> Result<(), String> {
                 }
             )+ };
         }
+    if let Some(routing) = &p.voice_fx_routing {
+        if routing
+            .sources
+            .iter()
+            .chain(&routing.filters)
+            .any(|route| route.sends.iter().any(|gain| !(0.0..=1.0).contains(gain)))
+        {
+            return Err("invalid voice effects send gain".into());
+        }
+        if routing
+            .filters
+            .iter()
+            .all(|route| route.output == super::VoiceOutput::OtherFilter)
+        {
+            return Err("cyclic voice filter routing".into());
+        }
+    }
     range!(0.0, 1.0; oscillator_a_level, oscillator_b_level, oscillator_c_level,
             oscillator_a_wavetable_position, oscillator_b_wavetable_position,
             oscillator_c_wavetable_position, oscillator_a_warp_amount,
@@ -982,7 +999,10 @@ mod tests {
 
     #[test]
     fn native_document_retains_state_that_numeric_export_cannot_represent() {
-        use crate::synth::{LfoShape, ModInputCurve, SourceFilterRoute, SynthFx, SynthFxType};
+        use crate::synth::{
+            LfoShape, ModInputCurve, SourceFilterRoute, SynthFx, SynthFxType, VoiceFxRouting,
+            VoiceOutput,
+        };
         use std::sync::Arc;
 
         let mut path = SynthPatch::default();
@@ -991,6 +1011,13 @@ mod tests {
         flex.mod_routes[0].input_curves[0] = ModInputCurve::from_points(&[[0.0, 1.0], [1.0, 0.0]]);
         let routing = SynthPatch {
             source_filter_routes: Some([SourceFilterRoute::default(); 5]),
+            ..SynthPatch::default()
+        };
+        let mut sends = VoiceFxRouting::default();
+        sends.sources[0].sends = [0.0, 0.3];
+        sends.filters[0].output = VoiceOutput::Direct;
+        let sends = SynthPatch {
+            voice_fx_routing: Some(sends),
             ..SynthPatch::default()
         };
         let mut conv = SynthFx::new(SynthFxType::Conv);
@@ -1004,7 +1031,8 @@ mod tests {
         for (patch, message) in [
             (path, "LFO path Y"),
             (flex, "modulation input curves"),
-            (routing, "per-source filter routes"),
+            (routing, "per-source signal routes"),
+            (sends, "per-source signal routes"),
             (impulse, "convolution impulses"),
         ] {
             let d = PatchDocument {

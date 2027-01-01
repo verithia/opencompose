@@ -47,8 +47,9 @@ use oc_synth_core::synth::{
     CustomWavetable, FilterMode, FilterRouting, FxModRoute, FxParam, LFO_POINT_BUSES,
     LfoPointAssignment, LfoPointAxis, LfoRateState, LfoSettings, LfoShape, LfoShapeType,
     LfoSyncGrid, MacroRouteError, MacroRouteGraph, ModDestination, ModRoute, ModSource,
-    SourceFilterRoute, SourceFilterTarget, SubShape, SynthFx, SynthFxType, SynthPatch, WarpMode,
-    Waveform, macro_mod_source, mod_source_is_bipolar, modulation_auxiliary_depth,
+    SourceFilterRoute, SourceFilterTarget, SubShape, SynthFx, SynthFxType, SynthPatch,
+    VoiceFxRoute, VoiceFxRouting, VoiceOutput, WarpMode, Waveform, macro_mod_source,
+    mod_source_is_bipolar, modulation_auxiliary_depth,
 };
 use oc_synth_fx::MAX_SYNTH_FX;
 
@@ -735,7 +736,8 @@ impl ForeignPreset {
 
         // ---- filter routing ----------------------------------------------
         patch.filter_routing = detect_filter_routing(data);
-        patch.source_filter_routes = source_filter_routes(data);
+        patch.voice_fx_routing = import_voice_fx_routing(data, diagnostics);
+        patch.source_filter_routes = source_filter_routes(data, patch.voice_fx_routing.is_some());
 
         // ---- envelopes ---------------------------------------------------
         let (a_attack, a_decay, a_sustain, a_release, _) = envelope(data, 0);
@@ -1229,7 +1231,7 @@ impl ForeignPreset {
         // Parallel sends and returns feed the serial main rack.
         let imported_fx = import_fx(
             data,
-            patch.source_filter_routes.as_ref(),
+            patch.voice_fx_routing.as_ref(),
             content_root,
             diagnostics,
         );
@@ -2406,10 +2408,10 @@ fn detect_filter_routing(data: &Value) -> FilterRouting {
 /// A, B, C, noise and sub. The default destination for A is filter 1; the
 /// other sources join the dry path unless routed to the filters explicitly.
 /// The filter balance ranges from −100 (filter 1) to +100 (filter 2).
-/// Main, Direct and None use the dry path in the collapsed rack.
-fn source_filter_routes(data: &Value) -> Option<[SourceFilterRoute; 5]> {
+/// Main, Direct and None bypass both filters.
+fn source_filter_routes(data: &Value, required: bool) -> Option<[SourceFilterRoute; 5]> {
     let has_source_slots = (0..5).any(|index| data.get(format!("RoutingSlot{index}")).is_some());
-    if !has_source_slots {
+    if !has_source_slots && !required {
         return None;
     }
     let mut routes = [SourceFilterRoute {
@@ -3505,76 +3507,48 @@ fn resolve_impulse(relative: &str, content_root: Option<&Path>) -> Option<PathBu
     })
 }
 
-/// Loudest per-source send to each bus. The engine has one post-voice sum, so
-/// the loudest send is used rather than collapsing the bus to silence.
-fn bus_send_levels(data: &Value) -> [f64; 2] {
-    let mut levels: [f64; 2] = [0.0; 2];
-    for slot in 0..7 {
-        let Some(params) = data
-            .get(format!("RoutingSlot{slot}"))
-            .and_then(|slot| slot.get("plainParams"))
-            .and_then(Value::as_object)
-        else {
-            continue;
+fn import_voice_fx_routing(
+    data: &Value,
+    diagnostics: &mut ImportDiagnostics,
+) -> Option<VoiceFxRouting> {
+    let mut needs_routing = false;
+    let mut slot = |index: usize| {
+        let module = data.get(format!("RoutingSlot{index}"));
+        let sends = ["kParamFXBus1Level", "kParamFXBus2Level"]
+            .map(|key| normalize_percent(plain_num(module, key).unwrap_or(0.0)).powi(3));
+        let output = match plain_str(module, "kParamRoutingDest") {
+            Some("kRoutingDestNone") => VoiceOutput::Silent,
+            Some("kRoutingDestDirect") => VoiceOutput::Direct,
+            Some("kRoutingDestFilter") if index >= 5 => VoiceOutput::OtherFilter,
+            _ => VoiceOutput::Rack,
         };
-        for (index, key) in ["kParamFXBus1Level", "kParamFXBus2Level"]
-            .into_iter()
-            .enumerate()
-        {
-            if let Some(value) = params.get(key).and_then(Value::as_f64) {
-                levels[index] = levels[index].max((value / 100.0).clamp(0.0, 1.0).powi(3));
-            }
-        }
-    }
-    levels
-}
-
-/// An exclusive send must not duplicate the voice on the dry branch.
-/// Trace the active sources through both filter outputs, even if the filter
-/// itself is bypassed. A mixed topology still shares one post-voice sum.
-fn has_main_path(data: &Value, routes: Option<&[SourceFilterRoute; 5]>) -> bool {
-    let Some(routes) = routes else {
-        return true;
+        needs_routing |=
+            sends != [0.0; 2] || matches!(output, VoiceOutput::Silent | VoiceOutput::Direct);
+        VoiceFxRoute { sends, output }
     };
-    let mut filters = [false; 2];
-    for (index, route) in routes.iter().enumerate() {
-        if !enabled(data.get(format!("Oscillator{index}")), index == 0) {
-            continue;
-        }
-        match route.target {
-            SourceFilterTarget::Bypass => {
-                if plain_str(data.get(format!("RoutingSlot{index}")), "kParamRoutingDest")
-                    != Some("kRoutingDestNone")
-                {
-                    return true;
-                }
-            }
-            SourceFilterTarget::Filter1 => filters[0] = true,
-            SourceFilterTarget::Filter2 => filters[1] = true,
-            SourceFilterTarget::Both => filters = [true; 2],
-        }
+    let mut routing = VoiceFxRouting {
+        sources: std::array::from_fn(&mut slot),
+        filters: std::array::from_fn(|index| slot(5 + index)),
+    };
+    if routing
+        .filters
+        .iter()
+        .all(|route| route.output == VoiceOutput::OtherFilter)
+    {
+        diagnostics.warn(
+            "filter-cycle",
+            "Cyclic voice filter routing uses a serial chain.",
+        );
+        routing.filters[1].output = VoiceOutput::Rack;
     }
-    let destinations =
-        ["RoutingSlot5", "RoutingSlot6"].map(|key| plain_str(data.get(key), "kParamRoutingDest"));
-    for i in 0..2 {
-        if filters[i] && destinations[i] == Some("kRoutingDestFilter") {
-            filters[1 - i] = true;
-        }
-    }
-    (0..2).any(|i| {
-        filters[i]
-            && !matches!(
-                destinations[i],
-                Some("kRoutingDestNone" | "kRoutingDestFilter")
-            )
-    })
+    needs_routing.then_some(routing)
 }
 
-/// Build the imported rack tree. A bus rack with a live send becomes a parallel
-/// branch around the voice sum; the main chain runs after the branch sum.
+/// Build the imported rack tree. Per-voice sends enter separate parallel
+/// branches; the main chain runs after the branch sum.
 fn import_fx(
     data: &Value,
-    routes: Option<&[SourceFilterRoute; 5]>,
+    routing: Option<&VoiceFxRouting>,
     content_root: Option<&Path>,
     diagnostics: &mut ImportDiagnostics,
 ) -> ImportedFx {
@@ -3582,21 +3556,31 @@ fn import_fx(
         modules: Vec::new(),
         by_id: Vec::new(),
     };
+    let sends = routing.map_or([false; 2], |routing| {
+        std::array::from_fn(|bus| {
+            routing
+                .sources
+                .iter()
+                .chain(&routing.filters)
+                .any(|route| route.sends[bus] > 0.0)
+        })
+    });
+    let has_sends = sends.into_iter().any(|bus| bus);
+    let main_budget = MAX_SYNTH_FX - usize::from(has_sends);
     let mut main = collect_rack_modules(data, 0, diagnostics);
-    if main.len() > MAX_SYNTH_FX {
+    if main.len() > main_budget {
         diagnostics.warn(
             "fx-module-budget",
             format!(
-                "Preset has {} FX modules; OpenSynth keeps the first {MAX_SYNTH_FX}",
+                "Preset has {} FX modules; OpenSynth keeps the first {main_budget}",
                 main.len()
             ),
         );
-        main.truncate(MAX_SYNTH_FX);
+        main.truncate(main_budget);
     }
-    let sends = bus_send_levels(data);
     let mut buses: [Vec<(usize, SynthFx)>; 2] = [Vec::new(), Vec::new()];
     for rack in 1..=2 {
-        if sends[rack - 1] <= 0.0 {
+        if !sends[rack - 1] {
             continue;
         }
         buses[rack - 1] = collect_rack_modules(data, rack, diagnostics);
@@ -3617,7 +3601,7 @@ fn import_fx(
         }
     }
     // An empty bus still passes the send through its return fader.
-    if sends == [0.0; 2] || main.len() == MAX_SYNTH_FX {
+    if !has_sends {
         push_modules(&mut imported, main, data, content_root, diagnostics);
         return imported;
     }
@@ -3625,11 +3609,8 @@ fn import_fx(
     let mut parallel = SynthFx::new(SynthFxType::ParallelRack);
     parallel.set_param("count2", buses[0].len() as f64);
     parallel.set_param("count3", buses[1].len() as f64);
-    if !has_main_path(data, routes) {
-        parallel.set_param("gain1", 0.0);
-    }
-    parallel.set_param("gain2", sends[0]);
-    parallel.set_param("gain3", sends[1]);
+    parallel.set_param("gain2", f64::from(sends[0]));
+    parallel.set_param("gain3", f64::from(sends[1]));
     let global = data.get("Global0");
     for (parameter, key) in [
         ("return2", "kParamFXBus1Vol"),
@@ -6426,20 +6407,20 @@ mod tests {
     }
 
     #[test]
-    fn exclusive_filter_send_uses_the_return_without_doubling_the_dry_signal() {
-        let mut data = serde_json::json!({
+    fn exclusive_filter_send_keeps_its_output_route_separate_from_the_returns() {
+        let data = serde_json::json!({
             "Global0": {"plainParams":{"kParamFXBus1Vol":0.25}},
             "RoutingSlot0": {"plainParams":"default"},
             "RoutingSlot5": {"plainParams":{"kParamRoutingDest":"kRoutingDestNone","kParamFXBus1Level":50.0}}
         });
-        let patch = synthetic_preset(data.clone()).to_synth_patch(None);
+        let patch = synthetic_preset(data).to_synth_patch(None);
         let parallel = &patch.fx[0];
-        assert_eq!(parallel.param("gain1"), Some(0.0));
-        assert_eq!(parallel.param("gain2"), Some(0.125));
+        assert_eq!(parallel.param("gain1"), Some(1.0));
+        assert_eq!(parallel.param("gain2"), Some(1.0));
         assert_eq!(parallel.param("return2"), Some(0.5));
-        data["Oscillator1"] = serde_json::json!({"plainParams":{"kParamEnable":1.0}});
-        let mixed = synthetic_preset(data).to_synth_patch(None);
-        assert_eq!(mixed.fx[0].param("gain1"), Some(1.0));
+        let route = patch.voice_fx_routing.unwrap().filters[0];
+        assert_eq!(route.output, VoiceOutput::Silent);
+        assert_eq!(route.sends, [0.125, 0.0]);
     }
 
     #[test]
@@ -6472,7 +6453,10 @@ mod tests {
         assert_eq!(parallel.param("count3"), Some(1.0));
         assert_eq!(parallel.param("gain1"), Some(1.0));
         assert_eq!(parallel.param("gain2"), Some(1.0));
-        assert_eq!(parallel.param("gain3"), Some(0.125));
+        assert_eq!(parallel.param("gain3"), Some(1.0));
+        let routing = patch.voice_fx_routing.unwrap();
+        assert_eq!(routing.sources[0].sends, [1.0, 0.0]);
+        assert_eq!(routing.sources[3].sends, [0.0, 0.125]);
         assert_eq!(patch.fx[1].fx_type, SynthFxType::Delay);
         assert_eq!(patch.fx[2].fx_type, SynthFxType::Utils);
         assert_eq!(patch.fx[3].fx_type, SynthFxType::Distortion);

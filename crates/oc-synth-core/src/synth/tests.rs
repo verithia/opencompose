@@ -6871,7 +6871,7 @@ fn tagged_sampler_oscillators_use_the_live_level_once_and_stay_silent_without_a_
             crate::test_alloc::operations(|| {
                 synth.note_on(0, 60, 127);
                 for frame in &mut block {
-                    *frame = synth.voice_frame::<false>(48_000);
+                    *frame = synth.voice_frame::<false>(48_000).rack;
                 }
             }),
             0

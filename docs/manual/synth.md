@@ -558,8 +558,9 @@ How the mapping behaves:
   its position is squared to obtain linear gain.
 - A send set to 50% feeds one eighth of the signal into its effects.
   The return fader adjusts the level after processing. An exclusive send
-  omits the dry branch. Sends from different oscillators still share one
-  voice sum, so the loudest send on each bus can affect other sources.
+  omits the dry branch. Each oscillator send taps its own signal before filtering
+  and follows the voice envelope.
+  Each filter send taps its wet/dry output.
 - The rack filter applies drive to the wet input. Different filter models
   may share an OpenSynth implementation. Review the reported approximations
   before relying on a particular resonance or distortion character.
@@ -595,9 +596,10 @@ How the mapping behaves:
   coordinate before it is squared to obtain linear gain.
 - Reverb uses the OpenSynth algorithm and applies the mapped pre-delay where
   available.
-- Per-source bus sends collapse to the loudest send, because the rack after the
-  voices has a single stereo sum. A bus effect therefore processes the whole voice
-  sum.
+- Each bus processes its own stereo sum. A source can feed a filter or the
+  main path and send to either bus at the same time. A direct output bypasses the
+  rack and stays aligned to the rack latency. The import detail reports
+  modulation of send levels as unsupported.
 - Imported mod routes get the neutral `curve` and `slew` defaults, because the
   importer has no scaling law for them.
 - The intermediate **wet** positions of the Utils module use the shared amplitude

@@ -3296,3 +3296,47 @@ fn rack_serial_convolution_keeps_both_predelays_and_complete_impulse_responses()
     assert_eq!(operations, 0);
     assert!(late_peak > 1e-4);
 }
+
+#[test]
+fn direct_output_uses_live_rack_latency_and_reset_discards_pending_samples() {
+    let mut compressor = SynthFx::new(SynthFxType::Compressor);
+    let mut chain = SynthFxChain::new();
+    chain.sync_from_patch(std::slice::from_ref(&compressor));
+    chain.prepare_direct_output(true);
+    chain.prepare_live(48_000.0);
+    let latency = chain.latency_samples();
+    assert!(latency > 0);
+    let silence = [0.0; 2];
+    let sends = [silence; 2];
+    let impulse = [0.25, -0.5];
+    let process = |chain: &mut SynthFxChain, direct: [f64; 2]| {
+        chain.process_with_sends(silence, sends, direct, 48_000.0)
+    };
+
+    let operations = crate::test_alloc::operations(|| {
+        assert_eq!(process(&mut chain, impulse), silence);
+        for _ in 1..latency {
+            assert_eq!(process(&mut chain, silence), silence);
+        }
+        assert_eq!(process(&mut chain, silence), impulse);
+
+        assert_eq!(process(&mut chain, impulse), silence);
+        chain.reset();
+        for _ in 0..=latency {
+            assert_eq!(process(&mut chain, silence), silence);
+        }
+
+        assert_eq!(process(&mut chain, impulse), silence);
+        compressor.set_param("limiter", 0.0);
+        chain.sync_live_parameter(0, "limiter", &compressor);
+        assert_eq!(chain.latency_samples(), 0);
+        assert_eq!(process(&mut chain, impulse), impulse);
+        compressor.set_param("limiter", 1.0);
+        chain.sync_live_parameter(0, "limiter", &compressor);
+        assert_eq!(chain.latency_samples(), latency);
+        for _ in 0..=latency {
+            assert_eq!(process(&mut chain, silence), silence);
+        }
+    });
+    assert_eq!(operations, 0);
+}
