@@ -97,7 +97,7 @@ AI 助手、`/call` 和 MCP 共用同一套编辑回执。提交后可用顶层�
 
 用 `devices_catalog {}` 查看内置混音设备编号和控件数量。用 `{"device":"delay","intent":"time"}` 查看延迟设备定义，或用 `{"target":"bus:echo","effect_index":0,"intent":"time"}` 检查已添加的设备。查询插入设备时，结果会按适用性排列控件，并用实际单位显示已写入工程的值。自由时间以毫秒表示，同步时间以四分音符表示。
 
-用 `{"preset":"lead","intent":"decay"}` 查看 OpenSynth 的包络和相关控件。用 `key` 查找 `"amp.release"` 或 `"mod.3.amount"` 等确切参数，结果会列出可用的枚举选项。在乐段工程中，把返回的 `path`（如 `"preset:1"`）传给 `project_extract`，替换预设时也使用这个路径。`activity` 和 `requires` 描述可听见改动的条件。`value_source` 区分工程中写入的值、设备定义默认值和未知值。引用外部状态文件且未明确设置的值会标记为未知，结果包含 `external_state_unread`。通过 `instrument: "builtin.open_synth"` 配合参数前缀或组名，可以查看底层设备定义和带编号的参数模板。
+用 `{"preset":"lead","intent":"decay"}` 查看 OpenSynth 的包络和相关控件。用 `{"preset":"bass","intent":"glide"}`（也可用 `portamento`）查找单音模式、滑音时间和连奏控件。OpenSynth 会优先显示当前信号路径中的相关控件，随后显示需要调整其他设置才能听到变化的相关控件。用 `key` 查找 `"amp.release"` 或 `"mod.3.amount"` 等确切参数，结果会列出可用的枚举选项。在乐段工程中，把返回的 `path`（如 `"preset:1"`）传给 `project_extract`，替换预设时也使用这个路径。`activity` 和 `requires` 描述可听见改动的条件。`value_source` 区分工程中写入的值、设备定义默认值和未知值。引用外部状态文件且未明确设置的值会标记为未知，结果包含 `external_state_unread`。通过 `instrument: "builtin.open_synth"` 配合参数前缀或组名，可以查看底层设备定义和带编号的参数模板。
 
 用 `plugins_params` 检查已加载的外部预设，可选传入 `intent` 或 `query`，用 `id` 精确查找原生参数。结果包含插件报告的参数名称、显示值和访问标志。已知访问标志时，`include_read_only: true` 会同时列出只读或隐藏控件。查询可以读取已有实例，无需加载插件或打开编辑器。
 

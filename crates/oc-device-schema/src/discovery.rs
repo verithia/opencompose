@@ -7,6 +7,7 @@ pub enum Intent {
     Brightness,
     Decay,
     Ducking,
+    Glide,
     Macro,
     Sibilance,
     Time,
@@ -20,6 +21,7 @@ impl Intent {
             "brightness" => Self::Brightness,
             "decay" => Self::Decay,
             "ducking" => Self::Ducking,
+            "glide" | "portamento" => Self::Glide,
             "macro" => Self::Macro,
             "sibilance" => Self::Sibilance,
             "time" => Self::Time,
@@ -72,6 +74,13 @@ impl Intent {
                 "release",
                 "mix",
                 "blend",
+            ],
+            Self::Glide => &[
+                "voice.glide",
+                "voice.mono",
+                "voice.legato",
+                "glide",
+                "portamento",
             ],
             Self::Macro => &["macro", "amount", "source", "destination"],
             Self::Sibilance => &[
@@ -268,6 +277,8 @@ pub fn synth_requirement(key: &str) -> Option<Requirement> {
         (format!("fx.{slot}.enabled"), Comparison::Equals, 1.0)
     } else if key.starts_with("filter2.") && key != "filter2.enabled" {
         ("filter2.enabled".into(), Comparison::Equals, 1.0)
+    } else if matches!(key, "voice.glide" | "voice.legato") {
+        ("voice.mono".into(), Comparison::Equals, 1.0)
     } else if key == "lfo.rate" {
         ("lfo.sync".into(), Comparison::LessThan, 0.5)
     } else if matches!(key, "lfo.division" | "lfo.sync_div") {

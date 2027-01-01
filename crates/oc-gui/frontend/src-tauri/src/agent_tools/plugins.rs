@@ -47,7 +47,7 @@ pub struct PluginsParamsArgs {
     #[schemars(description = "Exact native parameter ID from a listing")]
     pub id: Option<u32>,
     #[schemars(
-        description = "Task: attack, brightness, decay, ducking, macro, sibilance, time or width"
+        description = "Task: attack, brightness, decay, ducking, glide, macro, sibilance, time or width"
     )]
     pub intent: Option<String>,
     #[schemars(description = "Case-insensitive name or module filter")]

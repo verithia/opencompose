@@ -476,6 +476,9 @@ impl Host {
         }
         if can(ToolId::ProjectExtract) {
             guide.push("Read the smallest owner with project_extract to get its source text and edit base.");
+            if clips && can(ToolId::DevicesCatalog) {
+                guide.push(r#"To tune an OpenSynth patch, call devices_catalog with {"preset":"bass","intent":"glide"} or an exact key. Check activity and requires, then pass its returned path to project_extract."#);
+            }
         }
         if can(ToolId::ProjectValidate) {
             guide.push("Check the candidate source with project_validate at the same path.");

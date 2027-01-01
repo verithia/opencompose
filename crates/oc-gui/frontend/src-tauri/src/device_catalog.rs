@@ -32,7 +32,7 @@ pub(crate) struct Query {
     #[schemars(description = "Exact parameter key, including indexed keys such as mod.3.amount")]
     key: Option<String>,
     #[schemars(
-        description = "Task: attack, brightness, decay, ducking, macro, sibilance, time or width"
+        description = "Task: attack, brightness, decay, ducking, glide, macro, sibilance, time or width"
     )]
     intent: Option<String>,
     #[schemars(description = "Include enumeration choices on ranked discovery pages")]

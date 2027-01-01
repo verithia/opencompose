@@ -3193,7 +3193,9 @@ fn check_clip_inspection_pages(attached: bool) {
     let entry = rig.send(json!({"action": if attached { "attach" } else { "discover" }}));
     let guide = entry["workflow"].to_string();
     assert!(
-        guide.contains("project_extract") && guide.contains("clip_operation"),
+        guide.contains("project_extract")
+            && guide.contains("clip_operation")
+            && guide.contains("To tune an OpenSynth patch"),
         "{entry}"
     );
     assert!(

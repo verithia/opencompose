@@ -180,7 +180,12 @@ pub(super) fn query(q: &Query, state: Option<&AppState>) -> Result<Value, String
                     || row.key.contains(&text)
                     || row.label.to_lowercase().contains(&text))
         });
-        rows.sort_unstable_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.key.cmp(&b.key)));
+        let prioritize_relevance = device_id == synth::SYNTH_PLUGIN_ID && intent.is_some();
+        rows.sort_unstable_by(|a, b| {
+            rank(a, prioritize_relevance)
+                .cmp(&rank(b, prioritize_relevance))
+                .then_with(|| a.key.cmp(&b.key))
+        });
     }
     let mut result = bounded_page(&rows, q.offset.unwrap_or_default(), limit)?;
     result["device"] = json!(device_id);
@@ -198,7 +203,10 @@ pub(super) fn query(q: &Query, state: Option<&AppState>) -> Result<Value, String
     Ok(result)
 }
 
-fn rank(control: &Control) -> (u8, std::cmp::Reverse<usize>, bool, bool) {
+fn rank(
+    control: &Control,
+    prioritize_relevance: bool,
+) -> (bool, u8, std::cmp::Reverse<usize>, bool, bool) {
     let activity = match control.activity {
         Activity::Active => 0,
         Activity::Unknown => 1,
@@ -206,6 +214,8 @@ fn rank(control: &Control) -> (u8, std::cmp::Reverse<usize>, bool, bool) {
         Activity::Unsupported => 3,
     };
     (
+        prioritize_relevance
+            && (control.relevance == 0 || control.activity == Activity::Unsupported),
         activity,
         std::cmp::Reverse(control.relevance),
         control.value_source != "authored",
@@ -231,7 +241,7 @@ pub(crate) fn validate_text<'a>(
 }
 
 pub(crate) fn parse_intent(value: &str) -> Result<Intent, String> {
-    Intent::parse(value).ok_or_else(|| format!("Unknown intent '{value}'. Use attack, brightness, decay, ducking, macro, sibilance, time or width."))
+    Intent::parse(value).ok_or_else(|| format!("Unknown intent '{value}'. Use attack, brightness, decay, ducking, glide, macro, sibilance, time or width."))
 }
 
 pub(crate) fn bounded_page<T: Serialize>(
@@ -929,12 +939,12 @@ mod tests {
         assert_eq!(rows[0]["value_source"], "authored");
         assert!(rows.iter().any(|row| row["key"] == "amp.release"));
         assert!(rows.iter().any(|row| row["key"] == "filter.env.amount"));
-        assert!(
-            !rows
-                .iter()
-                .any(|row| row["key"].as_str().unwrap().starts_with("env3.")
-                    || row["key"].as_str().unwrap().starts_with("env4."))
-        );
+        for row in rows.iter().filter(|row| {
+            let key = row["key"].as_str().unwrap();
+            key.starts_with("env3.") || key.starts_with("env4.")
+        }) {
+            assert_eq!(row["activity"], "inactive");
+        }
         let preset = state
             .lock_inner()
             .authored
@@ -950,7 +960,12 @@ mod tests {
         let controls = edge["controls"].as_array().unwrap();
         assert!(controls.iter().any(|row| row["key"] == "osc.b.waveform"));
         assert!(controls.iter().any(|row| row["key"] == "mod.3.amount"));
-        assert!(!controls.iter().any(|row| row["key"] == "osc.a.waveform"));
+        assert!(
+            controls
+                .iter()
+                .find(|row| row["key"] == "osc.a.waveform")
+                .is_none_or(|row| row["activity"] == "inactive")
+        );
         assert!(
             !controls
                 .iter()
@@ -978,6 +993,29 @@ mod tests {
         let stale =
             Query::decode(&json!({"preset":"Pluck","expected_content_epoch":99_999})).unwrap();
         assert!(super::super::catalog_request(&stale, Some(&state)).is_err());
+    }
+
+    #[test]
+    fn control_discovery_finds_glide_and_its_mono_prerequisite() {
+        let (state, _dir) = authored_state();
+        let result = ask(
+            &state,
+            json!({"preset":"Pluck", "intent":"portamento", "limit":3}),
+        );
+        let rows = result["controls"].as_array().unwrap();
+        assert_eq!(rows[0]["key"], "voice.mono");
+        assert_eq!(rows[1]["key"], "voice.glide");
+        assert_eq!(rows[1]["unit"], synth::SynthUnit::Seconds.as_str());
+        assert_eq!(rows[1]["activity"], "inactive");
+        assert_eq!(rows[1]["requires"]["key"], "voice.mono");
+        assert_eq!(rows[1]["requires"]["value"], 1.0);
+        assert_eq!(rows[2]["key"], "voice.legato");
+
+        let mut mono = State::default();
+        mono.values
+            .insert("voice.mono".into(), ParamValue::Number(1.0));
+        let control = &synth_rows(Some("voice.glide"), &mono, None, false)[0];
+        assert!(control.activity == Activity::Active);
     }
 
     #[test]

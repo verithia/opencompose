@@ -200,7 +200,11 @@ puts the applicable controls first. Free delay times are in milliseconds.
 Synced times are in quarter notes.
 
 Use `{"preset":"lead","intent":"decay"}` to see an OpenSynth envelope and
-its relevant controls. `key` finds an exact parameter, such as
+its relevant controls. Use `{"preset":"bass","intent":"glide"}` (also
+`portamento`) to find mono, glide time and legato. OpenSynth intent results
+put relevant controls on the current signal path first, then show relevant
+controls that may require a setting change before you can hear them.
+`key` finds an exact parameter, such as
 `"amp.release"` or `"mod.3.amount"`, and includes enumeration choices when
 available. In a clip project, pass the returned `path`, such as
 `"preset:1"`, to `project_extract` and use that path for your replacement.

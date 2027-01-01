@@ -582,7 +582,7 @@ pub fn catalog() -> Vec<ToolSpec> {
             "Set or remove one preset parameter (state_file, articulation_..., cc_..._param, ...).",
         ),
         arguments::tool::<crate::agent_tools::presets::PresetsSetParamsArgs>(
-            "Set multiple preset parameters atomically.",
+            "In score projects, set multiple preset parameters atomically. For OpenSynth use devices_catalog for exact keys and units. In clip projects, extract the preset and use project_edit (external) or edit_subtree (panel).",
         ),
         // plugins
         arguments::tool::<crate::agent_tools::plugin_search::PluginSearchArgs>(
@@ -724,7 +724,7 @@ pub fn catalog() -> Vec<ToolSpec> {
             "Read the live mixer's current published meters without starting playback or rendering. Returns the same available/reason/playing state, master channels, mono state, master/track/bus peak and RMS levels in dBFS, gain reduction/effect bands and ceiling margins in dB, clipping latches, optional short-term LUFS (3-second window), stereo correlation and goniometer, and spectrum when already enabled. Unavailable or absent readings are not zero or silence measurements; paused readings may retain the last published chunk. This is live monitoring, not an offline analysis of current edits. For a reproducible headless measurement use render_range then audio_analyze.",
         ),
         arguments::tool::<crate::device_catalog::Query>(
-            "List built-ins or query a device, instrument, OpenSynth preset or target + effect_index. Rank by intent or request a key.",
+            "List built-ins or inspect a device, instrument, OpenSynth preset or mixer target + effect_index. For an existing OpenSynth patch pass preset with intent (e.g. brightness, decay or glide), or key for exact units and enum choices. Check activity and requires. In clip projects pass the returned path to project_extract.",
         ),
         arguments::tool::<crate::agent_tools::device::DevicePresetsListArgs>(
             "List mixer insert presets, or choose device builtin.open_synth for paged factory and profile user patch discovery. For OpenSynth, filter by source and query, then pass a listed factory id to get a portable authored preset declaration. User patches return metadata and desktop loading guidance.",
