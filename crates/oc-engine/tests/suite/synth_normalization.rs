@@ -271,17 +271,15 @@ fn filter_models_3_and_11_are_reachable_and_render_differently() {
 
 #[test]
 fn lanes_emit_every_normalized_enum_position() {
+    let catalog = oc_engine::dsp::schema::synth::synth_catalog();
     for (key, max) in [
-        ("osc.a.waveform", 6usize),
-        ("filter.model", 11),
-        ("mod.1.source", 28),
+        ("osc.a.waveform", catalog.waveforms.options.len() - 1),
+        ("filter.model", catalog.filter_models.options.len() - 1),
+        ("mod.1.source", catalog.mod_sources.options.len() - 1),
+        ("mod.1.aux", catalog.mod_aux.options.len() - 1),
         (
             "mod.1.destination",
-            oc_engine::dsp::schema::synth::synth_catalog()
-                .mod_destinations
-                .options
-                .len()
-                - 1,
+            catalog.mod_destinations.options.len() - 1,
         ),
     ] {
         for value in 0..=max {
