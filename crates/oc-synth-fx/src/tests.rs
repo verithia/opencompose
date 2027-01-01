@@ -161,7 +161,7 @@ fn delay_time_matches_seconds_from_the_editor_through_the_wet_tap() {
             let arrival = latency + (seconds * rate).round() as usize;
             for frame in 0..=arrival {
                 let input = if frame == 0 { 1.0 } else { 0.0 };
-                let (left, right) = state.process(input, -input, &module.values, rate);
+                let (left, right) = state.process(input, -input, &module, rate);
                 let expected = if frame == arrival { 1.0 } else { 0.0 };
                 assert!(
                     (left - expected).abs() < 1e-9 && (right + expected).abs() < 1e-9,
@@ -172,6 +172,36 @@ fn delay_time_matches_seconds_from_the_editor_through_the_wet_tap() {
     }
     assert_eq!(delay_time_seconds(0.0), MIN_DELAY_SECONDS);
     assert_eq!(delay_time_seconds(2.0), MAX_DELAY_SECONDS);
+}
+
+#[test]
+fn tempo_delay_reuses_its_line_and_reports_a_conservative_tail() {
+    let rate = 48_000.0;
+    let mut delay = SynthFx::new(SynthFxType::Delay);
+    delay.set_param("quarters", 2.0);
+    delay.set_param("mix", 1.0);
+    delay.set_param("feedback", 0.0);
+    let mut rack = SynthFxChain::new();
+    rack.sync_from_patch(std::slice::from_ref(&delay));
+    let latency = rack.latency_samples();
+    let drain = fx_rack_drain_samples(&[delay], rate);
+
+    rack.process(1.0, -1.0, rate);
+    for _ in 1..100 {
+        rack.process(0.0, 0.0, rate);
+    }
+    let previous = rack.tail_samples;
+    assert_eq!(crate::test_alloc::operations(|| rack.set_tempo(240.0)), 0);
+    assert_eq!(rack.latency_samples(), latency);
+    assert!(rack.tail_samples < previous);
+    assert!(previous as usize <= drain);
+
+    let arrival = latency + (0.5 * rate) as usize;
+    for frame in 100..=arrival {
+        let expected = f64::from(u8::from(frame == arrival));
+        let [left, right] = rack.process(0.0, 0.0, rate);
+        assert!((left - expected).abs() < 1e-9 && (right + expected).abs() < 1e-9);
+    }
 }
 
 #[test]

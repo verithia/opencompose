@@ -3671,6 +3671,19 @@ fn import_fx_mod_routes(
             );
             continue;
         };
+        if fx_type == SynthFxType::Delay
+            && parameter == FxParam::Time
+            && imported.modules[fx_index]
+                .param("quarters")
+                .is_some_and(|quarters| quarters > 0.0)
+        {
+            diagnostics.record(
+                "fx-delay-route-sync-time",
+                "The delay time route is omitted because the delay follows a tempo division.",
+                context,
+            );
+            continue;
+        }
         let Some(source) = source_id.and_then(|id| import_mod_source(id, paths)) else {
             let id = source_id.map_or_else(|| "missing".to_owned(), |id| id.to_string());
             diagnostics.record(
@@ -3795,6 +3808,22 @@ fn preset_fx_type_from_index(index: f64) -> Option<SynthFxType> {
 /// (low shelf / low cut) and band 2 the high band (high shelf / high cut).
 fn eq_band_type(value: Option<f64>) -> Option<f64> {
     value.map(|value| value.round().clamp(0.0, 2.0))
+}
+
+// Quantize the stored sync control to straight note lengths. Boundary
+// positions approximate the step regions; live tempo determines the seconds.
+fn import_delay_quarters(time: f64) -> f64 {
+    match time {
+        time if time < 0.003 => 1.0 / 256.0,
+        time if time < 0.013 => 1.0 / 32.0,
+        time if time < 0.020 => 1.0 / 16.0,
+        time if time < 0.037 => 1.0 / 8.0,
+        time if time < 0.0625 => 1.0 / 4.0,
+        time if time < 0.1125 => 1.0 / 2.0,
+        time if time < 0.175 => 1.0,
+        time if time < 0.2875 => 2.0,
+        _ => oc_device_schema::delay::MAX_QUARTERS,
+    }
 }
 
 fn preset_fx_params(
@@ -3922,16 +3951,46 @@ fn preset_fx_params(
             );
         }
         SynthFxType::Delay => {
-            // Convert the source's exponential knob once, at import.
-            set(
-                "time",
-                number("kParamTimeL")
-                    .or_else(|| number("kParamTimeR"))
-                    .map(|value| {
-                        2f64.powf(20.0 * value.clamp(0.0, 1.0) - 2.0)
-                            .min(oc_synth_fx::MAX_DELAY_SECONDS)
-                    }),
-            );
+            let left = number("kParamTimeL");
+            let right = number("kParamTimeR");
+            let synced = number("kParamBeatSync").is_none_or(|value| value >= 0.5);
+            let alternate_mode = number("kParamMode").is_some_and(|value| value != 0.0);
+            let altered_offset = ["kParamOffsetL", "kParamOffsetR"]
+                .into_iter()
+                .filter_map(number)
+                .any(|offset| offset != 0.5);
+            if alternate_mode || altered_offset || left.zip(right).is_some_and(|(l, r)| l != r) {
+                diagnostics.record(
+                    "fx-delay-routing",
+                    "The delay uses a shared first tap; alternate routing, independent stereo timing and offsets are omitted.",
+                    ImportContext { kind: ImportWarningKind::Approximation, ..context },
+                );
+            }
+            if let Some(time) = left.or(right) {
+                let time = time.clamp(0.0, 1.0);
+                if synced {
+                    set("quarters", Some(import_delay_quarters(time)));
+                    diagnostics.record(
+                        "fx-delay-time-sync",
+                        "The delay uses an approximate quarter-note division at project tempo. Its time is limited to 10 ms–1.2 s.",
+                        ImportContext { kind: ImportWarningKind::Approximation, ..context },
+                    );
+                } else {
+                    let seconds = time / 2.0;
+                    set(
+                        "time",
+                        Some(seconds.clamp(
+                            oc_synth_fx::MIN_DELAY_SECONDS,
+                            oc_synth_fx::MAX_DELAY_SECONDS,
+                        )),
+                    );
+                    diagnostics.record(
+                        "fx-delay-time-free",
+                        "The delay uses an approximate seconds conversion. Its time is limited to 10 ms–1.2 s.",
+                        ImportContext { kind: ImportWarningKind::Approximation, ..context },
+                    );
+                }
+            }
             set(
                 "feedback",
                 number("kParamFeedback").map(|value| value / 100.0),
@@ -5236,6 +5295,100 @@ mod tests {
     }
 
     #[test]
+    fn imported_delay_first_tap_tracks_project_tempo_or_stored_seconds() {
+        let rate = 8_000.0;
+        for (raw, sync, tempo, seconds) in [
+            (0.025, None, 120.0, 0.0625),
+            (0.049337, None, 120.0, 0.125),
+            (0.075, None, 120.0, 0.25),
+            (0.125, None, 120.0, 0.5),
+            (0.25, None, 120.0, 1.0),
+            (0.25, None, 240.0, 0.5),
+            (0.25, None, 90.0, 1.2),
+            (0.4, None, 120.0, 1.2),
+            (0.001, None, 120.0, 0.01),
+            (0.049337, Some(0.0), 120.0, 0.0246685),
+            (0.25, Some(0.0), 90.0, 0.125),
+            (0.25, Some(0.0), 240.0, 0.125),
+        ] {
+            let mut controls = json!({
+                "kParamTimeL": raw, "kParamTimeR": raw, "kParamMode": 1.0,
+                "kParamFeedback": 0.0, "kParamWet": 100.0,
+            });
+            if let Some(sync) = sync {
+                controls["kParamBeatSync"] = json!(sync);
+            }
+            let data = json!({
+                "FXRack0": { "FX": [
+                    { "type": 4, "FXDelay": { "plainParams": controls } }
+                ]}
+            });
+            let mut diagnostics = ImportDiagnostics::default();
+            let patch = synthetic_preset(data).to_synth_patch_diagnosed(None, &mut diagnostics);
+            let mut rack = oc_synth_fx::SynthFxChain::new();
+            rack.sync_from_patch(&patch.fx);
+            rack.prepare_live(rate);
+            let latency = rack.latency_samples();
+            rack.set_tempo(tempo);
+            assert_eq!(rack.latency_samples(), latency);
+            let expected = latency as f64 + rate * seconds;
+            let mut peak = (0, 0.0_f64);
+            for frame in 0..expected.ceil() as usize + 10 {
+                let input = f64::from(u8::from(frame == 0));
+                let [left, right] = rack.process(input, input, rate);
+                assert_eq!(left, right);
+                if left.abs() > peak.1 {
+                    peak = (frame, left.abs());
+                }
+            }
+            assert!(
+                peak.1 > 0.5 && (peak.0 as f64 - expected).abs() <= 1.0,
+                "{raw} {sync:?} at {tempo} BPM: {peak:?}, expected {expected}",
+            );
+            let classes: Vec<_> = diagnostics
+                .warnings()
+                .iter()
+                .map(|warning| warning.class.as_str())
+                .collect();
+            assert!(classes.contains(&"fx-delay-routing"));
+            assert!(classes.contains(&if sync.is_none() {
+                "fx-delay-time-sync"
+            } else {
+                "fx-delay-time-free"
+            }));
+        }
+    }
+
+    #[test]
+    fn imported_delay_reports_tempo_division_time_routes() {
+        let data = json!({
+            "FXRack0": { "FX": [
+                { "type": 4, "FXDelay": { "plainParams": { "kParamTimeL": 0.25 } } },
+                { "type": 4, "FXDelay": { "plainParams": {
+                    "kParamTimeL": 0.25, "kParamBeatSync": 0.0
+                } } }
+            ]},
+            "ModSlot0": { "source": [25, 0], "destModuleTypeString": "FXDelay",
+                "destModuleID": 0, "destModuleParamName": "kParamTimeL",
+                "plainParams": { "kParamAmount": 25.0 } },
+            "ModSlot1": { "source": [25, 0], "destModuleTypeString": "FXDelay",
+                "destModuleID": 1, "destModuleParamName": "kParamTimeL",
+                "plainParams": { "kParamAmount": 25.0 } },
+        });
+        let mut diagnostics = ImportDiagnostics::default();
+        let patch = synthetic_preset(data).to_synth_patch_diagnosed(None, &mut diagnostics);
+        assert_eq!(patch.fx_mod_routes.len(), 1);
+        assert_eq!(patch.fx_mod_routes[0].fx_index, 1);
+        assert_eq!(patch.fx_mod_routes[0].parameter, FxParam::Time);
+        assert!(
+            diagnostics
+                .warnings()
+                .iter()
+                .any(|warning| warning.class == "fx-delay-route-sync-time")
+        );
+    }
+
+    #[test]
     fn imported_delay_without_feedback_uses_preset_default() {
         let data = serde_json::json!({
             "FXRack0": {
@@ -5254,7 +5407,7 @@ mod tests {
             .find(|fx| fx.fx_type == SynthFxType::Delay)
             .expect("delay must import");
         assert_eq!(delay.param("feedback"), Some(0.4));
-        assert_eq!(delay.param("time"), Some(0.5));
+        assert_eq!(delay.param("quarters"), Some(0.25));
     }
 
     #[test]
@@ -7740,8 +7893,8 @@ mod tests {
         assert_eq!(patch.fx.len(), 1);
         assert_eq!(patch.fx[0].fx_type, SynthFxType::Delay);
         assert_eq!(
-            patch.fx[0].param("time"),
-            Some(oc_synth_fx::MAX_DELAY_SECONDS)
+            patch.fx[0].param("quarters"),
+            Some(oc_device_schema::delay::MAX_QUARTERS)
         );
     }
 

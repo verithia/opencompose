@@ -5004,6 +5004,18 @@ const EQ3_PARAMS: &[FxParamSpec] = &[
 
 const DELAY_PARAMS: &[FxParamSpec] = &[
     FxParamSpec {
+        key: "quarters",
+        label: "synth.param.sync_div",
+        unit: SynthUnit::None,
+        min: 0.0,
+        max: crate::delay::MAX_QUARTERS,
+        step: 0.001,
+        default: 0.0,
+        kind: CONT,
+        control: SLIDER,
+        options: &[],
+    },
+    FxParamSpec {
         key: "time",
         label: "synth.param.time",
         unit: SynthUnit::Seconds,

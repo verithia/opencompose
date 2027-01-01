@@ -5054,6 +5054,18 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "status": "working",
       "params": [
         {
+          "key": "quarters",
+          "label": "synth.param.sync_div",
+          "unit": "none",
+          "min": 0.0,
+          "max": 4.0,
+          "step": 0.001,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
           "key": "time",
           "label": "synth.param.time",
           "unit": "s",

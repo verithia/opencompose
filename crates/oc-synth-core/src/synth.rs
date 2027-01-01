@@ -6119,6 +6119,7 @@ impl OpenSynth {
         // Reserve the rack and its parameter buffers once, outside the audio
         // callback, so live `fx.*` edits cannot grow the patch allocation.
         synth.patch.fx.reserve(fx::MAX_SYNTH_FX);
+        synth.fx_chain.set_tempo(synth.tempo);
         synth.fx_chain.sync_from_patch(&synth.patch.fx);
         synth.refresh_fx_mod_routes();
         synth.refresh_mpe_config();
@@ -6149,6 +6150,7 @@ impl OpenSynth {
             self.arp_sample_rate = sample_rate;
         }
         self.tempo = tempo;
+        self.fx_chain.set_tempo(tempo);
         Ok(())
     }
 

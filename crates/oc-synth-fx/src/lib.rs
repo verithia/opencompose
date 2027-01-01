@@ -39,6 +39,8 @@ const DELAY_MAX_RATE: usize = 192_000;
 const DELAY_LATENCY_SECONDS: f64 = 0.0625;
 const DELAY_LATENCY_MAX_SAMPLES: usize = (DELAY_LATENCY_SECONDS * DELAY_MAX_RATE as f64) as usize;
 const DELAY_INTERP_TAPS: usize = 8;
+const DELAY_QUARTERS_SLOT: usize = 5;
+const DEFAULT_DELAY_TEMPO: f64 = 120.0;
 const DELAY_LINE_SAMPLES: usize = (MAX_DELAY_SECONDS * DELAY_MAX_RATE as f64) as usize
     + DELAY_LATENCY_MAX_SAMPLES
     + DELAY_INTERP_TAPS;
@@ -255,6 +257,7 @@ impl SynthFxType {
                 ("tone", 0.55),
                 ("mix", 0.3),
                 ("level_out", 1.0),
+                ("quarters", 0.0),
             ],
             SynthFxType::Reverb => &[
                 ("size", 0.5),
@@ -617,6 +620,7 @@ struct FxModule {
     timing_modulated: bool,
     /// Occurrence index in this type's retained pool of prepared time-effect states.
     time_slot: usize,
+    seconds_per_quarter: f64,
     /// Slot of the post-mix imported output trim; [`usize::MAX`] means unity.
     level_out_slot: usize,
     impulse_timing: Option<ImpulseTiming>,
@@ -647,8 +651,18 @@ impl FxModule {
             base_values: values,
             timing_modulated: false,
             time_slot,
+            seconds_per_quarter: 60.0 / DEFAULT_DELAY_TEMPO,
             level_out_slot: fx_param_slot(fx.fx_type, "level_out").unwrap_or(usize::MAX),
             impulse_timing: fx.impulse.as_deref().map(ConvolutionImpulse::timing),
+        }
+    }
+
+    fn delay_seconds(&self) -> f64 {
+        let quarters = self.values[DELAY_QUARTERS_SLOT];
+        if quarters > 0.0 {
+            quarters.min(oc_dsp::schema::delay::MAX_QUARTERS) * self.seconds_per_quarter
+        } else {
+            self.values[0]
         }
     }
 }
@@ -666,6 +680,7 @@ impl Default for FxModule {
             base_values: values,
             timing_modulated: false,
             time_slot: 0,
+            seconds_per_quarter: 60.0 / DEFAULT_DELAY_TEMPO,
             level_out_slot: usize::MAX,
             impulse_timing: None,
         }
@@ -721,6 +736,8 @@ fn patch_timing(fx: &[SynthFx], sample_rate: f64) -> FxTiming {
     let count = fx.len().min(MAX_SYNTH_FX);
     for (module, source) in modules.iter_mut().zip(fx) {
         *module = FxModule::from_patch(source, 0);
+        // Source admission needs a tail bound before transport tempo is known.
+        module.seconds_per_quarter = 60.0 / oc_dsp::schema::PROJECT_TEMPO_BPM.start();
     }
     let modules = &modules[..count];
     RackLayout::new(modules)
@@ -1981,13 +1998,7 @@ impl DelayState {
         }
     }
 
-    fn process(
-        &mut self,
-        left: f64,
-        right: f64,
-        values: &[f64; MAX_FX_VALUE_SLOTS],
-        sr: f64,
-    ) -> (f64, f64) {
+    fn process(&mut self, left: f64, right: f64, module: &FxModule, sr: f64) -> (f64, f64) {
         if self.left.is_empty() {
             return (left, right);
         }
@@ -1996,7 +2007,8 @@ impl DelayState {
             self.latency = delay_latency_samples(sr);
         }
         let len = self.left.len();
-        let delay = delay_time_samples(values[0], sr);
+        let values = &module.values;
+        let delay = delay_time_samples(module.delay_seconds(), sr);
         let read = self.write as f64 - delay - self.latency as f64;
         let taps = self.taps.as_deref().expect("prepared delay table");
         let delayed_left = sinc_read(&self.left, read, taps);
@@ -3630,7 +3642,7 @@ fn module_timing(module: &FxModule, sr: f64, mode: TimingMode) -> FxTiming {
     } else {
         match module.fx_type {
             SynthFxType::Delay if values[3] > 0.0 => {
-                let tap = delay_time_samples(values[0], sr).ceil() as usize;
+                let tap = delay_time_samples(module.delay_seconds(), sr).ceil() as usize;
                 let feedback = values[1].clamp(0.0, 1.0);
                 if feedback == 1.0 {
                     (TAIL_CAP_SECONDS * sr).ceil() as usize
@@ -3695,6 +3707,7 @@ fn affects_rack_timing(name: &str) -> bool {
             | "phase_mode"
             | "mix"
             | "time"
+            | "quarters"
             | "feedback"
             | "size"
             | "predelay"
@@ -3777,6 +3790,7 @@ pub struct SynthFxChain {
     input_silence: u64,
     tail_samples: u64,
     sample_rate: f64,
+    tempo: f64,
 }
 
 impl Default for SynthFxChain {
@@ -3826,11 +3840,30 @@ impl SynthFxChain {
             input_silence: u64::MAX,
             tail_samples: 0,
             sample_rate: 48_000.0,
+            tempo: DEFAULT_DELAY_TEMPO,
         }
     }
 
     pub fn is_active(&self) -> bool {
         self.count > 0
+    }
+
+    /// Update tempo-synced delay taps and their tail bounds without rebuilding
+    /// or clearing the rack. Free-time effects retain their stored durations.
+    pub fn set_tempo(&mut self, tempo: f64) {
+        if self.tempo == tempo || !oc_dsp::schema::PROJECT_TEMPO_BPM.contains(&tempo) {
+            return;
+        }
+        self.tempo = tempo;
+        let mut timed_delay = false;
+        for module in &mut self.modules[..self.count] {
+            module.seconds_per_quarter = 60.0 / tempo;
+            timed_delay |=
+                module.fx_type == SynthFxType::Delay && module.values[DELAY_QUARTERS_SLOT] > 0.0;
+        }
+        if timed_delay {
+            self.refresh_timing();
+        }
     }
 
     pub fn tail_active(&self) -> bool {
@@ -4021,6 +4054,7 @@ impl SynthFxChain {
                     self.compressors[index].compander = None;
                 }
                 self.modules[index] = FxModule::from_patch(module, time_slot);
+                self.modules[index].seconds_per_quarter = 60.0 / self.tempo;
             } else {
                 self.modules[index] = FxModule::default();
             }
@@ -4232,7 +4266,7 @@ impl SynthFxChain {
             SynthFxType::Phaser => self.phasers[index].process(left, right, values, sr),
             SynthFxType::Filter => self.filters[index].process(left, right, values, sr),
             SynthFxType::Utils => self.utils[index].process(left, right, values, sr),
-            SynthFxType::Delay => self.delays[module.time_slot].process(left, right, values, sr),
+            SynthFxType::Delay => self.delays[module.time_slot].process(left, right, &module, sr),
             SynthFxType::Reverb => self.reverbs[module.time_slot].process(left, right, values, sr),
             SynthFxType::Chorus => self.choruses[module.time_slot].process(left, right, values, sr),
             SynthFxType::Flanger => {

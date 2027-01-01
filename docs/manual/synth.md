@@ -440,6 +440,8 @@ The rack runs after the voice sum and before the output stage, and holds up to
 - Set only `fx.N.<name>` controls declared for the selected module. Use the
   OpenSynth catalog's FX module parameter list for the keys and units. For
   example, the rack Reverb exposes `size`. The mixer reverb uses its own schema.
+- Delay uses `fx.N.time` in seconds when `fx.N.quarters` is zero. Set
+  `fx.N.quarters` to a positive number of quarter notes to follow project tempo.
 - `split`, `split3`, `split_ms` and `parallel` take the slots that follow them as
   child chains.
 
@@ -533,9 +535,14 @@ How the mapping behaves:
 - Macro value routes with global sources use an additive offset. Import
   diagnostics mark this mapping as an approximation and report per-voice
   or cyclic macro routes separately.
+- The imported rack Delay uses a shared first echo. Tempo-synced times
+  use an approximate straight division and follow the project tempo. Free
+  times use an approximate seconds conversion. The tap is limited to 10 ms–1.2 s.
+  Import reports independent stereo timing, offsets, alternate routing and
+  modulation of a tempo-synced delay division.
 - Some controls are deliberately not mapped: the Bode **Blur** and
   **Delay Balance** controls, **Retrig** (a rack after the voices receives no note
-  events), **Beat Sync** (the rack does not receive the transport tempo) and some
+  events), **Beat Sync** for other rack effects, and some
   multiband compressor controls.
 - The internal Delay uses the converted left time for both channels.
   Independent right time, mode, and bandwidth are unsupported. Reverb uses
