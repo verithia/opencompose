@@ -876,7 +876,7 @@ fn normalized_discrete_controls_reach_full_domain() {
     );
     assert_eq!(
         patch.mod_routes[0].destination,
-        super::ModDestination::SubFineTune
+        *super::MOD_DESTINATION_TABLE.last().unwrap()
     );
     // B/C detune and unison gained normalized arms.
     patch.set_normalized_param("osc.b.detune", 0.5);
@@ -5519,24 +5519,25 @@ fn filter_refresh_uses_current_expression_and_continuous_route_slew() {
         if matches!(frame, 0 | 13 | 45 | 77) {
             let cutoff = patch.filter_envelope_amount * voice.filter_level
                 + (voice.note_expression.brightness.unwrap_or(0.5) - 0.5) * 4.0
-                + voice.note_expression.pressure.max(voice.channel_pressure) * 1.5
-                + route_state;
+                + voice.note_expression.pressure.max(voice.channel_pressure) * 1.5;
             let keytrack = (f64::from(voice.note) - patch.filter_keytrack_origin) / 12.0
                 * patch.filter_keytrack;
-            let ratio = 2f64.powf(cutoff + keytrack);
+            // Expression is shared. The slewed route targets only filter 1.
             last_cutoff = [
                 (
                     patch.filter_model,
                     patch.filter_cutoff,
                     patch.filter_resonance,
+                    2f64.powf(cutoff + route_state + keytrack),
                 ),
                 (
                     patch.filter2_model,
                     patch.filter2_cutoff,
                     patch.filter2_resonance,
+                    2f64.powf(cutoff + keytrack),
                 ),
             ]
-            .map(|(model, cutoff, resonance)| {
+            .map(|(model, cutoff, resonance, ratio)| {
                 let cutoff = FILTER_RUNTIME_BOUNDS.clamp(cutoff * ratio, sr);
                 FilterCoefficients::new(model, cutoff, resonance, sr)
                     .g
@@ -8607,7 +8608,7 @@ fn new_modulation_parameters_round_trip_through_set_param_and_json() {
     assert_eq!(patch.mod_routes[0].curve, 1.0);
     assert_eq!(patch.mod_routes[0].slew_up, MAX_ROUTE_SLEW_SECONDS);
     assert!(patch.mod_routes[0].bipolar);
-    assert_eq!(patch.mod_routes[0].auxiliary, Some(ModSource::Timbre));
+    assert_eq!(patch.mod_routes[0].auxiliary, Some(ModSource::NoteNumber));
     assert!(patch.mod_routes[0].auxiliary_inverted);
     // 0 disables the auxiliary source again.
     patch.set_param("mod.1.aux", 0.0);
