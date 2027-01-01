@@ -3947,7 +3947,7 @@ const FXMOD_FIELDS: &[FamilyField] = &[
         label: "synth.param.fxmod_parameter",
         unit: SynthUnit::None,
         min: 0.0,
-        max: 27.0,
+        max: (FX_PARAM_KINDS.options.len() - 1) as f64,
         step: 1.0,
         default: 0.0,
         curve: LIN,
@@ -4868,6 +4868,9 @@ const FX_PARAM_KINDS: SynthEnum = SynthEnum {
         opt(25, "Output Width", WORK),
         opt(26, "Delay Time", WORK),
         opt(27, "Reverb Size", WORK),
+        opt(28, "Band 1 Makeup", WORK),
+        opt(29, "Band 2 Makeup", WORK),
+        opt(30, "Band 3 Makeup", WORK),
     ],
 };
 

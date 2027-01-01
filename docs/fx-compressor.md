@@ -247,7 +247,8 @@ compressors added plus the crossover's group delay.
 - The separate `multiband` synth FX type uses peak detectors and offers
   per-band thresholds and ratios. The importer makes each band respond to
   its own crossover output. Global makeup applies to the wet signal before
-  the mix in both modules.
+  the mix in both modules. Each multiband makeup route moves one band's
+  gain in dB, and offsets to the same band add before clamping.
 - No per-band threshold, ratio or timing, and no sidechain filter or external
   key.
 - No true-peak detection, auto release or user ceiling in the output limiter.

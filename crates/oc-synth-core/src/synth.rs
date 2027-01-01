@@ -1322,11 +1322,17 @@ pub enum FxParam {
     DelayTime,
     /// Reverb decay size (`size`), 0..1.
     ReverbSize,
+    /// Low-band multiband compressor makeup in dB.
+    Band1Makeup,
+    /// Mid-band multiband compressor makeup in dB.
+    Band2Makeup,
+    /// High-band multiband compressor makeup in dB.
+    Band3Makeup,
 }
 
 impl FxParam {
     /// Physical order; also the numeric `fxmod.N.parameter` ABI.
-    pub const ALL: [FxParam; 28] = [
+    pub const ALL: [FxParam; 31] = [
         FxParam::Wet,
         FxParam::Feedback,
         FxParam::Depth,
@@ -1355,6 +1361,9 @@ impl FxParam {
         FxParam::OutputWidth,
         FxParam::DelayTime,
         FxParam::ReverbSize,
+        FxParam::Band1Makeup,
+        FxParam::Band2Makeup,
+        FxParam::Band3Makeup,
     ];
 
     /// Native `SynthFx` parameter name. This is a lookup key, not the patch
@@ -1389,6 +1398,9 @@ impl FxParam {
             FxParam::OutputWidth => "output_width",
             FxParam::DelayTime => "delay",
             FxParam::ReverbSize => "size",
+            FxParam::Band1Makeup => "band1_makeup",
+            FxParam::Band2Makeup => "band2_makeup",
+            FxParam::Band3Makeup => "band3_makeup",
         }
     }
 
@@ -1411,6 +1423,10 @@ impl FxParam {
             FxParam::Width => 800.0,
             FxParam::Time => fx::MAX_DELAY_SECONDS,
             FxParam::Makeup => 24.0,
+            FxParam::Band1Makeup | FxParam::Band2Makeup | FxParam::Band3Makeup => {
+                let (min, max) = self.range();
+                max - min
+            }
             FxParam::Resonance => 1.0,
             FxParam::OutputMix => 100.0,
             FxParam::OutputWidth => 100.0,
@@ -1437,7 +1453,10 @@ impl FxParam {
             FxParam::Width => (0.0, 800.0),
             FxParam::Reso1 | FxParam::Reso2 => (0.0, 100.0),
             FxParam::Time => (fx::MIN_DELAY_SECONDS, fx::MAX_DELAY_SECONDS),
-            FxParam::Makeup => (-24.0, 24.0),
+            FxParam::Makeup
+            | FxParam::Band1Makeup
+            | FxParam::Band2Makeup
+            | FxParam::Band3Makeup => (-24.0, 24.0),
             FxParam::Resonance => (0.0, 0.99),
             FxParam::OutputMix => (-100.0, 100.0),
             FxParam::OutputWidth => (0.0, 200.0),
@@ -1472,12 +1491,15 @@ fn fx_param_from_value(value: f64) -> FxParam {
     FxParam::ALL.get(index).copied().unwrap_or_default()
 }
 
-const FULL_SWEEP_FX_PARAMS: [FxParam; 5] = [
+const FULL_SWEEP_FX_PARAMS: [FxParam; 8] = [
     FxParam::Cutoff,
     FxParam::Freq1,
     FxParam::Freq2,
     FxParam::Gain1,
     FxParam::Gain2,
+    FxParam::Band1Makeup,
+    FxParam::Band2Makeup,
+    FxParam::Band3Makeup,
 ];
 
 /// A live depth multiplier for an effect-rack modulation route.
@@ -8253,7 +8275,8 @@ impl OpenSynth {
                     .iter()
                     .position(|parameter| {
                         *parameter == route.parameter
-                            && module.filter_cutoff == fx::RackFilterCutoff::FullRange
+                            && (module.filter_cutoff == fx::RackFilterCutoff::FullRange
+                                || module.fx_type == SynthFxType::Multiband)
                     })
                     .map(|index| index as u8),
             };

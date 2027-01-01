@@ -3018,7 +3018,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "label": "synth.param.fxmod_parameter",
           "unit": "none",
           "min": 0.0,
-          "max": 27.0,
+          "max": 30.0,
           "step": 1.0,
           "default": 0.0,
           "curve": "linear",
@@ -4952,6 +4952,21 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 27,
         "label": "Reverb Size",
+        "status": "working"
+      },
+      {
+        "id": 28,
+        "label": "Band 1 Makeup",
+        "status": "working"
+      },
+      {
+        "id": 29,
+        "label": "Band 2 Makeup",
+        "status": "working"
+      },
+      {
+        "id": 30,
+        "label": "Band 3 Makeup",
         "status": "working"
       }
     ]

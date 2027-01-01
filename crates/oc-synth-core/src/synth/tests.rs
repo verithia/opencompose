@@ -6766,9 +6766,12 @@ fn fx_modulation_routes_roundtrip_through_params_and_json() {
 
 #[test]
 fn fx_param_numeric_abi_is_append_only() {
-    assert_eq!(FxParam::ALL.len(), 28);
+    assert_eq!(FxParam::ALL.len(), 31);
     assert_eq!(fx_param_from_value(26.0), FxParam::DelayTime);
     assert_eq!(fx_param_from_value(27.0), FxParam::ReverbSize);
+    assert_eq!(fx_param_from_value(28.0), FxParam::Band1Makeup);
+    assert_eq!(fx_param_from_value(29.0), FxParam::Band2Makeup);
+    assert_eq!(fx_param_from_value(30.0), FxParam::Band3Makeup);
     for (index, parameter) in FxParam::ALL.iter().enumerate() {
         assert_eq!(fx_param_from_value(index as f64), *parameter);
         assert!(!parameter.native_name().is_empty());
@@ -11485,4 +11488,52 @@ fn full_range_eq_gain_routes_sum_before_clamping_each_band() {
         assert_eq!(synth.fx_chain.module_value(0, "low"), Some(low));
         assert_eq!(synth.fx_chain.module_value(0, "high"), Some(high));
     }
+}
+
+#[test]
+fn multiband_makeup_routes_run_independently_and_sum_before_clamping() {
+    let mut effect = SynthFx::new(SynthFxType::Multiband);
+    effect.set_param("band1_makeup", -8.0);
+    effect.set_param("band2_makeup", -6.0);
+    effect.set_param("band3_makeup", -4.0);
+    let mut patch = SynthPatch {
+        fx: vec![effect],
+        ..SynthPatch::default()
+    };
+    patch.macros[0] = 1.0;
+    for (parameter, amount) in [
+        (FxParam::Band1Makeup, 0.75),
+        (FxParam::Band1Makeup, -0.5),
+        (FxParam::Band2Makeup, 0.25),
+        (FxParam::Band3Makeup, -0.125),
+    ] {
+        patch.fx_mod_routes.push(FxModRoute {
+            source: ModSource::Macro1,
+            parameter,
+            amount,
+            ..FxModRoute::default()
+        });
+    }
+    let mut synth = OpenSynth::new(patch.clone());
+    synth.note_on(0, 69, 96);
+    synth.next_stereo(48_000);
+    assert_eq!(synth.fx_chain.module_value(0, "band1_makeup"), Some(4.0));
+    assert_eq!(synth.fx_chain.module_value(0, "band2_makeup"), Some(6.0));
+    assert_eq!(synth.fx_chain.module_value(0, "band3_makeup"), Some(-10.0));
+
+    patch.fx_mod_routes.clear();
+    patch.fx[0].set_param("band1_makeup", 4.0);
+    patch.fx[0].set_param("band2_makeup", 6.0);
+    patch.fx[0].set_param("band3_makeup", -10.0);
+    let mut static_synth = OpenSynth::new(patch);
+    static_synth.note_on(0, 69, 96);
+    static_synth.next_stereo(48_000);
+    let mut peak = 0.0_f32;
+    for _ in 0..4_800 {
+        let actual = synth.next_stereo(48_000);
+        let expected = static_synth.next_stereo(48_000);
+        assert_eq!(actual, expected);
+        peak = peak.max(actual[0].abs());
+    }
+    assert!(peak > 0.01);
 }

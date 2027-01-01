@@ -4058,6 +4058,9 @@ fn fx_mod_param(fx_type: SynthFxType, parameter: &str) -> Option<FxParam> {
             FxParam::Time
         }
         (SynthFxType::Compressor | SynthFxType::Multiband, "kParamMakeup") => FxParam::Makeup,
+        (SynthFxType::Multiband, "kParamGain0") => FxParam::Band1Makeup,
+        (SynthFxType::Multiband, "kParamGain1") => FxParam::Band2Makeup,
+        (SynthFxType::Multiband, "kParamGain2") => FxParam::Band3Makeup,
         (_, "kParamLevelOut") => FxParam::LevelOut,
         _ => return None,
     };
@@ -10104,6 +10107,43 @@ mod tests {
         let quiet_and_loud = render_high_tone(0.45);
         assert!(quiet_only.abs() > 10.0);
         assert!((quiet_and_loud / quiet_only - 1.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn multiband_compressor_imports_each_band_makeup_route() {
+        let mut data = json!({
+            "FXRack0": {"FX": [{"FXComp": {"plainParams": {
+                "kParamMultiband": 1.0,
+                "kParamGain0": -8.0,
+                "kParamGain1": -6.0,
+                "kParamGain2": -4.0
+            }}}]}
+        });
+        for index in 0..3 {
+            data[format!("ModSlot{index}")] = json!({
+                "source": [25 + index, 0], "destModuleTypeString": "FXComp",
+                "destModuleID": 0, "destModuleParamName": format!("kParamGain{index}"),
+                "plainParams": {"kParamAmount": 25.0}
+            });
+        }
+        let patch = synthetic_preset(data).to_synth_patch(None);
+        assert_eq!(patch.fx_mod_routes.len(), 3);
+        for (index, parameter) in [
+            FxParam::Band1Makeup,
+            FxParam::Band2Makeup,
+            FxParam::Band3Makeup,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let route = patch.fx_mod_routes[index];
+            assert_eq!(route.parameter, parameter);
+            assert_eq!(route.amount, 0.25);
+            assert_eq!(
+                patch.fx[0].param(parameter.native_name()),
+                Some([-8.0, -6.0, -4.0][index])
+            );
+        }
     }
 
     #[test]
