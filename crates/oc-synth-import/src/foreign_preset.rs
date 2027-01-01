@@ -1028,8 +1028,8 @@ impl ForeignPreset {
                 let (kind, class, message) = if curve.is_some() {
                     (
                         ImportWarningKind::Approximation,
-                        "mod-input-curve-linear",
-                        "Modulation input curve uses linear interpolation between its control points.",
+                        "mod-input-curve-segments",
+                        "Modulation input uses the stored points with the native envelope bend law.",
                     )
                 } else {
                     (
@@ -2667,7 +2667,15 @@ fn mod_input_curve(data: &Value) -> Option<oc_synth_core::synth::ModInputCurve> 
     for (coordinate, (x, y)) in coordinates[..points].iter_mut().zip(x.iter().zip(y)) {
         *coordinate = [x.as_f64()? as f32, (1.0 - y.as_f64()?) as f32];
     }
-    ModInputCurve::from_points(&coordinates[..points])
+    let curve = ModInputCurve::from_points(&coordinates[..points])?;
+    let Some(values) = data.get("curveVals") else {
+        return Some(curve);
+    };
+    let mut bends = [0.5; MOD_INPUT_CURVE_POINTS - 1];
+    for (bend, value) in bends.iter_mut().zip(values.as_array()?) {
+        *bend = value.as_f64()?;
+    }
+    curve.with_bends(&bends[..points - 1])
 }
 
 fn modulation_amount(module: &Value) -> Option<f64> {

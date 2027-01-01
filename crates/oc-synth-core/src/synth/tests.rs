@@ -10978,3 +10978,22 @@ fn note_sources_replay_across_idle_blocks_and_mono_note_priority() {
     assert_eq!(mono.voices[0].note_ordinal, 1);
     assert_eq!(mono.voices[0].note_random, first_random);
 }
+
+#[test]
+fn transfer_bends_match_controlled_midpoints_and_round_trip() {
+    let shape = super::ModInputCurve::from_points(&[[0.0, 0.0], [0.5, 1.0], [1.0, 0.0]]).unwrap();
+    assert_eq!(shape.value(0.25), 0.5);
+    assert!(shape.with_bends(&[f64::NAN, 0.0]).is_none());
+    let shaped = shape.with_bends(&[0.25, 0.75]).unwrap();
+    let restored: super::ModInputCurve =
+        serde_json::from_str(&serde_json::to_string(&shaped).unwrap()).unwrap();
+    for (x, expected) in [
+        (0.0, 0.0),
+        (0.25, 0.9375),
+        (0.5, 1.0),
+        (0.75, 0.9375),
+        (1.0, 0.0),
+    ] {
+        assert!((restored.value(x) - expected).abs() < 1e-6);
+    }
+}

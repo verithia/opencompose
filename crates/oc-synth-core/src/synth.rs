@@ -984,11 +984,13 @@ impl ModDestination {
 /// Maximum number of breakpoints on a modulation input transfer curve.
 pub const MOD_INPUT_CURVE_POINTS: usize = 8;
 
-/// Bounded, piecewise-linear transfer of a normalized modulation input.
+/// Bounded, segmented transfer of a normalized modulation input.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "ModInputCurveState")]
 pub struct ModInputCurve {
     points: [[f32; 2]; MOD_INPUT_CURVE_POINTS],
+    #[serde(default)]
+    log_ratios: [f32; MOD_INPUT_CURVE_POINTS - 1],
     len: u8,
 }
 
@@ -996,6 +998,8 @@ pub struct ModInputCurve {
 #[serde(deny_unknown_fields)]
 struct ModInputCurveState {
     points: [[f32; 2]; MOD_INPUT_CURVE_POINTS],
+    #[serde(default)]
+    log_ratios: [f32; MOD_INPUT_CURVE_POINTS - 1],
     len: u8,
 }
 
@@ -1003,11 +1007,20 @@ impl TryFrom<ModInputCurveState> for ModInputCurve {
     type Error = &'static str;
 
     fn try_from(state: ModInputCurveState) -> Result<Self, Self::Error> {
-        state
+        let mut curve = state
             .points
             .get(..usize::from(state.len))
             .and_then(Self::from_points)
-            .ok_or("modulation input curve needs ordered, finite breakpoints")
+            .ok_or("modulation input curve needs ordered, finite breakpoints")?;
+        if state
+            .log_ratios
+            .iter()
+            .any(|v| !v.is_finite() || v.abs() > 56.0)
+        {
+            return Err("invalid modulation segment curvature");
+        }
+        curve.log_ratios = state.log_ratios;
+        Ok(curve)
     }
 }
 
@@ -1022,11 +1035,26 @@ impl ModInputCurve {
         let mut curve = Self {
             points: [[0.0; 2]; MOD_INPUT_CURVE_POINTS],
             len: points.len() as u8,
+            log_ratios: [0.0; MOD_INPUT_CURVE_POINTS - 1],
         };
         for (target, point) in curve.points.iter_mut().zip(points) {
             *target = point.map(|value| value.clamp(0.0, 1.0));
         }
         Some(curve)
+    }
+
+    /// Each segment takes a normalized bend. The midpoint means straight.
+    pub fn with_bends(mut self, bends: &[f64]) -> Option<Self> {
+        if bends.len() + 1 != usize::from(self.len) {
+            return None;
+        }
+        for (target, &bend) in self.log_ratios.iter_mut().zip(bends) {
+            if !(0.0..=1.0).contains(&bend) {
+                return None;
+            }
+            *target = curve_ratio(bend).ln() as f32;
+        }
+        Some(self)
     }
 
     #[inline]
@@ -1042,7 +1070,14 @@ impl ModInputCurve {
             return y.clamp(0.0, 1.0);
         };
         let [end_x, end_y] = end.map(f64::from);
-        (y + (end_y - y) * (input - x) / (end_x - x)).clamp(0.0, 1.0)
+        let u = (input - x) / (end_x - x);
+        let log_ratio = f64::from(self.log_ratios[high - 1]);
+        let fraction = if log_ratio == 0.0 {
+            u
+        } else {
+            (u * log_ratio).exp_m1() / log_ratio.exp_m1()
+        };
+        (y + (end_y - y) * fraction).clamp(0.0, 1.0)
     }
 }
 
@@ -4706,24 +4741,29 @@ struct EnvelopeCurve {
 /// The envelope curve and the eased value clamp at `1 - 18014/2^53` and `1e-12`.
 const CURVE_CLAMP: f64 = 1.0 - 18_014.0 / 9_007_199_254_740_992.0;
 
+// The same eased segment shape is used by envelopes and matrix transfer curves.
+fn curve_ratio(q: f64) -> f64 {
+    if (q - 0.5).abs() < 2e-6 {
+        1.0
+    } else {
+        let q = q.clamp(1e-12, CURVE_CLAMP);
+        let x = if q <= 0.5 {
+            4.0 * q * q * q
+        } else {
+            1.0 - 4.0 * (1.0 - q) * (1.0 - q) * (1.0 - q)
+        };
+        let x = x.clamp(1e-12, CURVE_CLAMP);
+        (x / (1.0 - x)).powi(2)
+    }
+}
+
 impl EnvelopeCurve {
     fn rebuild(&mut self, curve: f64) {
         let c = (curve.clamp(BIPOLAR_MODULATION.min, BIPOLAR_MODULATION.max) + 1.0) * 0.5;
         let q = 1.0 - c;
         let linear = (q - 0.5).abs() < 2e-6;
         self.linear = linear;
-        let ratio = if linear {
-            1.0
-        } else {
-            let q = q.clamp(1e-12, CURVE_CLAMP);
-            let x = if q <= 0.5 {
-                4.0 * q * q * q
-            } else {
-                1.0 - 4.0 * (1.0 - q) * (1.0 - q) * (1.0 - q)
-            };
-            let x = x.clamp(1e-12, CURVE_CLAMP);
-            (x / (1.0 - x)).powi(2)
-        };
+        let ratio = curve_ratio(q);
         self.values.resize(ENV_TABLE_SIZE + 1, 0.0);
         if !linear && ratio == 0.0 {
             self.values.fill(0.0);

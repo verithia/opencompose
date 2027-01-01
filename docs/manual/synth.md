@@ -508,7 +508,7 @@ How the mapping behaves:
   Use the normal LFO source for X and the corresponding **LFO Y** source
   for Y. The Y source produces zero without a geometric path. The importer
   approximates path segments with a spline and modulation input curves with
-  up to eight linearly joined points. Review the findings for unsupported
+  up to eight points and individual segment bends. Review the findings for unsupported
   shapes and routing controls.
 - Wavetable oscillators can import their own unison detune route. The importer
   converts depth around the stored spread to approximate the source curve in

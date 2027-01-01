@@ -93,8 +93,10 @@ the traversal. The main LFO source reads X and the path Y source reads Y.
 Both use the same phase, retrigger, fade and smooth settings. Closed paths
 include the segment back to the starting vertex. Import approximates path
 timing with equal segment durations and interpolates each coordinate with a
-spline. Routes can also apply an imported piecewise-linear transfer curve to
-each input before polarity and auxiliary scaling.
+spline. Each matrix input can carry up to eight transfer points. A bend
+of 0.5 gives a straight segment. Other bends reuse the envelope shape law
+before polarity and auxiliary scaling. A rising segment with bend 0.25
+reaches 0.9375 at the midpoint. Bend 0.75 gives 0.0625.
 
 ## 2. LFO parameters
 
