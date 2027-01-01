@@ -108,6 +108,7 @@ fn synth_tail(
         .filter(|(key, _)| {
             matches!(key.as_str(), "amp.release" | "release" | "amp.damping")
                 || key.starts_with("fx.")
+                || key.starts_with("fxmod.")
                 || (has_matrix_layer && key.starts_with("mod."))
         })
         .cloned()
@@ -480,6 +481,36 @@ mod tests {
         .unwrap();
         assert_eq!(dry, 240);
         assert_eq!(assets.bases.len(), 1);
+    }
+
+    #[test]
+    fn synth_horizon_keeps_reverb_size_route_in_timing_params() {
+        let project = oc_dsl::parse(r#"@project
+@preset p | source: builtin, plugin: "builtin.open_synth"
+  params: {fx.1.type: "reverb", fx.1.size: 0.25, fx.1.mix: 1}
+@track short | preset: p, instrument: synth/virtual_analog
+@track routed | preset: p, instrument: synth/virtual_analog
+  engine_params: {fxmod.1.source: 3, fxmod.1.fx_index: 0, fxmod.1.parameter: 27, fxmod.1.amount: 0.5}
+@track maximum | preset: p, instrument: synth/virtual_analog
+  engine_params: {fx.1.size: 1}
+"#).unwrap();
+        let mut assets = SynthAssets::default();
+        let mut tail = |index| {
+            synth_tail(
+                &mut assets,
+                &project,
+                &project.tracks[index],
+                &project.presets[0],
+                48_000,
+                None,
+                false,
+            )
+            .unwrap()
+        };
+        let short = tail(0);
+        let routed = tail(1);
+        assert!(routed > short);
+        assert_eq!(routed, tail(2));
     }
 
     #[test]

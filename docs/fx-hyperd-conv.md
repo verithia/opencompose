@@ -26,7 +26,9 @@ Project files that stored the old chorus/reverb fallback keep those types and
 sound unchanged; re-importing the preset selects the new engines.
 
 The importer keeps mapping the wet and output trims, plus `rate`/`detune` for
-HyperD and `size`/`damping`/`predelay`/`width` for Conv. The imported `size` is
+HyperD and `size`/`damping`/`predelay`/`width` for Conv. HyperD uses a single
+diffuser mix. Presets with a separate Dimension stage keep its controls and
+routes in the source preset and report them as unsupported. The imported Conv `size` is
 the stored percentage divided by 100 and clamped, so it is a bucket hint rather
 than a measured room size. Unmapped preset controls remain in the raw parameter
 list.

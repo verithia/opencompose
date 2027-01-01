@@ -6376,6 +6376,57 @@ fn fx_parameter_modulation_changes_rendered_output() {
 }
 
 #[test]
+fn reverb_size_route_matches_a_static_size_and_bounds_the_decay() {
+    const RATE: u32 = 48_000;
+    let mut reverb = SynthFx::new(SynthFxType::Reverb);
+    reverb.set_param("size", 0.25);
+    reverb.set_param("mix", 1.0);
+    let dry_setting = SynthPatch {
+        fx: vec![reverb],
+        ..Default::default()
+    };
+    let mut routed = dry_setting.clone();
+    routed.macros[0] = 1.0;
+    routed.fx_mod_routes = vec![FxModRoute {
+        source: ModSource::Macro1,
+        fx_index: 0,
+        parameter: FxParam::ReverbSize,
+        amount: 0.5,
+        bipolar: false,
+    }];
+    let mut expected = dry_setting.clone();
+    expected.fx[0].set_param("size", 0.75);
+    assert!(routed.fx_drain_samples(RATE) > expected.fx_drain_samples(RATE));
+
+    let initial_state = |patch| {
+        let mut synth = OpenSynth::new(patch);
+        synth.prepare_live_parameters(RATE);
+        synth.note_on(0, 60, 96);
+        synth
+    };
+    let mut live = initial_state(routed);
+    let mut static_size = initial_state(expected);
+    let mut original = initial_state(dry_setting);
+    let mut changed = false;
+    let allocations = crate::test_alloc::operations(|| {
+        for frame in 0..9600 {
+            if frame == 2400 {
+                for synth in [&mut live, &mut static_size, &mut original] {
+                    synth.note_off(0, 60);
+                }
+            }
+            let sample = live.next_stereo(RATE);
+            let control = static_size.next_stereo(RATE);
+            assert_eq!(sample, control, "{frame}");
+            let baseline = original.next_stereo(RATE);
+            changed |= frame > 4800 && (sample[0] - baseline[0]).abs() > 1e-4;
+        }
+    });
+    assert!(changed);
+    assert_eq!(allocations, 0);
+}
+
+#[test]
 fn amp_envelope_opens_rack_output_and_trim_offsets_sum_before_squaring() {
     const RATE: u32 = 48_000;
     let render = |base, offsets: &[f64]| {
@@ -6586,7 +6637,9 @@ fn fx_modulation_routes_roundtrip_through_params_and_json() {
 
 #[test]
 fn fx_param_numeric_abi_is_append_only() {
-    assert_eq!(FxParam::ALL.len(), 27);
+    assert_eq!(FxParam::ALL.len(), 28);
+    assert_eq!(fx_param_from_value(26.0), FxParam::DelayTime);
+    assert_eq!(fx_param_from_value(27.0), FxParam::ReverbSize);
     for (index, parameter) in FxParam::ALL.iter().enumerate() {
         assert_eq!(fx_param_from_value(index as f64), *parameter);
         assert!(!parameter.native_name().is_empty());

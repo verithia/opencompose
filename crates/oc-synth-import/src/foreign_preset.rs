@@ -3724,15 +3724,12 @@ fn preset_fx_module(item: &Value) -> Option<(&str, &Value)> {
         .map(|(key, value)| (key.as_str(), value))
 }
 
-/// Map a the preset FX `destModuleParamName` onto the small engine FX palette.
-///
-/// Unsupported FX destinations are documented instead of guessed: reverb
-/// size/damp/predelay/width, delay time, rate/resonance and splitter/Bode/
-/// HyperD/convolution parameters have no [`FxParam`] counterpart and are
-/// dropped. The raw the preset file still keeps them.
+/// Map preset FX destinations to controls supported by the prepared rack.
+/// Other destinations are diagnosed and remain in the source preset.
 fn fx_mod_param(fx_type: SynthFxType, parameter: &str) -> Option<FxParam> {
     let param = match (fx_type, parameter) {
         (_, "kParamWet") => FxParam::Wet,
+        (SynthFxType::Reverb, "kParamSize") => FxParam::ReverbSize,
         (
             SynthFxType::Delay | SynthFxType::Flanger | SynthFxType::Phaser | SynthFxType::Chorus,
             "kParamFeedback",
@@ -6250,6 +6247,34 @@ mod tests {
         assert!((chorus.param("depth").unwrap() - 0.5).abs() < 1e-9);
         assert!((chorus.param("feedback").unwrap() - 0.2).abs() < 1e-9);
         assert!((chorus.param("mix").unwrap() - 0.4).abs() < 1e-9);
+    }
+
+    #[test]
+    fn reverb_size_import_preserves_static_size_and_live_modulation() {
+        let data = json!({
+            "FXRack0": {"FX": [
+                {"type": 5, "FXReverb": {"plainParams": {"kParamSize": 25.0, "kParamWet": 80.0}}}
+            ]},
+            "ModSlot0": {
+                "source": [25, 0], "destModuleTypeString": "FXReverb", "destModuleID": 0,
+                "destModuleParamName": "kParamSize", "plainParams": {"kParamAmount": 50.0}
+            }
+        });
+        let mut diagnostics = ImportDiagnostics::default();
+        let patch = synthetic_preset(data).to_synth_patch_diagnosed(None, &mut diagnostics);
+        assert_eq!(patch.fx[0].param("size"), Some(0.25));
+        assert_eq!(patch.fx[0].param("mix"), Some(0.8));
+        assert_eq!(patch.fx_mod_routes.len(), 1);
+        let route = patch.fx_mod_routes[0];
+        assert_eq!(route.parameter, FxParam::ReverbSize);
+        assert_eq!(route.source, ModSource::Macro1);
+        assert_eq!(route.amount, 0.5);
+        assert!(
+            !diagnostics
+                .warnings()
+                .iter()
+                .any(|warning| warning.class == "fx-route:FXReverb.kParamSize")
+        );
     }
 
     #[test]

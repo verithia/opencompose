@@ -1300,11 +1300,13 @@ pub enum FxParam {
     OutputWidth,
     /// Bode feedback delay time in seconds (`delay`).
     DelayTime,
+    /// Reverb decay size (`size`), 0..1.
+    ReverbSize,
 }
 
 impl FxParam {
     /// Physical order; also the numeric `fxmod.N.parameter` ABI.
-    pub const ALL: [FxParam; 27] = [
+    pub const ALL: [FxParam; 28] = [
         FxParam::Wet,
         FxParam::Feedback,
         FxParam::Depth,
@@ -1332,6 +1334,7 @@ impl FxParam {
         FxParam::OutputMix,
         FxParam::OutputWidth,
         FxParam::DelayTime,
+        FxParam::ReverbSize,
     ];
 
     /// Native `SynthFx` parameter name. This is a lookup key, not the patch
@@ -1365,6 +1368,7 @@ impl FxParam {
             FxParam::OutputMix => "output_mix",
             FxParam::OutputWidth => "output_width",
             FxParam::DelayTime => "delay",
+            FxParam::ReverbSize => "size",
         }
     }
 
@@ -1397,7 +1401,9 @@ impl FxParam {
 
     fn range(self) -> (f64, f64) {
         match self {
-            FxParam::Wet | FxParam::Depth | FxParam::Drive => (0.0, 1.0),
+            FxParam::Wet | FxParam::Depth | FxParam::Drive | FxParam::ReverbSize => {
+                (UNIT_FRACTION.min, UNIT_FRACTION.max)
+            }
             FxParam::LevelOut => (0.0, FX_OUTPUT_GAIN_MAX),
             FxParam::Feedback => (0.0, 0.95),
             FxParam::Gain1 | FxParam::Gain2 => (-24.0, 24.0),
@@ -2205,7 +2211,34 @@ impl SynthPatch {
 
     /// Bound on the rack's output after the voice sum has gone silent.
     pub fn fx_drain_samples(&self, sample_rate: u32) -> usize {
-        fx::fx_rack_drain_samples(&self.fx, f64::from(sample_rate))
+        let mut bounded = std::borrow::Cow::Borrowed(self.fx.as_slice());
+        for route in self.fx_mod_routes.iter().take(MAX_FX_MOD_ROUTES) {
+            if route.parameter == FxParam::ReverbSize
+                && route.amount.is_finite()
+                && route.amount != 0.0
+                && self
+                    .fx
+                    .get(route.fx_index)
+                    .is_some_and(|effect| effect.enabled && effect.fx_type == SynthFxType::Reverb)
+            {
+                let reverb = &mut bounded.to_mut()[route.fx_index];
+                reverb.set_param("size", UNIT_FRACTION.max);
+                if self
+                    .fx_mod_routes
+                    .iter()
+                    .take(MAX_FX_MOD_ROUTES)
+                    .any(|other| {
+                        other.fx_index == route.fx_index
+                            && other.parameter == FxParam::Wet
+                            && other.amount.is_finite()
+                            && other.amount != 0.0
+                    })
+                {
+                    reverb.set_param("mix", UNIT_FRACTION.max);
+                }
+            }
+        }
+        fx::fx_rack_drain_samples(&bounded, f64::from(sample_rate))
     }
 
     /// Embedded table samples retained by a shared, resolved patch.
@@ -8029,10 +8062,9 @@ impl OpenSynth {
             let Some(module) = self.patch.fx.get(route.fx_index) else {
                 continue;
             };
-            if !module
-                .params
-                .iter()
-                .any(|(name, _)| name == route.parameter.native_name())
+            let name = route.parameter.native_name();
+            if !fx::SynthFxChain::supports_live_parameter(module.fx_type, name)
+                || !module.params.iter().any(|(key, _)| key == name)
             {
                 continue;
             }

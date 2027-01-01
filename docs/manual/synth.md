@@ -599,7 +599,9 @@ How the mapping behaves:
   voices. Routes to an effect’s output level add their offsets in the fader
   coordinate before it is squared to obtain linear gain.
 - Reverb uses the OpenSynth algorithm and applies the mapped pre-delay where
-  available.
+  available. Imported size routes modulate the decay through the rack's
+  0–1 size control. The render reserves room for the longest decay whenever
+  a size route can change it.
 - Each bus processes its own stereo sum. A source can feed a filter or the
   main path and send to either bus at the same time. A direct output bypasses the
   rack and stays aligned to the rack latency. The import detail reports
