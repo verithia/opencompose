@@ -3539,3 +3539,44 @@ fn imported_rack_filter_adds_the_requested_poles_only_to_the_wet_path() {
         }
     }
 }
+
+#[test]
+fn imported_rack_filter_preserves_the_four_pole_corner_and_separate_makeup() {
+    let level = |slope, mode, resonance, variation, freq: f64| {
+        let mut fx = SynthFx::new(SynthFxType::Filter);
+        fx.filter_slope = Some(slope);
+        let module = FxModule::from_patch(&fx, 0);
+        let mut values = [0.0; MAX_FX_VALUE_SLOTS];
+        values[0] = 1000.0;
+        values[1] = resonance;
+        values[2] = mode;
+        values[3] = 1.0;
+        values[6] = variation;
+        let mut filter = FilterState::default();
+        let mut power = 0.0;
+        for i in 0..9600 {
+            let input = 0.1 * (TAU * freq * i as f64 / 48_000.0).sin();
+            let (wet, other) = filter.process(input, -input, &values, 48_000.0, &module);
+            assert_eq!(wet, -other);
+            if i >= 4800 {
+                power += wet * wet;
+            }
+        }
+        power.sqrt()
+    };
+    use RackFilterSlope::{Db12, Db24};
+    for mode in [0., 1.] {
+        let at_corner = |slope, resonance| level(slope, mode, resonance, 0.0, 1000.0);
+        assert!((at_corner(Db24, 0.0) / at_corner(Db12, 0.0) - 0.5).abs() < 1e-6);
+        assert!((at_corner(Db24, 0.65) / at_corner(Db12, 0.65) - 1.0).abs() < 0.02);
+        let stopband = if mode == 0.0 { 4000.0 } else { 250.0 };
+        assert!(
+            level(Db24, mode, 0.65, 0.0, stopband) / level(Db12, mode, 0.65, 0.0, stopband) < 0.08
+        );
+        let low = at_corner(Db24, 0.65);
+        let half = level(Db24, mode, 0.65, 0.5, 1000.0);
+        let high = level(Db24, mode, 0.65, 1.0, 1000.0);
+        assert!((half - 0.5 * (low + high)).abs() < 1e-10);
+        assert!((high / low - 3.6).abs() < 1e-10);
+    }
+}

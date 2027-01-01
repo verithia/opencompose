@@ -648,6 +648,14 @@ pub fn moog_feedback(resonance: f64) -> f64 {
 /// same margin as the TPT ladder, so the full-resonance loop strictly decays.
 const MOOG_FEEDBACK_MARGIN: f64 = 0.875;
 
+/// Wet passband loss for a resonant imported response. Variation blends in
+/// makeup without changing the filter poles or the dry path.
+#[inline]
+pub fn resonant_passband_gain(resonance: f64, variation: f64) -> f64 {
+    let loss = (1.0 + 4.0 * resonance.clamp(0.0, 1.0)).recip();
+    loss + (1.0 - loss) * variation.clamp(0.0, 1.0)
+}
+
 /// Linear amplitude ratio for the wide-headroom voice and rack drive stages.
 pub const FILTER_HEADROOM: f64 = 3.162_277_660_168_379_5;
 
@@ -1457,9 +1465,9 @@ struct FilterState {
 impl FilterState {
     // DSP hot path; a parameter struct would be rebuilt per call.
     #[allow(clippy::too_many_arguments)]
-    fn process_channel(
-        &mut self,
-        channel: usize,
+    fn process_section(
+        ic1: &mut f64,
+        ic2: &mut f64,
         input: f64,
         a1: f64,
         a2: f64,
@@ -1467,11 +1475,11 @@ impl FilterState {
         k: f64,
         mode: i32,
     ) -> f64 {
-        let v3 = input - self.ic2[channel];
-        let v1 = a1 * self.ic1[channel] + a2 * v3;
-        let v2 = self.ic2[channel] + a2 * self.ic1[channel] + a3 * v3;
-        self.ic1[channel] = 2.0 * v1 - self.ic1[channel];
-        self.ic2[channel] = 2.0 * v2 - self.ic2[channel];
+        let v3 = input - *ic2;
+        let v1 = a1 * *ic1 + a2 * v3;
+        let v2 = *ic2 + a2 * *ic1 + a3 * v3;
+        *ic1 = 2.0 * v1 - *ic1;
+        *ic2 = 2.0 * v2 - *ic2;
         match mode {
             1 => input - k * v1 - v2,
             2 | 4 => v1,
@@ -1523,15 +1531,17 @@ impl FilterState {
         let a1 = 1.0 / (1.0 + g * (g + k));
         let a2 = g * a1;
         let a3 = g * a2;
-        // One first-order section for 6 dB, a resonant pair for 12 dB,
-        // then one or two additional real poles for the steeper slopes.
-        let extra = match slope {
-            Some(RackFilterSlope::Db6 | RackFilterSlope::Db18) => 1,
-            Some(RackFilterSlope::Db24) => 2,
-            _ => 0,
-        };
+        // The four-pole response uses a second pair with bounded Q. It
+        // starts at two real poles, then lets the corner open with resonance
+        // while keeping the full stopband roll-off.
+        let skirt_coefficients = (slope == Some(RackFilterSlope::Db24)).then(|| {
+            let skirt_damping = 1.0 + (0.5 * k).powi(2);
+            let a1 = 1.0 / (1.0 + g * (g + skirt_damping));
+            let a2 = g * a1;
+            (a1, a2, g * a2, skirt_damping)
+        });
         let trim = if slope.is_some() && slope != Some(RackFilterSlope::Db6) {
-            (1.0 + moog_feedback(resonance)).recip()
+            resonant_passband_gain(resonance, values[6])
         } else {
             1.0
         };
@@ -1539,9 +1549,22 @@ impl FilterState {
             let mut wet = if slope == Some(RackFilterSlope::Db6) {
                 input
             } else {
-                self.process_channel(ch, input, a1, a2, a3, k, mode)
+                Self::process_section(
+                    &mut self.ic1[ch],
+                    &mut self.ic2[ch],
+                    input,
+                    a1,
+                    a2,
+                    a3,
+                    k,
+                    mode,
+                )
             };
-            for state in &mut self.extra[ch][..extra] {
+            if let Some((a1, a2, a3, k)) = skirt_coefficients {
+                let [ic1, ic2] = &mut self.extra[ch];
+                wet = Self::process_section(ic1, ic2, wet, a1, a2, a3, k, mode);
+            } else if matches!(slope, Some(RackFilterSlope::Db6 | RackFilterSlope::Db18)) {
+                let state = &mut self.extra[ch][0];
                 let delta = (wet - *state) * (g / (1.0 + g));
                 let low = *state + delta;
                 *state = low + delta;

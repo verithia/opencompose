@@ -3642,27 +3642,16 @@ fn collect_rack_modules(
             );
             continue;
         };
+        let filter_slope = (fx_type == SynthFxType::Filter)
+            .then(|| imported_rack_filter_slope(module))
+            .flatten();
         let mut fx = SynthFx {
             fx_type,
             enabled,
-            params: preset_fx_params(fx_type, module, diagnostics, context),
+            params: preset_fx_params(fx_type, module, filter_slope, diagnostics, context),
             impulse: None,
             filter_cutoff: RackFilterCutoff::Native,
-            filter_slope: if fx_type == SynthFxType::Filter {
-                let id = plain_str(Some(module), "kParamType")
-                    .or_else(|| plain_str(Some(module), "kParamMode"))
-                    // The rack's omitted type is a single pole, unlike the voice filter.
-                    .unwrap_or("MgL6");
-                match id.to_ascii_uppercase().as_str() {
-                    "L6" | "H6" | "MGL6" => Some(RackFilterSlope::Db6),
-                    "L12" | "H12" | "MGL12" => Some(RackFilterSlope::Db12),
-                    "L18" | "H18" | "MGL18" => Some(RackFilterSlope::Db18),
-                    "L24" | "H24" | "MGL24" => Some(RackFilterSlope::Db24),
-                    _ => None,
-                }
-            } else {
-                None
-            },
+            filter_slope,
         };
         // Splitter counts address the preset modules; skipped children shift the
         // branches, so rewrite the counts in imported units.
@@ -4391,6 +4380,7 @@ fn import_delay_quarters(time: f64) -> f64 {
 fn preset_fx_params(
     fx_type: SynthFxType,
     module: &Value,
+    filter_slope: Option<RackFilterSlope>,
     diagnostics: &mut ImportDiagnostics,
     context: ImportContext,
 ) -> Vec<(String, f64)> {
@@ -4673,6 +4663,12 @@ fn preset_fx_params(
                 Some(normalize_percent(number("kParamReso").unwrap_or_default())),
             );
             set("drive", number("kParamDrive").map(normalize_percent));
+            if filter_slope.is_some() {
+                set(
+                    "variation",
+                    Some(normalize_percent(number("kParamVar").unwrap_or_default())),
+                );
+            }
             if let Some(id) = plain_str(Some(module), "kParamType")
                 .or_else(|| plain_str(Some(module), "kParamMode"))
             {
@@ -5021,6 +5017,20 @@ fn frequency_to_tone(value: f64) -> f64 {
         return value.clamp(0.0, 1.0);
     }
     ((value / 250.0).ln() / (18_000.0_f64 / 250.0).ln()).clamp(0.0, 1.0)
+}
+
+fn imported_rack_filter_slope(module: &Value) -> Option<RackFilterSlope> {
+    let id = plain_str(Some(module), "kParamType")
+        .or_else(|| plain_str(Some(module), "kParamMode"))
+        // The rack's omitted type is a single pole.
+        .unwrap_or("MgL6");
+    match id.to_ascii_uppercase().as_str() {
+        "L6" | "H6" | "MGL6" => Some(RackFilterSlope::Db6),
+        "L12" | "H12" | "MGL12" => Some(RackFilterSlope::Db12),
+        "L18" | "H18" | "MGL18" => Some(RackFilterSlope::Db18),
+        "L24" | "H24" | "MGL24" => Some(RackFilterSlope::Db24),
+        _ => None,
+    }
 }
 
 /// the preset filter frequency is normalized 0..1 in the preset container; accept a
@@ -5428,6 +5438,7 @@ mod tests {
         )
         .to_synth_patch(None);
         assert_eq!(omitted.fx[0].filter_slope, Some(RackFilterSlope::Db6));
+        assert_eq!(omitted.fx[0].param("variation"), Some(0.0));
         for (name, slope) in [
             ("H6", RackFilterSlope::Db6),
             ("L12", RackFilterSlope::Db12),
@@ -5439,12 +5450,13 @@ mod tests {
             ("MgL24", RackFilterSlope::Db24),
         ] {
             let patch = synthetic_preset(
-                json!({"FXRack0":{"FX":[{"FXFilter":{"plainParams":{"kParamType":name}}}]}}),
+                json!({"FXRack0":{"FX":[{"FXFilter":{"plainParams":{"kParamType":name,"kParamVar":25.0}}}]}}),
             )
             .to_synth_patch(None);
             let restored: SynthPatch =
                 serde_json::from_value(serde_json::to_value(&patch).unwrap()).unwrap();
             assert_eq!(restored.fx[0].filter_slope, Some(slope));
+            assert_eq!(restored.fx[0].param("variation"), Some(0.25));
             assert!(
                 restored.fx[0]
                     .params

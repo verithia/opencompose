@@ -807,7 +807,7 @@ impl FilterModel {
     }
 }
 
-use fx::{FILTER_HEADROOM, moog_feedback};
+use fx::{FILTER_HEADROOM, moog_feedback, resonant_passband_gain};
 
 /// Passband trim for the state-variable family: removes the shelf that grows
 /// below the corner with resonance, normalised to the resonance-free setting.
@@ -6180,6 +6180,7 @@ impl FilterCoefficients {
 
     fn for_voice(
         model: FilterModel,
+        mode: FilterMode,
         cutoff: f64,
         resonance: f64,
         variation: f64,
@@ -6196,6 +6197,13 @@ impl FilterCoefficients {
             }
         } else {
             let mut coefficients = Self::new(model, cutoff, resonance, sample_rate);
+            if wide_headroom && mode == FilterMode::HighPass && model.has_resonance() {
+                // A lossy high-pass has room for a sharper corner because
+                // its entire wet path already loses level with resonance.
+                coefficients.damping = svf_damping(resonance, coefficients.g).max(0.1);
+                let g = coefficients.g;
+                coefficients.recip = 1.0 / (1.0 + g * (g + coefficients.damping));
+            }
             if wide_headroom && (model.is_moog() || model.has_resonance()) {
                 // A four-pole negative-feedback loop already loses 1/(1+k)
                 // at DC. Do not add makeup. Give the linear state-variable
@@ -6212,6 +6220,8 @@ impl FilterCoefficients {
                     // Restore level after the feedback loop's own limiter.
                     coefficients.loop_output = FILTER_HEADROOM;
                     1.0
+                } else if mode == FilterMode::HighPass {
+                    FILTER_HEADROOM * resonant_passband_gain(resonance, 0.0)
                 } else {
                     FILTER_HEADROOM / (1.0 + moog_feedback(resonance))
                 };
@@ -10290,6 +10300,7 @@ impl OpenSynth {
                     FILTER_RUNTIME_BOUNDS.clamp(self.patch.filter_cutoff * 2f64.powf(octaves), sr);
                 voice.filter_coefficients = FilterCoefficients::for_voice(
                     self.patch.filter_model,
+                    self.patch.filter_mode,
                     cutoff,
                     resonance,
                     filter_variation,
@@ -10308,6 +10319,7 @@ impl OpenSynth {
                     );
                     voice.filter2_coefficients = FilterCoefficients::for_voice(
                         self.patch.filter2_model,
+                        self.patch.filter2_mode,
                         cutoff2,
                         filter2_resonance,
                         filter2_variation,

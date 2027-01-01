@@ -5917,8 +5917,15 @@ fn empty_and_disabled_fx_chain_are_bit_identical_to_no_fx() {
 fn source_gain_staging_preserves_quiet_drive_and_feedback_loss() {
     for model in [FilterModel::Svf, FilterModel::Moog12] {
         let dc = |level, resonance, drive, wide| {
-            let coefficients =
-                FilterCoefficients::for_voice(model, 2400.0, resonance, 0.0, 48_000.0, wide);
+            let coefficients = FilterCoefficients::for_voice(
+                model,
+                FilterMode::LowPass,
+                2400.0,
+                resonance,
+                0.0,
+                48_000.0,
+                wide,
+            );
             let mut filter = StateVariableFilter::default();
             let mut ladder = LadderFilter::default();
             let mut moog = MoogLadder::default();
@@ -5944,6 +5951,44 @@ fn source_gain_staging_preserves_quiet_drive_and_feedback_loss() {
         let ratio = dc(0.0001, 0.35, 1.0, true) / quiet;
         assert!((ratio * (1.0 + moog_feedback(0.35)) - 1.0).abs() < 1e-5);
     }
+}
+
+#[test]
+fn imported_voice_highpass_shapes_the_corner_while_preserving_passband_loss() {
+    let measure = |frequency: f64, resonance| {
+        let coefficients = FilterCoefficients::for_voice(
+            FilterModel::Svf,
+            FilterMode::HighPass,
+            1000.0,
+            resonance,
+            0.0,
+            48_000.0,
+            true,
+        );
+        let mut svf = StateVariableFilter::default();
+        let mut ladder = LadderFilter::default();
+        let mut moog = MoogLadder::default();
+        let mut power = 0.0;
+        for i in 0..9600 {
+            let input = (std::f64::consts::TAU * frequency * i as f64 / 48_000.0).sin();
+            let output = process_voice_filter(
+                &mut svf,
+                &mut ladder,
+                &mut moog,
+                input,
+                0.0,
+                coefficients,
+                FilterMode::HighPass,
+            );
+            if i >= 4800 {
+                power += output * output;
+            }
+        }
+        (power / 2400.0).sqrt()
+    };
+    assert!((measure(1000.0, 0.0) - 0.5).abs() < 0.01);
+    assert!(measure(1000.0, 0.65) > 1.25);
+    assert!((measure(8000.0, 0.65) - 1.0 / 3.6).abs() < 0.005);
 }
 
 #[test]
