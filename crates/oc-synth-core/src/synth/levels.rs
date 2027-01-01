@@ -868,3 +868,97 @@ fn fixed_wavetable_pitch_tracks_midi_zero_independently_in_each_oscillator() {
         patch.set_param(&format!("osc.{key}.level"), 0.0);
     }
 }
+
+#[test]
+fn cross_oscillator_warp_renders_sidebands_from_muted_oscillators() {
+    let mut patch = SynthPatch {
+        oscillator_a_waveform: Waveform::Sine,
+        oscillator_b_waveform: Waveform::Sine,
+        oscillator_c_waveform: Waveform::Sine,
+        oscillator_a_level: 0.5,
+        oscillator_b_level: 0.0,
+        oscillator_c_level: 0.0,
+        oscillator_b_semitones: -24.0,
+        oscillator_c_semitones: -12.0,
+        tuning_reference_hz: 256.0,
+        attack: 0.0,
+        decay: 0.0,
+        sustain: 1.0,
+        gain: 0.025,
+        ..stage_patch()
+    };
+    let render = |patch: &SynthPatch| render_notes(patch, &[69], 0.5);
+    let magnitude = |pcm: &[f32], frequency: f64| {
+        let mut sine = 0.0;
+        let mut cosine = 0.0;
+        for (index, frame) in pcm.chunks_exact(2).enumerate().skip(12000) {
+            let angle = TAU * frequency * index as f64 / f64::from(RATE);
+            sine += f64::from(frame[0]) * angle.sin();
+            cosine += f64::from(frame[0]) * angle.cos();
+        }
+        sine.hypot(cosine)
+    };
+    let baseline = render(&patch);
+    for (pd, am, sideband) in [
+        (WarpMode::PdOsc, WarpMode::AmOsc, 320.0),
+        (WarpMode::PdOsc2, WarpMode::AmOsc2, 384.0),
+    ] {
+        patch.oscillator_a_warp_mode = pd;
+        patch.oscillator_a_warp_amount = 0.0;
+        assert_eq!(render(&patch), baseline);
+        patch.oscillator_a_warp_amount = 0.25;
+        let pcm = render(&patch);
+        let pd_ratio = magnitude(&pcm, sideband) / magnitude(&pcm, 256.0);
+        assert!((pd_ratio - 0.099).abs() < 0.005, "{pd:?} ratio {pd_ratio}");
+        assert!(magnitude(&pcm, 0.0) / magnitude(&pcm, 256.0) < 0.005);
+
+        patch.oscillator_a_warp_mode = am;
+        for depth in [0.25, 0.5] {
+            patch.oscillator_a_warp_amount = depth;
+            let pcm = render(&patch);
+            let am_ratio = magnitude(&pcm, sideband) / magnitude(&pcm, 256.0);
+            assert!((am_ratio - depth).abs() < 0.005, "{am:?} ratio {am_ratio}");
+        }
+    }
+}
+
+#[test]
+fn cross_oscillator_warp_closes_feedback_without_allocating_and_resets() {
+    let patch = SynthPatch {
+        oscillator_a_waveform: Waveform::Saw,
+        oscillator_b_waveform: Waveform::Square,
+        oscillator_c_waveform: Waveform::Triangle,
+        oscillator_a_level: 0.25,
+        oscillator_b_level: 0.15,
+        oscillator_c_level: 0.15,
+        oscillator_a_warp_mode: WarpMode::PdOsc,
+        oscillator_b_warp_mode: WarpMode::AmOsc2,
+        oscillator_c_warp_mode: WarpMode::PdOsc,
+        oscillator_a_warp_amount: 1.0,
+        oscillator_b_warp_amount: 1.0,
+        oscillator_c_warp_amount: 1.0,
+        gain: 0.025,
+        ..stage_patch()
+    };
+    let mut synth = OpenSynth::new(patch);
+    let mut first = [[0.0; 2]; 4096];
+    let mut second = [[0.0; 2]; 4096];
+    let allocs = crate::test_alloc::operations(|| {
+        for output in [&mut first, &mut second] {
+            synth.reset();
+            synth.note_on(0, 60, 127);
+            for frame in output {
+                *frame = synth.next_stereo(RATE);
+            }
+        }
+    });
+    assert_eq!(allocs, 0);
+    assert_eq!(first, second);
+    assert!(
+        first
+            .iter()
+            .flatten()
+            .all(|sample| sample.is_finite() && sample.abs() < 0.1)
+    );
+    assert!(first.iter().flatten().any(|sample| sample.abs() > 1.0e-3));
+}

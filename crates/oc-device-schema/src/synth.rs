@@ -4583,14 +4583,14 @@ const WARP_MODES: SynthEnum = SynthEnum {
         opt_note(
             51,
             "PD OSC",
-            SupportStatus::NoOp,
-            "Selectable; the readout is unchanged.",
+            PART,
+            "Uses the selected oscillator's previous-frame mono signal before its output level.",
         ),
         opt_note(
             52,
             "PD OSC2",
-            SupportStatus::NoOp,
-            "Selectable; the readout is unchanged.",
+            PART,
+            "Uses the selected oscillator's previous-frame mono signal before its output level.",
         ),
         opt_note(
             53,
@@ -4620,14 +4620,14 @@ const WARP_MODES: SynthEnum = SynthEnum {
         opt_note(
             58,
             "AM OSC",
-            SupportStatus::NoOp,
-            "Selectable; the readout is unchanged.",
+            PART,
+            "Uses the selected oscillator's previous-frame mono signal before its output level.",
         ),
         opt_note(
             59,
             "AM OSC2",
-            SupportStatus::NoOp,
-            "Selectable; the readout is unchanged.",
+            PART,
+            "Uses the selected oscillator's previous-frame mono signal before its output level.",
         ),
         opt_note(
             60,
@@ -6417,7 +6417,7 @@ mod tests {
                 .iter()
                 .filter(|option| option.status == SupportStatus::NoOp)
                 .count(),
-            35
+            31
         );
         assert_eq!(
             catalog

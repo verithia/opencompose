@@ -644,6 +644,11 @@ impl WarpMode {
         self as u8
     }
 
+    /// This warp uses the output of another oscillator within the voice.
+    pub fn is_cross_oscillator(self) -> bool {
+        warp_mod::cross_oscillator_source(self, 0).is_some()
+    }
+
     /// Phase-map class: the map overwrites the phase.
     fn is_phase_warp(self) -> bool {
         matches!(self.index(), 2..=15)
@@ -4212,6 +4217,7 @@ struct Voice {
     /// sync window phase per oscillator and unison voice, advanced by the
     /// unwarped increment; a wrap resets the oscillator phase.
     warp_window: [[f64; MAX_UNISON_VOICES]; 3],
+    cross_oscillator_history: warp_mod::CrossOscillatorHistory,
     /// Per-lane mip level and 64-sample crossfade state.
     mip_a: [MipState; MAX_UNISON_VOICES],
     mip_b: [MipState; MAX_UNISON_VOICES],
@@ -4322,6 +4328,7 @@ impl Voice {
             phases_b: [0.0; MAX_UNISON_VOICES - 1],
             phases_c: [0.0; MAX_UNISON_VOICES - 1],
             warp_window: [[0.0; MAX_UNISON_VOICES]; 3],
+            cross_oscillator_history: Default::default(),
             mip_a: [MipState::default(); MAX_UNISON_VOICES],
             mip_b: [MipState::default(); MAX_UNISON_VOICES],
             mip_c: [MipState::default(); MAX_UNISON_VOICES],
@@ -4981,6 +4988,7 @@ fn lay_out_voice_phases(
         }
     }
     voice.phases[PHASE_SUB] = sub_phase;
+    voice.cross_oscillator_history = Default::default();
 }
 
 /// The centre voice, or the inner pair of an even stack above two voices, sits
@@ -5313,6 +5321,7 @@ pub struct OpenSynth {
     /// Patch-rate warp parameters; the voice loop reuses them unless a route
     /// can move a warp amount.
     warp_a_base: WarpParams,
+    cross_oscillator_sources: u8,
     warp_b_base: WarpParams,
     warp_c_base: WarpParams,
     warp_a_modulated: bool,
@@ -6051,6 +6060,7 @@ impl OpenSynth {
             macro_modulation: MacroModulation::default(),
             dynamic_voice_controls: false,
             warp_a_base: WarpParams::new(WarpMode::Off, 0.0, 0.0, WarpMode::Off, 0.0, 0.0),
+            cross_oscillator_sources: 0,
             warp_b_base: WarpParams::new(WarpMode::Off, 0.0, 0.0, WarpMode::Off, 0.0, 0.0),
             warp_c_base: WarpParams::new(WarpMode::Off, 0.0, 0.0, WarpMode::Off, 0.0, 0.0),
             warp_a_modulated: false,
@@ -7382,6 +7392,23 @@ impl OpenSynth {
             patch.oscillator_c_warp2_amount,
             patch.oscillator_c_warp2_var,
         );
+        let mut cross_sources = 0;
+        for (carrier, warp) in [&self.warp_a_base, &self.warp_b_base, &self.warp_c_base]
+            .into_iter()
+            .enumerate()
+        {
+            for slot in [warp.slot1, warp.slot2] {
+                if let Some(source) = warp_mod::cross_oscillator_source(slot.mode, carrier) {
+                    cross_sources |= 1 << source;
+                }
+            }
+        }
+        if cross_sources != self.cross_oscillator_sources {
+            self.cross_oscillator_sources = cross_sources;
+            for voice in &mut self.voices {
+                voice.cross_oscillator_history = Default::default();
+            }
+        }
     }
 
     fn refresh_active_mod_routes(&mut self) {
@@ -8202,6 +8229,7 @@ impl OpenSynth {
         // Only a fixed offline patch can prove that these optional paths
         // stay disconnected for the complete lifetime of its voices.
         self.fixed_oscillators = self.compiled_mod_route_count == 0
+            && self.cross_oscillator_sources == 0
             && self.compiled_fx_mod_route_count == 0
             && self.sample_player.is_none()
             && self.sampled_oscillators == [false; 3]
@@ -8414,6 +8442,7 @@ impl OpenSynth {
         let prepare_filter2 =
             !FIXED && (self.patch.filter2_enabled || self.prepare_disabled_filter2);
         let waveforms = self.patch.waveforms();
+        let cross_sources = self.cross_oscillator_sources;
         let fixed_pitch_slots = std::array::from_fn(|slot| {
             waveforms[slot] == Waveform::Wavetable && !self.patch.oscillator_pitch_track[slot]
         });
@@ -8754,6 +8783,17 @@ impl OpenSynth {
             } else {
                 &self.warp_c_base
             };
+            let warp_inputs = [warp_a_params, warp_b_params, warp_c_params];
+            let cross_params = (cross_sources != 0).then(|| {
+                std::array::from_fn(|carrier| {
+                    warp_inputs[carrier]
+                        .with_cross_oscillator(carrier, voice.cross_oscillator_history)
+                })
+            });
+            let [warp_a_params, warp_b_params, warp_c_params] = match &cross_params {
+                Some([a, b, c]) => [a, b, c],
+                None => warp_inputs,
+            };
             let target_note = voice.note as f64;
             voice.advance_pitch(self.patch.glide_time, self.glide_coefficient);
             let base = if self.pitch_modulated || voice.pitch_note != target_note {
@@ -8892,7 +8932,7 @@ impl OpenSynth {
                         1 => oscillator_mix > 0.0 || ring_mod_level > 0.0,
                         _ => oscillator_c_level > 0.0,
                     };
-                    if !audible {
+                    if !audible && cross_sources & (1 << slot) == 0 {
                         continue;
                     }
                     let root_note = match waveforms[slot] {
@@ -9104,7 +9144,8 @@ impl OpenSynth {
             let mut b_left = 0.0;
             let mut b_right = 0.0;
             let mut sample_sub = 0.0;
-            let oscillator_b_active = oscillator_mix > 0.0 || ring_mod_level > 0.0;
+            let oscillator_b_active =
+                oscillator_mix > 0.0 || ring_mod_level > 0.0 || cross_sources & 0b010 != 0;
             let sub_active = sub_level > 0.0;
             if !sampled[1] {
                 let b_layout = if !FIXED && unison_detune_slots & 0b010 != 0 {
@@ -9228,7 +9269,7 @@ impl OpenSynth {
                 };
                 let (ratios_c, scale_c) =
                     c_layout.unwrap_or((&self.unison_c_ratios, self.unison_c_scale));
-                if !FIXED && oscillator_c_level > 0.0 {
+                if !FIXED && (oscillator_c_level > 0.0 || cross_sources & 0b100 != 0) {
                     let oversampling = oscillator_oversampling(
                         self.patch.oscillator_c_waveform,
                         self.patch.oscillator_quality,
@@ -9305,6 +9346,15 @@ impl OpenSynth {
             if source_active[2] {
                 c_left = source_out[2][0];
                 c_right = source_out[2][1];
+            }
+            // Fold each oscillator's unison output before its output fader and
+            // pan. Publish together so every modulation edge has one frame of delay.
+            if cross_sources != 0 {
+                voice.cross_oscillator_history.publish([
+                    0.5 * (unison_left + unison_right),
+                    0.5 * (b_left + b_right),
+                    0.5 * (c_left + c_right),
+                ]);
             }
             let noise = if FIXED && noise_level == 0.0 {
                 0.0
@@ -10643,6 +10693,7 @@ const WARP_EVENODD: u8 = 1 << 3;
 const WARP_DIST: u8 = 1 << 4;
 const WARP_SYNC: u8 = 1 << 5;
 const WARP_RM_GAIN: u8 = 1 << 6;
+const WARP_CROSS_OSC: u8 = 1 << 7;
 
 impl WarpSlot {
     fn new(mode: WarpMode, amount: f64, var: f64) -> Self {
@@ -10696,6 +10747,7 @@ struct WarpParams {
     flags: u8,
     sync_factor: f64,
     pwm_amount: Option<f64>,
+    cross_oscillator: warp_mod::CrossOscillatorWarp,
 }
 
 impl WarpParams {
@@ -10722,7 +10774,27 @@ impl WarpParams {
             flags: slot1.flags | slot2.flags,
             sync_factor,
             pwm_amount: pwm_slot_amount([slot1, slot2]),
+            cross_oscillator: Default::default(),
         }
+    }
+
+    fn with_cross_oscillator(
+        mut self,
+        carrier: usize,
+        history: warp_mod::CrossOscillatorHistory,
+    ) -> Self {
+        self.cross_oscillator = warp_mod::CrossOscillatorWarp::resolve(
+            carrier,
+            [
+                (self.slot1.mode, self.slot1.amount),
+                (self.slot2.mode, self.slot2.amount),
+            ],
+            history,
+        );
+        if !self.cross_oscillator.neutral() {
+            self.flags |= WARP_CROSS_OSC;
+        }
+        self
     }
 
     fn bypass(&self) -> bool {
@@ -10911,6 +10983,10 @@ fn apply_warp(
             gain *= warp_mod::flip_sign(warped, slot.amount);
         }
     }
+    if flags & WARP_CROSS_OSC != 0 {
+        warped = wrap_unit(warped + warp.cross_oscillator.phase);
+        gain *= warp.cross_oscillator.gain;
+    }
     for slot in [&warp.slot1, &warp.slot2] {
         if slot.has(WARP_SELFPD) {
             let mut scratch = *mip;
@@ -10930,11 +11006,16 @@ fn apply_warp(
     // Warped rates drive our (deliberate) band-limit selection; a hold or a
     // staircase has no local slope, so it keeps the unwarped rate.
     let slope = readout_slope(slope);
-    let read_dt = output_dt * slope;
+    let mut read_dt = output_dt * slope;
+    let mut phase_dt = dt * slope;
+    if flags & WARP_CROSS_OSC != 0 && warp.cross_oscillator.phase_step != 0.0 {
+        read_dt = (read_dt + warp.cross_oscillator.phase_step).abs();
+        phase_dt = read_dt * (dt / output_dt.max(f64::MIN_POSITIVE)).clamp(0.0, 1.0);
+    }
     let mut output = read_warped(
         waveform,
         warped,
-        dt * slope,
+        phase_dt,
         read_dt,
         pulse_width,
         wavetable,

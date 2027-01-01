@@ -360,6 +360,11 @@ impl ForeignPreset {
                     patch.oscillator_a_warp2_mode = warp_mode2(mode);
                     patch.oscillator_a_warp2_amount = warp_amount(mode, "2");
                     patch.oscillator_a_warp2_var = warp_var(mode, "2");
+                    report_cross_oscillator_warp(
+                        [patch.oscillator_a_warp_mode, patch.oscillator_a_warp2_mode],
+                        enabled(osc_a, true),
+                        diagnostics,
+                    );
                 }
                 "SampleOsc" | "MultiSampleOsc" => {
                     a_sample = true;
@@ -440,6 +445,11 @@ impl ForeignPreset {
                     patch.oscillator_b_warp2_mode = warp_mode2(mode);
                     patch.oscillator_b_warp2_amount = warp_amount(mode, "2");
                     patch.oscillator_b_warp2_var = warp_var(mode, "2");
+                    report_cross_oscillator_warp(
+                        [patch.oscillator_b_warp_mode, patch.oscillator_b_warp2_mode],
+                        enabled(osc_b, false),
+                        diagnostics,
+                    );
                 }
                 "SampleOsc" | "MultiSampleOsc" => {
                     b_sample = true;
@@ -535,6 +545,11 @@ impl ForeignPreset {
                     patch.oscillator_c_warp2_mode = warp_mode2(mode);
                     patch.oscillator_c_warp2_amount = warp_amount(mode, "2");
                     patch.oscillator_c_warp2_var = warp_var(mode, "2");
+                    report_cross_oscillator_warp(
+                        [patch.oscillator_c_warp_mode, patch.oscillator_c_warp2_mode],
+                        enabled(osc_c, false),
+                        diagnostics,
+                    );
                 }
                 "SampleOsc" | "MultiSampleOsc" => {
                     c_sample = true;
@@ -2176,6 +2191,26 @@ const WARP_MODE_NAMES: [(&str, WarpMode); 70] = [
 /// Map the preset's `kParamWarpMenu` name to the engine mode. The menu is
 /// serialised by name, so the whole enum is mapped (including the inert
 /// families); unknown names fall back to `Off`.
+fn report_cross_oscillator_warp(
+    modes: [WarpMode; 2],
+    enabled: bool,
+    diagnostics: &mut ImportDiagnostics,
+) {
+    for mode in modes {
+        if mode.is_cross_oscillator() {
+            diagnostics.record(
+                "oscillator:cross-warp",
+                "Cross-oscillator PD and AM use a bounded previous-frame oscillator signal.",
+                ImportContext {
+                    kind: ImportWarningKind::Approximation,
+                    scope: ImportScope::Oscillator,
+                    activity: effect_activity(enabled),
+                },
+            );
+        }
+    }
+}
+
 fn warp_mode(module: &Value) -> WarpMode {
     plain_str(Some(module), "kParamWarpMenu")
         .and_then(|name| {
@@ -6392,6 +6427,28 @@ mod tests {
             ModDestination::Filter2Cutoff
         );
         assert!((patch.mod_routes[0].amount - 0.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn cross_oscillator_warp_import_reports_the_approximation() {
+        let preset = synthetic_preset(json!({
+            "Oscillator0": {
+                "WTOsc0": {"plainParams": {"kParamWarpMenu": "kPD_OSC", "kParamWarp": 0.25}}
+            },
+            "Oscillator2": {
+                "plainParams": {"kParamEnable": 1.0},
+                "WTOsc2": {"plainParams": {"kParamWarpMenu2": "kAM_OSC2", "kParamWarp2": 0.5}}
+            }
+        }));
+        let mut diagnostics = ImportDiagnostics::default();
+        let patch = preset.to_synth_patch_diagnosed(None, &mut diagnostics);
+        assert_eq!(patch.oscillator_a_warp_mode, WarpMode::PdOsc);
+        assert_eq!(patch.oscillator_c_warp2_mode, WarpMode::AmOsc2);
+        assert!(diagnostics.warnings().iter().any(|warning| {
+            warning.class == "oscillator:cross-warp"
+                && warning.context.kind == ImportWarningKind::Approximation
+                && warning.count == 2
+        }));
     }
 
     #[test]

@@ -7955,6 +7955,10 @@ fn inert_warp_families_are_off_or_a_flat_gain() {
         if mode == WarpMode::Off {
             continue;
         }
+        if mode.is_cross_oscillator() {
+            assert_eq!(option.status, SupportStatus::Partial);
+            continue;
+        }
         let signal = warp_render(mode, 0.73);
         let status = if signal == off {
             SupportStatus::NoOp

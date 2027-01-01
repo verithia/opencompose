@@ -206,14 +206,20 @@ and `warp_var` is the secondary control of the shape. The second slot
 | `12`–`16` | remap, quantize and even/odd |
 | `17`–`18` | inactive filter warps |
 | `19`–`32` | waveshapers |
-| `33`–`56` | inactive FM and PD modes |
+| `33`–`50`, `53`–`56` | inactive FM and PD modes |
+| `51`–`52` | cross-oscillator PD with a one-frame delay |
 | `57` | Self PD offsets the oscillator phase using its own waveform |
-| `58`–`65` | inactive AM and RM modes |
+| `58`–`59` | cross-oscillator AM with a one-frame delay |
+| `60`–`65` | inactive AM and RM modes |
 | `66`–`69` | partial RM support, fixed gain of `1 - amount` |
 
 The editor marks modes that leave the signal unchanged with **(no effect)**.
 Project validation warns about these choices. **(partial)** on RM means the
-amount controls gain only. These modes have no modulation source.
+amount controls gain only. Cross-oscillator PD and AM use the previous-frame
+mono output of another oscillator before its level control. OSC selects the
+first other oscillator in A/B/C order and OSC2 selects the second. The delayed
+signal allows mutually modulated oscillators and approximates the source
+warp response.
 
 Granular and spectral oscillators require a loaded patch containing the sample
 for that oscillator. Authored validation warns when the project declares no

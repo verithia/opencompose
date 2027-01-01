@@ -514,3 +514,119 @@ mod tests {
         close(shaper(0.001, 0.0, 17), 0.001, 1.0e-9);
     }
 }
+
+/// The two other oscillator slots in ascending order.
+pub(super) fn cross_oscillator_source(mode: WarpMode, carrier: usize) -> Option<usize> {
+    let slot = match mode {
+        WarpMode::PdOsc | WarpMode::AmOsc => 0,
+        WarpMode::PdOsc2 | WarpMode::AmOsc2 => 1,
+        _ => return None,
+    };
+    Some([[1, 2], [0, 2], [0, 1]][carrier][slot])
+}
+
+/// Pre-fader oscillator taps with an explicit one-frame delay. The second
+/// history sample estimates the warped readout rate for table band limiting.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct CrossOscillatorHistory {
+    current: [f64; 3],
+    previous: [f64; 3],
+}
+
+impl CrossOscillatorHistory {
+    pub(super) fn publish(&mut self, current: [f64; 3]) {
+        self.previous = self.current;
+        self.current = current.map(|sample| {
+            if sample.is_finite() {
+                sample.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            }
+        });
+    }
+}
+
+/// The same cross modulation applies to each unison member of a carrier.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CrossOscillatorWarp {
+    pub(super) phase: f64,
+    pub(super) phase_step: f64,
+    pub(super) gain: f64,
+}
+
+impl Default for CrossOscillatorWarp {
+    fn default() -> Self {
+        Self {
+            phase: 0.0,
+            phase_step: 0.0,
+            gain: 1.0,
+        }
+    }
+}
+
+impl CrossOscillatorWarp {
+    pub(super) fn resolve(
+        carrier: usize,
+        slots: [(WarpMode, f64); 2],
+        history: CrossOscillatorHistory,
+    ) -> Self {
+        let mut result = Self::default();
+        for (mode, amount) in slots {
+            let Some(source) = cross_oscillator_source(mode, carrier) else {
+                continue;
+            };
+            let tap = history.current[source];
+            match mode {
+                WarpMode::PdOsc | WarpMode::PdOsc2 => {
+                    // The PD amount already has the fourth-power knob curve.
+                    let depth = 8.0 * amount;
+                    result.phase += depth * tap;
+                    result.phase_step += depth * (tap - history.previous[source]);
+                }
+                WarpMode::AmOsc | WarpMode::AmOsc2 => result.gain *= 1.0 + 2.0 * amount * tap,
+                _ => {}
+            }
+        }
+        result
+    }
+
+    pub(super) fn neutral(self) -> bool {
+        self.phase == 0.0 && self.phase_step == 0.0 && self.gain == 1.0
+    }
+}
+
+#[cfg(test)]
+mod cross_oscillator_tests {
+    use super::*;
+
+    #[test]
+    fn cross_oscillator_warp_uses_the_other_slots_and_bounded_history() {
+        let mut history = CrossOscillatorHistory::default();
+        history.publish([0.25, -0.5, 1.25]);
+        for (carrier, first, second) in [(0, -0.5, 1.0), (1, 0.25, 1.0), (2, 0.25, -0.5)] {
+            for knob in [0.25, 0.5] {
+                let phase = CrossOscillatorWarp::resolve(
+                    carrier,
+                    [
+                        (WarpMode::PdOsc, amount_curve(WarpMode::PdOsc, knob)),
+                        (WarpMode::Off, 0.0),
+                    ],
+                    history,
+                );
+                assert_eq!(phase.phase, 8.0 * knob.powi(4) * first);
+                assert_eq!(phase.phase, phase.phase_step);
+                let amplitude = CrossOscillatorWarp::resolve(
+                    carrier,
+                    [
+                        (WarpMode::AmOsc2, amount_curve(WarpMode::AmOsc2, knob)),
+                        (WarpMode::Off, 0.0),
+                    ],
+                    history,
+                );
+                assert_eq!(amplitude.gain, 1.0 + 2.0 * knob * second);
+            }
+        }
+        history.publish([f64::NAN, f64::INFINITY, 0.0]);
+        assert_eq!(history.current, [0.0; 3]);
+    }
+}

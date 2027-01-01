@@ -4432,14 +4432,14 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 51,
         "label": "PD OSC",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Uses the selected oscillator's previous-frame mono signal before its output level."
       },
       {
         "id": 52,
         "label": "PD OSC2",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Uses the selected oscillator's previous-frame mono signal before its output level."
       },
       {
         "id": 53,
@@ -4473,14 +4473,14 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 58,
         "label": "AM OSC",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Uses the selected oscillator's previous-frame mono signal before its output level."
       },
       {
         "id": 59,
         "label": "AM OSC2",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Uses the selected oscillator's previous-frame mono signal before its output level."
       },
       {
         "id": 60,
