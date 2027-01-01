@@ -3658,3 +3658,49 @@ fn imported_peak_shapes_the_corner_and_passband_independently() {
         }
     }
 }
+
+#[test]
+fn formant_filter_produces_vowel_resonances_that_move_with_cutoff_and_variation() {
+    let measure_band = |cutoff: f64, resonance: f64, variation: f64, probe_hz: f64| {
+        let mut fx = SynthFx::new(SynthFxType::Filter);
+        fx.filter_cutoff = RackFilterCutoff::FullRange;
+        let module = FxModule::from_patch(&fx, 0);
+        let mut values = [0.0; MAX_FX_VALUE_SLOTS];
+        values[0] = cutoff;
+        values[1] = resonance;
+        values[2] = 5.0; // Formant mode
+        values[3] = 1.0;
+        values[6] = variation;
+        let mut filter = FilterState::default();
+        let mut power = 0.0;
+        for i in 0..9_600 {
+            let input = 0.1 * (TAU * probe_hz * i as f64 / 48_000.0).sin();
+            let (wet, _) = filter.process(input, 0.0, &values, 48_000.0, &module);
+            assert!(wet.is_finite());
+            if i >= 4_800 {
+                power += wet * wet;
+            }
+        }
+        (power / 24.0).sqrt()
+    };
+    // Back vowel (variation = 0.1) keeps F2 near ~850 Hz (low energy at 1950 Hz);
+    // front vowel (variation = 0.9) shifts F2 up near ~1950 Hz.
+    let back_f2_low = measure_band(150.0, 0.5, 0.1, 880.0);
+    let back_f2_high = measure_band(150.0, 0.5, 0.1, 1_950.0);
+    let front_f2_high = measure_band(150.0, 0.5, 0.9, 1_950.0);
+    assert!(
+        back_f2_low > back_f2_high * 1.5,
+        "back vowel should concentrate F2 near 880 Hz: low={back_f2_low} high={back_f2_high}"
+    );
+    assert!(
+        front_f2_high > back_f2_high * 2.0,
+        "front vowel variation should raise 1950 Hz F2 resonance: front={front_f2_high} back={back_f2_high}"
+    );
+    // Even at sub-20 Hz normalized cutoff (e.g. heavy negative modulation),
+    // formant mode stays vocal rather than collapsing like a low-pass filter.
+    let low_cutoff_f1 = measure_band(12.0, 0.3, 0.65, 580.0);
+    assert!(
+        low_cutoff_f1 > 0.5,
+        "formant filter must remain vocal at low normalized cutoff: {low_cutoff_f1}"
+    );
+}

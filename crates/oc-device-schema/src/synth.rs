@@ -2401,7 +2401,7 @@ const PARAMS: &[SynthParam] = &[
         group: "filter",
         unit: SynthUnit::None,
         min: 0.0,
-        max: 1.0,
+        max: 2.0,
         step: 1.0,
         default: 0.0,
         curve: LIN,
@@ -4504,7 +4504,11 @@ const FILTER_MODES: SynthEnum = SynthEnum {
 const FILTER_ROUTINGS: SynthEnum = SynthEnum {
     id: "filterRouting",
     label: "Filter routing",
-    options: &[opt(0, "Serial", WORK), opt(1, "Parallel", WORK)],
+    options: &[
+        opt(0, "Serial", WORK),
+        opt(1, "Parallel", WORK),
+        opt(2, "Reverse serial", WORK),
+    ],
 };
 
 const WARP_MODES: SynthEnum = SynthEnum {
@@ -4743,14 +4747,14 @@ const WARP_MODES: SynthEnum = SynthEnum {
         opt_note(
             64,
             "RM OSC",
-            SupportStatus::NoOp,
-            "Selectable; the readout is unchanged.",
+            PART,
+            "Uses the selected oscillator's previous-frame mono signal before its output level.",
         ),
         opt_note(
             65,
             "RM OSC2",
-            SupportStatus::NoOp,
-            "Selectable; the readout is unchanged.",
+            PART,
+            "Uses the selected oscillator's previous-frame mono signal before its output level.",
         ),
         opt_note(
             66,
@@ -4872,6 +4876,7 @@ const FX_PARAM_KINDS: SynthEnum = SynthEnum {
         opt(29, "Band 2 Makeup", WORK),
         opt(30, "Band 3 Makeup", WORK),
         opt(31, "Multiband Threshold", WORK),
+        opt(32, "Variation", WORK),
     ],
 };
 
@@ -4881,6 +4886,7 @@ const FX_FILTER_MODES: &[SynthEnumOption] = &[
     opt(2, "Band-pass", WORK),
     opt(3, "Notch", WORK),
     opt(4, "Peak", WORK),
+    opt(5, "Formant", WORK),
 ];
 
 const FX_LEVEL_OUT_PARAM: FxParamSpec = FxParamSpec {
@@ -6505,6 +6511,8 @@ mod tests {
         assert_eq!(catalog.unmapped_mod_destinations.len(), 0);
         assert_eq!(catalog.filter_models.options.len(), 23);
         assert_eq!(catalog.filter_modes.options.len(), 5);
+        assert_eq!(catalog.filter_routings.options.len(), 3);
+        assert_eq!(catalog.fx_param_kinds.options.len(), 33);
         assert_eq!(catalog.warp_modes.options.len(), 70);
         assert_eq!(catalog.waveforms.options.len(), 7);
         assert_eq!(catalog.sub_shapes.options.len(), 6);
@@ -6517,7 +6525,7 @@ mod tests {
                 .iter()
                 .filter(|option| option.status == SupportStatus::NoOp)
                 .count(),
-            31
+            29
         );
         assert_eq!(
             catalog

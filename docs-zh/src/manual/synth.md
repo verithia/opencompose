@@ -146,7 +146,7 @@ OpenSynth 有三个振荡器（A、B、C）、一个副振荡器、一个噪声�
 | `filter.variation`、`filter2.variation` | 阻尼梳状滤波器的反馈阻尼，0–1 |
 | `filter.keytrack`、`filter.keytrack.origin` | 截止频率跟随音高；原点以 MIDI 音符表示 |
 | `filter.env.amount` | 滤波包络深度，−8…+8 |
-| `filter.routing` | `0` 串联（A→F1→F2），`1` 并联 |
+| `filter.routing` | `0` 串联（F1→F2），`1` 并联，`2` 反向串联（F2→F1） |
 | `filter2.*` | 第二个滤波器；`filter2.enabled`（0/1）控制其开关 |
 
 输出推子的数值先平方，再将所得增益施加于滤波后的信号，随后混合干声和湿声。

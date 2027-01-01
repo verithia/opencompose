@@ -1672,7 +1672,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "group": "filter",
       "unit": "none",
       "min": 0.0,
-      "max": 1.0,
+      "max": 2.0,
       "step": 1.0,
       "default": 0.0,
       "curve": "linear",
@@ -3018,7 +3018,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "label": "synth.param.fxmod_parameter",
           "unit": "none",
           "min": 0.0,
-          "max": 31.0,
+          "max": 32.0,
           "step": 1.0,
           "default": 0.0,
           "curve": "linear",
@@ -4279,6 +4279,11 @@ export const SYNTH_CATALOG: SynthCatalog = {
         "id": 1,
         "label": "Parallel",
         "status": "working"
+      },
+      {
+        "id": 2,
+        "label": "Reverse serial",
+        "status": "working"
       }
     ]
   },
@@ -4642,14 +4647,14 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 64,
         "label": "RM OSC",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Uses the selected oscillator's previous-frame mono signal before its output level."
       },
       {
         "id": 65,
         "label": "RM OSC2",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Uses the selected oscillator's previous-frame mono signal before its output level."
       },
       {
         "id": 66,
@@ -4972,6 +4977,11 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 31,
         "label": "Multiband Threshold",
+        "status": "working"
+      },
+      {
+        "id": 32,
+        "label": "Variation",
         "status": "working"
       }
     ]
@@ -5732,7 +5742,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "label": "synth.param.mode",
           "unit": "none",
           "min": 0.0,
-          "max": 4.0,
+          "max": 5.0,
           "step": 1.0,
           "default": 0.0,
           "kind": "enum",
@@ -5761,6 +5771,11 @@ export const SYNTH_CATALOG: SynthCatalog = {
             {
               "id": 4,
               "label": "Peak",
+              "status": "working"
+            },
+            {
+              "id": 5,
+              "label": "Formant",
               "status": "working"
             }
           ]

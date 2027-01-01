@@ -207,12 +207,18 @@ pub enum FilterModel {
     AllPass = 22,
 }
 
-/// How the two filters are connected. `Serial` is Osc -> Filter 1 -> Filter 2;
-/// `Parallel` feeds both filters from the oscillator mix.
+/// How the two voice filters are connected.
+///
+/// - `Serial`: Filter 1 feeds Filter 2 (`F1 -> F2`).
+/// - `Parallel`: Both filters run independently and sum.
+/// - `SerialReverse`: Filter 2 feeds Filter 1 (`F2 -> F1`), allowing auxiliary
+///   sources routed to Filter 2 (such as high-passed noise) to be pre-shaped
+///   before joining primary sources in a shared enveloped Filter 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FilterRouting {
     Serial,
     Parallel,
+    SerialReverse,
 }
 
 /// Where one source enters the dual-filter section when per-source routing is
@@ -1330,11 +1336,13 @@ pub enum FxParam {
     Band3Makeup,
     /// Downward compression threshold fader shared by the multiband detector knees.
     MultibandThreshold,
+    /// Filter variation / formant vocal-tract axis (`variation`), 0..1.
+    Variation,
 }
 
 impl FxParam {
     /// Physical order; also the numeric `fxmod.N.parameter` ABI.
-    pub const ALL: [FxParam; 32] = [
+    pub const ALL: [FxParam; 33] = [
         FxParam::Wet,
         FxParam::Feedback,
         FxParam::Depth,
@@ -1367,6 +1375,7 @@ impl FxParam {
         FxParam::Band2Makeup,
         FxParam::Band3Makeup,
         FxParam::MultibandThreshold,
+        FxParam::Variation,
     ];
 
     /// Native `SynthFx` parameter name. This is a lookup key, not the patch
@@ -1405,6 +1414,7 @@ impl FxParam {
             FxParam::Band2Makeup => "band2_makeup",
             FxParam::Band3Makeup => "band3_makeup",
             FxParam::MultibandThreshold => "global_threshold",
+            FxParam::Variation => "variation",
         }
     }
 
@@ -1445,7 +1455,8 @@ impl FxParam {
             | FxParam::Depth
             | FxParam::Drive
             | FxParam::ReverbSize
-            | FxParam::MultibandThreshold => (UNIT_FRACTION.min, UNIT_FRACTION.max),
+            | FxParam::MultibandThreshold
+            | FxParam::Variation => (UNIT_FRACTION.min, UNIT_FRACTION.max),
             FxParam::LevelOut => (0.0, FX_OUTPUT_GAIN_MAX),
             FxParam::Feedback => (0.0, 0.95),
             FxParam::Gain1 | FxParam::Gain2 => (-24.0, 24.0),
@@ -2083,6 +2094,10 @@ pub struct SynthPatch {
     /// Per-oscillator spectral sources; `None` means the slot is not spectral.
     #[serde(default, skip_serializing_if = "source_slots_empty")]
     pub spectral: [Option<spectral::SpectralPatch>; 3],
+    /// Initial normalized mod-wheel (MIDI CC1) position in `[0.0, 1.0]` seeded
+    /// on construction and reset until MIDI CC1 overrides a channel.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub initial_mod_wheel: f64,
 }
 
 impl Default for SynthPatch {
@@ -2258,6 +2273,7 @@ impl Default for SynthPatch {
             mpe: None,
             granular: [None, None, None],
             spectral: [None, None, None],
+            initial_mod_wheel: 0.0,
         }
     }
 }
@@ -2811,6 +2827,7 @@ impl SynthPatch {
             "filter.routing" => {
                 self.filter_routing = match value.round() as i32 {
                     1 => FilterRouting::Parallel,
+                    2 => FilterRouting::SerialReverse,
                     _ => FilterRouting::Serial,
                 }
             }
@@ -3040,6 +3057,7 @@ fn discrete_automation_domain(name: &str) -> Option<oc_device_schema::synth::Syn
         | "filter2.mode"
         | "filter.model"
         | "filter2.model"
+        | "filter.routing"
         | "quality.oversampling"
         | "unison.voices"
         | "osc.a.unison"
@@ -6633,6 +6651,7 @@ impl OpenSynth {
             EnvelopeCurves::new(shared_curves[index], patch.envelope_stage_curves[index])
         });
 
+        let initial_mod_wheel = patch.initial_mod_wheel.clamp(0.0, 1.0);
         let mut synth = Self {
             voice_send_bases: patch
                 .voice_fx_routing
@@ -6672,7 +6691,7 @@ impl OpenSynth {
             held_notes: Vec::with_capacity(16 * 128),
             channel_pressure: [0.0; 16],
             timbre: [0.5; 16],
-            mod_wheel: [0.0; 16],
+            mod_wheel: [initial_mod_wheel; 16],
             lfo_hold_value: 0.0,
             lfo_random_state: 0xd1b5_4a32_d192_ed03,
             extra_lfo_hold_values: [0.0; 9],
@@ -7537,7 +7556,8 @@ impl OpenSynth {
         self.sustain.fill(false);
         self.channel_pressure.fill(0.0);
         self.timbre.fill(0.5);
-        self.mod_wheel.fill(0.0);
+        self.mod_wheel
+            .fill(self.patch.initial_mod_wheel.clamp(0.0, 1.0));
         self.lfo_phase = 0.0;
         self.lfo_phase_accumulator = 0;
         self.extra_lfo_phases.fill(0.0);
@@ -10435,25 +10455,41 @@ impl OpenSynth {
                     voice_left = voice_buses.rack[0];
                     voice_right = voice_buses.rack[1];
                 } else {
-                    let [mut out_left, mut out_right] =
-                        voice.process_routed_filter(0, filter_inputs[0], stages[0]);
-                    if self.patch.filter2_enabled {
-                        let serial = self.patch.filter_routing == FilterRouting::Serial;
-                        let mut input = filter_inputs[1];
-                        if serial {
-                            input[0] += out_left;
-                            input[1] += out_right;
+                    let [out_left, out_right] = if !self.patch.filter2_enabled {
+                        voice.process_routed_filter(0, filter_inputs[0], stages[0])
+                    } else {
+                        match self.patch.filter_routing {
+                            FilterRouting::Serial => {
+                                // Forward cascade (F1 -> F2): process Filter 1
+                                // first, then sum its output with sources
+                                // assigned directly to Filter 2.
+                                let [f1_l, f1_r] =
+                                    voice.process_routed_filter(0, filter_inputs[0], stages[0]);
+                                let f2_in =
+                                    [filter_inputs[1][0] + f1_l, filter_inputs[1][1] + f1_r];
+                                voice.process_routed_filter(1, f2_in, stages[1])
+                            }
+                            FilterRouting::SerialReverse => {
+                                // Reverse cascade (F2 -> F1): pre-shape sources
+                                // assigned to Filter 2 before summing them into
+                                // Filter 1 alongside Filter 1's direct sources.
+                                let [f2_l, f2_r] =
+                                    voice.process_routed_filter(1, filter_inputs[1], stages[1]);
+                                let f1_in =
+                                    [filter_inputs[0][0] + f2_l, filter_inputs[0][1] + f2_r];
+                                voice.process_routed_filter(0, f1_in, stages[0])
+                            }
+                            FilterRouting::Parallel => {
+                                // Parallel dual-filter sum: each filter runs on
+                                // its routed source mix independently.
+                                let [f1_l, f1_r] =
+                                    voice.process_routed_filter(0, filter_inputs[0], stages[0]);
+                                let [f2_l, f2_r] =
+                                    voice.process_routed_filter(1, filter_inputs[1], stages[1]);
+                                [f1_l + f2_l, f1_r + f2_r]
+                            }
                         }
-                        let [filter2_left, filter2_right] =
-                            voice.process_routed_filter(1, input, stages[1]);
-                        if serial {
-                            out_left = filter2_left;
-                            out_right = filter2_right;
-                        } else {
-                            out_left += filter2_left;
-                            out_right += filter2_right;
-                        }
-                    }
+                    };
                     voice_left = out_left + dry[0];
                     voice_right = out_right + dry[1];
                 }
@@ -10472,7 +10508,38 @@ impl OpenSynth {
                     voice_left += sample[0];
                     voice_right += sample[1];
                 }
-                let filter1_input = [voice_left, voice_right];
+                let reverse_serial = !FIXED
+                    && self.patch.filter2_enabled
+                    && self.patch.filter_routing == FilterRouting::SerialReverse;
+                // In reverse serial (F2 -> F1), Filter 2 pre-shapes the oscillator
+                // sum before feeding Filter 1; otherwise Filter 1 runs on the
+                // summed oscillators first.
+                let filter1_input = if reverse_serial {
+                    let filter2_left = process_voice_filter(
+                        &mut voice.filter2[0],
+                        &mut voice.filter2_ladder[0],
+                        &mut voice.filter2_moog[0],
+                        voice_left,
+                        filter2_drive,
+                        voice.filter2_coefficients,
+                        self.patch.filter2_mode,
+                    );
+                    let filter2_right = process_voice_filter(
+                        &mut voice.filter2[1],
+                        &mut voice.filter2_ladder[1],
+                        &mut voice.filter2_moog[1],
+                        voice_right,
+                        filter2_drive,
+                        voice.filter2_coefficients,
+                        self.patch.filter2_mode,
+                    );
+                    [
+                        voice_left + (filter2_gain * filter2_left - voice_left) * filter2_wet,
+                        voice_right + (filter2_gain * filter2_right - voice_right) * filter2_wet,
+                    ]
+                } else {
+                    [voice_left, voice_right]
+                };
                 let mut filtered_left = process_voice_filter(
                     &mut voice.filter[0],
                     &mut voice.filter_ladder[0],
@@ -10495,12 +10562,14 @@ impl OpenSynth {
                     + (filter_gain * filtered_left - filter1_input[0]) * filter_wet;
                 filtered_right = filter1_input[1]
                     + (filter_gain * filtered_right - filter1_input[1]) * filter_wet;
-                if !FIXED && self.patch.filter2_enabled {
+                if !FIXED && self.patch.filter2_enabled && !reverse_serial {
                     // Serial feeds F1's output into F2; parallel feeds both
                     // filters from the oscillator mix and averages them.
                     let (filter2_input_left, filter2_input_right) = match self.patch.filter_routing
                     {
-                        FilterRouting::Serial => (filtered_left, filtered_right),
+                        FilterRouting::Serial | FilterRouting::SerialReverse => {
+                            (filtered_left, filtered_right)
+                        }
                         FilterRouting::Parallel => (voice_left, voice_right),
                     };
                     let filter2_left = process_voice_filter(
@@ -10526,7 +10595,7 @@ impl OpenSynth {
                     let filter2_right = filter2_input_right
                         + (filter2_gain * filter2_right - filter2_input_right) * filter2_wet;
                     match self.patch.filter_routing {
-                        FilterRouting::Serial => {
+                        FilterRouting::Serial | FilterRouting::SerialReverse => {
                             filtered_left = filter2_left;
                             filtered_right = filter2_right;
                         }

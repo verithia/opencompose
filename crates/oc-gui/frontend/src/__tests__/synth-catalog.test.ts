@@ -93,13 +93,18 @@ describe("OpenSynth parameter catalog", () => {
     expect(marked).toHaveLength(70);
     expect(marked[11].label).toBe("Remap 1 (no effect)");
     expect(marked[57].label).toBe("Self PD");
-    expect([51, 52, 58, 59].map((id) => marked[id].label)).toEqual([
-      "PD OSC (partial)", "PD OSC2 (partial)", "AM OSC (partial)", "AM OSC2 (partial)",
+    expect([51, 52, 58, 59, 64, 65].map((id) => marked[id].label)).toEqual([
+      "PD OSC (partial)",
+      "PD OSC2 (partial)",
+      "AM OSC (partial)",
+      "AM OSC2 (partial)",
+      "RM OSC (partial)",
+      "RM OSC2 (partial)",
     ]);
-    expect(marked.slice(66).every((entry) => entry.label.endsWith("(partial)"))).toBe(true);
+    expect(marked.slice(64).every((entry) => entry.label.endsWith("(partial)"))).toBe(true);
     expect(plain.filter((option) => option.label.includes("(no effect)"))).toHaveLength(0);
-    expect(marked.filter((option) => option.label.includes("(no effect)"))).toHaveLength(31);
-    expect(SYNTH_CATALOG.warpModes.options.filter((option) => option.status === "noOp")).toHaveLength(31);
+    expect(marked.filter((option) => option.label.includes("(no effect)"))).toHaveLength(29);
+    expect(SYNTH_CATALOG.warpModes.options.filter((option) => option.status === "noOp")).toHaveLength(29);
     expect(enumOptions("modDestination").slice(65, 70)).toEqual([
       { value: 65, label: "Oscillator A Detune" },
       { value: 66, label: "Oscillator B Detune" },

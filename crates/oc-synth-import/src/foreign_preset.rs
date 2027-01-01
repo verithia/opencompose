@@ -829,6 +829,11 @@ impl ForeignPreset {
             }
         }
         let global = data.get("Global0");
+        // Seed the preset's saved mod-wheel position (0..100%) as the initial
+        // CC1 value so performance-tuned patches open at their intended timbre
+        // until live or automated MIDI CC1 overrides it.
+        patch.initial_mod_wheel =
+            normalize_percent(plain_num(global, "kParamModWheel").unwrap_or(0.0));
         patch.monophonic = flag(global, "kParamMonoToggle", false);
         // Portamento time is stored in seconds, like the envelope times.
         patch.glide_time = plain_num(global, "kParamPortamentoTime")
@@ -2629,24 +2634,29 @@ fn filter_type_bypassed(module: Option<&Value>) -> bool {
 /// Map the serial/parallel dual-filter topology of the preset.
 ///
 /// `RoutingSlot0..4` are the five sound sources (A, B, C, noise, sub) and
-/// `RoutingSlot5..6` are the Filter 1 and Filter 2 outputs. A filter output
-/// routed to `kRoutingDestFilter` feeds the other filter; absent output slots
-/// default to Main. An explicit filter destination on
-/// either output is therefore a serial (possibly feedback) chain, while an
-/// enabled Filter 2 with both outputs going elsewhere runs in parallel.
+/// `RoutingSlot5..6` are the Filter 1 and Filter 2 outputs. Routing Filter 1
+/// (`RoutingSlot5`) to `kRoutingDestFilter` forms a forward cascade (`F1 -> F2`),
+/// whereas routing Filter 2 (`RoutingSlot6`) to `kRoutingDestFilter` forms a
+/// reverse cascade (`F2 -> F1`). Absent output slots default to Main, so an
+/// enabled Filter 2 with neither filter feeding the other runs in parallel.
 ///
 /// `kParamFilterBalance` is deliberately not used as topology evidence: it is
 /// a per-source blend between the two filters (stored default `-100` =
 /// Filter 1 only) and means the same thing inside either topology.
 fn detect_filter_routing(data: &Value) -> FilterRouting {
-    let serial_chain = ["RoutingSlot5", "RoutingSlot6"].iter().any(|key| {
-        matches!(
-            plain_str(data.get(*key), "kParamRoutingDest"),
-            Some("kRoutingDestFilter")
-        )
-    });
-    if serial_chain {
+    let f1_to_f2 = matches!(
+        plain_str(data.get("RoutingSlot5"), "kParamRoutingDest"),
+        Some("kRoutingDestFilter")
+    );
+    let f2_to_f1 = matches!(
+        plain_str(data.get("RoutingSlot6"), "kParamRoutingDest"),
+        Some("kRoutingDestFilter")
+    );
+    if f1_to_f2 {
         return FilterRouting::Serial;
+    }
+    if f2_to_f1 {
+        return FilterRouting::SerialReverse;
     }
     if enabled(data.get("VoiceFilter1"), false) {
         FilterRouting::Parallel
@@ -3309,7 +3319,10 @@ impl OscillatorRouteControl {
     fn semitone_range(self) -> Option<f64> {
         match self {
             Self::Pitch => Some(12.0),
-            Self::CoarsePitch | Self::MasterTune => Some(24.0),
+            // Coarse pitch modulation spans +/-64 semitones (half the 128-note
+            // MIDI pitch space) at full depth.
+            Self::CoarsePitch => Some(64.0),
+            Self::MasterTune => Some(24.0),
             Self::Octave => Some(48.0),
             _ => None,
         }
@@ -3321,7 +3334,7 @@ impl OscillatorRouteControl {
                 "Oscillator pitch modulation uses one octave at full depth on that oscillator."
             }
             Self::CoarsePitch => {
-                "Coarse pitch modulation uses a continuous 24-semitone range at full depth."
+                "Coarse pitch modulation uses a continuous 64-semitone range at full depth."
             }
             Self::Octave => "Octave modulation uses a continuous four-octave range at full depth.",
             Self::MasterTune => {
@@ -3645,12 +3658,20 @@ fn collect_rack_modules(
         let filter_slope = (fx_type == SynthFxType::Filter)
             .then(|| imported_rack_filter_slope(module))
             .flatten();
+        let is_formant_filter = fx_type == SynthFxType::Filter
+            && plain_str(Some(module), "kParamType")
+                .or_else(|| plain_str(Some(module), "kParamMode"))
+                .is_some_and(|id| id.to_ascii_lowercase().starts_with("formant"));
         let mut fx = SynthFx {
             fx_type,
             enabled,
             params: preset_fx_params(fx_type, module, filter_slope, diagnostics, context),
             impulse: None,
-            filter_cutoff: RackFilterCutoff::Native,
+            filter_cutoff: if is_formant_filter {
+                RackFilterCutoff::FullRange
+            } else {
+                RackFilterCutoff::Native
+            },
             filter_slope,
         };
         // Splitter counts address the preset modules; skipped children shift the
@@ -4039,6 +4060,7 @@ fn fx_mod_param(fx_type: SynthFxType, parameter: &str) -> Option<FxParam> {
         (SynthFxType::Distortion | SynthFxType::Delay, "kParamFreq") => FxParam::Tone,
         (SynthFxType::Filter, "kParamFreq") => FxParam::Cutoff,
         (SynthFxType::Filter, "kParamReso") => FxParam::Resonance,
+        (SynthFxType::Filter, "kParamVar") => FxParam::Variation,
         (SynthFxType::Chorus | SynthFxType::Phaser | SynthFxType::Flanger, "kParamRate") => {
             FxParam::Rate
         }
@@ -4661,27 +4683,35 @@ fn preset_fx_params(
             set("mix", number("kParamWet").map(|value| value / 100.0));
         }
         SynthFxType::Filter => {
+            let filter_id = plain_str(Some(module), "kParamType")
+                .or_else(|| plain_str(Some(module), "kParamMode"));
+            let is_formant =
+                filter_id.is_some_and(|id| id.to_ascii_lowercase().starts_with("formant"));
             set("cutoff", number("kParamFreq").map(fx_cutoff));
             set(
                 "resonance",
                 Some(normalize_percent(number("kParamReso").unwrap_or_default())),
             );
             set("drive", number("kParamDrive").map(normalize_percent));
-            if filter_slope.is_some() {
+            if filter_slope.is_some() || is_formant {
                 set(
                     "variation",
-                    Some(normalize_percent(number("kParamVar").unwrap_or_default())),
+                    Some(normalize_percent(
+                        number("kParamVar").unwrap_or(if is_formant { 50.0 } else { 0.0 }),
+                    )),
                 );
             }
-            if let Some(id) = plain_str(Some(module), "kParamType")
-                .or_else(|| plain_str(Some(module), "kParamMode"))
-            {
-                let mode = match filter_mode(id) {
-                    FilterMode::LowPass => 0.0,
-                    FilterMode::HighPass => 1.0,
-                    FilterMode::BandPass => 2.0,
-                    FilterMode::Notch => 3.0,
-                    FilterMode::Peak => 4.0,
+            if let Some(id) = filter_id {
+                let mode = if is_formant {
+                    5.0
+                } else {
+                    match filter_mode(id) {
+                        FilterMode::LowPass => 0.0,
+                        FilterMode::HighPass => 1.0,
+                        FilterMode::BandPass => 2.0,
+                        FilterMode::Notch => 3.0,
+                        FilterMode::Peak => 4.0,
+                    }
                 };
                 set("mode", Some(mode));
                 if !matches!(
@@ -4690,7 +4720,11 @@ fn preset_fx_params(
                 ) {
                     diagnostics.record(
                         format!("fx-filter-model:{id}"),
-                        format!("FX Filter type '{id}' uses the OpenSynth state-variable filter."),
+                        if is_formant {
+                            format!("FX Filter type '{id}' uses the OpenSynth three-formant vocal-tract resonator.")
+                        } else {
+                            format!("FX Filter type '{id}' uses the OpenSynth state-variable filter.")
+                        },
                         ImportContext {
                             kind: ImportWarningKind::Approximation,
                             ..context
@@ -5429,6 +5463,61 @@ mod tests {
         let patch = synthetic_preset(data).to_synth_patch(None);
         assert!(patch.filter2_enabled);
         assert_eq!(patch.filter_routing, FilterRouting::Serial);
+    }
+
+    #[test]
+    fn reverse_serial_routing_when_filter_two_feeds_filter_one() {
+        let data = serde_json::json!({
+            "VoiceFilter1": {
+                "plainParams": { "kParamEnable": 1.0 }
+            },
+            "RoutingSlot6": {
+                "plainParams": { "kParamRoutingDest": "kRoutingDestFilter" }
+            }
+        });
+        let patch = synthetic_preset(data).to_synth_patch(None);
+        assert!(patch.filter2_enabled);
+        assert_eq!(patch.filter_routing, FilterRouting::SerialReverse);
+    }
+
+    #[test]
+    fn imports_initial_mod_wheel_and_fx_formant_variation_route() {
+        let data = serde_json::json!({
+            "Global0": {
+                "plainParams": { "kParamModWheel": 34.375 }
+            },
+            "FXRack0": {
+                "FX": [{
+                    "type": 8,
+                    "FXFilter": {
+                        "plainParams": {
+                            "kParamType": "FormantONE",
+                            "kParamFreq": 0.5,
+                            "kParamReso": 25.0,
+                            "kParamVar": 20.0,
+                            "kParamWet": 100.0
+                        }
+                    }
+                }]
+            },
+            "ModSlot0": {
+                "destModuleTypeString": "FXFilter",
+                "destModuleID": 0,
+                "destModuleParamName": "kParamVar",
+                "source": [1, 0],
+                "plainParams": { "kParamAmount": 50.0 }
+            }
+        });
+        let patch = synthetic_preset(data).to_synth_patch(None);
+        assert!((patch.initial_mod_wheel - 0.34375).abs() < 1e-9);
+        assert_eq!(patch.fx.len(), 1);
+        assert_eq!(patch.fx[0].filter_cutoff, RackFilterCutoff::FullRange);
+        assert_eq!(patch.fx[0].param("mode"), Some(5.0));
+        assert!((patch.fx[0].param("variation").unwrap() - 0.2).abs() < 1e-9);
+        assert_eq!(patch.fx_mod_routes.len(), 1);
+        assert_eq!(patch.fx_mod_routes[0].source, ModSource::ModWheel);
+        assert_eq!(patch.fx_mod_routes[0].parameter, FxParam::Variation);
+        assert!((patch.fx_mod_routes[0].amount - 0.5).abs() < 1e-9);
     }
 
     #[test]
@@ -8581,7 +8670,7 @@ mod tests {
             ]
         );
         assert_eq!(patch.mod_routes[1].pitch_range, 12.0);
-        assert_eq!(patch.mod_routes[3].pitch_range, 24.0);
+        assert_eq!(patch.mod_routes[3].pitch_range, 64.0);
         assert_eq!(patch.mod_routes[4].pitch_range, 48.0);
         assert_eq!(patch.mod_routes[9].pitch_range, 24.0);
         assert_eq!(patch.mod_routes[10].pitch_range, 48.0);

@@ -63,6 +63,18 @@ variation interpolates from the full resonance-dependent passband trim to unity
 wet passband gain. It changes neither the response's pole positions nor the
 level of the dry branch.
 
+## Rack formant response
+
+Rack filter mode `5` (`Formant`) runs three parallel two-pole state-variable
+band-pass resonators (`F1`, `F2`, `F3`) parameterized across the two-dimensional
+vowel space. Normalized logarithmic cutoff sweeps vowel openness (`F1`), while
+`variation` sweeps tongue fronting (`F2`, with mild `F3` scaling). Each
+band-pass tap is scaled by `sqrt(k)` so resonant peak gain tracks `sqrt(Q)` and
+integrated broadband energy stays consistent across resonance. The three taps
+sum with alternating polarity (`+1.0 * F1 - 0.707 * F2 + 0.354 * F3`) to match
+natural vocal spectral tilt without creating phase cancellation notches between
+adjacent formants.
+
 ## Damping and the resonance ceiling
 
 The state-variable damping (reciprocal Q) is

@@ -1459,8 +1459,36 @@ pub fn peak_band_gain(resonance: f64) -> f64 {
 #[derive(Debug, Clone, Copy, Default)]
 struct FilterState {
     extra: [[f64; 2]; 2],
+    /// Third resonator state for the three-formant parallel vocal-tract mode.
+    formant3: [[f64; 2]; 2],
     ic1: [f64; 2],
     ic2: [f64; 2],
+}
+
+/// Three-formant vowel tract frequencies (F1, F2, F3 in Hz) parameterized over
+/// the two-dimensional IPA vowel quadrilateral (Peterson & Barney 1952;
+/// Fant 1960; Klatt 1980):
+///
+/// - `u` in `[0, 1]` (normalized cutoff) sweeps the primary jaw-opening axis
+///   `F1` from close-mid vowels (~380 Hz) through open vowels (~740 Hz) and
+///   back toward close back vowels (~320 Hz), with mild F2/F3 coupling.
+/// - `variation` in `[0, 1]` sweeps the tongue-fronting / tract-brightness axis
+///   `F2` logarithmically from back vowels (~720 Hz) to front vowels (~2150 Hz)
+///   and scales `F3` across the natural 2.4..3.1 kHz vocal presence region.
+fn formant_frequencies(u: f64, variation: f64) -> [f64; 3] {
+    let u = u.clamp(0.0, 1.0);
+    let v = variation.clamp(0.0, 1.0);
+    // Arch-shaped F1 contour across vowel openness: peaks around u = 0.35..0.5
+    // (/ae/-/a/ around 720 Hz) and narrows toward /i/-/u/ endpoints (~360 Hz).
+    let openness = (PI * (0.2 + 0.7 * u)).sin().max(0.0);
+    let f1 = 360.0 + 380.0 * openness;
+    // Exponential F2 fronting axis from back (/u/ ~ 720 Hz) to front (/i/ ~ 2150 Hz),
+    // coupled slightly down as jaw opens (higher u) to match natural vocal acoustics.
+    let f2 = 720.0 * (2_150.0 / 720.0_f64).powf(v) * (1.12 - 0.24 * u);
+    // Third formant carries vocal presence (2.4..3.1 kHz), rising mildly with
+    // tongue fronting (`v`).
+    let f3 = 2_400.0 + 680.0 * v;
+    [f1, f2.max(f1 * 1.35), f3.max(f2 * 1.2)]
 }
 
 impl FilterState {
@@ -1522,6 +1550,69 @@ impl FilterState {
         } else {
             (left, right)
         };
+        if mode == 5 {
+            // Parallel three-formant vocal-tract resonator bank (Klatt 1980).
+            // Recover normalized vowel position `u` from the log cutoff axis
+            // so logarithmic cutoff modulation sweeps smoothly through vowels.
+            let u = ((cutoff / min).max(1.0).ln() / (max / min).ln()).clamp(0.0, 1.0);
+            let variation = values[6].clamp(0.0, 1.0);
+            let freqs = formant_frequencies(u, variation);
+            // Map resonance to resonator damping k = 1/Q = B/F. Human vowel
+            // formants sit around Q ~= 4..18 (narrower bandwidth at higher Q).
+            // Higher formants have slightly higher Q (Klatt 1980 Table I).
+            let base_k = 0.28 - 0.22 * resonance;
+            let dampings = [
+                base_k.max(0.07),
+                (base_k * 0.78).max(0.06),
+                (base_k * 0.65).max(0.05),
+            ];
+            // Relative parallel formant amplitudes (0 dB, -3 dB, -9 dB) reflect
+            // natural glottal/radiation spectral tilt; alternating polarity
+            // (+F1 - F2 + F3) avoids phase cancellation notches between adjacent
+            // second-order bandpass resonators (Klatt 1980 Section II.B).
+            const WEIGHTS: [f64; 3] = [
+                1.0,
+                -std::f64::consts::FRAC_1_SQRT_2,
+                0.5 * std::f64::consts::FRAC_1_SQRT_2,
+            ];
+            let coeffs: [(f64, f64, f64, f64, f64); 3] = std::array::from_fn(|band| {
+                let f = freqs[band].clamp(60.0, sr * 0.45);
+                let g = (PI * f / sr).tan();
+                let k = dampings[band];
+                let a1 = 1.0 / (1.0 + g * (g + k));
+                let a2 = g * a1;
+                // TPT SVF bandpass `v1` has peak gain 1/k = Q and equivalent
+                // noise bandwidth proportional to k. Scaling by `k.sqrt()`
+                // sets peak gain to sqrt(Q) so broadband power integrates to
+                // constant energy across Q (Parseval constant-energy scaling)
+                // without losing ~6-10 dB as resonance narrows the formant.
+                let norm = k.sqrt();
+                (a1, a2, g * a2, k, norm)
+            });
+            let mut formant_ch = |ch: usize, input: f64| {
+                let (a1, a2, a3, k1, n1) = coeffs[0];
+                let f1 = n1
+                    * Self::process_section(
+                        &mut self.ic1[ch],
+                        &mut self.ic2[ch],
+                        input,
+                        a1,
+                        a2,
+                        a3,
+                        k1,
+                        2,
+                    );
+                let (a1, a2, a3, k2, n2) = coeffs[1];
+                let [e1, e2] = &mut self.extra[ch];
+                let f2 = n2 * Self::process_section(e1, e2, input, a1, a2, a3, k2, 2);
+                let (a1, a2, a3, k3, n3) = coeffs[2];
+                let [t1, t2] = &mut self.formant3[ch];
+                let f3 = n3 * Self::process_section(t1, t2, input, a1, a2, a3, k3, 2);
+                WEIGHTS[0] * f1 + WEIGHTS[1] * f2 + WEIGHTS[2] * f3
+            };
+            let (wet_left, wet_right) = (formant_ch(0, driven_left), formant_ch(1, driven_right));
+            return mix_stereo(left, right, wet_left, wet_right, mix);
+        }
         let g = (PI * cutoff / sr).tan();
         let k = if slope.is_some() {
             (2.0 - 2.0 * resonance.sqrt().sqrt()).max(0.1)

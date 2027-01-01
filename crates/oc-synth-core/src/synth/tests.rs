@@ -5220,10 +5220,182 @@ fn serial_and_parallel_dual_filter_paths_are_finite_and_distinct() {
     };
     let serial = render(FilterRouting::Serial);
     let parallel = render(FilterRouting::Parallel);
+    let reverse = render(FilterRouting::SerialReverse);
     assert!(serial.iter().all(|s| s.is_finite()));
     assert!(parallel.iter().all(|s| s.is_finite()));
+    assert!(reverse.iter().all(|s| s.is_finite()));
     assert!(serial.iter().any(|s| *s != 0.0));
     assert_ne!(serial, parallel);
+    assert_ne!(reverse, parallel);
+}
+
+#[test]
+fn reverse_serial_routing_preserves_filter1_source_when_filter2_is_highpass() {
+    let mut routes = [SourceFilterRoute {
+        target: SourceFilterTarget::Bypass,
+        balance: 0.0,
+    }; 5];
+    routes[0] = SourceFilterRoute {
+        target: SourceFilterTarget::Filter1,
+        balance: 0.0,
+    };
+    routes[3] = SourceFilterRoute {
+        target: SourceFilterTarget::Filter2,
+        balance: 1.0,
+    };
+    let render_low_energy = |routing: FilterRouting| {
+        let mut patch = SynthPatch {
+            oscillator_a_waveform: Waveform::Sine,
+            oscillator_a_level: 0.8,
+            oscillator_b_level: 0.0,
+            oscillator_c_level: 0.0,
+            unison_voices: 1,
+            filter_cutoff: 600.0,
+            filter_mode: FilterMode::LowPass,
+            filter_resonance: 0.1,
+            filter_wet: 1.0,
+            filter2_enabled: true,
+            filter2_cutoff: 2_500.0,
+            filter2_mode: FilterMode::HighPass,
+            filter2_resonance: 0.1,
+            filter2_wet: 1.0,
+            filter_routing: routing,
+            source_filter_routes: Some(routes),
+            attack: 0.001,
+            sustain: 1.0,
+            ..Default::default()
+        };
+        patch.set_param(
+            "filter.routing",
+            match routing {
+                FilterRouting::Serial => 0.0,
+                FilterRouting::Parallel => 1.0,
+                FilterRouting::SerialReverse => 2.0,
+            },
+        );
+        let mut synth = OpenSynth::new(patch);
+        synth.note_on(0, 60, 127);
+        let mut energy = 0.0_f64;
+        for i in 0..4_800 {
+            let [l, _] = synth.next_stereo(48_000);
+            if i >= 1_200 {
+                energy += f64::from(l) * f64::from(l);
+            }
+        }
+        energy / 3_600.0
+    };
+    let forward = render_low_energy(FilterRouting::Serial);
+    let reverse = render_low_energy(FilterRouting::SerialReverse);
+    // In F2 -> F1, Osc A enters Filter 1 directly and avoids the 2.5 kHz HPF;
+    // in F1 -> F2, Osc A passes through the HPF and drops > 20 dB at 261 Hz.
+    assert!(
+        reverse > forward * 100.0,
+        "expected reverse-serial to preserve 261 Hz tone: reverse={reverse} forward={forward}"
+    );
+}
+
+#[test]
+fn cross_oscillator_ring_mod_generates_sum_and_difference_sidebands_with_muted_modulator() {
+    let patch = SynthPatch {
+        oscillator_a_waveform: Waveform::Sine,
+        oscillator_a_level: 0.8,
+        oscillator_a_warp_mode: WarpMode::RmOsc,
+        oscillator_a_warp_amount: 1.0,
+        oscillator_b_waveform: Waveform::Sine,
+        // Modulator is muted at the mixer fader; cross-oscillator RM still
+        // evaluates its pre-fader output.
+        oscillator_b_level: 0.0,
+        // +7 semitones separates carrier (440 Hz), modulator (~659.26 Hz),
+        // difference (~219.26 Hz) and sum (~1099.26 Hz) sidebands cleanly.
+        oscillator_b_semitones: 7.0,
+        oscillator_c_level: 0.0,
+        unison_voices: 1,
+        filter_cutoff: 18_000.0,
+        filter_resonance: 0.0,
+        attack: 0.001,
+        sustain: 1.0,
+        ..Default::default()
+    };
+    let mut synth = OpenSynth::new(patch);
+    synth.note_on(0, 69, 127);
+    let mut pcm = Vec::with_capacity(9_600);
+    for _ in 0..9_600 {
+        pcm.push(f64::from(synth.next_stereo(48_000)[0]));
+    }
+    let body = &pcm[1_200..];
+    let mag = |freq: f64| {
+        let mut re = 0.0_f64;
+        let mut im = 0.0_f64;
+        let w = std::f64::consts::TAU * freq / 48_000.0;
+        for (i, &s) in body.iter().enumerate() {
+            let (si, co) = (w * i as f64).sin_cos();
+            re += s * co;
+            im += s * si;
+        }
+        (re * re + im * im).sqrt() / body.len() as f64
+    };
+    let carrier_hz = 440.0;
+    let mod_hz = carrier_hz * 2.0_f64.powf(7.0 / 12.0);
+    let sum_band = mag(carrier_hz + mod_hz);
+    let diff_band = mag(mod_hz - carrier_hz);
+    let carrier = mag(carrier_hz);
+    let modulator = mag(mod_hz);
+    assert!(
+        sum_band > 0.01 && diff_band > 0.01,
+        "expected strong RM sum/diff sidebands: sum={sum_band} diff={diff_band}"
+    );
+    assert!(
+        sum_band > carrier * 15.0 && sum_band > modulator * 15.0,
+        "expected DSB-SC carrier & modulator suppression: sum={sum_band} carrier={carrier} mod={modulator}"
+    );
+}
+
+#[test]
+fn initial_mod_wheel_seeds_channels_on_construction_and_reset_until_overridden() {
+    let mut patch = SynthPatch {
+        oscillator_a_waveform: Waveform::Saw,
+        oscillator_a_level: 0.7,
+        oscillator_b_level: 0.0,
+        oscillator_c_level: 0.0,
+        unison_voices: 1,
+        filter_cutoff: 120.0,
+        filter_resonance: 0.1,
+        attack: 0.001,
+        sustain: 1.0,
+        initial_mod_wheel: 0.75,
+        ..Default::default()
+    };
+    patch.mod_routes.push(ModRoute {
+        source: ModSource::ModWheel,
+        destination: ModDestination::FilterCutoff,
+        amount: 0.8,
+        ..ModRoute::default()
+    });
+    let mut synth = OpenSynth::new(patch.clone());
+    assert!((synth.mod_wheel[0] - 0.75).abs() < 1e-12);
+    synth.note_on(0, 48, 100);
+    let seeded: Vec<f32> = (0..1_024).map(|_| synth.next_stereo(48_000)[0]).collect();
+
+    // Live MIDI CC1 overrides the initial seed.
+    synth.set_mod_wheel(0, 0);
+    assert_eq!(synth.mod_wheel[0], 0.0);
+
+    // Reset restores the patch's initial mod-wheel seed for clean seek/replay.
+    synth.reset();
+    assert!((synth.mod_wheel[0] - 0.75).abs() < 1e-12);
+    synth.note_on(0, 48, 100);
+    let after_reset: Vec<f32> = (0..1_024).map(|_| synth.next_stereo(48_000)[0]).collect();
+    assert_eq!(seeded, after_reset);
+
+    // Compare against a zero-seeded instance to confirm the seed affects PCM.
+    let mut zero_patch = patch;
+    zero_patch.initial_mod_wheel = 0.0;
+    let mut zero_synth = OpenSynth::new(zero_patch);
+    zero_synth.note_on(0, 48, 100);
+    let zero_pcm: Vec<f32> = (0..1_024)
+        .map(|_| zero_synth.next_stereo(48_000)[0])
+        .collect();
+    assert_ne!(seeded, zero_pcm);
 }
 
 #[test]
@@ -6904,13 +7076,14 @@ fn fx_modulation_routes_roundtrip_through_params_and_json() {
 
 #[test]
 fn fx_param_numeric_abi_is_append_only() {
-    assert_eq!(FxParam::ALL.len(), 32);
+    assert_eq!(FxParam::ALL.len(), 33);
     assert_eq!(fx_param_from_value(26.0), FxParam::DelayTime);
     assert_eq!(fx_param_from_value(27.0), FxParam::ReverbSize);
     assert_eq!(fx_param_from_value(28.0), FxParam::Band1Makeup);
     assert_eq!(fx_param_from_value(29.0), FxParam::Band2Makeup);
     assert_eq!(fx_param_from_value(30.0), FxParam::Band3Makeup);
     assert_eq!(fx_param_from_value(31.0), FxParam::MultibandThreshold);
+    assert_eq!(fx_param_from_value(32.0), FxParam::Variation);
     for (index, parameter) in FxParam::ALL.iter().enumerate() {
         assert_eq!(fx_param_from_value(index as f64), *parameter);
         assert!(!parameter.native_name().is_empty());
@@ -9658,7 +9831,15 @@ fn discrete_schema_controls_match_physical_writes_for_every_recognized_key() {
     assert!(discrete_automation_domain("lfo.shape.points").is_none());
     assert_eq!(normalized_param_to_physical("lfo.shape.points", 0.5), 0.5);
     assert_eq!(physical_param_to_normalized("lfo.shape.points", 3.0), None);
-    assert_eq!(physical_param_to_normalized("filter.routing", 1.5), None);
+    assert_eq!(physical_param_to_normalized("filter2.enabled", 1.5), None);
+    assert_eq!(
+        physical_param_to_normalized("filter.routing", 1.0),
+        Some(0.5)
+    );
+    assert_eq!(
+        physical_param_to_normalized("filter.routing", 2.0),
+        Some(1.0)
+    );
 }
 
 #[test]

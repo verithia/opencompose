@@ -274,7 +274,7 @@ There are two filters, each with its own model and mode, plus a filter envelope.
 | `filter.variation`, `filter2.variation` | feedback damping for damped comb models, 0–1 |
 | `filter.keytrack`, `filter.keytrack.origin` | cutoff follows pitch; origin in MIDI notes |
 | `filter.env.amount` | filter envelope depth, −8…+8 |
-| `filter.routing` | `0` serial (A→F1→F2), `1` parallel |
+| `filter.routing` | `0` serial (F1→F2), `1` parallel, `2` reverse serial (F2→F1) |
 | `filter2.*` | second filter; `filter2.enabled` (0/1) switches it on |
 
 Each output fader applies its squared value to the filtered signal before the

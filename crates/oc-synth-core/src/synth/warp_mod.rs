@@ -518,8 +518,8 @@ mod tests {
 /// The two other oscillator slots in ascending order.
 pub(super) fn cross_oscillator_source(mode: WarpMode, carrier: usize) -> Option<usize> {
     let slot = match mode {
-        WarpMode::PdOsc | WarpMode::AmOsc => 0,
-        WarpMode::PdOsc2 | WarpMode::AmOsc2 => 1,
+        WarpMode::PdOsc | WarpMode::AmOsc | WarpMode::RmOsc => 0,
+        WarpMode::PdOsc2 | WarpMode::AmOsc2 | WarpMode::RmOsc2 => 1,
         _ => return None,
     };
     Some([[1, 2], [0, 2], [0, 1]][carrier][slot])
@@ -578,12 +578,29 @@ impl CrossOscillatorWarp {
             let tap = history.current[source];
             match mode {
                 WarpMode::PdOsc | WarpMode::PdOsc2 => {
-                    // The PD amount already has the fourth-power knob curve.
+                    // Phase-distortion depth in wavetable cycles; the amount
+                    // already applies the fourth-power taper so low knob
+                    // travel remains fine while full travel reaches +/-8 cycles.
                     let depth = 8.0 * amount;
                     result.phase += depth * tap;
                     result.phase_step += depth * (tap - history.previous[source]);
                 }
-                WarpMode::AmOsc | WarpMode::AmOsc2 => result.gain *= 1.0 + 2.0 * amount * tap,
+                WarpMode::AmOsc | WarpMode::AmOsc2 => {
+                    // Amplitude modulation retains the carrier term (1.0) and
+                    // adds symmetric sidebands at f_c +/- f_m; factor 2.0 gives
+                    // 100% modulation index at mid-travel (amount = 0.5) and
+                    // polarity-inverting over-modulation above 0.5.
+                    result.gain *= 1.0 + 2.0 * amount * tap;
+                }
+                WarpMode::RmOsc | WarpMode::RmOsc2 => {
+                    // Four-quadrant DSB-SC ring modulation crossfaded with the
+                    // dry carrier: y = (1 - a) * c + a * (c * m) = c * (1 + a * (m - 1)).
+                    // At full depth (a = 1.0) the carrier is suppressed and only
+                    // the sum/difference sidebands (f_c +/- f_m) remain; with a
+                    // zero modulator the gain collapses to (1 - a), consistent
+                    // with the unconnected RM gain law.
+                    result.gain *= 1.0 + amount * (tap - 1.0);
+                }
                 _ => {}
             }
         }
@@ -624,8 +641,25 @@ mod cross_oscillator_tests {
                     history,
                 );
                 assert_eq!(amplitude.gain, 1.0 + 2.0 * knob * second);
+                let ring = CrossOscillatorWarp::resolve(
+                    carrier,
+                    [
+                        (WarpMode::RmOsc, amount_curve(WarpMode::RmOsc, knob)),
+                        (WarpMode::RmOsc2, amount_curve(WarpMode::RmOsc2, 1.0)),
+                    ],
+                    history,
+                );
+                assert!((ring.gain - (1.0 + knob * (first - 1.0)) * second).abs() < 1e-12);
             }
         }
+        // At zero modulator signal, RM crossfade reduces to (1 - amount).
+        let silent = CrossOscillatorHistory::default();
+        let dry_fade = CrossOscillatorWarp::resolve(
+            0,
+            [(WarpMode::RmOsc, 0.75), (WarpMode::Off, 0.0)],
+            silent,
+        );
+        assert!((dry_fade.gain - 0.25).abs() < 1e-12);
         history.publish([f64::NAN, f64::INFINITY, 0.0]);
         assert_eq!(history.current, [0.0; 3]);
     }
