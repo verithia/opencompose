@@ -27,6 +27,8 @@ pub const LATENCY_SAMPLES: usize = FFT_SIZE / 2;
 const MAX_SOURCE_FRAMES: usize = 4096;
 /// Maximum analysis hops retained for one patch across its three slots.
 const MAX_PATCH_FRAMES: usize = 8192;
+/// Hard decoded PCM frame ceiling (60 s @ 48 kHz) so untrusted long files stay bounded.
+const MAX_DECODED_PCM_FRAMES: usize = 60 * 48_000;
 /// Bound the interleaved PCM allocation for multichannel inputs as well.
 const MAX_DECODED_CHANNEL_EQUIVALENTS: usize = 8;
 
@@ -90,7 +92,8 @@ impl PreparedSpectral {
                 cause: SynthSourceError::Spectral(cause),
             })
         };
-        for (slot, waveform) in patch.waveforms().into_iter().enumerate() {
+        let waveforms = patch.waveforms();
+        for (slot, waveform) in waveforms.into_iter().enumerate() {
             if waveform != Waveform::Spectral {
                 continue;
             }
@@ -110,7 +113,36 @@ impl PreparedSpectral {
                 prepared.sources[slot] = Some(source);
                 continue;
             }
-            match SpectralSource::load_with_budget(asset, &mut remaining) {
+            // Count remaining distinct uncached spectral assets so multi-slot long
+            // patches share the patch frame budget fairly instead of letting slot 0
+            // exhaust all frames.
+            let mut distinct_remaining = 1usize;
+            for later in (slot + 1)..3 {
+                if waveforms[later] != Waveform::Spectral {
+                    continue;
+                }
+                let Some(later_path) = patch.spectral[later]
+                    .as_ref()
+                    .map(|s| &s.sample)
+                    .filter(|p| !p.as_os_str().is_empty())
+                else {
+                    continue;
+                };
+                let already_seen = (0..later).any(|prev| {
+                    waveforms[prev] == Waveform::Spectral
+                        && patch.spectral[prev]
+                            .as_ref()
+                            .is_some_and(|s| s.sample == *later_path)
+                });
+                if !already_seen {
+                    distinct_remaining += 1;
+                }
+            }
+            let max_for_slot = remaining
+                .saturating_sub(distinct_remaining - 1)
+                .min(MAX_SOURCE_FRAMES);
+            let slot_cap = (remaining / distinct_remaining).max(2).min(max_for_slot);
+            match SpectralSource::load_with_slot_cap(asset, &mut remaining, slot_cap) {
                 Ok(source) => prepared.sources[slot] = Some(Arc::new(source)),
                 Err(cause) => report(slot, cause)?,
             }
@@ -188,7 +220,22 @@ pub struct SpectralPatch {
     pub low_hz: f64,
     pub high_hz: f64,
     pub band_smooth: bool,
+    /// Linear source gain calibration (1.0 default; imported presets apply
+    /// sample-oscillator level scaling here without changing native defaults).
+    #[serde(
+        default = "default_spectral_gain",
+        skip_serializing_if = "is_default_spectral_gain"
+    )]
+    pub gain: f64,
     pub seed: u64,
+}
+
+fn default_spectral_gain() -> f64 {
+    1.0
+}
+
+fn is_default_spectral_gain(value: &f64) -> bool {
+    (*value - 1.0).abs() <= f64::EPSILON
 }
 
 /// Load-time STFT of one source sample.
@@ -212,12 +259,25 @@ impl SpectralSource {
 
     fn load_with_budget(path: &Path, remaining: &mut usize) -> Result<Self, SpectralSourceError> {
         let limit = (*remaining).min(MAX_SOURCE_FRAMES);
+        Self::load_with_slot_cap(path, remaining, limit)
+    }
+
+    fn load_with_slot_cap(
+        path: &Path,
+        remaining: &mut usize,
+        slot_cap: usize,
+    ) -> Result<Self, SpectralSourceError> {
+        let limit = (*remaining).min(slot_cap).min(MAX_SOURCE_FRAMES);
         if limit == 0 {
             return Err(SpectralSourceError::BudgetExceeded);
         }
-        // The final window may leave a trailing partial hop. Pass the inverse
-        // of the frame-count formula to the decoder, before it grows PCM.
-        let max_pcm_frames = FFT_SIZE + HOP * limit - 1;
+        // Only allow strided decimation when the caller granted at least two
+        // frames (and bound decoded PCM to 60 s @ 48 kHz against untrusted files).
+        let max_pcm_frames = if limit >= 2 {
+            MAX_DECODED_PCM_FRAMES
+        } else {
+            FFT_SIZE + HOP * limit - 1
+        };
         let sample = decode_sample_with_frame_limit(
             path,
             max_pcm_frames,
@@ -228,6 +288,9 @@ impl SpectralSource {
             FrameLimitedDecodeError::Decode(error) => SpectralSourceError::Decode(error),
         })?;
         let channels = sample.channels();
+        // Equal-power channel fold (1 / sqrt(C)) preserves broadband stereo RMS
+        // instead of dropping uncorrelated stereo content by 3 dB.
+        let inv_scale = 1.0 / (channels.max(1) as f64).sqrt();
         let source = Self::analyze(
             sample.frame_count(),
             f64::from(sample.rate()),
@@ -235,7 +298,7 @@ impl SpectralSource {
                 let sum: f64 = (0..channels)
                     .map(|ch| f64::from(sample.at(frame, ch)))
                     .sum();
-                sum / channels as f64
+                sum * inv_scale
             },
             limit,
         )?;
@@ -252,10 +315,26 @@ impl SpectralSource {
         if pcm_frames == 0 {
             return Err(SpectralSourceError::Decode("sample has no frames".into()));
         }
-        let frames = pcm_frames.saturating_sub(FFT_SIZE) / HOP + 1;
-        if frames > max_frames {
+        if max_frames == 0 || pcm_frames > MAX_DECODED_PCM_FRAMES {
             return Err(SpectralSourceError::BudgetExceeded);
         }
+        let raw_frames = pcm_frames.saturating_sub(FFT_SIZE) / HOP + 1;
+        if raw_frames > max_frames && max_frames < 2 {
+            return Err(SpectralSourceError::BudgetExceeded);
+        }
+        // Long sources decimate stored STFT frames by an integer stride while
+        // keeping each phase-advance pair one analysis hop apart to avoid phase
+        // aliasing and hold memory strictly within the patch frame budget.
+        let stride = if raw_frames <= max_frames {
+            1
+        } else {
+            raw_frames.div_ceil(max_frames)
+        };
+        let frames = if stride == 1 {
+            raw_frames
+        } else {
+            (raw_frames - 1) / stride + 1
+        };
         let bins = frames
             .checked_mul(BINS)
             .ok_or(SpectralSourceError::BudgetExceeded)?;
@@ -269,57 +348,103 @@ impl SpectralSource {
         let mut buffer = [Complex::new(0.0, 0.0); FFT_SIZE];
         let mut scratch = allocate(fft.get_inplace_scratch_len(), Complex::new(0.0, 0.0))?;
         let mut previous = [Complex::new(0.0, 0.0); BINS];
-        // Even a single stored frame can estimate its initial frequency from
-        // the next analysis hop, padded with zeros past the end of the source.
-        for frame in 0..frames.max(2) {
-            let start = frame * HOP;
-            for index in 0..FFT_SIZE {
-                let position = start + index;
-                let value = if position < pcm_frames {
-                    pcm_at(position)
-                } else {
-                    0.0
-                };
-                if !value.is_finite() {
-                    return Err(SpectralSourceError::InvalidPcm);
+        if stride == 1 {
+            // Even a single stored frame can estimate its initial frequency from
+            // the next analysis hop, padded with zeros past the end of the source.
+            for frame in 0..frames.max(2) {
+                let start = frame * HOP;
+                for index in 0..FFT_SIZE {
+                    let position = start + index;
+                    let value = if position < pcm_frames {
+                        pcm_at(position)
+                    } else {
+                        0.0
+                    };
+                    if !value.is_finite() {
+                        return Err(SpectralSourceError::InvalidPcm);
+                    }
+                    buffer[index] = Complex::new(value * window[index], 0.0);
                 }
-                buffer[index] = Complex::new(value * window[index], 0.0);
-            }
-            fft.process_with_scratch(&mut buffer, &mut scratch);
-            let mut flux = 0.0;
-            let mut total = 0.0;
-            for bin in 0..BINS {
-                let value = buffer[bin];
-                let index = frame * BINS + bin;
-                let magnitude = value.norm();
-                if magnitude > f64::from(f32::MAX) {
-                    return Err(SpectralSourceError::InvalidPcm);
+                fft.process_with_scratch(&mut buffer, &mut scratch);
+                let mut flux = 0.0;
+                let mut total = 0.0;
+                for bin in 0..BINS {
+                    let value = buffer[bin];
+                    let index = frame * BINS + bin;
+                    let magnitude = value.norm();
+                    if magnitude > f64::from(f32::MAX) {
+                        return Err(SpectralSourceError::InvalidPcm);
+                    }
+                    if frame < frames {
+                        magnitudes[index] = magnitude as f32;
+                        phases[index] = value.arg() as f32;
+                    }
+                    if frame > 0 {
+                        let expected = TAU * bin as f64 * HOP as f64 / FFT_SIZE as f64;
+                        let delta = value * previous[bin].conj();
+                        let advance = if delta == Complex::new(0.0, 0.0) {
+                            expected
+                        } else {
+                            expected + wrap_pi(delta.arg() - expected)
+                        } as f32;
+                        if frame == 1 {
+                            advances[bin] = advance;
+                        }
+                        if frame < frames {
+                            advances[index] = advance;
+                        }
+                        let previous_magnitude = magnitudes[(frame - 1) * BINS + bin] as f64;
+                        flux += (magnitude - previous_magnitude).max(0.0);
+                        total += magnitude;
+                    }
+                    previous[bin] = value;
                 }
                 if frame < frames {
-                    magnitudes[index] = magnitude as f32;
-                    phases[index] = value.arg() as f32;
+                    transients[frame] = frame > 0 && flux > total * 0.35;
                 }
-                if frame > 0 {
+            }
+        } else {
+            let mut next_buf = [Complex::new(0.0, 0.0); FFT_SIZE];
+            for frame in 0..frames {
+                let start = frame * stride * HOP;
+                for index in 0..FFT_SIZE {
+                    let p0 = start + index;
+                    let v0 = if p0 < pcm_frames { pcm_at(p0) } else { 0.0 };
+                    let p1 = start + HOP + index;
+                    let v1 = if p1 < pcm_frames { pcm_at(p1) } else { 0.0 };
+                    if !v0.is_finite() || !v1.is_finite() {
+                        return Err(SpectralSourceError::InvalidPcm);
+                    }
+                    buffer[index] = Complex::new(v0 * window[index], 0.0);
+                    next_buf[index] = Complex::new(v1 * window[index], 0.0);
+                }
+                fft.process_with_scratch(&mut buffer, &mut scratch);
+                fft.process_with_scratch(&mut next_buf, &mut scratch);
+                let mut flux = 0.0;
+                let mut total = 0.0;
+                for bin in 0..BINS {
+                    let v0 = buffer[bin];
+                    let v1 = next_buf[bin];
+                    let index = frame * BINS + bin;
+                    let magnitude = v0.norm();
+                    if magnitude > f64::from(f32::MAX) || v1.norm() > f64::from(f32::MAX) {
+                        return Err(SpectralSourceError::InvalidPcm);
+                    }
+                    magnitudes[index] = magnitude as f32;
+                    phases[index] = v0.arg() as f32;
                     let expected = TAU * bin as f64 * HOP as f64 / FFT_SIZE as f64;
-                    let delta = value * previous[bin].conj();
-                    let advance = if delta == Complex::new(0.0, 0.0) {
+                    let delta = v1 * v0.conj();
+                    advances[index] = if delta == Complex::new(0.0, 0.0) {
                         expected
                     } else {
                         expected + wrap_pi(delta.arg() - expected)
                     } as f32;
-                    if frame == 1 {
-                        advances[bin] = advance;
+                    if frame > 0 {
+                        let prev_mag = magnitudes[(frame - 1) * BINS + bin] as f64;
+                        flux += (magnitude - prev_mag).max(0.0);
+                        total += magnitude;
                     }
-                    if frame < frames {
-                        advances[index] = advance;
-                    }
-                    let previous_magnitude = magnitudes[(frame - 1) * BINS + bin] as f64;
-                    flux += (magnitude - previous_magnitude).max(0.0);
-                    total += magnitude;
                 }
-                previous[bin] = value;
-            }
-            if frame < frames {
                 transients[frame] = frame > 0 && flux > total * 0.35;
             }
         }
@@ -638,7 +763,7 @@ impl SpectralVoice {
         let write = self.write;
         // The inverse FFT is unnormalised and the two sqrt-Hann windows give a
         // Hann sum of 2 at 75% overlap, so scale by 1/(2 * FFT_SIZE).
-        let normalization = 0.5 / FFT_SIZE as f64;
+        let normalization = 0.5 * patch.gain / FFT_SIZE as f64;
         for index in 0..FFT_SIZE {
             let window = synthesis_window(index);
             let slot = (write + index) % FFT_SIZE;
@@ -864,6 +989,7 @@ mod tests {
             low_hz: 0.0,
             high_hz: 0.0,
             band_smooth: false,
+            gain: 1.0,
             seed: 1,
         }
     }
@@ -1114,13 +1240,13 @@ mod tests {
             prepared.sources[0].as_ref().unwrap(),
             prepared.sources[1].as_ref().unwrap()
         ));
-        let error = PreparedSpectral::prepare_with_budget(&synth_patch, 2, Err)
+        let error = PreparedSpectral::prepare_with_budget(&synth_patch, 1, Err)
             .err()
             .unwrap();
         assert_eq!(
             error,
             SynthSourcePreparationError::Oscillator {
-                slot: 2,
+                slot: 0,
                 cause: SynthSourceError::Spectral(SpectralSourceError::BudgetExceeded)
             }
         );
@@ -1191,5 +1317,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn spectral_long_source_decimates_with_unaliased_instantaneous_frequency() {
+        // A 30-second 440 Hz sine exceeds `MAX_SOURCE_FRAMES` (4096 hops @ 48 kHz = 21.8 s).
+        // Paired-frame strided STFT must fit within `MAX_SOURCE_FRAMES` while keeping
+        // the resynthesized frequency unaliased at 440 Hz.
+        let sr = 48_000.0;
+        let pcm_frames = 30 * 48_000;
+        let source = SpectralSource::analyze(
+            pcm_frames,
+            sr,
+            |i| (TAU * 440.0 * i as f64 / sr).sin(),
+            MAX_SOURCE_FRAMES,
+        )
+        .expect("30 s source should decimate inside MAX_SOURCE_FRAMES");
+        assert!(source.frames <= MAX_SOURCE_FRAMES);
+        assert!(source.frames >= 2_000);
+        let settings = patch();
+        let rendered = render(&source, &settings, 8_192, sr, 1.0);
+        let slice = &rendered[2_048..6_144];
+        let mut best_hz = 0.0;
+        let mut best_mag = 0.0;
+        for step in 0..=40 {
+            let hz = 420.0 + step as f64;
+            let (re, im) = slice
+                .iter()
+                .enumerate()
+                .fold((0.0, 0.0), |(re, im), (i, &s)| {
+                    let p = TAU * hz * i as f64 / sr;
+                    (re + s * p.cos(), im + s * p.sin())
+                });
+            let mag = re.hypot(im);
+            if mag > best_mag {
+                best_mag = mag;
+                best_hz = hz;
+            }
+        }
+        assert!(
+            (best_hz - 440.0).abs() <= 2.0,
+            "strided paired-frame STFT peak frequency should stay 440 Hz, got {best_hz} Hz"
+        );
     }
 }

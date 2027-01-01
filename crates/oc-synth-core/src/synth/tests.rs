@@ -1683,6 +1683,7 @@ fn source_patch(waveform: Waveform, sample: &std::path::Path) -> SynthPatch {
                 random_gain: 0.1,
                 reverse: false,
                 pitch_track: true,
+                gain: 1.0,
                 seed: 12_345,
             };
             patch.granular[0] = Some(settings);
@@ -1707,6 +1708,7 @@ fn source_patch(waveform: Waveform, sample: &std::path::Path) -> SynthPatch {
                 low_hz: 0.0,
                 high_hz: 0.0,
                 band_smooth: false,
+                gain: 1.0,
                 seed: 1,
             };
             patch.spectral[0] = Some(settings);
@@ -7316,6 +7318,7 @@ fn sampler_tone_patch(path: &std::path::Path, frames: usize) -> super::SynthPatc
                 unison: 1,
                 unison_detune_cents: 0.0,
                 unison_width: 0.0,
+                pitch_track: true,
                 // Slow SFZ release: any decay below comes from the voice envelope.
                 ampeg: crate::sampler::AmpEnvelope {
                     attack: 0.0,
@@ -8604,21 +8607,13 @@ fn inert_warp_families_are_off_or_a_flat_gain() {
         };
         assert_eq!(option.status, status, "{mode:?}");
     }
-    for mode in [
-        WarpMode::RmNoise,
-        WarpMode::RmSub,
-        WarpMode::RmFilt1,
-        WarpMode::RmFilt2,
-    ] {
-        for amount in [0.25, 0.5, 0.75] {
-            let rendered = warp_render(mode, amount);
-            assert!((correlation(&rendered, &off) - 1.0).abs() < 1.0e-9);
-            let expected = 1.0 - amount;
-            assert!(
-                (rms(&rendered) / rms(&off) - expected).abs() < 1.0e-6,
-                "{mode:?} at {amount} must be a flat 1-a gain"
-            );
-        }
+    // Cross-modulation RM from an inactive filter (`Filt2` disabled) collapses
+    // to `1 - amount`, preserving dry crossfade semantics on silence.
+    for amount in [0.25, 0.5, 0.75] {
+        let rendered = warp_render(WarpMode::RmFilt2, amount);
+        assert!((correlation(&rendered, &off) - 1.0).abs() < 1e-6);
+        let expected = 1.0 - amount;
+        assert!((rms(&rendered) / rms(&off) - expected).abs() < 1e-5);
     }
 }
 
@@ -12249,4 +12244,124 @@ fn mod_route_curves_quantized_octave_and_fx_slew_behave_accurately() {
     assert_eq!(synth.fx_chain.module_value(0, "mix"), Some(0.0));
     patch.decay = 32.0;
     assert!(patch.validate_state().is_ok());
+}
+
+#[test]
+fn fm_sub_and_noise_cross_mod_and_filter_warps_process_without_allocating() {
+    const RATE: u32 = 48_000;
+    // 1) Through-zero linear FM from Sub runs even when sub_level == 0 and produces sidebands.
+    let mut base = SynthPatch {
+        oscillator_a_waveform: Waveform::Sine,
+        oscillator_a_level: 0.8,
+        oscillator_b_level: 0.0,
+        oscillator_c_level: 0.0,
+        sub_level: 0.0,
+        sub_semitones: 0.0,
+        sub_waveform: SubShape::Sine,
+        unison_voices: 1,
+        filter_wet: 0.0,
+        attack: 0.0,
+        sustain: 1.0,
+        ..Default::default()
+    };
+    let mut fm_patch = base.clone();
+    fm_patch.oscillator_a_warp_mode = WarpMode::FmSub;
+    fm_patch.oscillator_a_warp_amount = 0.75;
+    let render_mono = |patch: SynthPatch| {
+        let mut synth = OpenSynth::new(patch);
+        let mut out = Vec::with_capacity(4_096);
+        let allocs = crate::test_alloc::operations(|| {
+            synth.note_on(0, 69, 100);
+            for _ in 0..4_096 {
+                out.push(synth.next_stereo(RATE)[0] as f64);
+            }
+        });
+        assert_eq!(allocs, 0);
+        out
+    };
+    let pure_sine = render_mono(base.clone());
+    let fm_sine = render_mono(fm_patch);
+    assert!(fm_sine.iter().all(|s| s.is_finite()));
+    let bin_mag = |samples: &[f64], hz: f64| {
+        let (re, im) = samples[1_024..]
+            .iter()
+            .enumerate()
+            .fold((0.0, 0.0), |(re, im), (i, &s)| {
+                let p = std::f64::consts::TAU * hz * i as f64 / f64::from(RATE);
+                (re + s * p.cos(), im + s * p.sin())
+            });
+        re.hypot(im) / (samples.len() - 1_024) as f64
+    };
+    // 440 Hz carrier modulated by 440 Hz Sub generates 880 Hz and 1320 Hz FM sidebands.
+    assert!(bin_mag(&pure_sine, 880.0) < 0.005);
+    assert!(bin_mag(&fm_sine, 880.0) > 0.03);
+    assert!(bin_mag(&fm_sine, 1_320.0) > 0.005);
+
+    // 2) FilterLpf / FilterHpf attenuate stopband cleanly on a bright sawtooth.
+    base.oscillator_a_waveform = Waveform::Saw;
+    let bright = render_mono(base.clone());
+    let mut lpf = base.clone();
+    lpf.oscillator_a_warp_mode = WarpMode::FilterLpf;
+    lpf.oscillator_a_warp_amount = 0.2; // ~80 Hz
+    let lpf_out = render_mono(lpf);
+    let mut hpf = base;
+    hpf.oscillator_a_warp_mode = WarpMode::FilterHpf;
+    hpf.oscillator_a_warp_amount = 0.7; // ~2.56 kHz
+    let hpf_out = render_mono(hpf);
+    assert!(
+        bin_mag(&lpf_out, 4_400.0) < bin_mag(&bright, 4_400.0) * 0.05,
+        "FilterLpf must heavily attenuate 4.4 kHz harmonics"
+    );
+    assert!(
+        bin_mag(&hpf_out, 440.0) < bin_mag(&bright, 440.0) * 0.1,
+        "FilterHpf must heavily attenuate 440 Hz fundamental"
+    );
+}
+
+#[test]
+fn wavetable_accepts_frame_aligned_int16_double_size_header_and_rejects_ragged_truncation() {
+    let dir = std::env::temp_dir().join(format!("opencompose-wt-hdr-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let build_wav = |name: &str, actual_frames: usize, declared_data_bytes: u32| {
+        let path = dir.join(name);
+        let payload_bytes = actual_frames * 2;
+        let riff_size = (36 + payload_bytes) as u32;
+        let mut bytes = Vec::with_capacity(44 + payload_bytes);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&riff_size.to_le_bytes());
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // mono
+        bytes.extend_from_slice(&44_100u32.to_le_bytes());
+        bytes.extend_from_slice(&88_200u32.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&declared_data_bytes.to_le_bytes());
+        for i in 0..actual_frames {
+            let s = ((std::f64::consts::TAU * i as f64 / WAVETABLE_SIZE as f64).sin() * 20_000.0)
+                as i16;
+            bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    let valid_double = build_wav(
+        "double.wav",
+        3 * WAVETABLE_SIZE,
+        (3 * WAVETABLE_SIZE * 4) as u32,
+    );
+    let loaded = CustomWavetable::load_imported(valid_double.to_str().unwrap())
+        .expect("exact 2x frame-aligned int16 header should load 3 frames");
+    assert_eq!(loaded.frame_count, 3);
+    assert_eq!(loaded.frame_size, WAVETABLE_SIZE);
+
+    let ragged = build_wav("ragged.wav", 5_000, 20_000);
+    assert!(
+        CustomWavetable::load_imported(ragged.to_str().unwrap()).is_err(),
+        "ragged truncated WAV must still fail"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

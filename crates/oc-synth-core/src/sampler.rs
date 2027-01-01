@@ -158,8 +158,20 @@ pub struct SampleRegion {
     /// `kParamUnisonStereo`).
     #[serde(default)]
     pub unison_width: f64,
+    /// When false, playback ignores the MIDI note distance from `pitch_keycenter`
+    /// while preserving explicit `tune_cents` and live pitch modulation.
+    #[serde(default = "default_pitch_track", skip_serializing_if = "is_true")]
+    pub pitch_track: bool,
     #[serde(default)]
     pub ampeg: AmpEnvelope,
+}
+
+fn default_pitch_track() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 fn unison_default() -> u32 {
@@ -1254,6 +1266,7 @@ fn finish_region(
         unison: unison_default(),
         unison_detune_cents: 0.0,
         unison_width: 0.0,
+        pitch_track: true,
         ampeg: AmpEnvelope {
             attack: raw.ampeg_attack.unwrap_or(0.0).max(0.0),
             decay: raw.ampeg_decay.unwrap_or(0.0).max(0.0),
@@ -1743,6 +1756,7 @@ pub fn patch_from_params_in(
                 unison: 1,
                 unison_detune_cents: 0.0,
                 unison_width: 0.0,
+                pitch_track: true,
                 ampeg: AmpEnvelope::default(),
             }],
             sfz: None,
@@ -1791,6 +1805,7 @@ struct RuntimeRegion {
     unison: u32,
     unison_detune_cents: f64,
     unison_width: f64,
+    pitch_track: bool,
     envelope: AmpEnvelope,
 }
 
@@ -2335,6 +2350,7 @@ impl PreparedSampler {
                 unison: spec.unison.max(1),
                 unison_detune_cents: spec.unison_detune_cents,
                 unison_width: spec.unison_width.clamp(0.0, 1.0),
+                pitch_track: spec.pitch_track,
                 envelope: spec.ampeg,
             });
         }
@@ -2470,8 +2486,12 @@ impl Sampler {
             VelocityCurve::Linear => 1.0 - (1.0 - velocity_gain) * (region.amp_veltrack / 100.0),
             VelocityCurve::Preset => velocity_gain.powf(2.0 * region.amp_veltrack / 100.0),
         };
-        let base_ratio =
-            2f64.powf((f64::from(note) - region.root + region.tune_cents / 100.0) / 12.0);
+        let semitones = if region.pitch_track {
+            f64::from(note) - region.root + region.tune_cents / 100.0
+        } else {
+            region.tune_cents / 100.0
+        };
+        let base_ratio = 2f64.powf(semitones / 12.0);
         let envelope = region.envelope;
         let asset_rate = region.sample.rate;
         let start = region.start as f64;
@@ -3358,6 +3378,7 @@ mod tests {
             unison: 1,
             unison_detune_cents: 0.0,
             unison_width: 0.0,
+            pitch_track: true,
             ampeg: AmpEnvelope {
                 attack: 0.0,
                 decay: 0.0,

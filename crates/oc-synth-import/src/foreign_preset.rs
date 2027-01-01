@@ -371,6 +371,12 @@ impl ForeignPreset {
                 }
                 "SampleOsc" | "MultiSampleOsc" => {
                     a_sample = true;
+                    patch.oscillator_a_warp_mode = warp_mode(mode);
+                    patch.oscillator_a_warp_amount = warp_amount(mode, "");
+                    patch.oscillator_a_warp_var = warp_var(mode, "");
+                    patch.oscillator_a_warp2_mode = warp_mode2(mode);
+                    patch.oscillator_a_warp2_amount = warp_amount(mode, "2");
+                    patch.oscillator_a_warp2_var = warp_var(mode, "2");
                     if wants_sample(0, kind, osc_a, a_level) {
                         mapped_samples[0] = add_sample_layer(
                             &mut sample_patch,
@@ -388,6 +394,7 @@ impl ForeignPreset {
                     if let Some(settings) = granular_patch(
                         kind,
                         mode,
+                        osc_a,
                         content_root,
                         "oscillator A",
                         source_seed,
@@ -403,6 +410,7 @@ impl ForeignPreset {
                     if let Some(settings) = spectral_patch(
                         kind,
                         mode,
+                        osc_a,
                         content_root,
                         "oscillator A",
                         source_seed,
@@ -456,6 +464,12 @@ impl ForeignPreset {
                 }
                 "SampleOsc" | "MultiSampleOsc" => {
                     b_sample = true;
+                    patch.oscillator_b_warp_mode = warp_mode(mode);
+                    patch.oscillator_b_warp_amount = warp_amount(mode, "");
+                    patch.oscillator_b_warp_var = warp_var(mode, "");
+                    patch.oscillator_b_warp2_mode = warp_mode2(mode);
+                    patch.oscillator_b_warp2_amount = warp_amount(mode, "2");
+                    patch.oscillator_b_warp2_var = warp_var(mode, "2");
                     if wants_sample(1, kind, osc_b, b_level) {
                         mapped_samples[1] = add_sample_layer(
                             &mut sample_patch,
@@ -473,6 +487,7 @@ impl ForeignPreset {
                     if let Some(settings) = granular_patch(
                         kind,
                         mode,
+                        osc_b,
                         content_root,
                         "oscillator B",
                         source_seed,
@@ -488,6 +503,7 @@ impl ForeignPreset {
                     if let Some(settings) = spectral_patch(
                         kind,
                         mode,
+                        osc_b,
                         content_root,
                         "oscillator B",
                         source_seed,
@@ -556,6 +572,12 @@ impl ForeignPreset {
                 }
                 "SampleOsc" | "MultiSampleOsc" => {
                     c_sample = true;
+                    patch.oscillator_c_warp_mode = warp_mode(mode);
+                    patch.oscillator_c_warp_amount = warp_amount(mode, "");
+                    patch.oscillator_c_warp_var = warp_var(mode, "");
+                    patch.oscillator_c_warp2_mode = warp_mode2(mode);
+                    patch.oscillator_c_warp2_amount = warp_amount(mode, "2");
+                    patch.oscillator_c_warp2_var = warp_var(mode, "2");
                     if wants_sample(2, kind, osc_c, c_level) {
                         mapped_samples[2] = add_sample_layer(
                             &mut sample_patch,
@@ -573,6 +595,7 @@ impl ForeignPreset {
                     if let Some(settings) = granular_patch(
                         kind,
                         mode,
+                        osc_c,
                         content_root,
                         "oscillator C",
                         source_seed,
@@ -588,6 +611,7 @@ impl ForeignPreset {
                     if let Some(settings) = spectral_patch(
                         kind,
                         mode,
+                        osc_c,
                         content_root,
                         "oscillator C",
                         source_seed,
@@ -1145,11 +1169,15 @@ impl ForeignPreset {
                 lfo_rate_route || macro_value_route || destination_module == "RoutingSlot";
             let oscillator_control =
                 oscillator_route_control(destination_module, destination_param);
-            let wavetable_control = destination_module == "Oscillator"
-                && matches!(
-                    destination_param,
-                    "kParamTablePos" | "kParamWarp" | "kParamWarp2"
-                );
+            let wavetable_control =
+                destination_module == "Oscillator" && destination_param == "kParamTablePos";
+            let sample_warp_control =
+                matches!(
+                    destination_module,
+                    "Oscillator" | "SampleOsc" | "MultiSampleOsc"
+                ) && matches!(destination_param, "kParamWarp" | "kParamWarp2");
+            let warp_only_wt = destination_module == "Oscillator"
+                && matches!(destination_param, "kParamWarp" | "kParamWarp2");
             let sample_level = oscillator_slot.filter(|&index| {
                 mapped_samples[index]
                     && source_mode.is_some_and(|kind| route.targets_sample_level(index, kind))
@@ -1193,12 +1221,16 @@ impl ForeignPreset {
                             && oscillator_slot.is_none_or(|index| {
                                 (native_oscillators[index] && !is_sample_mode(destination_module))
                                     || (mapped_samples[index]
-                                        && oscillator_control.is_some_and(
+                                        && (oscillator_control.is_some_and(
                                             OscillatorRouteControl::supports_sample_layer,
-                                        ))
+                                        ) || sample_warp_control))
                             })
                             && (!wavetable_control
                                 || source_mode.is_none_or(|kind| kind == "WTOsc"))
+                            && (!warp_only_wt
+                                || source_mode.is_none_or(|kind| {
+                                    matches!(kind, "WTOsc" | "SampleOsc" | "MultiSampleOsc")
+                                }))
                             && (!matches!(oscillator_control, Some(OscillatorRouteControl::Detune))
                                 || source_mode == Some("WTOsc"))
                     })
@@ -1761,7 +1793,9 @@ fn add_sample_layer(
     content_root: Option<&Path>,
     diagnostics: &mut ImportDiagnostics,
 ) -> bool {
-    let Some(mut layer) = sample_layer_patch(kind, mode, content_root, label, diagnostics) else {
+    let Some(mut layer) =
+        sample_layer_patch(kind, mode, oscillator, content_root, label, diagnostics)
+    else {
         return false;
     };
     // Keep the decoded channels. Summing them here destroys stereo images
@@ -1854,14 +1888,14 @@ fn sample_reference(mode: &Value) -> Option<&str> {
 }
 
 /// Resolve the file-backed source shared by the granular and spectral modes.
-/// Returns the sample path, root note and static start position in seconds.
+/// Returns the sample path, root note, base trim start (seconds), and total duration (seconds).
 fn source_asset(
     kind: &str,
     mode: &Value,
     content_root: Option<&Path>,
     label: &str,
     diagnostics: &mut ImportDiagnostics,
-) -> Option<(PathBuf, f64, f64)> {
+) -> Option<(PathBuf, f64, f64, f64)> {
     let raw = sample_reference(mode);
     let Some(raw) = raw else {
         if mode.get("embedded_audio").is_some() {
@@ -1872,9 +1906,16 @@ fn source_asset(
                 ),
             );
         } else {
-            diagnostics.missing_source(
+            // An empty unassigned slot has no file reference to load; silence
+            // just this oscillator with an advisory warning instead of failing the preset.
+            diagnostics.record(
                 format!("oscillator:{kind}"),
-                format!("{label} {kind} has no sample path"),
+                format!("{label} {kind} has no assigned sample; the oscillator is silent."),
+                ImportContext {
+                    kind: ImportWarningKind::Approximation,
+                    activity: ImportActivity::Inactive,
+                    scope: ImportScope::Oscillator,
+                },
             );
         }
         return None;
@@ -1898,13 +1939,105 @@ fn source_asset(
         .and_then(number_as_i64)
         .unwrap_or(44_100)
         .max(1) as f64;
-    let position = mode
+    let trim_head = mode
         .get("trimHead")
         .and_then(number_as_i64)
         .unwrap_or(0)
         .max(0) as f64
         / rate;
-    Some((sample, root_note, position))
+    let duration = mode
+        .get("numFrames")
+        .and_then(number_as_i64)
+        .filter(|&frames| frames > 0)
+        .map(|frames| frames as f64 / rate)
+        .unwrap_or(1.0);
+    Some((sample, root_note, trim_head, duration))
+}
+
+/// Resolve playhead position, loop window, scan speed (source durations/sec),
+/// and pitch tracking shared by `GranularOsc` and `SpectralOsc`.
+fn source_playhead_settings(
+    mode: &Value,
+    oscillator: Option<&Value>,
+    trim_head: f64,
+    duration: f64,
+) -> (f64, f64, f64, bool, f64, bool) {
+    let params = Some(mode);
+    let start_pct = plain_num(params, "kParamStart")
+        .or_else(|| plain_num(params, "kParamPosition"))
+        .or_else(|| plain_num(oscillator, "kParamStart"))
+        .or_else(|| plain_num(oscillator, "kParamPosition"))
+        .unwrap_or(0.0)
+        .clamp(0.0, 100.0)
+        / 100.0;
+    let position = (trim_head + start_pct * (duration - trim_head).max(0.0))
+        .clamp(0.0, oc_device_schema::granular::POSITION.max);
+    let loop_mode =
+        plain_str(params, "kParamLoopMode").or_else(|| plain_str(oscillator, "kParamLoopMode"));
+    let (loop_start, loop_end, ping_pong) = match loop_mode {
+        Some("kForward") | Some("kPingPong") => {
+            let ls = plain_num(params, "kParamLoopStart")
+                .or_else(|| plain_num(oscillator, "kParamLoopStart"))
+                .unwrap_or(0.0)
+                .clamp(0.0, 100.0)
+                / 100.0;
+            let le = plain_num(params, "kParamLoopEnd")
+                .or_else(|| plain_num(oscillator, "kParamLoopEnd"))
+                .unwrap_or(100.0)
+                .clamp(0.0, 100.0)
+                / 100.0;
+            let span = (duration - trim_head).max(0.0);
+            (
+                (trim_head + ls * span).clamp(0.0, oc_device_schema::granular::POSITION.max),
+                (trim_head + le * span).clamp(0.0, oc_device_schema::granular::POSITION.max),
+                loop_mode == Some("kPingPong"),
+            )
+        }
+        _ => (0.0, 0.0, false),
+    };
+    let manual = flag(
+        params,
+        "kParamManualPositionMode",
+        flag(oscillator, "kParamManualPositionMode", false),
+    );
+    // `kParamScanRate` is a percentage of real-time speed (100% = 1.0x real time);
+    // divide by source duration to convert into source durations per second.
+    let scan_rate = if manual || duration <= 1e-4 {
+        0.0
+    } else {
+        let pct = plain_num(params, "kParamScanRate")
+            .or_else(|| plain_num(oscillator, "kParamScanRate"))
+            .unwrap_or(100.0);
+        ((pct / 100.0) / duration).clamp(
+            oc_device_schema::granular::SCAN_RATE.min,
+            oc_device_schema::granular::SCAN_RATE.max,
+        )
+    };
+    let pitch_track = flag(
+        oscillator,
+        "kParamPitchTrack",
+        flag(params, "kParamPitchTrack", true),
+    );
+    (
+        position,
+        loop_start,
+        loop_end,
+        ping_pong,
+        scan_rate,
+        pitch_track,
+    )
+}
+
+/// Source gain calibration: combine the sample-oscillator level factor (+6.02 dB
+/// relative to wavetable RMS) with any per-source dB trim stored in `mode.gain`.
+fn source_calibration_gain(mode: &Value) -> f64 {
+    let db = mode
+        .get("gain")
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite())
+        .unwrap_or(0.0)
+        .clamp(-48.0, 18.0);
+    (SAMPLE_OSCILLATOR_LEVEL_GAIN * 10.0_f64.powf(db / 20.0)).clamp(0.0, 16.0)
 }
 
 fn grain_window(name: Option<&str>) -> GrainWindow {
@@ -1925,13 +2058,18 @@ fn percent_param(params: Option<&Value>, key: &str) -> f64 {
 fn granular_patch(
     kind: &str,
     mode: &Value,
+    oscillator: Option<&Value>,
     content_root: Option<&Path>,
     label: &str,
     seed: u64,
     diagnostics: &mut ImportDiagnostics,
 ) -> Option<GranularPatch> {
-    let (sample, root_note, position) = source_asset(kind, mode, content_root, label, diagnostics)?;
+    let (sample, root_note, trim_head, duration) =
+        source_asset(kind, mode, content_root, label, diagnostics)?;
     let params = Some(mode);
+    let (position, loop_start, loop_end, ping_pong, scan_rate, pitch_track) =
+        source_playhead_settings(mode, oscillator, trim_head, duration);
+    let gain = source_calibration_gain(mode);
     let present = |key: &str| {
         mode.get("plainParams")
             .and_then(|params| params.get(key))
@@ -1985,12 +2123,6 @@ fn granular_patch(
             format!("{label} GranularOsc edge fade is applied by the grain window"),
         );
     }
-    if mode.get("gain").is_some() {
-        diagnostics.warn(
-            "granular:gain",
-            format!("{label} GranularOsc source gain is not applied"),
-        );
-    }
     // Defaults when the preset leaves the control at its factory value.
     let density = plain_num(params, "kParamDensity")
         .unwrap_or(oc_device_schema::granular::DENSITY.default)
@@ -2015,10 +2147,10 @@ fn granular_patch(
         density,
         grain_length,
         position,
-        loop_start: 0.0,
-        loop_end: 0.0,
-        ping_pong: false,
-        scan_rate: 0.0,
+        loop_start,
+        loop_end,
+        ping_pong,
+        scan_rate,
         window: grain_window(plain_str(params, "kParamWindowShape")),
         window_param: plain_num(params, "kParamWindowParam")
             .map(|value| (value / 100.0).clamp(0.0, 1.0))
@@ -2037,7 +2169,8 @@ fn granular_patch(
         random_pan: percent_param(params, "kParamRandomPan"),
         random_gain: percent_param(params, "kParamRandomGain"),
         reverse: false,
-        pitch_track: true,
+        pitch_track,
+        gain,
         seed,
     })
 }
@@ -2066,13 +2199,18 @@ fn spectral_warp(name: &str) -> Option<SpectralWarp> {
 fn spectral_patch(
     kind: &str,
     mode: &Value,
+    oscillator: Option<&Value>,
     content_root: Option<&Path>,
     label: &str,
     seed: u64,
     diagnostics: &mut ImportDiagnostics,
 ) -> Option<SpectralPatch> {
-    let (sample, root_note, position) = source_asset(kind, mode, content_root, label, diagnostics)?;
+    let (sample, root_note, trim_head, duration) =
+        source_asset(kind, mode, content_root, label, diagnostics)?;
     let params = Some(mode);
+    let (position, loop_start, loop_end, ping_pong, scan_rate, pitch_track) =
+        source_playhead_settings(mode, oscillator, trim_head, duration);
+    let gain = source_calibration_gain(mode);
     let mut warp_slot = |menu: &str, amount: &str| -> (SpectralWarp, f64) {
         let name = plain_str(params, menu);
         let Some(name) = name else {
@@ -2130,11 +2268,11 @@ fn spectral_patch(
         sample,
         root_note,
         position,
-        loop_start: 0.0,
-        loop_end: 0.0,
-        ping_pong: false,
-        scan_rate: 0.0,
-        pitch_track: true,
+        loop_start,
+        loop_end,
+        ping_pong,
+        scan_rate,
+        pitch_track,
         warp,
         morph,
         warp2,
@@ -2153,13 +2291,45 @@ fn spectral_patch(
             .unwrap_or(20_000.0)
             .clamp(0.0, 24_000.0),
         band_smooth: flag(params, "kParamLoHiIsSmooth", false),
+        gain,
         seed,
     })
+}
+
+fn apply_multisample_overrides(patch: &mut SamplerPatch, mode: &Value) {
+    let params = Some(mode);
+    let env_override = flag(params, "kParamEnvOverride", false);
+    let vel_override = flag(params, "kParamVelTrackOverride", false);
+    let attack = plain_num(params, "kParamEnvAttack").map(|v| v.clamp(0.0, 10.0));
+    let decay = plain_num(params, "kParamEnvDecay").map(|v| v.clamp(0.0, 32.0));
+    let sustain = plain_num(params, "kParamEnvSustain").map(|v| v.clamp(0.0, 1.0));
+    let release = plain_num(params, "kParamEnvRelease").map(|v| v.clamp(0.0, 20.0));
+    let vel_track = plain_num(params, "kParamVelTrack").map(|v| v.clamp(0.0, 100.0));
+    for region in &mut patch.regions {
+        if env_override {
+            if let Some(a) = attack {
+                region.ampeg.attack = a;
+            }
+            if let Some(d) = decay {
+                region.ampeg.decay = d;
+            }
+            if let Some(s) = sustain {
+                region.ampeg.sustain = s;
+            }
+            if let Some(r) = release {
+                region.ampeg.release = r;
+            }
+        }
+        if vel_override && let Some(v) = vel_track {
+            region.amp_veltrack = v;
+        }
+    }
 }
 
 fn sample_layer_patch(
     kind: &str,
     mode: &Value,
+    oscillator: Option<&Value>,
     content_root: Option<&Path>,
     label: &str,
     diagnostics: &mut ImportDiagnostics,
@@ -2177,7 +2347,9 @@ fn sample_layer_patch(
                 .filter(|path| !path.trim().is_empty());
             let roots = sample_search_roots(content_root, relative);
             if let Some(text) = mode.get("embedded_sfz").and_then(Value::as_str) {
-                return Some(patch_from_sfz_text(text, &roots));
+                let mut patch = patch_from_sfz_text(text, &roots);
+                apply_multisample_overrides(&mut patch, mode);
+                return Some(patch);
             }
             let Some(relative) = relative else {
                 diagnostics.asset_failure(
@@ -2192,7 +2364,10 @@ fn sample_layer_patch(
                 let path = root.join(&relative);
                 if path.is_file() {
                     return match patch_from_sfz_file(&path, &roots) {
-                        Ok(patch) => Some(patch),
+                        Ok(mut patch) => {
+                            apply_multisample_overrides(&mut patch, mode);
+                            Some(patch)
+                        }
                         Err(error) => {
                             diagnostics.asset_failure(
                                 format!("sample:{label}:sfz"),
@@ -2233,10 +2408,14 @@ fn sample_layer_patch(
                         ImportContext { kind: ImportWarningKind::Unsupported, ..missing_dependency },
                     );
                 } else {
-                    diagnostics.asset_failure(
+                    diagnostics.record(
                         format!("sample:{label}:path"),
-                        format!("{label} has no sample path; the oscillator is silent."),
-                        missing_dependency,
+                        format!("{label} has no assigned sample; the oscillator is silent."),
+                        ImportContext {
+                            kind: ImportWarningKind::Approximation,
+                            activity: ImportActivity::Inactive,
+                            scope: ImportScope::Oscillator,
+                        },
                     );
                 }
                 return None;
@@ -2252,6 +2431,80 @@ fn sample_layer_patch(
                 return None;
             };
             let root_note = mode.get("baseNote").and_then(number_as_i64).unwrap_or(60) as f64;
+            let params = Some(mode);
+            let num_frames = mode
+                .get("numFrames")
+                .and_then(number_as_i64)
+                .unwrap_or(0)
+                .max(0) as u64;
+            let trim_head = mode
+                .get("trimHead")
+                .and_then(number_as_i64)
+                .unwrap_or(0)
+                .max(0) as u64;
+            let trim_tail = mode
+                .get("trimTail")
+                .and_then(number_as_i64)
+                .unwrap_or(0)
+                .max(0) as u64;
+            let loop_mode = match plain_str(params, "kParamLoopMode")
+                .or_else(|| plain_str(oscillator, "kParamLoopMode"))
+            {
+                Some("kForward") => LoopMode::LoopContinuous,
+                Some("kPingPong") => LoopMode::LoopPingPong,
+                Some("kTailed") => LoopMode::LoopSustain,
+                _ => LoopMode::NoLoop,
+            };
+            let (offset, end, loop_start, loop_end) = if num_frames > 0 {
+                let eff_end = num_frames.saturating_sub(trim_tail);
+                let span = eff_end.saturating_sub(trim_head) as f64;
+                let start_pct = plain_num(params, "kParamStart")
+                    .or_else(|| plain_num(oscillator, "kParamStart"))
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 100.0)
+                    / 100.0;
+                let end_pct = plain_num(params, "kParamEnd")
+                    .or_else(|| plain_num(oscillator, "kParamEnd"))
+                    .unwrap_or(100.0)
+                    .clamp(0.0, 100.0)
+                    / 100.0;
+                let offset_frame = trim_head + (start_pct * span).round() as u64;
+                let end_frame = trim_head + (end_pct * span).round() as u64;
+                let (loop_start, loop_end) = if loop_mode != LoopMode::NoLoop {
+                    let ls_pct = plain_num(params, "kParamLoopStart")
+                        .or_else(|| plain_num(oscillator, "kParamLoopStart"))
+                        .unwrap_or(0.0)
+                        .clamp(0.0, 100.0)
+                        / 100.0;
+                    let le_pct = plain_num(params, "kParamLoopEnd")
+                        .or_else(|| plain_num(oscillator, "kParamLoopEnd"))
+                        .unwrap_or(100.0)
+                        .clamp(0.0, 100.0)
+                        / 100.0;
+                    let ls = trim_head + (ls_pct * span).round() as u64;
+                    let le = trim_head + (le_pct * span).round() as u64;
+                    if le > ls {
+                        (Some(ls), Some(le))
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (None, None)
+                };
+                (
+                    (offset_frame > 0).then_some(offset_frame),
+                    (end_frame < num_frames && end_frame > offset_frame).then_some(end_frame),
+                    loop_start,
+                    loop_end,
+                )
+            } else {
+                ((trim_head > 0).then_some(trim_head), None, None, None)
+            };
+            let pitch_track = flag(
+                oscillator,
+                "kParamPitchTrack",
+                flag(params, "kParamPitchTrack", true),
+            );
             Some(SamplerPatch {
                 regions: vec![SampleRegion {
                     sample,
@@ -2261,11 +2514,11 @@ fn sample_layer_patch(
                     lovel: 0,
                     hivel: 127,
                     pitch_keycenter: root_note,
-                    loop_start: None,
-                    loop_end: None,
-                    loop_mode: LoopMode::NoLoop,
-                    offset: None,
-                    end: None,
+                    loop_start,
+                    loop_end,
+                    loop_mode,
+                    offset,
+                    end,
                     tune_cents: 0.0,
                     gain: 1.0,
                     amp_veltrack: 100.0,
@@ -2277,6 +2530,7 @@ fn sample_layer_patch(
                     unison: 1,
                     unison_detune_cents: 0.0,
                     unison_width: 0.0,
+                    pitch_track,
                     ampeg: AmpEnvelope::default(),
                 }],
                 sfz: None,
@@ -3540,6 +3794,21 @@ fn mod_destination(module: &str, instance: i64, parameter: &str) -> Option<ModDe
             Some(ModDestination::NoiseLevel)
         }
         "SubOsc" if instance == 4 && parameter == "kParamVolume" => Some(ModDestination::SubLevel),
+        "SampleOsc" | "MultiSampleOsc" => match parameter {
+            "kParamWarp" => Some(match instance {
+                0 => ModDestination::WarpAmountA,
+                1 => ModDestination::WarpAmountB,
+                2 => ModDestination::WarpAmountC,
+                _ => return None,
+            }),
+            "kParamWarp2" => Some(match instance {
+                0 => ModDestination::Warp2AmountA,
+                1 => ModDestination::Warp2AmountB,
+                2 => ModDestination::Warp2AmountC,
+                _ => return None,
+            }),
+            _ => None,
+        },
         "WTOsc" | "Oscillator" => match parameter {
             // the preset's destination instance is 0 = A, 1 = B, 2 = C, 3 = noise,
             // 4 = sub. B keeps the legacy `OscillatorMix` destination so old
@@ -10895,5 +11164,105 @@ mod tests {
         assert!(patch.mod_routes[1].slew_up > 0.0);
         assert_eq!(patch.fx_mod_routes.len(), 1);
         assert_eq!(patch.fx_mod_routes[0].amount, 0.5);
+    }
+
+    #[test]
+    fn empty_unassigned_granular_slot_silences_oscillator_without_failing_playable_import() {
+        let data = json!({
+            "Oscillator0": { "plainParams": { "kParamEnable": 1.0, "kParamVolume": 0.7 } },
+            "Oscillator2": {
+                "plainParams": { "kParamEnable": 1.0, "kParamType": "kOsc_Granular" },
+                "GranularOsc2": { "plainParams": "default", "samplePath": "", "sampleRate": 44100 }
+            }
+        });
+        let patch = synthetic_preset(data)
+            .to_playable_synth_patch(None)
+            .expect("empty unassigned GranularOsc slot should not hard-fail playable import");
+        assert!(patch.oscillator_a_level > 0.0);
+        assert_eq!(patch.oscillator_c_level, 0.0);
+        assert!(patch.granular[2].is_none());
+    }
+
+    #[test]
+    fn imports_granular_spectral_scan_rate_sample_loop_and_multisample_overrides() {
+        let dir = source_content_root("commit4-sources");
+        let data = json!({
+            "Oscillator0": {
+                "plainParams": {
+                    "kParamEnable": 1.0, "kParamType": "kOsc_Granular",
+                    "kParamScanRate": 50.0, "kParamLoopMode": "kPingPong",
+                    "kParamLoopStart": 10.0, "kParamLoopEnd": 90.0,
+                    "kParamPitchTrack": 0.0
+                },
+                "GranularOsc0": {
+                    "samplePathRelative": "Factory/Granular/tone.wav",
+                    "sampleRate": 44100, "numFrames": 88200, "baseNote": 60, "gain": 0.0
+                }
+            },
+            "Oscillator1": {
+                "plainParams": {
+                    "kParamEnable": 1.0, "kParamType": "kOsc_Sample",
+                    "kParamLoopMode": "kForward", "kParamLoopStart": 25.0,
+                    "kParamLoopEnd": 75.0, "kParamPitchTrack": 0.0
+                },
+                "SampleOsc1": {
+                    "samplePathRelative": "Factory/Granular/tone.wav",
+                    "numFrames": 10000, "trimHead": 1000, "trimTail": 1000,
+                    "baseNote": 60,
+                    "plainParams": { "kParamWarpMenu": "kFilterHPF", "kParamWarp": 0.5 }
+                }
+            },
+            "Oscillator2": {
+                "plainParams": { "kParamEnable": 1.0, "kParamType": "kOsc_MultiSample" },
+                "MultiSampleOsc2": {
+                    "embedded_sfz": "<region> sample=Factory/Granular/tone.wav ampeg_attack=0.001 amp_veltrack=0",
+                    "plainParams": {
+                        "kParamEnvOverride": 1.0, "kParamEnvAttack": 0.4,
+                        "kParamVelTrackOverride": 1.0, "kParamVelTrack": 60.0,
+                        "kParamWarpMenu": "kFilterLPF", "kParamWarp": 0.75
+                    }
+                }
+            },
+            "ModSlot0": {
+                "source": [25, 0], "destModuleTypeString": "MultiSampleOsc",
+                "destModuleID": 2, "destModuleParamName": "kParamWarp",
+                "plainParams": { "kParamAmount": 50.0 }
+            }
+        });
+        let patch = synthetic_preset(data).to_synth_patch(Some(&dir));
+        let g = patch.granular[0].as_ref().expect("granular imported");
+        assert!((g.scan_rate - 0.25).abs() < 1e-6); // 50% / 2.0 s = 0.25 dur/s
+        assert!(g.ping_pong);
+        assert!((g.loop_start - 0.2).abs() < 1e-6);
+        assert!((g.loop_end - 1.8).abs() < 1e-6);
+        assert!(!g.pitch_track);
+        assert!((g.gain - SAMPLE_OSCILLATOR_LEVEL_GAIN).abs() < 1e-9);
+
+        assert_eq!(patch.oscillator_b_warp_mode, WarpMode::FilterHpf);
+        assert_eq!(patch.oscillator_c_warp_mode, WarpMode::FilterLpf);
+        assert_eq!(patch.mod_routes.len(), 1);
+        assert_eq!(patch.mod_routes[0].destination, ModDestination::WarpAmountC);
+
+        let sampler = patch.sampler.as_ref().expect("sampler imported");
+        let sample_region = sampler
+            .regions
+            .iter()
+            .find(|r| r.oscillator_slot == Some(OscillatorSlot::B))
+            .expect("SampleOsc B region");
+        assert_eq!(sample_region.offset, Some(1000));
+        assert_eq!(sample_region.end, Some(9000));
+        assert_eq!(sample_region.loop_mode, LoopMode::LoopContinuous);
+        assert_eq!(sample_region.loop_start, Some(3000));
+        assert_eq!(sample_region.loop_end, Some(7000));
+        assert!(!sample_region.pitch_track);
+
+        let ms_region = sampler
+            .regions
+            .iter()
+            .find(|r| r.oscillator_slot == Some(OscillatorSlot::C))
+            .expect("MultiSampleOsc C region");
+        assert!((ms_region.ampeg.attack - 0.4).abs() < 1e-9);
+        assert!((ms_region.amp_veltrack - 60.0).abs() < 1e-9);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

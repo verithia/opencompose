@@ -4523,14 +4523,12 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 17,
         "label": "LPF",
-        "status": "noOp",
-        "note": "Coefficient law unresolved; behaves as Off."
+        "status": "working"
       },
       {
         "id": 18,
         "label": "HPF",
-        "status": "noOp",
-        "note": "Coefficient law unresolved; behaves as Off."
+        "status": "working"
       },
       {
         "id": 19,
@@ -4605,38 +4603,38 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 33,
         "label": "FM OSC",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Through-zero linear FM from the first other oscillator's previous-frame mono signal."
       },
       {
         "id": 34,
         "label": "FM OSC2",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Through-zero linear FM from the second other oscillator's previous-frame mono signal."
       },
       {
         "id": 35,
         "label": "FM Noise",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Through-zero linear FM from the noise source's previous-frame mono signal."
       },
       {
         "id": 36,
         "label": "FM Sub",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Through-zero linear FM from the sub oscillator's previous-frame signal."
       },
       {
         "id": 37,
         "label": "FM Filt1",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Through-zero linear FM from Filter 1's previous-frame mono output."
       },
       {
         "id": 38,
         "label": "FM Filt2",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Through-zero linear FM from Filter 2's previous-frame mono output."
       },
       {
         "id": 39,
@@ -4725,26 +4723,26 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 53,
         "label": "PD Noise",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Uses the noise source's previous-frame mono signal before its output level."
       },
       {
         "id": 54,
         "label": "PD Sub",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Uses the sub oscillator's previous-frame signal before its output level."
       },
       {
         "id": 55,
         "label": "PD Filt1",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Uses Filter 1's previous-frame mono output."
       },
       {
         "id": 56,
         "label": "PD Filt2",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Uses Filter 2's previous-frame mono output."
       },
       {
         "id": 57,
@@ -4766,26 +4764,26 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 60,
         "label": "AM Noise",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Uses the noise source's previous-frame mono signal before its output level."
       },
       {
         "id": 61,
         "label": "AM Sub",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Uses the sub oscillator's previous-frame signal before its output level."
       },
       {
         "id": 62,
         "label": "AM Filt1",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Uses Filter 1's previous-frame mono output."
       },
       {
         "id": 63,
         "label": "AM Filt2",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Uses Filter 2's previous-frame mono output."
       },
       {
         "id": 64,

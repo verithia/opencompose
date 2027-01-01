@@ -515,26 +515,48 @@ mod tests {
     }
 }
 
-/// The two other oscillator slots in ascending order.
+/// Seven fixed pre-fader cross-modulation tap indices:
+/// `0 = OscA`, `1 = OscB`, `2 = OscC`, `3 = Sub`, `4 = Noise`, `5 = Filt1`, `6 = Filt2`.
+pub(super) const CROSS_TAP_SUB: usize = 3;
+pub(super) const CROSS_TAP_NOISE: usize = 4;
+pub(super) const CROSS_TAP_FILT1: usize = 5;
+pub(super) const CROSS_TAP_FILT2: usize = 6;
+
+/// Resolve the modulator tap index for any cross-modulation warp mode.
 pub(super) fn cross_oscillator_source(mode: WarpMode, carrier: usize) -> Option<usize> {
-    let slot = match mode {
-        WarpMode::PdOsc | WarpMode::AmOsc | WarpMode::RmOsc => 0,
-        WarpMode::PdOsc2 | WarpMode::AmOsc2 | WarpMode::RmOsc2 => 1,
-        _ => return None,
-    };
-    Some([[1, 2], [0, 2], [0, 1]][carrier][slot])
+    match mode {
+        WarpMode::FmOsc | WarpMode::PdOsc | WarpMode::AmOsc | WarpMode::RmOsc => {
+            Some([[1, 2], [0, 2], [0, 1]][carrier][0])
+        }
+        WarpMode::FmOsc2 | WarpMode::PdOsc2 | WarpMode::AmOsc2 | WarpMode::RmOsc2 => {
+            Some([[1, 2], [0, 2], [0, 1]][carrier][1])
+        }
+        WarpMode::FmSub | WarpMode::PdSub | WarpMode::AmSub | WarpMode::RmSub => {
+            Some(CROSS_TAP_SUB)
+        }
+        WarpMode::FmNoise | WarpMode::PdNoise | WarpMode::AmNoise | WarpMode::RmNoise => {
+            Some(CROSS_TAP_NOISE)
+        }
+        WarpMode::FmFilt1 | WarpMode::PdFilt1 | WarpMode::AmFilt1 | WarpMode::RmFilt1 => {
+            Some(CROSS_TAP_FILT1)
+        }
+        WarpMode::FmFilt2 | WarpMode::PdFilt2 | WarpMode::AmFilt2 | WarpMode::RmFilt2 => {
+            Some(CROSS_TAP_FILT2)
+        }
+        _ => None,
+    }
 }
 
-/// Pre-fader oscillator taps with an explicit one-frame delay. The second
-/// history sample estimates the warped readout rate for table band limiting.
+/// Pre-fader oscillator, sub, noise, and filter taps with an explicit one-frame
+/// causal delay. The previous sample estimates warped phase velocity for mip band limiting.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct CrossOscillatorHistory {
-    current: [f64; 3],
-    previous: [f64; 3],
+    current: [f64; 7],
+    previous: [f64; 7],
 }
 
 impl CrossOscillatorHistory {
-    pub(super) fn publish(&mut self, current: [f64; 3]) {
+    pub(super) fn publish(&mut self, current: [f64; 7]) {
         self.previous = self.current;
         self.current = current.map(|sample| {
             if sample.is_finite() {
@@ -552,6 +574,8 @@ pub(super) struct CrossOscillatorWarp {
     pub(super) phase: f64,
     pub(super) phase_step: f64,
     pub(super) gain: f64,
+    /// Instantaneous phase-increment multiplier for through-zero linear FM (1.0 is unmodulated).
+    pub(super) fm_rate: f64,
 }
 
 impl Default for CrossOscillatorWarp {
@@ -560,6 +584,7 @@ impl Default for CrossOscillatorWarp {
             phase: 0.0,
             phase_step: 0.0,
             gain: 1.0,
+            fm_rate: 1.0,
         }
     }
 }
@@ -577,7 +602,25 @@ impl CrossOscillatorWarp {
             };
             let tap = history.current[source];
             match mode {
-                WarpMode::PdOsc | WarpMode::PdOsc2 => {
+                WarpMode::FmOsc
+                | WarpMode::FmOsc2
+                | WarpMode::FmSub
+                | WarpMode::FmNoise
+                | WarpMode::FmFilt1
+                | WarpMode::FmFilt2 => {
+                    // Carrier-proportional through-zero linear FM scales the
+                    // instantaneous phase increment without shifting mean pitch
+                    // for zero-mean modulators. Depth 8.0 with the quartic amount
+                    // curve yields fine low-index resolution and deep phase-reversing
+                    // sidebands at full travel; clamp bounds Nyquist excursions.
+                    result.fm_rate = (result.fm_rate + 8.0 * amount * tap).clamp(-16.0, 16.0);
+                }
+                WarpMode::PdOsc
+                | WarpMode::PdOsc2
+                | WarpMode::PdSub
+                | WarpMode::PdNoise
+                | WarpMode::PdFilt1
+                | WarpMode::PdFilt2 => {
                     // Phase-distortion depth in wavetable cycles; the amount
                     // already applies the fourth-power taper so low knob
                     // travel remains fine while full travel reaches +/-8 cycles.
@@ -585,20 +628,29 @@ impl CrossOscillatorWarp {
                     result.phase += depth * tap;
                     result.phase_step += depth * (tap - history.previous[source]);
                 }
-                WarpMode::AmOsc | WarpMode::AmOsc2 => {
+                WarpMode::AmOsc
+                | WarpMode::AmOsc2
+                | WarpMode::AmSub
+                | WarpMode::AmNoise
+                | WarpMode::AmFilt1
+                | WarpMode::AmFilt2 => {
                     // Amplitude modulation retains the carrier term (1.0) and
                     // adds symmetric sidebands at f_c +/- f_m; factor 2.0 gives
                     // 100% modulation index at mid-travel (amount = 0.5) and
                     // polarity-inverting over-modulation above 0.5.
                     result.gain *= 1.0 + 2.0 * amount * tap;
                 }
-                WarpMode::RmOsc | WarpMode::RmOsc2 => {
+                WarpMode::RmOsc
+                | WarpMode::RmOsc2
+                | WarpMode::RmSub
+                | WarpMode::RmNoise
+                | WarpMode::RmFilt1
+                | WarpMode::RmFilt2 => {
                     // Four-quadrant DSB-SC ring modulation crossfaded with the
                     // dry carrier: y = (1 - a) * c + a * (c * m) = c * (1 + a * (m - 1)).
                     // At full depth (a = 1.0) the carrier is suppressed and only
                     // the sum/difference sidebands (f_c +/- f_m) remain; with a
-                    // zero modulator the gain collapses to (1 - a), consistent
-                    // with the unconnected RM gain law.
+                    // zero modulator the gain collapses to (1 - a).
                     result.gain *= 1.0 + amount * (tap - 1.0);
                 }
                 _ => {}
@@ -608,7 +660,40 @@ impl CrossOscillatorWarp {
     }
 
     pub(super) fn neutral(self) -> bool {
-        self.phase == 0.0 && self.phase_step == 0.0 && self.gain == 1.0
+        self.phase == 0.0 && self.phase_step == 0.0 && self.gain == 1.0 && self.fm_rate == 1.0
+    }
+}
+
+/// Zero-delay-feedback (Zavalishin TPT) 2-pole SVF for per-oscillator `FilterLpf`
+/// and `FilterHpf` warp slots. Unconditionally stable across 20 Hz .. 0.45*fs
+/// with zero heap allocations.
+#[inline]
+pub(super) fn process_warp_filter(
+    state: &mut [f64; 2],
+    input: f64,
+    mode: WarpMode,
+    amount: f64,
+    var: f64,
+    sample_rate: f64,
+) -> f64 {
+    // 10-octave musical cutoff sweep (20 Hz .. 20480 Hz, bounded below Nyquist).
+    let fc = (20.0 * 2f64.powf(10.0 * amount.clamp(0.0, 1.0))).min(0.45 * sample_rate);
+    let g = (PI * fc / sample_rate).tan();
+    // Resonance variation maps linearly from critically damped (k = 2, Q = 0.5)
+    // to sharp resonance (k = 0.1, Q = 10.0).
+    let k = (2.0 - 1.9 * var.clamp(0.0, 1.0)).max(0.1);
+    let a1 = 1.0 / (1.0 + g * (g + k));
+    let a2 = g * a1;
+    let a3 = g * a2;
+    let v3 = input - state[1];
+    let v1 = a1 * state[0] + a2 * v3;
+    let v2 = state[1] + a2 * state[0] + a3 * v3;
+    state[0] = 2.0 * v1 - state[0];
+    state[1] = 2.0 * v2 - state[1];
+    match mode {
+        WarpMode::FilterLpf => v2,
+        WarpMode::FilterHpf => input - k * v1 - v2,
+        _ => input,
     }
 }
 
@@ -617,9 +702,9 @@ mod cross_oscillator_tests {
     use super::*;
 
     #[test]
-    fn cross_oscillator_warp_uses_the_other_slots_and_bounded_history() {
+    fn cross_oscillator_warp_uses_all_seven_taps_and_bounded_history() {
         let mut history = CrossOscillatorHistory::default();
-        history.publish([0.25, -0.5, 1.25]);
+        history.publish([0.25, -0.5, 1.25, 0.75, -0.25, 0.5, -0.75]);
         for (carrier, first, second) in [(0, -0.5, 1.0), (1, 0.25, 1.0), (2, 0.25, -0.5)] {
             for knob in [0.25, 0.5] {
                 let phase = CrossOscillatorWarp::resolve(
@@ -632,6 +717,15 @@ mod cross_oscillator_tests {
                 );
                 assert_eq!(phase.phase, 8.0 * knob.powi(4) * first);
                 assert_eq!(phase.phase, phase.phase_step);
+                let fm = CrossOscillatorWarp::resolve(
+                    carrier,
+                    [
+                        (WarpMode::FmSub, amount_curve(WarpMode::FmSub, knob)),
+                        (WarpMode::Off, 0.0),
+                    ],
+                    history,
+                );
+                assert!((fm.fm_rate - (1.0 + 8.0 * knob.powi(4) * 0.75)).abs() < 1e-12);
                 let amplitude = CrossOscillatorWarp::resolve(
                     carrier,
                     [
@@ -652,6 +746,12 @@ mod cross_oscillator_tests {
                 assert!((ring.gain - (1.0 + knob * (first - 1.0)) * second).abs() < 1e-12);
             }
         }
+        let filt_rm = CrossOscillatorWarp::resolve(
+            0,
+            [(WarpMode::RmFilt2, 0.5), (WarpMode::Off, 0.0)],
+            history,
+        );
+        assert!((filt_rm.gain - (1.0 + 0.5 * (-0.75 - 1.0))).abs() < 1e-12);
         // At zero modulator signal, RM crossfade reduces to (1 - amount).
         let silent = CrossOscillatorHistory::default();
         let dry_fade = CrossOscillatorWarp::resolve(
@@ -660,7 +760,15 @@ mod cross_oscillator_tests {
             silent,
         );
         assert!((dry_fade.gain - 0.25).abs() < 1e-12);
-        history.publish([f64::NAN, f64::INFINITY, 0.0]);
-        assert_eq!(history.current, [0.0; 3]);
+        history.publish([
+            f64::NAN,
+            f64::INFINITY,
+            0.0,
+            f64::NEG_INFINITY,
+            0.0,
+            0.0,
+            0.0,
+        ]);
+        assert_eq!(history.current, [0.0; 7]);
     }
 }

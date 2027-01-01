@@ -90,8 +90,23 @@ pub struct GranularPatch {
     pub reverse: bool,
     /// Follow the played note relative to `root_note`.
     pub pitch_track: bool,
+    /// Linear source gain calibration (1.0 default; imported presets apply
+    /// sample-oscillator level scaling here without changing native defaults).
+    #[serde(
+        default = "default_granular_gain",
+        skip_serializing_if = "is_default_granular_gain"
+    )]
+    pub gain: f64,
     /// Per-voice stream seed; the importer derives it from the preset name.
     pub seed: u64,
+}
+
+fn default_granular_gain() -> f64 {
+    1.0
+}
+
+fn is_default_granular_gain(value: &f64) -> bool {
+    (*value - 1.0).abs() <= f64::EPSILON
 }
 
 impl GranularPatch {
@@ -121,6 +136,9 @@ impl GranularPatch {
                     bounds.min, bounds.max
                 ));
             }
+        }
+        if !self.gain.is_finite() || !(0.0..=16.0).contains(&self.gain) {
+            return Err("invalid granular gain: expected finite 0..=16".into());
         }
         if let Some(envelope) = self.envelope {
             envelope.validate()?;
@@ -625,7 +643,11 @@ impl GranularVoice {
             }
         }
         let overlap = (density * patch.grain_length).max(1.0);
-        let scale = 1.0 / overlap.sqrt();
+        // Parseval RMS compensation: N uncorrelated grains windowed by w(u) have
+        // mean-square energy N * integral_0^1 w(u)^2 du, so dividing by
+        // sqrt(N * E_w) preserves source RMS across window shapes.
+        let energy = window_energy(patch.window, patch.window_param, patch.envelope);
+        let scale = patch.gain / (overlap * energy).sqrt();
         (left * scale, right * scale)
     }
 
@@ -728,6 +750,41 @@ fn grain_window(window: GrainWindow, ratio: f64, param: f64, skew: f64) -> f64 {
     }
 }
 
+/// Mean-square energy `integral_0^1 w(u)^2 du` of the active grain window.
+/// Explicit linear `GrainEnvelope` overrides retain unity peak scaling (`1.0`).
+#[inline]
+fn window_energy(window: GrainWindow, param: f64, envelope: Option<GrainEnvelope>) -> f64 {
+    if envelope.is_some() {
+        return 1.0;
+    }
+    match window {
+        // integral_0^1 sin^4(pi u) du = 3/8.
+        GrainWindow::Hann => 0.375,
+        // Linear triangle has mean-square 1/3 independent of peak skew.
+        GrainWindow::Triangle => 1.0 / 3.0,
+        // Four-term cosine sum Parseval identity: a0^2 + 0.5*(a1^2 + a2^2 + a3^2).
+        GrainWindow::BlackmanHarris => 0.257_980_013,
+        // Flat middle (1 - 2*shoulder) plus two raised-cosine shoulders (3/8 each).
+        GrainWindow::Tukey => {
+            let shoulder = 0.05 + 0.45 * param.clamp(0.0, 1.0);
+            (1.0 - 1.25 * shoulder).max(0.05)
+        }
+        // Closed-form Gaussian pulse integral sqrt(pi) * width (clamped to unit window).
+        GrainWindow::Gaussian => {
+            let width = 0.06 + 0.44 * param.clamp(0.0, 1.0);
+            (std::f64::consts::PI.sqrt() * width * 0.85).clamp(0.08, 0.75)
+        }
+        // Half-sine weighted by exp(-decay * u): approximate integral over [0, 1].
+        GrainWindow::ExpDec => {
+            let decay = 1.0 + 9.0 * param.clamp(0.0, 1.0);
+            let k = 2.0 * decay;
+            let pi2 = std::f64::consts::PI * std::f64::consts::PI;
+            let integral = 0.5 * (1.0 - (-k).exp()) * (4.0 * pi2) / (k * (k * k + 4.0 * pi2));
+            integral.clamp(0.02, 0.5)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -774,6 +831,7 @@ mod tests {
             random_gain: 0.0,
             reverse: false,
             pitch_track: true,
+            gain: 1.0,
             seed: 7,
         }
     }
@@ -1371,5 +1429,51 @@ mod tests {
             assert!(grain_window(window, 1.0, 0.5, 0.0).abs() < 1.0e-4);
             assert!(grain_window(window, 0.5, 0.5, 0.0) > 0.0);
         }
+    }
+
+    #[test]
+    fn granular_hann_window_parseval_rms_matches_source_within_1_5_db() {
+        // Uncorrelated white-noise-like source read with overlapping Hann grains
+        // preserves source RMS via the 1 / sqrt(overlap * E_w) Parseval factor.
+        let mut rng = 0x1234_5678_9abc_def0_u64;
+        let len = 48_000;
+        let mut frames = Vec::with_capacity(len);
+        let mut src_sq = 0.0;
+        for _ in 0..len {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let v = (rng >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0;
+            src_sq += v * v;
+            frames.push(v as f32);
+        }
+        let src_rms = (src_sq / len as f64).sqrt();
+        let source = SourceSample {
+            channels: 1,
+            decimated: DecimatedSource::default(),
+            frames,
+            sample_rate: 48_000.0,
+            duration: 1.0,
+        };
+        let mut settings = patch();
+        settings.density = 40.0;
+        settings.grain_length = 0.05; // overlap = 2
+        settings.random_offset = 0.5;
+        settings.scan_rate = 1.0;
+        settings.window = GrainWindow::Hann;
+        let mut voice = GranularVoice::new(settings.seed);
+        let mut out_sq = 0.0;
+        for i in 0..24_000 {
+            let (l, _) = voice.render(&source, &settings, 1.0, 0.0, 0.0, 48_000.0);
+            if i >= 4_800 {
+                out_sq += l * l;
+            }
+        }
+        let out_rms = (out_sq / 19_200.0).sqrt();
+        let diff_db = 20.0 * (out_rms / src_rms).log10();
+        assert!(
+            diff_db.abs() < 1.5,
+            "expected Parseval-compensated Hann grain RMS within 1.5 dB, got {diff_db:.2} dB"
+        );
     }
 }

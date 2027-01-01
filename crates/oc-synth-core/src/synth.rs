@@ -722,16 +722,23 @@ impl WarpMode {
         IDS[self.index().saturating_sub(19) as usize]
     }
 
-    /// Modes that leave the readout untouched (class 0 and the
-    /// unimplemented warp-stage filters). Test oracle for the stage flags.
-    #[cfg(test)]
-    fn is_bypass(self) -> bool {
-        matches!(self.index(), 0 | 17 | 18 | 33..=56 | 58..=65)
+    /// Per-oscillator post-unison 2-pole filter warp (`FilterLpf` / `FilterHpf`).
+    fn is_filter_warp(self) -> bool {
+        matches!(self, Self::FilterLpf | Self::FilterHpf)
     }
 
-    /// `kRM_NOISE/SUB/FILT1/FILT2` are a flat `1 - amount` gain.
+    /// Modes that leave the per-substep wavetable readout untouched (Off,
+    /// post-unison filter warps, unimplemented FMX/FMP, and cross-oscillator
+    /// warps whose flag is set dynamically in `with_cross_oscillator`).
+    #[cfg(test)]
+    fn is_bypass(self) -> bool {
+        matches!(self.index(), 0 | 17 | 18 | 33..=56 | 58..=69)
+    }
+
+    /// Retired flat-gain placeholder for RM modes; all RM modes now route through
+    /// `CrossOscillatorWarp` (which still collapses to `1 - amount` on silence).
     fn is_rm_gain(self) -> bool {
-        matches!(self.index(), 66..=69)
+        false
     }
 }
 
@@ -4285,15 +4292,46 @@ impl CustomWavetable {
                 }
             }
             hound::SampleFormat::Int => {
+                let declared_samples = reader.len() as usize;
                 let scale = ((1_i64 << spec.bits_per_sample.saturating_sub(1)) - 1).max(1) as f64;
+                let mut short_read_error = None;
+                let mut short_read_index = 0usize;
                 for (index, sample) in reader.samples::<i32>().enumerate() {
-                    let sample =
-                        sample.map_err(|error| format!("invalid integer sample: {error}"))?;
-                    if index % channels == 0 {
-                        if samples.len() >= MAX_CUSTOM_WAVETABLE_SAMPLES {
-                            return Err("wavetable exceeds 256 frames of 2048 samples".to_string());
+                    match sample {
+                        Ok(sample) => {
+                            if index % channels == 0 {
+                                if samples.len() >= MAX_CUSTOM_WAVETABLE_SAMPLES {
+                                    return Err(
+                                        "wavetable exceeds 256 frames of 2048 samples".to_string()
+                                    );
+                                }
+                                samples.push(sample as f64 / scale);
+                            }
                         }
-                        samples.push(sample as f64 / scale);
+                        Err(error) => {
+                            short_read_error = Some(error);
+                            short_read_index = index;
+                            break;
+                        }
+                    }
+                }
+                if let Some(error) = short_read_error {
+                    // Some 16-bit wavetable WAV headers declare a 32-bit byte
+                    // count (`2x` actual frames). Accept EOF strictly when the
+                    // stream ends on an exact integer count of complete
+                    // 2048-sample frames matching half the declared header.
+                    let mut inner = reader.into_inner();
+                    let mut probe = [0u8; 1];
+                    let at_eof = matches!(std::io::Read::read(&mut inner, &mut probe), Ok(0));
+                    let frame_aligned_double_header = at_eof
+                        && matches!(error, hound::Error::IoError(_))
+                        && short_read_index == samples.len() * channels
+                        && spec.bits_per_sample == 16
+                        && samples.len() >= WAVETABLE_SIZE
+                        && samples.len() % WAVETABLE_SIZE == 0
+                        && declared_samples == samples.len() * channels * 2;
+                    if !frame_aligned_double_header {
+                        return Err(format!("invalid integer sample: {error}"));
                     }
                 }
             }
@@ -4727,6 +4765,9 @@ struct Voice {
     /// unwarped increment; a wrap resets the oscillator phase.
     warp_window: [[f64; MAX_UNISON_VOICES]; 3],
     cross_oscillator_history: warp_mod::CrossOscillatorHistory,
+    /// Inline ZDF TPT SVF states `[osc_slot][warp_slot][channel][ic1, ic2]`
+    /// for per-oscillator `FilterLpf`/`FilterHpf` warps (zero heap allocation).
+    warp_filter: [[[[f64; 2]; 2]; 2]; 3],
     /// Per-lane mip level and 64-sample crossfade state.
     mip_a: [MipState; MAX_UNISON_VOICES],
     mip_b: [MipState; MAX_UNISON_VOICES],
@@ -4915,6 +4956,7 @@ impl Voice {
             phases_c: [0.0; MAX_UNISON_VOICES - 1],
             warp_window: [[0.0; MAX_UNISON_VOICES]; 3],
             cross_oscillator_history: Default::default(),
+            warp_filter: [[[[0.0; 2]; 2]; 2]; 3],
             mip_a: [MipState::default(); MAX_UNISON_VOICES],
             mip_b: [MipState::default(); MAX_UNISON_VOICES],
             mip_c: [MipState::default(); MAX_UNISON_VOICES],
@@ -10382,6 +10424,10 @@ impl OpenSynth {
                     // Every sync slot scales this shared increment.
                     let increment = (detuned * warp_a_params.sync_factor).min(1.0);
                     let step = increment * inv_oversampling;
+                    let fm_rate = warp_a_params.cross_oscillator.fm_rate;
+                    let eff_step = step * fm_rate;
+                    let read_dt = (step * fm_rate.abs()).min(0.5);
+                    let read_inc = (increment * fm_rate.abs()).min(0.5);
                     let (window, restarted) = advance_sync_window(
                         warp_a_params,
                         detuned,
@@ -10394,19 +10440,22 @@ impl OpenSynth {
                         sample += sample_with_warp(
                             self.patch.oscillator_a_waveform,
                             phase,
-                            step,
-                            increment,
+                            read_dt,
+                            read_inc,
                             pulse_width_a,
                             read_a,
                             warp_a_params,
                             window,
                             &mut voice.mip_a[oscillator],
                         );
-                        let mut next = phase + step;
-                        if next >= 1.0 {
-                            next -= 1.0;
-                        }
-                        voice.phases[oscillator] = next;
+                        // Through-zero linear FM may step backward across 0.0;
+                        // wrapping into [0, 1) keeps wavetable reads continuous.
+                        let next = phase + eff_step;
+                        voice.phases[oscillator] = if (0.0..1.0).contains(&next) {
+                            next
+                        } else {
+                            next.rem_euclid(1.0)
+                        };
                     }
                     sample *= inv_oversampling * fundamental_gain(detuned);
                     sample *= self.unison_weights[oscillator];
@@ -10437,6 +10486,18 @@ impl OpenSynth {
                 unison_right = source_out[0][1];
                 unison_mono = source_mono[0];
             }
+            if warp_a_params.has_filter_warp || (source_active[0] && warp_a_params.has_dist()) {
+                let [l, r] = apply_post_unison_warp(
+                    [unison_left, unison_right],
+                    &warp_a_params,
+                    source_active[0],
+                    &mut voice.warp_filter[0],
+                    sr,
+                );
+                unison_left = l;
+                unison_right = r;
+                unison_mono = 0.5 * (l + r);
+            }
             let b_count = self.unison_b_count;
             let c_count = self.unison_c_count;
             let mut sample_b = 0.0;
@@ -10445,7 +10506,7 @@ impl OpenSynth {
             let mut sample_sub = 0.0;
             let oscillator_b_active =
                 oscillator_mix > 0.0 || ring_mod_level > 0.0 || cross_sources & 0b010 != 0;
-            let sub_active = sub_level > 0.0;
+            let sub_active = sub_level > 0.0 || cross_sources & (1 << warp_mod::CROSS_TAP_SUB) != 0;
             if !sampled[1] {
                 let b_layout = if !FIXED && unison_detune_slots & 0b010 != 0 {
                     voice.unison_detune[1].layout(
@@ -10468,6 +10529,10 @@ impl OpenSynth {
                         let detuned = oscillator_b_hz * ratio * inv_sr;
                         let increment = (detuned * warp_b_params.sync_factor).min(1.0);
                         let step = increment * inv_oversampling;
+                        let fm_rate = warp_b_params.cross_oscillator.fm_rate;
+                        let eff_step = step * fm_rate;
+                        let read_dt = (step * fm_rate.abs()).min(0.5);
+                        let read_inc = (increment * fm_rate.abs()).min(0.5);
                         let oscillator_phase = if unison == 0 {
                             &mut voice.phases[PHASE_B]
                         } else {
@@ -10485,19 +10550,20 @@ impl OpenSynth {
                             sample += sample_with_warp(
                                 self.patch.oscillator_b_waveform,
                                 phase,
-                                step,
-                                increment,
+                                read_dt,
+                                read_inc,
                                 self.patch.oscillator_b_pulse_width,
                                 read_b,
                                 warp_b_params,
                                 window,
                                 &mut voice.mip_b[unison],
                             );
-                            let mut next = phase + step;
-                            if next >= 1.0 {
-                                next -= 1.0;
-                            }
-                            *oscillator_phase = next;
+                            let next = phase + eff_step;
+                            *oscillator_phase = if (0.0..1.0).contains(&next) {
+                                next
+                            } else {
+                                next.rem_euclid(1.0)
+                            };
                         }
                         sample *= inv_oversampling * fundamental_gain(detuned);
                         sample *= self.unison_b_weights[unison];
@@ -10541,6 +10607,18 @@ impl OpenSynth {
                 b_right = source_out[1][1];
                 sample_b = source_mono[1];
             }
+            if warp_b_params.has_filter_warp || (source_active[1] && warp_b_params.has_dist()) {
+                let [l, r] = apply_post_unison_warp(
+                    [b_left, b_right],
+                    &warp_b_params,
+                    source_active[1],
+                    &mut voice.warp_filter[1],
+                    sr,
+                );
+                b_left = l;
+                b_right = r;
+                sample_b = 0.5 * (l + r);
+            }
             if sub_active {
                 // The table is already band-limited, so the sub is read once
                 // per output sample instead of being oversampled.
@@ -10578,6 +10656,10 @@ impl OpenSynth {
                         let detuned = oscillator_c_hz * ratio * inv_sr;
                         let increment = (detuned * warp_c_params.sync_factor).min(1.0);
                         let step = increment * inv_oversampling;
+                        let fm_rate = warp_c_params.cross_oscillator.fm_rate;
+                        let eff_step = step * fm_rate;
+                        let read_dt = (step * fm_rate.abs()).min(0.5);
+                        let read_inc = (increment * fm_rate.abs()).min(0.5);
                         let oscillator_phase = if unison == 0 {
                             &mut voice.phases[PHASE_C]
                         } else {
@@ -10595,19 +10677,20 @@ impl OpenSynth {
                             sample += sample_with_warp(
                                 self.patch.oscillator_c_waveform,
                                 phase,
-                                step,
-                                increment,
+                                read_dt,
+                                read_inc,
                                 self.patch.oscillator_c_pulse_width,
                                 read_c,
                                 warp_c_params,
                                 window,
                                 &mut voice.mip_c[unison],
                             );
-                            let mut next = phase + step;
-                            if next >= 1.0 {
-                                next -= 1.0;
-                            }
-                            *oscillator_phase = next;
+                            let next = phase + eff_step;
+                            *oscillator_phase = if (0.0..1.0).contains(&next) {
+                                next
+                            } else {
+                                next.rem_euclid(1.0)
+                            };
                         }
                         sample *= inv_oversampling * fundamental_gain(detuned);
                         sample *= self.unison_c_weights[unison];
@@ -10646,14 +10729,16 @@ impl OpenSynth {
                 c_left = source_out[2][0];
                 c_right = source_out[2][1];
             }
-            // Fold each oscillator's unison output before its output fader and
-            // pan. Publish together so every modulation edge has one frame of delay.
-            if cross_sources != 0 {
-                voice.cross_oscillator_history.publish([
-                    0.5 * (unison_left + unison_right),
-                    0.5 * (b_left + b_right),
-                    0.5 * (c_left + c_right),
-                ]);
+            if warp_c_params.has_filter_warp || (source_active[2] && warp_c_params.has_dist()) {
+                let [l, r] = apply_post_unison_warp(
+                    [c_left, c_right],
+                    &warp_c_params,
+                    source_active[2],
+                    &mut voice.warp_filter[2],
+                    sr,
+                );
+                c_left = l;
+                c_right = r;
             }
             let noise = if let Some(settings) = &self.patch.noise_sample {
                 self.sources
@@ -10667,7 +10752,10 @@ impl OpenSynth {
                             inv_sr,
                         )
                     })
-            } else if FIXED && noise_level == 0.0 {
+            } else if FIXED
+                && noise_level == 0.0
+                && cross_sources & (1 << warp_mod::CROSS_TAP_NOISE) == 0
+            {
                 [0.0; 2]
             } else {
                 let noise_raw = voice.next_noise();
@@ -10808,6 +10896,7 @@ impl OpenSynth {
             };
             let mut voice_left;
             let mut voice_right;
+            let mut filter_taps = [0.0; 2];
             if !FIXED
                 && (self.patch.source_filter_routes.is_some()
                     || self.patch.voice_fx_routing.is_some())
@@ -10870,7 +10959,13 @@ impl OpenSynth {
                     };
                     for index in order {
                         let signal = if index == 0 || self.patch.filter2_enabled {
-                            voice.process_routed_filter(index, filter_inputs[index], stages[index])
+                            let out = voice.process_routed_filter(
+                                index,
+                                filter_inputs[index],
+                                stages[index],
+                            );
+                            filter_taps[index] = 0.5 * (out[0] + out[1]);
+                            out
                         } else {
                             filter_inputs[index]
                         };
@@ -10895,7 +10990,9 @@ impl OpenSynth {
                     voice_right = voice_buses.rack[1];
                 } else {
                     let [out_left, out_right] = if !self.patch.filter2_enabled {
-                        voice.process_routed_filter(0, filter_inputs[0], stages[0])
+                        let out = voice.process_routed_filter(0, filter_inputs[0], stages[0]);
+                        filter_taps[0] = 0.5 * (out[0] + out[1]);
+                        out
                     } else {
                         match self.patch.filter_routing {
                             FilterRouting::Serial => {
@@ -10904,9 +11001,12 @@ impl OpenSynth {
                                 // assigned directly to Filter 2.
                                 let [f1_l, f1_r] =
                                     voice.process_routed_filter(0, filter_inputs[0], stages[0]);
+                                filter_taps[0] = 0.5 * (f1_l + f1_r);
                                 let f2_in =
                                     [filter_inputs[1][0] + f1_l, filter_inputs[1][1] + f1_r];
-                                voice.process_routed_filter(1, f2_in, stages[1])
+                                let out = voice.process_routed_filter(1, f2_in, stages[1]);
+                                filter_taps[1] = 0.5 * (out[0] + out[1]);
+                                out
                             }
                             FilterRouting::SerialReverse => {
                                 // Reverse cascade (F2 -> F1): pre-shape sources
@@ -10914,9 +11014,12 @@ impl OpenSynth {
                                 // Filter 1 alongside Filter 1's direct sources.
                                 let [f2_l, f2_r] =
                                     voice.process_routed_filter(1, filter_inputs[1], stages[1]);
+                                filter_taps[1] = 0.5 * (f2_l + f2_r);
                                 let f1_in =
                                     [filter_inputs[0][0] + f2_l, filter_inputs[0][1] + f2_r];
-                                voice.process_routed_filter(0, f1_in, stages[0])
+                                let out = voice.process_routed_filter(0, f1_in, stages[0]);
+                                filter_taps[0] = 0.5 * (out[0] + out[1]);
+                                out
                             }
                             FilterRouting::Parallel => {
                                 // Parallel dual-filter sum: each filter runs on
@@ -10925,6 +11028,8 @@ impl OpenSynth {
                                     voice.process_routed_filter(0, filter_inputs[0], stages[0]);
                                 let [f2_l, f2_r] =
                                     voice.process_routed_filter(1, filter_inputs[1], stages[1]);
+                                filter_taps[0] = 0.5 * (f1_l + f1_r);
+                                filter_taps[1] = 0.5 * (f2_l + f2_r);
                                 [f1_l + f2_l, f1_r + f2_r]
                             }
                         }
@@ -10992,10 +11097,12 @@ impl OpenSynth {
                         voice.filter2_coefficients,
                         self.patch.filter2_mode,
                     );
-                    [
+                    let f2_out = [
                         voice_left + (filter2_gain * filter2_left - voice_left) * filter2_wet,
                         voice_right + (filter2_gain * filter2_right - voice_right) * filter2_wet,
-                    ]
+                    ];
+                    filter_taps[1] = 0.5 * (f2_out[0] + f2_out[1]);
+                    f2_out
                 } else {
                     [voice_left, voice_right]
                 };
@@ -11021,6 +11128,7 @@ impl OpenSynth {
                     + (filter_gain * filtered_left - filter1_input[0]) * filter_wet;
                 filtered_right = filter1_input[1]
                     + (filter_gain * filtered_right - filter1_input[1]) * filter_wet;
+                filter_taps[0] = 0.5 * (filtered_left + filtered_right);
                 if !FIXED && self.patch.filter2_enabled && !reverse_serial {
                     // Serial feeds F1's output into F2; parallel feeds both
                     // filters from the oscillator mix and averages them.
@@ -11053,6 +11161,7 @@ impl OpenSynth {
                         + (filter2_gain * filter2_left - filter2_input_left) * filter2_wet;
                     let filter2_right = filter2_input_right
                         + (filter2_gain * filter2_right - filter2_input_right) * filter2_wet;
+                    filter_taps[1] = 0.5 * (filter2_left + filter2_right);
                     match self.patch.filter_routing {
                         FilterRouting::Serial | FilterRouting::SerialReverse => {
                             filtered_left = filter2_left;
@@ -11066,6 +11175,20 @@ impl OpenSynth {
                 }
                 voice_left = filtered_left;
                 voice_right = filtered_right;
+            }
+            // Publish all seven pre-fader cross-modulation taps after the voice
+            // filters complete so oscillator, sub, noise and filter feedback edges
+            // share one consistent frame of causal delay.
+            if cross_sources != 0 {
+                voice.cross_oscillator_history.publish([
+                    0.5 * (unison_left + unison_right),
+                    0.5 * (b_left + b_right),
+                    0.5 * (c_left + c_right),
+                    sample_sub,
+                    0.5 * (noise[0] + noise[1]),
+                    filter_taps[0],
+                    filter_taps[1],
+                ]);
             }
             left += voice_left * post_filter_amp;
             right += voice_right * post_filter_amp;
@@ -12256,6 +12379,7 @@ struct WarpParams {
     slot1: WarpSlot,
     slot2: WarpSlot,
     flags: u8,
+    has_filter_warp: bool,
     sync_factor: f64,
     pwm_amount: Option<f64>,
     cross_oscillator: warp_mod::CrossOscillatorWarp,
@@ -12283,10 +12407,15 @@ impl WarpParams {
             slot1,
             slot2,
             flags: slot1.flags | slot2.flags,
+            has_filter_warp: mode1.is_filter_warp() || mode2.is_filter_warp(),
             sync_factor,
             pwm_amount: pwm_slot_amount([slot1, slot2]),
             cross_oscillator: Default::default(),
         }
+    }
+
+    fn has_dist(&self) -> bool {
+        self.flags & WARP_DIST != 0
     }
 
     fn with_cross_oscillator(
@@ -12317,6 +12446,45 @@ impl WarpParams {
     fn has_sync(&self) -> bool {
         self.flags & WARP_SYNC != 0
     }
+}
+
+/// Apply post-unison per-oscillator filter warps (`FilterLpf` / `FilterHpf`)
+/// and (for sample/granular/spectral sources that bypass the wavetable readout)
+/// waveshaping distortion warps in authored slot order.
+#[inline]
+fn apply_post_unison_warp(
+    mut stereo: [f64; 2],
+    warp: &WarpParams,
+    apply_dist: bool,
+    filter_states: &mut [[[f64; 2]; 2]; 2],
+    sample_rate: f64,
+) -> [f64; 2] {
+    for (slot_idx, slot) in [&warp.slot1, &warp.slot2].into_iter().enumerate() {
+        if apply_dist && slot.has(WARP_DIST) {
+            let id = slot.mode.dist_id();
+            stereo[0] = warp_mod::shaper(stereo[0], slot.amount, id);
+            stereo[1] = warp_mod::shaper(stereo[1], slot.amount, id);
+        }
+        if slot.mode.is_filter_warp() {
+            stereo[0] = warp_mod::process_warp_filter(
+                &mut filter_states[slot_idx][0],
+                stereo[0],
+                slot.mode,
+                slot.amount,
+                slot.var,
+                sample_rate,
+            );
+            stereo[1] = warp_mod::process_warp_filter(
+                &mut filter_states[slot_idx][1],
+                stereo[1],
+                slot.mode,
+                slot.amount,
+                slot.var,
+                sample_rate,
+            );
+        }
+    }
+    stereo
 }
 
 /// Fade the played fundamental across the last four percent of the output

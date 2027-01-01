@@ -103,8 +103,8 @@ describe("OpenSynth parameter catalog", () => {
     ]);
     expect(marked.slice(64).every((entry) => entry.label.endsWith("(partial)"))).toBe(true);
     expect(plain.filter((option) => option.label.includes("(no effect)"))).toHaveLength(0);
-    expect(marked.filter((option) => option.label.includes("(no effect)"))).toHaveLength(29);
-    expect(SYNTH_CATALOG.warpModes.options.filter((option) => option.status === "noOp")).toHaveLength(29);
+    expect(marked.filter((option) => option.label.includes("(no effect)"))).toHaveLength(13);
+    expect(SYNTH_CATALOG.warpModes.options.filter((option) => option.status === "noOp")).toHaveLength(13);
     expect(enumOptions("modDestination").slice(65, 70)).toEqual([
       { value: 65, label: "Oscillator A Detune" },
       { value: 66, label: "Oscillator B Detune" },

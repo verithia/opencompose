@@ -4774,18 +4774,8 @@ const WARP_MODES: SynthEnum = SynthEnum {
         opt(14, "Remap 4", WORK),
         opt(15, "Quantize", WORK),
         opt(16, "Even/Odd", WORK),
-        opt_note(
-            17,
-            "LPF",
-            SupportStatus::NoOp,
-            "Coefficient law unresolved; behaves as Off.",
-        ),
-        opt_note(
-            18,
-            "HPF",
-            SupportStatus::NoOp,
-            "Coefficient law unresolved; behaves as Off.",
-        ),
+        opt(17, "LPF", WORK),
+        opt(18, "HPF", WORK),
         opt(19, "Tube", WORK),
         opt(20, "Soft Clip", WORK),
         opt(21, "Hard Clip", WORK),
@@ -4803,38 +4793,38 @@ const WARP_MODES: SynthEnum = SynthEnum {
         opt_note(
             33,
             "FM OSC",
-            SupportStatus::NoOp,
-            "Selectable; the readout is unchanged.",
+            PART,
+            "Through-zero linear FM from the first other oscillator's previous-frame mono signal.",
         ),
         opt_note(
             34,
             "FM OSC2",
-            SupportStatus::NoOp,
-            "Selectable; the readout is unchanged.",
+            PART,
+            "Through-zero linear FM from the second other oscillator's previous-frame mono signal.",
         ),
         opt_note(
             35,
             "FM Noise",
-            SupportStatus::NoOp,
-            "Selectable; the readout is unchanged.",
+            PART,
+            "Through-zero linear FM from the noise source's previous-frame mono signal.",
         ),
         opt_note(
             36,
             "FM Sub",
-            SupportStatus::NoOp,
-            "Selectable; the readout is unchanged.",
+            PART,
+            "Through-zero linear FM from the sub oscillator's previous-frame signal.",
         ),
         opt_note(
             37,
             "FM Filt1",
-            SupportStatus::NoOp,
-            "Selectable; the readout is unchanged.",
+            PART,
+            "Through-zero linear FM from Filter 1's previous-frame mono output.",
         ),
         opt_note(
             38,
             "FM Filt2",
-            SupportStatus::NoOp,
-            "Selectable; the readout is unchanged.",
+            PART,
+            "Through-zero linear FM from Filter 2's previous-frame mono output.",
         ),
         opt_note(
             39,
@@ -4923,26 +4913,26 @@ const WARP_MODES: SynthEnum = SynthEnum {
         opt_note(
             53,
             "PD Noise",
-            SupportStatus::NoOp,
-            "Selectable; the readout is unchanged.",
+            PART,
+            "Uses the noise source's previous-frame mono signal before its output level.",
         ),
         opt_note(
             54,
             "PD Sub",
-            SupportStatus::NoOp,
-            "Selectable; the readout is unchanged.",
+            PART,
+            "Uses the sub oscillator's previous-frame signal before its output level.",
         ),
         opt_note(
             55,
             "PD Filt1",
-            SupportStatus::NoOp,
-            "Selectable; the readout is unchanged.",
+            PART,
+            "Uses Filter 1's previous-frame mono output.",
         ),
         opt_note(
             56,
             "PD Filt2",
-            SupportStatus::NoOp,
-            "Selectable; the readout is unchanged.",
+            PART,
+            "Uses Filter 2's previous-frame mono output.",
         ),
         opt(57, "Self PD", WORK),
         opt_note(
@@ -4960,26 +4950,26 @@ const WARP_MODES: SynthEnum = SynthEnum {
         opt_note(
             60,
             "AM Noise",
-            SupportStatus::NoOp,
-            "Selectable; the readout is unchanged.",
+            PART,
+            "Uses the noise source's previous-frame mono signal before its output level.",
         ),
         opt_note(
             61,
             "AM Sub",
-            SupportStatus::NoOp,
-            "Selectable; the readout is unchanged.",
+            PART,
+            "Uses the sub oscillator's previous-frame signal before its output level.",
         ),
         opt_note(
             62,
             "AM Filt1",
-            SupportStatus::NoOp,
-            "Selectable; the readout is unchanged.",
+            PART,
+            "Uses Filter 1's previous-frame mono output.",
         ),
         opt_note(
             63,
             "AM Filt2",
-            SupportStatus::NoOp,
-            "Selectable; the readout is unchanged.",
+            PART,
+            "Uses Filter 2's previous-frame mono output.",
         ),
         opt_note(
             64,
@@ -7919,7 +7909,7 @@ mod tests {
                 .iter()
                 .filter(|option| option.status == SupportStatus::NoOp)
                 .count(),
-            29
+            13
         );
         assert_eq!(
             catalog
@@ -7928,7 +7918,7 @@ mod tests {
                 .iter()
                 .filter(|option| option.status == SupportStatus::Working)
                 .count(),
-            31
+            33
         );
         assert_eq!(
             catalog

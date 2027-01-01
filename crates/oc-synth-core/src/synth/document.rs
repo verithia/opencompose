@@ -638,6 +638,11 @@ pub(super) fn validate_signal_patch(p: &SynthPatch) -> Result<(), String> {
     for source in p.granular.iter().flatten() {
         source.validate()?;
     }
+    for source in p.spectral.iter().flatten() {
+        if !source.gain.is_finite() || !(0.0..=16.0).contains(&source.gain) {
+            return Err("invalid spectral gain: expected finite 0..=16".into());
+        }
+    }
 
     macro_rules! range {
             ($lo:expr, $hi:expr; $($field:ident),+ ) => { $(
@@ -1017,6 +1022,7 @@ mod tests {
             random_gain: 0.0,
             reverse: false,
             pitch_track: true,
+            gain: 1.0,
             seed: 1,
         };
         document.patch.granular[0] = Some(source);
