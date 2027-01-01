@@ -4,7 +4,7 @@
 //! that any backend engine can consume.
 
 use oc_dsl::ast::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::render_control::InstrumentProfile;
 
@@ -120,7 +120,13 @@ pub fn try_interpret_at(
     settings: &InterpretSettings,
     resource_root: Option<&std::path::Path>,
 ) -> Result<Vec<MidiEvent>, String> {
-    try_interpret_with_setup(project, settings, resource_root, TrackSetup::GeneralMidi)
+    try_interpret_with_setup(
+        project,
+        settings,
+        resource_root,
+        TrackSetup::GeneralMidi,
+        None,
+    )
 }
 
 /// Interpret score events for rendering, resolving profiles at the project directory.
@@ -131,7 +137,13 @@ pub fn try_interpret_render_at(
     settings: &InterpretSettings,
     resource_root: Option<&std::path::Path>,
 ) -> Result<Vec<MidiEvent>, String> {
-    try_interpret_with_setup(project, settings, resource_root, TrackSetup::NativeRender)
+    try_interpret_with_setup(
+        project,
+        settings,
+        resource_root,
+        TrackSetup::NativeRender,
+        None,
+    )
 }
 /// Interpret dry source events after the caller has separately admitted any
 /// authored performance timelines. The mixer owns volume, pan and mute.
@@ -141,7 +153,56 @@ pub(crate) fn try_interpret_source_at(
     settings: &InterpretSettings,
     resource_root: Option<&std::path::Path>,
 ) -> Result<Vec<MidiEvent>, String> {
-    try_interpret_with_setup(project, settings, resource_root, TrackSetup::DrySource)
+    try_interpret_with_setup(
+        project,
+        settings,
+        resource_root,
+        TrackSetup::DrySource,
+        None,
+    )
+}
+
+#[cfg(feature = "plugin-host")]
+pub(crate) fn sampler_note_onsets(
+    project: &Project,
+    settings: &InterpretSettings,
+    root: Option<&std::path::Path>,
+    tracks: &BTreeSet<usize>,
+) -> Result<Vec<SourceNoteOnset>, String> {
+    let mut trace = SourceNoteTrace {
+        tracks,
+        origins: BTreeMap::new(),
+        onsets: Vec::new(),
+    };
+    try_interpret_with_setup(
+        project,
+        settings,
+        root,
+        TrackSetup::DrySource,
+        Some(&mut trace),
+    )?;
+    Ok(trace.onsets)
+}
+
+struct SourceNoteTrace<'a> {
+    tracks: &'a BTreeSet<usize>,
+    origins: BTreeMap<usize, SourceNoteOrdinal>,
+    onsets: Vec<SourceNoteOnset>,
+}
+
+#[derive(Clone, Copy)]
+struct SourceNoteOrdinal {
+    phrase: usize,
+    note: usize,
+}
+
+pub(crate) struct SourceNoteOnset {
+    pub track: usize,
+    pub phrase: usize,
+    pub ordinal: usize,
+    pub time_samples: u64,
+    pub note: u8,
+    pub velocity: u8,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -155,6 +216,7 @@ fn try_interpret_with_setup(
     settings: &InterpretSettings,
     resource_root: Option<&std::path::Path>,
     setup: TrackSetup,
+    mut trace: Option<&mut SourceNoteTrace<'_>>,
 ) -> Result<Vec<MidiEvent>, String> {
     oc_dsl::version::resolve(project.ocp_version.as_deref()).map_err(|error| error.to_string())?;
     for track in &project.tracks {
@@ -204,6 +266,12 @@ fn try_interpret_with_setup(
         crate::channel_plan::resolve_track_channels(project, &selected_tracks, &BTreeMap::new())?;
 
     for (track_idx, track) in project.tracks.iter().enumerate() {
+        if trace
+            .as_ref()
+            .is_some_and(|trace| !trace.tracks.contains(&track_idx))
+        {
+            continue;
+        }
         if setup != TrackSetup::DrySource && track.performance.is_some() {
             return Err("performance timeline playback is not yet qualified; refusing silent or doubled rendering".into());
         }
@@ -294,7 +362,7 @@ fn try_interpret_with_setup(
 
         // Process phrases
         let hairpin_cc11 = oc_dsl::dynamics::track_uses_expression_cc11(project, track);
-        for phrase in &track.phrases {
+        for (phrase_index, phrase) in track.phrases.iter().enumerate() {
             let phrase_channel = phrase
                 .channel
                 .map(public_to_wire_channel)
@@ -317,6 +385,9 @@ fn try_interpret_with_setup(
                 &section_flags,
                 &mut member_bends,
                 &mut events,
+                trace
+                    .as_mut()
+                    .map(|trace| (&mut trace.origins, phrase_index)),
             )?;
         }
 
@@ -428,6 +499,34 @@ fn try_interpret_with_setup(
                 &mut events,
             )?;
         }
+        if let Some(trace) = &mut trace {
+            trace
+                .onsets
+                .extend(std::mem::take(&mut trace.origins).into_iter().filter_map(
+                    |(index, ordinal)| {
+                        let event = &events[index];
+                        let MidiMessage::NoteOn { note, velocity, .. } = event.event else {
+                            return None;
+                        };
+                        (velocity != 0).then_some(SourceNoteOnset {
+                            track: event.track_index,
+                            phrase: ordinal.phrase,
+                            ordinal: ordinal.note,
+                            time_samples: event.time_samples,
+                            note,
+                            velocity,
+                        })
+                    },
+                ));
+            events.clear();
+        }
+    }
+
+    if let Some(trace) = trace {
+        // Keep the same stable construction order at simultaneous onsets.
+        // Preflight only needs authored attacks from the selected source lanes.
+        trace.onsets.sort_by_key(|onset| onset.time_samples);
+        return Ok(Vec::new());
     }
 
     // Sort all events by time

@@ -144,6 +144,21 @@ function board() {
   const key = (midi: number) => keyboard.querySelector<HTMLElement>(`[data-lane="${127 - midi}"] > span`)!;
   return { container, viewport, grid, keyboard, at, drag, key };
 }
+
+it("reveals the requested chord member once", async () => {
+  model.parts.get(10)![0].kind.Notes!.pitches = [pitch(60), pitch(72)];
+  await store.initProject();
+  expect(store.selectPlacement(3)).toBe(true);
+  const { unmount } = render(() => <ClipEditor />);
+  store.setSelectedClipPart({ clip: 2, placement: 3, part: 10, name: "Upper", reveal: { event: 20, member: 1 } });
+  await waitFor(() => expect(screen.getByRole("button", { name: /^C5 ·/ })).toHaveAttribute("aria-pressed", "true"));
+  expect(screen.getByRole("button", { name: /^C4 ·/ })).toHaveAttribute("aria-pressed", "false");
+  expect(store.selectedClipPart()?.reveal).toBeUndefined();
+
+  unmount();
+  render(() => <ClipEditor />);
+  expect(screen.getByRole("button", { name: /^C5 ·/ })).toHaveAttribute("aria-pressed", "false");
+});
 // The roll restores its selection just after the publication lands.
 const settled = async (revision: number) => {
   await waitFor(() => {

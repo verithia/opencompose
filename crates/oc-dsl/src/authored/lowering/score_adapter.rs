@@ -278,9 +278,25 @@ impl Project {
         &self,
         capabilities: &validation::Capabilities,
     ) -> Result<ExportScore> {
+        self.lower_projected_with_contributions(ScorePurpose::FullPerformance, capabilities)
+    }
+
+    /// Keep source note identities for the actual playback projection.
+    pub fn lower_playback_with_contributions(
+        &self,
+        capabilities: &validation::Capabilities,
+    ) -> Result<ExportScore> {
+        self.lower_projected_with_contributions(ScorePurpose::Playback, capabilities)
+    }
+
+    fn lower_projected_with_contributions(
+        &self,
+        purpose: ScorePurpose,
+        capabilities: &validation::Capabilities,
+    ) -> Result<ExportScore> {
         let mut contributions = ContributionMap::default();
         let score = self.checked_for_lowering()?.project_score(
-            ScorePurpose::FullPerformance,
+            purpose,
             capabilities,
             None,
             Some(&mut contributions),
@@ -760,7 +776,7 @@ fn track(
                 _ => Err(unsupported()),
             })
             .transpose()?;
-        for pitch in pitches.iter() {
+        for (member, pitch) in pitches.iter().enumerate() {
             let pitch = if let Some(t) = entry.transpose {
                 if t.cents.unwrap_or_default() != 0.0 || t.semitones.fract() != 0.0 {
                     return Err(unsupported());
@@ -781,6 +797,7 @@ fn track(
                         pass: scheduled.pass,
                     },
                     event: scheduled.event.id,
+                    member,
                     channel: scheduled.channel,
                 });
             }

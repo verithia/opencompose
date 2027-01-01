@@ -1,4 +1,7 @@
 //! Bind authored names with facts from the playback source's native layout.
+mod sampler_preflight;
+pub use sampler_preflight::*;
+
 use crate::block_source::BlockSource;
 use oc_dsl::{
     ast::{PresetDef, Project as Score},
@@ -242,6 +245,22 @@ impl std::fmt::Display for MissingSfzSample {
     }
 }
 
+impl MissingSfzSample {
+    fn from_entry(
+        preset: &str,
+        sfz_path: &str,
+        entry: oc_synth::sampler::MissingSampleDiagnostic,
+    ) -> Self {
+        Self {
+            preset: preset.into(),
+            sfz_path: sfz_path.into(),
+            line: entry.line,
+            sample: entry.sample,
+            partial_render: true,
+        }
+    }
+}
+
 /// Inspect active built-in sampler SFZ presets referenced by unmuted placements
 /// and report any unresolvable `sample=` dependencies without scanning unused
 /// presets or re-reading shared SFZ files.
@@ -268,25 +287,7 @@ pub fn missing_sfz_samples_in(
     let mut sfz = project
         .presets
         .iter()
-        .filter_map(|preset| {
-            let mut label = None;
-            for (key, value) in &preset.params {
-                if let Some([group, field]) = key.schema_path()
-                    && group == "sampler"
-                {
-                    match (field.as_str(), value) {
-                        ("sfz_file", Value::Text(path) | Value::Symbol(path)) => {
-                            label = Some(path.as_str())
-                        }
-                        ("sfz_text", Value::Text(_) | Value::Symbol(_)) => {
-                            return Some((preset, "<inline sfz>"));
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            label.map(|path| (preset, path))
-        })
+        .filter_map(|preset| sampler_preflight::sfz_label(preset).map(|label| (preset, label)))
         .peekable();
     if sfz.peek().is_none() {
         return Ok(Vec::new());
@@ -327,15 +328,12 @@ pub fn missing_sfz_samples_in(
             params.push((key.canonical_text(), param_value));
         }
         let patch = oc_synth::sampler::patch_from_params_in(&params, root, &mut sources)?;
-        for entry in patch.missing_samples {
-            missing.push(MissingSfzSample {
-                preset: preset.name.clone(),
-                sfz_path: sfz_path.to_owned(),
-                line: entry.line,
-                sample: entry.sample,
-                partial_render: true,
-            });
-        }
+        missing.extend(
+            patch
+                .missing_samples
+                .into_iter()
+                .map(|entry| MissingSfzSample::from_entry(&preset.name, sfz_path, entry)),
+        );
     }
     Ok(missing)
 }

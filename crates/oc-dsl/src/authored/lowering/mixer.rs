@@ -752,6 +752,12 @@ pub(super) fn project(
             // sides of the note-to-span mapping before checking ownership.
             track.phrases[0].events.clear();
             instance.events.clear();
+            if let Some(map) = mixer.contributions.as_deref_mut()
+                && let Performance::Instrument { notes, .. } =
+                    &mut map.sources[source_index].performance
+            {
+                notes.clear();
+            }
         }
         let (Some(main), Some(mix)) = (main, main_mix) else {
             mixer.disconnect(source_index, track)?;

@@ -114,7 +114,8 @@ fn contributions_separate_instrument_placements_and_keep_each_pass() {
         {
             let notes = (0..passes)
                 .flat_map(|pass| {
-                    (0..chord_size).map(move |_| NoteOrigin {
+                    (0..chord_size).map(move |member| NoteOrigin {
+                        member,
                         occurrence: PassId { placement, pass },
                         event: part.events[0].id,
                         channel,

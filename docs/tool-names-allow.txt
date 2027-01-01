@@ -9,6 +9,7 @@ plugin_output_pair   a plugin auxiliary output pair, not a tool
 audition_start_s     first mixer time in an audition result, not an agent tool
 sample_rate          the audio-frame rate of a sample or render, not a tool
 sample_format        the encoded sample format of a WAV, not a tool
+sampler_coverage     advisory coverage report in playback validation and render responses
 clip_resident        optional list of initially loaded Clip schemas in toolsets.json
 audio_input          the catalogue's audio-input capability block, not a tool
 read_mode            granular oscillator patch field

@@ -1202,6 +1202,7 @@ pub struct AppState {
     pub range_cache: Mutex<Option<RangeCacheEntry>>,
     /// Pre-transaction render kept while a batch is open; a rollback serves it.
     pub range_cache_hold: Mutex<Option<RangeCacheEntry>>,
+    pub(crate) sampler_coverage: oc_engine::authored_routes::SamplerPreflightCache,
     /// Narrow agent windows per project revision; an agent-session property.
     pub window_guard: Mutex<crate::window_guard::WindowGuard>,
     audio_exports: Arc<Mutex<audio_export::AudioExports>>,
@@ -1963,6 +1964,7 @@ impl AppState {
             plugin_load_lock: Mutex::new(()),
             range_cache: Mutex::new(None),
             range_cache_hold: Mutex::new(None),
+            sampler_coverage: Default::default(),
             window_guard: Mutex::new(crate::window_guard::WindowGuard::default()),
             audio_exports: Arc::default(),
             native_jobs: Arc::new(crate::native_jobs::NativeJobs::default()),

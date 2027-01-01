@@ -155,6 +155,23 @@ sample path. Round-robin (`seq_length` / `seq_position`) evaluates all matching
 key and velocity regions before starting voices, regardless of bank size. The
 sampler reports its longest release as its tail, at most 30 seconds.
 
+`ocp validate` and the desktop compatibility check report
+`sampler.unmapped_note` when an active SFZ instrument has no region for the
+played key or its velocity. The report uses the effective pitch and velocity
+from the placement and names the clip, instrument and preset. Each summary
+groups matching occurrences, identifies the first source event and indicates
+when every checked note for the instrument is unmapped. These warnings leave
+the project valid. Deliberate holes in a map can remain silent.
+
+The informational `sampler.partial_sequence` diagnostic identifies a key and
+velocity that can be silent in some round-robin positions. A matching region
+that plays on every position covers the note. The coverage check reads the
+mapping and sample references without decoding SFZ samples.
+Repeated checks in the same host reuse a bounded set of compiled maps and
+key/velocity results. Every audit resolves current file references and checks
+the exact trigger rules before reuse. Playback occurrences and source locations
+are rebuilt from the current score so edits and mutes take effect immediately.
+
 An imported preset stores its SFZ text in `SamplerPatch::sfz`, so the mapped
 patch can be rebuilt without the original preset file. Its sample paths resolve
 against the imported preset's content folder and its multisample folders.

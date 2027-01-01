@@ -275,6 +275,16 @@ edits the open document.
    A missing sample in an unrelated row does not invalidate that selection.
    A full-mix render checks every unmuted placement.
 
+Use `render_compat_report` to check sampler coverage across the current
+project. `sampler.unmapped_note` flags an effective key or velocity that has
+no region. `sampler.partial_sequence` marks a possible gap in a round-robin
+cycle. Both are advisory. Use `sampler_offset: 0` to list individual events,
+then add the number of returned `occurrences` to `sampler_coverage.page.offset`
+until you reach `sampler_coverage.page.total`. Restart after a project edit.
+If a full-placement range returns `sampler_coverage`, it describes the
+selected performance sources, including retained sidechain feeds. Use the
+compatibility report for coverage when listening to a short time window.
+
 Edit acknowledgements and validation return at most eight warnings within
 a 3 KiB array. For more, pass `next_warning_offset` as `warning_offset`
 to `project_validate` with the same path and replacement. Compare revisions

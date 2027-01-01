@@ -28,6 +28,7 @@ use range_rows::{RangeRows, RangeSource};
 
 use super::audition_scratch::ScratchRender;
 use super::plugin_host::{collect_plugin_render_warnings, ensure_clap_instances_ready};
+use oc_engine::authored_routes::{self, SamplerCoverageReport, SamplerPreflightOptions};
 use range_files::RangeFiles;
 
 // ============================================================================
@@ -38,6 +39,7 @@ use range_files::RangeFiles;
 pub(crate) struct OfflineRenderSnapshot {
     pub(crate) project: Project,
     stem_groups: Option<StemGroups>,
+    sampler_coverage: SamplerCoverageReport,
     pub(crate) sample_rate: u32,
     pub(crate) worker_options: oc_engine::render_parallel::RenderWorkerOptions,
     pub(crate) soundfont_path: PathBuf,
@@ -282,6 +284,8 @@ pub struct RenderAudioResult {
     pub above_full_scale: bool,
     /// True when the written file clamped the overload.
     pub clipped: bool,
+    #[serde(skip_serializing_if = "SamplerCoverageReport::is_empty")]
+    pub sampler_coverage: SamplerCoverageReport,
 }
 
 /// Fork the CLAP instances an offline pass needs, keyed by preset name.
@@ -293,6 +297,7 @@ pub(crate) struct OfflinePluginSnapshot {
     prepared_master: Option<(u64, Arc<Project>)>,
     rows: Option<RangeRows>,
     missing_sfz_samples: Vec<oc_engine::authored_routes::MissingSfzSample>,
+    sampler_coverage: SamplerCoverageReport,
     stem_groups: Option<StemGroups>,
     sample_rate: u32,
     device_rate: u32,
@@ -356,6 +361,7 @@ pub(crate) fn eager_audition_score(
             project,
             session: None,
             stage_document: None,
+            sampler_coverage: false,
         },
         &RangeRequest::default(),
         None,
@@ -379,7 +385,7 @@ fn fork_offline_plugin_instances_with_cancel(
     if !warnings.is_empty() {
         return Err(warnings.join("; "));
     }
-    let (mut snapshot, plans, authored, session, stage_document) = {
+    let (mut snapshot, plans, authored, session, stage_document, edit_source) = {
         let inner = state.lock_inner();
         if let OfflinePurpose::Window {
             filter: Some(filter),
@@ -455,6 +461,7 @@ fn fork_offline_plugin_instances_with_cancel(
                 prepared_master,
                 rows: None,
                 missing_sfz_samples: Vec::new(),
+                sampler_coverage: SamplerCoverageReport::default(),
                 stem_groups: None,
                 sample_rate: sample_rate.unwrap_or(inner.audio.sample_rate),
                 device_rate: inner.audio.sample_rate,
@@ -473,13 +480,16 @@ fn fork_offline_plugin_instances_with_cancel(
                 }
                 _ => None,
             },
+            crate::state::clip_document::EditSource::capture_indexed(&inner),
         )
     };
     oc_engine::encode::validate_sample_rate(snapshot.sample_rate)?;
     if let Some(source) = authored {
         let root = snapshot.media.root();
         let project = source.project();
+        let check_coverage = authored_routes::has_sfz_samplers(project);
         let mut selection = None;
+        let mut contributions = None;
         let full_facts = || source.prepare(state, snapshot.sample_rate, root);
         snapshot.project = match purpose {
             OfflinePurpose::Window {
@@ -501,11 +511,16 @@ fn fork_offline_plugin_instances_with_cancel(
                     None
                 } else {
                     snapshot.prepared_master = None;
-                    let (score, rows, plan) = RangeRows::lower(
+                    let (score, mut rows, plan) = RangeRows::lower(
                         RangeSource {
                             project,
                             session: session.as_ref(),
                             stage_document: stage_document.as_ref(),
+                            sampler_coverage: check_coverage
+                                && request.start_s.is_none()
+                                && request.end_s.is_none()
+                                && request.start_bar.is_none()
+                                && request.end_bar.is_none(),
                         },
                         request,
                         filter,
@@ -515,15 +530,31 @@ fn fork_offline_plugin_instances_with_cancel(
                         || facts.map_or_else(full_facts, Ok),
                     )?;
                     selection = plan;
+                    contributions = rows.coverage_contributions.take();
                     snapshot.rows = Some(rows);
                     Some(score)
                 }
+            }
+            OfflinePurpose::Export(ExportScope::Mix) if check_coverage => {
+                let export = project
+                    .lower_playback_with_contributions(full_facts()?.as_ref())
+                    .map_err(|error| error.to_string())?;
+                contributions = Some(export.contributions);
+                Some(export.score)
             }
             OfflinePurpose::Export(ExportScope::Mix) | OfflinePurpose::ScoreBounce => Some(
                 project
                     .lower_with_capabilities(ScorePurpose::Playback, full_facts()?.as_ref())
                     .map_err(|error| error.to_string())?,
             ),
+            OfflinePurpose::Export(ExportScope::Stems) if check_coverage => {
+                let (export, groups) =
+                    StemGroups::lower_with_contributions(project, full_facts()?.as_ref())
+                        .map_err(|error| error.to_string())?;
+                contributions = Some(export.contributions);
+                snapshot.stem_groups = Some(groups);
+                Some(export.score)
+            }
             OfflinePurpose::Export(ExportScope::Stems) => {
                 let (score, groups) = StemGroups::lower(project, full_facts()?.as_ref())
                     .map_err(|error| error.to_string())?;
@@ -533,12 +564,33 @@ fn fork_offline_plugin_instances_with_cancel(
         };
         // Resolve SFZ files on the worker with the exact main and detector
         // scope. validate() below rejects a superseded snapshot.
-        if !matches!(purpose, OfflinePurpose::ScoreBounce) {
-            snapshot.missing_sfz_samples = oc_engine::authored_routes::missing_sfz_samples_in(
+        if let Some(score) = snapshot.project.as_ref().or_else(|| {
+            snapshot
+                .prepared_master
+                .as_ref()
+                .map(|(_, score)| score.as_ref())
+        }) {
+            snapshot.media.for_score(score)?;
+        }
+        if let (Some(score), Some(contributions)) = (&snapshot.project, &contributions) {
+            let source_span = |id| edit_source.as_ref().and_then(|source| source.line_span(id));
+            let result = authored_routes::sampler_preflight(
                 project,
-                root,
-                selection.as_ref(),
+                score,
+                contributions,
+                SamplerPreflightOptions {
+                    cache: Some(&state.sampler_coverage),
+                    root,
+                    sample_rate: snapshot.sample_rate,
+                    source_span: Some(&source_span),
+                    page: None,
+                },
             )?;
+            snapshot.missing_sfz_samples = result.missing_sfz_samples;
+            snapshot.sampler_coverage = result.coverage;
+        } else if check_coverage && !matches!(purpose, OfflinePurpose::ScoreBounce) {
+            snapshot.missing_sfz_samples =
+                authored_routes::missing_sfz_samples_in(project, root, selection.as_ref())?;
         }
     }
     if let Some(score) = snapshot.project.as_ref().or_else(|| {
@@ -547,7 +599,6 @@ fn fork_offline_plugin_instances_with_cancel(
             .as_ref()
             .map(|(_, score)| score.as_ref())
     }) {
-        snapshot.media.for_score(score)?;
         // Authored documents have no score-side editor instances to fork.
         // Only the selected score knows the names of the rendered owners.
         snapshot.instances = oc_engine::render_cache::load_project_clap_instances(
@@ -620,6 +671,7 @@ pub(super) fn capture_export_snapshot(
         worker_options: crate::gui_settings::load().worker_options(),
         project,
         stem_groups: plugins.stem_groups,
+        sampler_coverage: plugins.sampler_coverage,
         sample_rate,
         soundfont_path,
         media: plugins.media,
@@ -1029,6 +1081,7 @@ fn mix_result(
     frames: usize,
     spec: EncodeSpec,
     report: EncodeReport,
+    sampler_coverage: SamplerCoverageReport,
 ) -> RenderAudioResult {
     let path = path.display().to_string();
     RenderAudioResult {
@@ -1046,6 +1099,7 @@ fn mix_result(
         true_peak_dbfs: report.pre_clamp_true_peak_dbfs,
         above_full_scale: report.above_full_scale,
         clipped: report.clipped,
+        sampler_coverage,
     }
 }
 
@@ -1079,6 +1133,13 @@ where
 }
 
 /// Render on Tauri's blocking pool; the awaiting thread and app lock stay free.
+#[derive(Debug, Serialize)]
+pub(crate) struct OfflineRenderResult {
+    pub path: String,
+    #[serde(skip_serializing_if = "SamplerCoverageReport::is_empty")]
+    pub sampler_coverage: SamplerCoverageReport,
+}
+
 pub(crate) async fn render_offline_off_thread<F>(
     state: &AppState,
     output_path: String,
@@ -1086,7 +1147,7 @@ pub(crate) async fn render_offline_off_thread<F>(
     format: Option<SampleFormat>,
     dither: Option<bool>,
     render: F,
-) -> Result<String, String>
+) -> Result<OfflineRenderResult, String>
 where
     F: FnOnce(OfflineRenderSnapshot) -> Result<(Vec<f32>, RenderCache), ExportError>
         + std::marker::Send
@@ -1098,13 +1159,14 @@ where
         dither,
         ..ExportOverrides::default()
     };
-    let staged = snapshot_and_run(
+    let (staged, sampler_coverage) = snapshot_and_run(
         state,
         pre_roll,
         &overrides,
         ExportScope::Mix,
-        move |snapshot| {
-            stage_offline_render(
+        move |mut snapshot| {
+            let sampler_coverage = std::mem::take(&mut snapshot.sampler_coverage);
+            let staged = stage_offline_render(
                 snapshot,
                 &target,
                 &overrides,
@@ -1112,12 +1174,16 @@ where
                 &|_| Ok(()),
                 render,
             )
-            .map_err(String::from)
+            .map_err(String::from)?;
+            Ok((staged, sampler_coverage))
         },
     )
     .await?;
     staged.publish(state)?;
-    Ok(output_path)
+    Ok(OfflineRenderResult {
+        path: output_path,
+        sampler_coverage,
+    })
 }
 
 /// Export the full mix. The invoke resolves once the WAV is published; a second
@@ -1143,6 +1209,7 @@ pub async fn render_offline(
         render_offline_snapshot,
     )
     .await
+    .map(|result| result.path)
 }
 
 /// What the stems command reports once its set is published.
@@ -1156,6 +1223,7 @@ pub(crate) struct StemsSummary {
     spec: EncodeSpec,
     /// Base names staged for publish, the mix file first.
     files: Vec<String>,
+    sampler_coverage: SamplerCoverageReport,
 }
 
 /// A complete stem set and the document authority needed to publish it.
@@ -1254,6 +1322,7 @@ fn render_stems_snapshot_with(
         report,
         spec,
         files,
+        sampler_coverage: snapshot.sampler_coverage,
     })
 }
 
@@ -1353,13 +1422,17 @@ where
     )
     .await?;
     staged.publish(state)?;
-    Ok(serde_json::json!({
+    let mut result = serde_json::json!({
         "directory": directory,
         "manifest": Path::new(&directory).join("stems.json"),
         "stems": summary.stems,
         "frames": summary.frames,
         "loudness": summary.loudness,
-    }))
+    });
+    if !summary.sampler_coverage.is_empty() {
+        result["sampler_coverage"] = serde_json::json!(summary.sampler_coverage);
+    }
+    Ok(result)
 }
 
 /// Export the mix, or the mix plus stems, with the dialog's choices.
@@ -1407,6 +1480,7 @@ pub(crate) async fn render_mix_off_thread(
     )?;
     let export_id = snapshot.export.id();
     let generation = snapshot.generation;
+    let sampler_coverage = std::mem::take(&mut snapshot.sampler_coverage);
     let cancel = snapshot
         .cancel
         .clone()
@@ -1451,6 +1525,7 @@ pub(crate) async fn render_mix_off_thread(
         frames,
         spec,
         report,
+        sampler_coverage,
     ))
 }
 
@@ -1553,6 +1628,7 @@ pub(crate) async fn render_stem_set_off_thread(
         true_peak_dbfs: summary.report.pre_clamp_true_peak_dbfs,
         above_full_scale: summary.report.above_full_scale,
         clipped: summary.report.clipped,
+        sampler_coverage: summary.sampler_coverage,
     })
 }
 
@@ -1706,6 +1782,8 @@ pub struct RangeRenderResult {
     /// Structured missing SFZ sample diagnostics when `partial_render` is true.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_sfz_samples: Vec<oc_engine::authored_routes::MissingSfzSample>,
+    #[serde(skip_serializing_if = "SamplerCoverageReport::is_empty")]
+    pub sampler_coverage: SamplerCoverageReport,
 }
 
 /// Binds an excerpt to the working document that actually rendered it.
@@ -2133,10 +2211,12 @@ fn stage_window_filtered<'a>(
         start,
         end,
         missing_sfz_samples,
+        sampler_coverage,
     ) = {
         let inner = state.lock_inner();
         plugins.validate(&inner)?;
         let missing_sfz_samples = plugins.missing_sfz_samples;
+        let sampler_coverage = plugins.sampler_coverage;
         let project = plugins
             .prepared_master
             .as_ref()
@@ -2176,6 +2256,7 @@ fn stage_window_filtered<'a>(
             start,
             end,
             missing_sfz_samples,
+            sampler_coverage,
         )
     };
 
@@ -2702,6 +2783,7 @@ fn stage_window_filtered<'a>(
             bus: bus.map(str::to_owned),
             partial_render: !missing_sfz_samples.is_empty(),
             missing_sfz_samples,
+            sampler_coverage,
         },
         samples: rendered.audio,
         output: destination,
@@ -2842,6 +2924,8 @@ pub struct AuditionRangeResult {
     pub partial_render: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_sfz_samples: Vec<oc_engine::authored_routes::MissingSfzSample>,
+    #[serde(skip_serializing_if = "SamplerCoverageReport::is_empty")]
+    pub sampler_coverage: SamplerCoverageReport,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -2964,6 +3048,7 @@ fn audition_range_with_handoff(
         truncated,
         partial_render: rendered.partial_render,
         missing_sfz_samples: rendered.missing_sfz_samples,
+        sampler_coverage: rendered.sampler_coverage,
     })
 }
 

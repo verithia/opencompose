@@ -4,6 +4,10 @@ use serde::{Deserialize, Serialize};
 use tauri::{Manager, State};
 
 use oc_dsl::ast;
+use oc_engine::authored_routes::{
+    self, MissingSfzSample, SamplerCoveragePageRequest, SamplerCoverageReport,
+    SamplerPreflightOptions,
+};
 
 use crate::state::AppState;
 
@@ -274,13 +278,17 @@ pub struct CompatibilityIssue {
     pub message: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-/// External resources required to reopen and render a project.
+#[derive(Debug, Clone, Serialize)]
+/// External resources and sampler mappings used by playback.
 pub struct ProjectCompatibilityReport {
     pub compatible: bool,
     pub installed_plugin_count: usize,
     pub resolved_plugins: Vec<ResolvedPlugin>,
     pub issues: Vec<CompatibilityIssue>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing_sfz_samples: Vec<MissingSfzSample>,
+    #[serde(skip_serializing_if = "SamplerCoverageReport::is_empty")]
+    pub sampler_coverage: SamplerCoverageReport,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -297,36 +305,119 @@ pub struct ResolvedPlugin {
 }
 
 /// Audit external resources required to reopen and render the current project.
-/// Takes the app-state lock and may warm the plugin inventory, so the command
-/// below runs it on the blocking pool; the agent dispatcher calls it directly.
-pub fn project_compatibility_report_blocking(state: &AppState) -> ProjectCompatibilityReport {
-    let inner = state.lock_inner();
-    build_project_compatibility_report(
-        &inner.project,
-        inner.file_path.as_deref(),
+/// The command runs this on the blocking pool. The agent calls it directly.
+pub fn project_compatibility_report_blocking(
+    state: &AppState,
+    sampler_offset: Option<u32>,
+) -> ProjectCompatibilityReport {
+    use crate::state::clip_document::{EditSource, RouteFactsSource};
+    let (score, source, edit_source, media, base, sample_rate) = {
+        let inner = state.lock_inner();
+        (
+            inner.project.clone(),
+            RouteFactsSource::capture(&inner),
+            EditSource::capture_indexed(&inner),
+            super::shared::ProjectMedia::capture(&inner),
+            super::DocumentBase::capture(&inner),
+            inner.audio.sample_rate,
+        )
+    };
+    let mut report = build_project_compatibility_report(
+        &score,
+        media.path.as_deref(),
         oc_host::cached_plugins(),
-    )
+    );
+    if let Some(source) =
+        source.filter(|source| authored_routes::has_sfz_samplers(source.project()))
+    {
+        let project = source.project();
+        let result = (|| {
+            let root = media.root();
+            let caps = source.prepare(state, sample_rate, root)?;
+            let export = project
+                .lower_playback_with_contributions(&caps)
+                .map_err(|error| error.to_string())?;
+            let root = media.for_score(&export.score)?;
+            let span = |id| edit_source.as_ref().and_then(|source| source.line_span(id));
+            authored_routes::sampler_preflight(
+                project,
+                &export.score,
+                &export.contributions,
+                SamplerPreflightOptions {
+                    cache: Some(&state.sampler_coverage),
+                    root,
+                    sample_rate,
+                    source_span: Some(&span),
+                    page: sampler_offset.map(|offset| SamplerCoveragePageRequest {
+                        offset: offset as usize,
+                        limit: 8,
+                    }),
+                },
+            )
+        })();
+        match result {
+            Ok(result) => {
+                report
+                    .issues
+                    .extend(
+                        result
+                            .missing_sfz_samples
+                            .iter()
+                            .map(|item| CompatibilityIssue {
+                                kind: "sampler.missing_sample".into(),
+                                subject: item.preset.clone(),
+                                message: item.to_string(),
+                            }),
+                    );
+                report.missing_sfz_samples = result.missing_sfz_samples;
+                report.sampler_coverage = result.coverage;
+            }
+            Err(message) => report.issues.push(CompatibilityIssue {
+                kind: "sampler.preflight".into(),
+                subject: "SFZ".into(),
+                message,
+            }),
+        }
+    }
+    if !base.matches(&state.lock_inner()) {
+        return failed_compatibility_report(
+            "The project changed during the compatibility check. Run it again.".into(),
+        );
+    }
+    report.compatible = report.issues.is_empty();
+    report
 }
 
 #[tauri::command]
 /// Audit project compatibility off the main thread.
-pub async fn project_compatibility_report(app: tauri::AppHandle) -> ProjectCompatibilityReport {
+pub async fn project_compatibility_report(
+    app: tauri::AppHandle,
+    sampler_offset: Option<u32>,
+) -> ProjectCompatibilityReport {
     // Explicit compatibility checks can resolve a missing plugin in its
     // bundle, so they run off the webview thread.
     tauri::async_runtime::spawn_blocking(move || {
-        project_compatibility_report_blocking(&app.state::<AppState>())
+        project_compatibility_report_blocking(&app.state::<AppState>(), sampler_offset)
     })
     .await
-    .unwrap_or_else(|error| ProjectCompatibilityReport {
+    .unwrap_or_else(|error| {
+        failed_compatibility_report(format!("compatibility task failed: {error}"))
+    })
+}
+
+fn failed_compatibility_report(message: String) -> ProjectCompatibilityReport {
+    ProjectCompatibilityReport {
         compatible: false,
         installed_plugin_count: 0,
         resolved_plugins: Vec::new(),
         issues: vec![CompatibilityIssue {
             kind: "report_failed".into(),
             subject: "compatibility".into(),
-            message: format!("compatibility task failed: {error}"),
+            message,
         }],
-    })
+        missing_sfz_samples: Vec::new(),
+        sampler_coverage: SamplerCoverageReport::default(),
+    }
 }
 
 pub(crate) fn build_project_compatibility_report(
@@ -483,6 +574,8 @@ pub(crate) fn build_project_compatibility_report(
         installed_plugin_count: plugins.len(),
         resolved_plugins,
         issues,
+        missing_sfz_samples: Vec::new(),
+        sampler_coverage: SamplerCoverageReport::default(),
     }
 }
 

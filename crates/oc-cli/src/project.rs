@@ -7,6 +7,9 @@ use oc_dsl::{
     authored::{self, Project, lowering::ScorePurpose},
     diff::compressed::{self, CodecLimits},
 };
+use oc_engine::authored_routes::{
+    self, SamplerCoverageReport, SamplerPreflight, SamplerPreflightOptions,
+};
 use std::{io::Write, path::Path};
 
 pub(crate) struct AccessNotice {
@@ -107,6 +110,7 @@ pub struct RenderInput {
     pub document: Option<Project>,
     pub stem_groups: Option<oc_engine::render::StemGroups>,
     pub missing_sfz_samples: Vec<oc_engine::authored_routes::MissingSfzSample>,
+    pub sampler_coverage: SamplerCoverageReport,
 }
 
 pub fn render(
@@ -133,6 +137,7 @@ pub fn render(
             document: None,
             stem_groups: None,
             missing_sfz_samples: Vec::new(),
+            sampler_coverage: SamplerCoverageReport::default(),
         });
     }
     let document = authored::parse_bytes(&data, Default::default())?;
@@ -149,7 +154,8 @@ pub fn render(
         .map_err(anyhow::Error::msg)?;
     diagnostics::require_valid(&authored::validation::validate_with(&document, &caps))?;
     let mut bounce_taps = None;
-    let (score, stem_groups) = match purpose {
+    let has_sampler = authored_routes::has_sfz_samplers(&document.project);
+    let (score, stem_groups, contributions) = match purpose {
         RenderPurpose::Bounce(name) => {
             let rows = &document.project.tracks;
             let index = named_row(rows.iter().map(|t| t.name.as_str()), name)?;
@@ -160,27 +166,62 @@ pub fn render(
                 .into_row_print(rows[index].id)
                 .with_context(|| format!("Cannot bounce track '{name}'"))?;
             bounce_taps = Some(print.taps);
-            (print.score, None)
+            (print.score, None, None)
+        }
+        RenderPurpose::Score(ScorePurpose::Playback) if has_sampler => {
+            let export = document.project.lower_playback_with_contributions(&caps)?;
+            (export.score, None, Some(export.contributions))
         }
         RenderPurpose::Score(purpose) => (
             document.project.lower_with_capabilities(purpose, &caps)?,
             None,
+            None,
         ),
+        RenderPurpose::Stems if has_sampler => {
+            let (export, groups) =
+                oc_engine::render::StemGroups::lower_with_contributions(&document.project, &caps)?;
+            (export.score, Some(groups), Some(export.contributions))
+        }
         RenderPurpose::Stems => {
             let (score, groups) = oc_engine::render::StemGroups::lower(&document.project, &caps)?;
-            (score, Some(groups))
+            (score, Some(groups), None)
         }
     };
     declared_media(&document.project, &score, input)?;
-    let missing_sfz_samples =
-        oc_engine::authored_routes::missing_sfz_samples(&document.project, Some(root(input)))
-            .map_err(anyhow::Error::msg)?;
+    let SamplerPreflight {
+        missing_sfz_samples,
+        coverage,
+    } = if let Some(contributions) = contributions {
+        authored_routes::sampler_preflight(
+            &document.project,
+            &score,
+            &contributions,
+            SamplerPreflightOptions {
+                cache: None,
+                root: Some(root(input)),
+                sample_rate: rate,
+                source_span: Some(&|id| diagnostics::source_line(&document, id)),
+                page: None,
+            },
+        )
+        .map_err(anyhow::Error::msg)?
+    } else {
+        SamplerPreflight {
+            missing_sfz_samples: authored_routes::missing_sfz_samples(
+                &document.project,
+                Some(root(input)),
+            )
+            .map_err(anyhow::Error::msg)?,
+            coverage: SamplerCoverageReport::default(),
+        }
+    };
     Ok(RenderInput {
         bounce_taps,
         score,
         document: Some(document.project),
         stem_groups,
         missing_sfz_samples,
+        sampler_coverage: coverage,
     })
 }
 
@@ -460,9 +501,15 @@ fn preflight(document: &Project, project: &ast::Project, input: &Path) -> Result
     Ok(())
 }
 
+fn playback_capabilities(
+    document: &Project,
+    input: &Path,
+) -> Result<authored::validation::Capabilities> {
+    authored_routes::capabilities(document, 48_000, Some(root(input))).map_err(anyhow::Error::msg)
+}
+
 pub fn validate_playback(document: &Project, input: &Path) -> Result<()> {
-    let caps = oc_engine::authored_routes::capabilities(document, 48_000, Some(root(input)))
-        .map_err(anyhow::Error::msg)?;
+    let caps = playback_capabilities(document, input)?;
     preflight(
         document,
         &document.lower_with_capabilities(ScorePurpose::Playback, &caps)?,
@@ -470,7 +517,7 @@ pub fn validate_playback(document: &Project, input: &Path) -> Result<()> {
     )
 }
 
-pub use diagnostics::check;
+pub use diagnostics::{check, print_sampler_coverage, validate};
 
 pub fn dataset(input: &Path) -> Result<Project, String> {
     let imported = oc_data::midi2dsl::midi_for_authoring(input)?;

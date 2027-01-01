@@ -3236,7 +3236,7 @@ fn stems_payload(directory: &str, result: Value) -> Result<Value, String> {
             with_path(stem);
         }
     }
-    Ok(json!({
+    let mut payload = json!({
         "directory": directory,
         "manifest": manifest_path,
         "sample_rate": manifest["sample_rate"],
@@ -3249,7 +3249,11 @@ fn stems_payload(directory: &str, result: Value) -> Result<Value, String> {
         "mix": manifest["mix"],
         "stems": manifest["stems"],
         "loudness": result["loudness"],
-    }))
+    });
+    if let Some(coverage) = result.get("sampler_coverage") {
+        payload["sampler_coverage"] = coverage.clone();
+    }
+    Ok(payload)
 }
 
 /// `render_stems`: the toolbar's Export stems, for an existing directory.
@@ -4725,9 +4729,15 @@ fn dispatch_builtin_tool(
                         .map_err(|error| format!("argument 'sample_format': {error}"))
                 })
                 .transpose()?;
-            Ok(json!({ "path": block_on(commands::render_offline(
-                request.path, pre_roll, sample_format, request.dither, state(app)
-            ))? }))
+            use crate::commands::render::{render_offline_off_thread, render_offline_snapshot};
+            to_value(block_on(render_offline_off_thread(
+                state(app).inner(),
+                request.path,
+                pre_roll,
+                sample_format,
+                request.dither,
+                render_offline_snapshot,
+            ))?)
         }
         ToolId::RenderRange => dispatch_render_range(
             &state(app),
@@ -4739,9 +4749,12 @@ fn dispatch_builtin_tool(
         ),
         ToolId::RenderCompatReport => {
             use crate::tool_registry::arguments::ToolArguments;
-            let _ = crate::agent_tools::render::RenderCompatReportArgs::decode(args)
+            let request = crate::agent_tools::render::RenderCompatReportArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::project_compatibility_report_blocking(&state(app)))
+            to_value(commands::project_compatibility_report_blocking(
+                &state(app),
+                request.sampler_offset,
+            ))
         }
         ToolId::RenderStems => {
             block_on(render_stems(state(app).inner(), args)).map_err(ToolError::from)

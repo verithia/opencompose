@@ -1,9 +1,12 @@
 //! Display the same authored rules for a freshly parsed document and for
 //! edits or typed JSON that have no original source ranges.
-use super::{authored, bytes, validate_playback};
+use super::{authored, bytes};
 use anyhow::{Result, bail};
 use authored::validation::{Finding, Severity};
 use oc_dsl::source_map::ByteSpan;
+use oc_engine::authored_routes::{
+    SamplerCoveragePageRequest, SamplerCoverageReport, SamplerPreflightOptions, sampler_preflight,
+};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -54,7 +57,17 @@ fn finding(f: &Finding) -> Value {
     result
 }
 
-fn collect(input: &Path, playback: bool, diagnostics: &mut Vec<Value>) -> Result<()> {
+#[derive(Default)]
+struct PlaybackCheck {
+    page: Option<SamplerCoveragePageRequest>,
+    coverage: SamplerCoverageReport,
+}
+
+fn collect(
+    input: &Path,
+    playback: Option<&mut PlaybackCheck>,
+    diagnostics: &mut Vec<Value>,
+) -> Result<()> {
     let data = bytes(input).inspect_err(|e| {
         diagnostics.push(json!({
             "code":"project.read", "category":"io", "severity":"error",
@@ -80,18 +93,41 @@ fn collect(input: &Path, playback: bool, diagnostics: &mut Vec<Value>) -> Result
     diagnostics.extend(report.findings.iter().map(finding));
     require_valid(&report.findings)?;
     super::report_version(doc.project.version.as_deref())?;
-    if playback {
-        let missing_sfz =
-            oc_engine::authored_routes::missing_sfz_samples(&doc.project, Some(super::root(input)))
-                .map_err(anyhow::Error::msg)
-                .inspect_err(|error| {
-                    diagnostics.push(json!({
-                        "code":"project.preflight", "category":"playback", "severity":"error",
-                        "message":error.to_string()
-                    }));
-                })?;
-        if !missing_sfz.is_empty() {
-            for item in &missing_sfz {
+    if let Some(playback) = playback {
+        let mut preflight_error = |error: &anyhow::Error| {
+            diagnostics.push(json!({
+                "code":"project.preflight", "category":"playback", "severity":"error",
+                "message":error.to_string()
+            }));
+        };
+        let project = &doc.project;
+        let root = Some(super::root(input));
+        let sample_rate = 48_000;
+        if !oc_engine::authored_routes::has_sfz_samplers(project) {
+            return super::validate_playback(project, input).inspect_err(preflight_error);
+        }
+        let caps =
+            super::playback_capabilities(project, input).inspect_err(&mut preflight_error)?;
+        let export = project
+            .lower_playback_with_contributions(&caps)
+            .map_err(anyhow::Error::from)
+            .inspect_err(&mut preflight_error)?;
+        let report = sampler_preflight(
+            project,
+            &export.score,
+            &export.contributions,
+            SamplerPreflightOptions {
+                cache: None,
+                root,
+                sample_rate,
+                source_span: Some(&|id| source_line(&doc, id)),
+                page: playback.page,
+            },
+        )
+        .map_err(anyhow::Error::msg)
+        .inspect_err(preflight_error)?;
+        if !report.missing_sfz_samples.is_empty() {
+            for item in &report.missing_sfz_samples {
                 diagnostics.push(json!({
                     "code": "sampler.missing_sample",
                     "category": "playback",
@@ -106,14 +142,26 @@ fn collect(input: &Path, playback: bool, diagnostics: &mut Vec<Value>) -> Result
             }
             bail!(
                 "{}",
-                missing_sfz
+                report
+                    .missing_sfz_samples
                     .iter()
                     .map(ToString::to_string)
                     .collect::<Vec<_>>()
                     .join("\n")
             );
         }
-        validate_playback(&doc.project, input).inspect_err(|error| {
+        for item in &report.coverage.diagnostics {
+            let mut diagnostic = serde_json::to_value(item)?;
+            diagnostic["category"] = json!("playback");
+            diagnostic["message"] = json!(item.to_string());
+            if let Some(span) = item.span {
+                diagnostic["start"] = json!(span.start());
+                diagnostic["end"] = json!(span.end());
+            }
+            diagnostics.push(diagnostic);
+        }
+        playback.coverage = report.coverage;
+        super::preflight(project, &export.score, input).inspect_err(|error| {
             diagnostics.push(json!({
                 "code":"project.preflight", "category":"playback", "severity":"error",
                 "message":error.to_string()
@@ -123,16 +171,44 @@ fn collect(input: &Path, playback: bool, diagnostics: &mut Vec<Value>) -> Result
     Ok(())
 }
 
-pub fn check(input: &Path, json: bool, playback: bool) -> Result<()> {
+pub(super) fn source_line(doc: &authored::Document<'_>, id: u64) -> Option<ByteSpan> {
+    doc.lines
+        .get(usize::try_from(id.checked_sub(1)?).ok()?)
+        .copied()
+        .filter(|span| span.start() < span.end())
+}
+
+pub fn check(input: &Path, json: bool) -> Result<()> {
+    print_check(input, json, None)
+}
+
+pub fn validate(input: &Path, json: bool, sampler_offset: Option<usize>) -> Result<()> {
+    let page = sampler_offset.map(|offset| SamplerCoveragePageRequest { offset, limit: 32 });
+    print_check(
+        input,
+        json,
+        Some(PlaybackCheck {
+            page,
+            ..Default::default()
+        }),
+    )
+}
+
+fn print_check(input: &Path, json: bool, mut playback: Option<PlaybackCheck>) -> Result<()> {
     let mut diagnostics = vec![];
-    let result = collect(input, playback, &mut diagnostics);
+    let result = collect(input, playback.as_mut(), &mut diagnostics);
+    let coverage = playback.map_or_else(SamplerCoverageReport::default, |check| check.coverage);
     if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(
-                &json!({"valid":result.is_ok(),"diagnostics":diagnostics})
-            )?
-        );
+        let mut answer = json!({"valid":result.is_ok(),"diagnostics":diagnostics});
+        if !coverage.is_empty() || coverage.page.is_some() {
+            let mut sampler = serde_json::to_value(coverage)?;
+            sampler
+                .as_object_mut()
+                .expect("sampler report object")
+                .remove("diagnostics");
+            answer["sampler_coverage"] = sampler;
+        }
+        println!("{}", serde_json::to_string_pretty(&answer)?);
     } else {
         let mut messages = vec![];
         for diagnostic in &diagnostics {
@@ -151,14 +227,39 @@ pub fn check(input: &Path, json: bool, playback: bool) -> Result<()> {
         for message in messages {
             eprintln!("{message}");
         }
+        print_omitted_sampler_occurrences(&coverage);
         println!("Valid: {}", input.display());
     }
     result
 }
 
+pub fn print_sampler_coverage(coverage: &SamplerCoverageReport) {
+    for diagnostic in &coverage.diagnostics {
+        eprintln!("{diagnostic}");
+    }
+    print_omitted_sampler_occurrences(coverage);
+}
+
+fn print_omitted_sampler_occurrences(coverage: &SamplerCoverageReport) {
+    if coverage.omitted_occurrences > 0 {
+        eprintln!(
+            "{} additional sampler occurrences. Use ocp validate --json --sampler-offset 0 for details.",
+            coverage.omitted_occurrences
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn collect(input: &Path, playback: bool, diagnostics: &mut Vec<Value>) -> Result<()> {
+        super::collect(
+            input,
+            playback.then(PlaybackCheck::default).as_mut(),
+            diagnostics,
+        )
+    }
 
     #[test]
     fn check_and_preflight_identify_the_same_invalid_insert_before_loading_audio() {

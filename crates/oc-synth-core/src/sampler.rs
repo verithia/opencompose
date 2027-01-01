@@ -34,13 +34,17 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek};
+use std::num::NonZeroU8;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+mod coverage;
 mod envelope;
 mod packed_pcm;
 mod voice_mix;
+use coverage::{RegionTrigger, SequenceCycle};
+pub use coverage::{SamplerCoverage, TriggerCoverage, TriggerRevision};
 pub use envelope::AmpEnvelope;
 use envelope::ReleaseRamp;
 use voice_mix::VoiceMix;
@@ -1116,12 +1120,6 @@ fn finish_region(
     let hikey = raw.hikey.or(key).unwrap_or(127);
     let lovel = raw.lovel.unwrap_or(0);
     let hivel = raw.hivel.unwrap_or(127);
-    if lokey > hikey || lovel > hivel {
-        diagnostics.push(format!(
-            "line {line_number}: inverted key/velocity zone ignored"
-        ));
-        return;
-    }
     let region = SampleRegion {
         sample,
         lokey,
@@ -1163,6 +1161,12 @@ fn finish_region(
                 .unwrap_or(oc_device_schema::sampler::RELEASE_SHAPE.default),
         },
     };
+    if !RegionTrigger::from(&region).has_valid_ranges() {
+        diagnostics.push(format!(
+            "line {line_number}: inverted key/velocity zone ignored"
+        ));
+        return;
+    }
     patch.regions.push(region);
 }
 
@@ -1651,10 +1655,7 @@ pub fn params_tail_seconds(params: &[(String, ParamValue)], root: Option<&Path>)
 
 struct RuntimeRegion {
     sample: Arc<DecodedSample>,
-    lokey: u8,
-    hikey: u8,
-    lovel: u8,
-    hivel: u8,
+    trigger: RegionTrigger,
     root: f64,
     tune_cents: f64,
     gain: f64,
@@ -1667,8 +1668,6 @@ struct RuntimeRegion {
     loop_mode: LoopMode,
     group: Option<u32>,
     off_by: Option<u32>,
-    seq_position: Option<u32>,
-    seq_length: Option<u32>,
     unison: u32,
     unison_detune_cents: f64,
     unison_width: f64,
@@ -2067,7 +2066,8 @@ impl Sampler {
             if stopped() {
                 return Ok(None);
             }
-            if spec.lokey > spec.hikey || spec.lovel > spec.hivel {
+            let trigger = RegionTrigger::from(spec);
+            if !trigger.has_valid_ranges() {
                 log::warn!(
                     "builtin.sampler: region '{}' has an inverted zone; skipped",
                     spec.sample.display()
@@ -2148,10 +2148,7 @@ impl Sampler {
             let start = spec.offset.unwrap_or(0).min(end.saturating_sub(1));
             regions.push(RuntimeRegion {
                 sample,
-                lokey: spec.lokey,
-                hikey: spec.hikey,
-                lovel: spec.lovel,
-                hivel: spec.hivel,
+                trigger,
                 root: spec.pitch_keycenter,
                 tune_cents: spec.tune_cents,
                 gain: spec.gain,
@@ -2164,8 +2161,6 @@ impl Sampler {
                 loop_mode: spec.loop_mode,
                 group: spec.group,
                 off_by: spec.off_by,
-                seq_position: spec.seq_position,
-                seq_length: spec.seq_length,
                 unison: spec.unison.max(1),
                 unison_detune_cents: spec.unison_detune_cents,
                 unison_width: spec.unison_width.clamp(0.0, 1.0),
@@ -2211,58 +2206,31 @@ impl Sampler {
     /// Start voices attributed to `owner` so the synth can filter them with the
     /// owning voice's filter and amp envelope.
     pub fn note_on_owned(&mut self, channel: u8, note: u8, velocity: u8, owner: u64) {
-        if velocity == 0 {
+        let Some(velocity) = NonZeroU8::new(velocity) else {
             self.note_off(channel, note);
             return;
-        }
-        let channel = channel.min(15);
-        let velocity_gain = velocity as f64 / 127.0;
+        };
         self.round_robin = self.round_robin.wrapping_add(1);
-        let round_robin = self.round_robin;
-        let mut matched = false;
-        let mut max_sequence = 0u32;
         // Pass 1 determines the round-robin cycle across every key/velocity-
         // matching region without truncating dense banks to `MAX_VOICES`.
-        for region in &self.regions {
-            if note < region.lokey || note > region.hikey {
-                continue;
-            }
-            if velocity < region.lovel || velocity > region.hivel {
-                continue;
-            }
-            matched = true;
-            if let Some(sequence) = region.seq_position {
-                max_sequence = max_sequence.max(sequence);
-            }
-            if let Some(length) = region.seq_length {
-                max_sequence = max_sequence.max(length);
-            }
-        }
-        if !matched {
+        let Some(cycle) = SequenceCycle::for_note(
+            self.regions.iter().map(|region| region.trigger),
+            note,
+            velocity,
+        ) else {
             return;
-        }
-        let selected_sequence = if max_sequence > 1 {
-            Some((round_robin % u64::from(max_sequence)) as u32 + 1)
-        } else {
-            None
         };
+        let selected_sequence = cycle.selected(self.round_robin);
+        let channel = channel.min(15);
+        let velocity_gain = f64::from(velocity.get()) / 127.0;
         // Pass 2 applies the sequence predicate before starting voices so late
         // round-robin or unconditional layers are never dropped before stealing.
         let onset_age = self.age;
         for index in 0..self.regions.len() {
-            let region = &self.regions[index];
-            if note < region.lokey || note > region.hikey {
-                continue;
+            let trigger = self.regions[index].trigger;
+            if trigger.matches(note, velocity) && trigger.matches_position(selected_sequence) {
+                self.start_voice(channel, note, velocity_gain, index, owner, onset_age);
             }
-            if velocity < region.lovel || velocity > region.hivel {
-                continue;
-            }
-            if let (Some(selected), Some(sequence)) = (selected_sequence, region.seq_position)
-                && sequence != selected
-            {
-                continue;
-            }
-            self.start_voice(channel, note, velocity_gain, index, owner, onset_age);
         }
     }
 
@@ -2996,14 +2964,14 @@ mod tests {
         assert!((mono[0] - 2.0 * stereo[0]).abs() < 1e-4);
     }
 
-    fn patch_with_regions(regions: Vec<SampleRegion>) -> SamplerPatch {
+    pub(super) fn patch_with_regions(regions: Vec<SampleRegion>) -> SamplerPatch {
         SamplerPatch {
             regions,
             ..SamplerPatch::default()
         }
     }
 
-    fn region(sample: PathBuf, lokey: u8, hikey: u8) -> SampleRegion {
+    pub(super) fn region(sample: PathBuf, lokey: u8, hikey: u8) -> SampleRegion {
         SampleRegion {
             sample,
             lokey,
@@ -4333,6 +4301,47 @@ default_path=Upright Piano Samples/\n\
         // share a pitch and note 2 differs.
         assert!((notes[0] - notes[2]).abs() < 5.0, "{notes:?}");
         assert!((notes[0] - notes[1]).abs() > 200.0, "{notes:?}");
+    }
+
+    #[test]
+    fn sampler_coverage_preserves_counter_phase_and_allocation_free_note_dispatch() {
+        let directory = TempDir::new("seq-phase");
+        write_loop_fixture(&directory.join("impulse.wav"), &[0.125]);
+        let patch = patch_from_sfz_text(
+            "<global> amp_veltrack=0 seq_length=2 seq_position=1\n\
+             <region> key=60 sample=impulse.wav\n\
+             <region> key=61 sample=impulse.wav\n",
+            std::slice::from_ref(&directory.0),
+        );
+        let mut sampler = Sampler::from_patch(&patch).unwrap();
+        let coverage = SamplerCoverage::from_patch(&patch);
+        assert_eq!(
+            coverage.note(60, 96),
+            Some(TriggerCoverage::PartialSequence {
+                cycle_length: 2,
+                covered_positions: 1,
+            })
+        );
+
+        let operations = crate::test_alloc::operations(|| {
+            sampler.note_on(0, 60, 0);
+            sampler.note_on(0, 60, 96);
+            assert_eq!(sampler.next_stereo(8000), [0.0; 2]);
+            sampler.note_on(1, 61, 96);
+            assert_eq!(sampler.next_stereo(8000), [0.125; 2]);
+
+            sampler.note_on(0, 127, 96);
+            sampler.note_on(0, 60, 96);
+            assert_eq!(sampler.next_stereo(8000), [0.125; 2]);
+
+            sampler.reset();
+            sampler.note_on(0, 60, 96);
+            assert_eq!(sampler.next_stereo(8000), [0.0; 2]);
+            sampler.round_robin = u64::MAX;
+            sampler.note_on(0, 60, 96);
+            assert_eq!(sampler.next_stereo(8000), [0.125; 2]);
+        });
+        assert_eq!(operations, 0);
     }
 
     #[test]

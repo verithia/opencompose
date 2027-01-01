@@ -106,8 +106,9 @@ export function openResourceClip(clipId: number) {
 }
 
 export function showClipEditor(id: number) {
-  if (!store.selectPlacement(id)) return;
+  if (!store.selectPlacement(id)) return false;
   revealClipEditor();
+  return true;
 }
 
 function revealClipEditor() {
