@@ -1573,10 +1573,11 @@ impl MultibandState {
         self.cached = *values;
         self.configured = true;
         for (slot, (name, _)) in SynthFxType::Multiband.default_params().iter().enumerate() {
-            if *name == "level_out" || *name == "makeup" {
-                continue;
+            match *name {
+                "level_out" => {}
+                "makeup" => compressor.set_wet_makeup_db(values[slot].min(MAX_FX_STATIC_GAIN_DB)),
+                _ => compressor.set_param(name, clamp_static_gain(name, values[slot])),
             }
-            compressor.set_param(name, clamp_static_gain(name, values[slot]));
         }
     }
 
@@ -1595,18 +1596,13 @@ impl MultibandState {
         };
         let mut buffer = [left as f32, right as f32];
         compressor.process(&mut buffer, rate);
-        // Global make-up is a linear gain; the preset stores it as an amplitude.
-        let makeup = 10f64.powf(values[MB_MAKEUP].min(MAX_FX_STATIC_GAIN_DB) / 20.0);
-        (f64::from(buffer[0]) * makeup, f64::from(buffer[1]) * makeup)
+        (f64::from(buffer[0]), f64::from(buffer[1]))
     }
 }
 
-const MB_MAKEUP: usize = 7;
-
 /// Largest static gain a compressor make-up or band-gain control may add
-/// (+12 dB). A make-up beyond the compression it compensates only raises the
-/// module output, so the stage carries a ceiling of its own; every import this
-/// bank pins sits below it. See `docs/synth-levels.md`.
+/// (+12 dB). The ceiling bounds the makeup each stage can contribute to a
+/// series of effects. See `docs/synth-levels.md`.
 const MAX_FX_STATIC_GAIN_DB: f64 = 12.0;
 
 /// Clamp the gain-bearing compressor parameters. `makeup` is a make-up gain and

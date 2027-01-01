@@ -22,7 +22,8 @@ const LIMITER_RELEASE_MS: f64 = 80.0;
 /// Sine crest factor: a sine's peak-equivalent level is its RMS level + 3.01 dB.
 pub const SINE_CREST_DB: f64 = 3.010_299_956_639_812;
 
-const MIN_THRESHOLD_DB: f64 = -60.0;
+/// Minimum supported RMS threshold, in dBFS.
+pub const MIN_THRESHOLD_DB: f64 = -60.0;
 const MAX_THRESHOLD_DB: f64 = 20.0;
 const MIN_RATIO: f64 = 1.0;
 const MAX_RATIO: f64 = 1_000.0;

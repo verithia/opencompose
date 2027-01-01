@@ -195,10 +195,11 @@ compressors added plus the crossover's group delay.
 - **Phase, not magnitude, moves transients.** The crossover is minimum-phase;
   the band sum is flat in magnitude but not a pure delay. The pluck peak
   changes 0.39 dB with no gain reduction.
-- **The threshold is RMS.** A sine's peak is 3.01 dB above its RMS; an
-  `.ocp` author setting `threshold: -20` with a sine at −20 dBFS peak will
-  compress 3 dB earlier than the number suggests. The importer compensates only
-  for the measured single-band taper, not for hand-written patches.
+- **The threshold is RMS.** A sine at −20 dBFS peak measures −23.01 dBFS RMS
+  before detector ballistics and crossover effects. For a peak-referenced
+  threshold control, the importer subtracts 3.01 dB to obtain its nominal RMS
+  equivalent. Authored OpenSynth thresholds and explicit imported dB values
+  use RMS dBFS directly.
 - **The limiter is fixed.** 2 ms, −0.3 dBFS sample peak, 80 ms release; it is
   not true-peak and has no user ceiling or lookahead control.
 - **The module is synth-rack only.** It is not an `AudioEffect` and is not in
@@ -231,8 +232,8 @@ compressors added plus the crossover's group delay.
 
 `crates/oc-synth-import/src/foreign_preset.rs`:
 
-- `compressor_reads_the_imported_threshold` — the imported threshold includes the
-  sine crest offset.
+- `compressor_reads_preset_threshold` — the normalized threshold converts from
+  a sine peak to RMS.
 - `single_band_compressor_maps_onto_the_three_band_compander` — crossovers,
   ratio, timing, make-up, per-band gain, and one deduplicated warning.
 
@@ -243,10 +244,10 @@ compressors added plus the crossover's group delay.
 
 ## 11. What is still missing
 
-- The `multiband` synth FX type still
-  uses the older peak-linked three-band detector. Folding it onto this
-  compander would need its per-band thresholds and ratios, which the current
-  compressor palette does not expose.
+- The separate `multiband` synth FX type uses peak detectors and offers
+  per-band thresholds and ratios. The importer makes each band respond to
+  its own crossover output. Global makeup applies to the wet signal before
+  the mix in both modules.
 - No per-band threshold, ratio or timing, and no sidechain filter or external
   key.
 - No true-peak detection, auto release or user ceiling in the output limiter.

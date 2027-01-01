@@ -528,6 +528,7 @@ pub struct MultibandCompressor {
     phase: PhaseMode,
     bands: [Band; MAX_BANDS],
     mix: f64,
+    wet_gain: f64,
     detector_link: f64,
     detector: DetectorMode,
     sample_rate: u32,
@@ -569,6 +570,7 @@ impl MultibandCompressor {
             phase: PhaseMode::Minimum,
             bands: std::array::from_fn(|_| Band::new(sample_rate)),
             mix: 1.0,
+            wet_gain: 1.0,
             detector_link: 0.0,
             detector: DetectorMode::Peak,
             sample_rate,
@@ -610,6 +612,14 @@ impl MultibandCompressor {
     /// Signed gain change of one band in dB; positive is attenuation.
     pub fn band_gain_reduction_db(&self, band: usize) -> f64 {
         self.bands.get(band).map_or(0.0, |band| band.last_gr_db)
+    }
+
+    /// Set the makeup in decibels applied to the sum of the compressed bands.
+    pub fn set_wet_makeup_db(&mut self, db: f64) {
+        let gain = db_to_linear(db);
+        if gain.is_finite() {
+            self.wet_gain = gain;
+        }
     }
 
     /// Configured split slope.
@@ -835,7 +845,7 @@ impl MultibandCompressor {
             let [output_left, output_right] = self.crossover.mix_bands(
                 [dry_left, dry_right],
                 neutral,
-                [wet_left, wet_right],
+                [wet_left * self.wet_gain, wet_right * self.wet_gain],
                 mix,
             );
             buffer[frame] = output_left as f32;
@@ -953,6 +963,8 @@ impl MultibandCompressor {
                 let (dry_left, dry_right) =
                     self.dry_delayed(dry_in_left, dry_in_right, LINEAR_DELAY + self.audio_delay());
                 let mix = self.mix;
+                wet_left *= self.wet_gain;
+                wet_right *= self.wet_gain;
                 let output_left = if mix >= 1.0 {
                     wet_left
                 } else if mix <= 0.0 {

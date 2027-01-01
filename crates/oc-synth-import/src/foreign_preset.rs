@@ -33,7 +33,7 @@ pub use diagnostics::{
 };
 
 use md5::{Digest, Md5};
-use oc_dsp::compander::SINE_CREST_DB;
+use oc_dsp::compander::{MIN_THRESHOLD_DB, SINE_CREST_DB};
 use serde_json::{Value, json};
 
 use oc_synth_core::sampler::{
@@ -4344,13 +4344,19 @@ fn preset_fx_params(
                 "crossover_high",
                 number("kParamXoverHi").map(|value| value.clamp(20.0, 20_000.0)),
             );
-            // The stored taper is peak-referenced, so add the sine crest
-            // for the RMS detector; older dB values pass through.
+            // The normalized taper is peak-referenced. The RMS equivalent
+            // is lower by a sine crest factor. Legacy dB values pass through.
             set(
                 "threshold",
                 number("kParamThreshold").or_else(|| {
-                    number("kParamThresh")
-                        .map(|value| preset_compressor_threshold(value) + SINE_CREST_DB)
+                    number("kParamThresh").map(|value| {
+                        let threshold = preset_compressor_threshold(value);
+                        if value < 0.0 {
+                            threshold
+                        } else {
+                            (threshold - SINE_CREST_DB).max(MIN_THRESHOLD_DB)
+                        }
+                    })
                 }),
             );
             set(
@@ -4695,6 +4701,8 @@ fn preset_fx_params(
         SynthFxType::Multiband => {
             set("band_count", Some(1.0));
             set("slope", Some(1.0));
+            // Each band's thresholds apply to its own crossover output.
+            set("detector_link", Some(0.0));
             set(
                 "crossover_1",
                 number("kParamXoverLow").map(|value| value.clamp(20.0, 20_000.0)),
@@ -4970,7 +4978,7 @@ fn percent_or_normalized(value: f64) -> f64 {
 /// as already-dB so older reserialized trees keep importing.
 fn preset_compressor_threshold(value: f64) -> f64 {
     if value < 0.0 {
-        return value.clamp(-60.0, oc_synth_fx::COMPRESSOR_KNEE_OFFSET_DB);
+        return value.clamp(MIN_THRESHOLD_DB, oc_synth_fx::COMPRESSOR_KNEE_OFFSET_DB);
     }
     let amount = if value <= 1.0 { value } else { value / 100.0 };
     let amount = amount.clamp(0.0, 1.0);
@@ -4978,7 +4986,7 @@ fn preset_compressor_threshold(value: f64) -> f64 {
     // detector offset; see docs/fx-laws.md section 3. The knob mutes at 1, so
     // the engine uses its own -60 dB floor.
     let knee = 60.0 * (1.0 - amount).log10() + oc_synth_fx::COMPRESSOR_KNEE_OFFSET_DB;
-    knee.clamp(-60.0, oc_synth_fx::COMPRESSOR_KNEE_OFFSET_DB)
+    knee.clamp(MIN_THRESHOLD_DB, oc_synth_fx::COMPRESSOR_KNEE_OFFSET_DB)
 }
 
 /// the preset stores the compressor make-up as a linear amplitude, not dB.
@@ -7330,7 +7338,7 @@ mod tests {
         });
         let patch = synthetic_preset(data).to_synth_patch(None);
         assert_eq!(patch.fx[0].fx_type, SynthFxType::Compressor);
-        let expected = preset_compressor_threshold(0.5) + SINE_CREST_DB;
+        let expected = preset_compressor_threshold(0.5) - SINE_CREST_DB;
         assert!((patch.fx[0].param("threshold").unwrap() - expected).abs() < 1e-9);
         // The raw preset key is preserved for diagnostics.
         assert!(
@@ -7380,7 +7388,7 @@ mod tests {
         assert_eq!(fx.fx_type, SynthFxType::Compressor);
         assert_eq!(fx.param("crossover_low"), Some(120.0));
         assert_eq!(fx.param("crossover_high"), Some(2_500.0));
-        let expected = preset_compressor_threshold(0.5) + SINE_CREST_DB;
+        let expected = preset_compressor_threshold(0.5) - SINE_CREST_DB;
         assert!((fx.param("threshold").unwrap() - expected).abs() < 1e-9);
         assert_eq!(fx.param("ratio"), Some(4.0));
         assert_eq!(fx.param("attack"), Some(10.0));
@@ -7396,6 +7404,20 @@ mod tests {
             .find(|warning| warning.class == "fx-param:compressor:kParamCompensatedWetDry");
         let warning = warning.expect("unmapped compensation flag must warn");
         assert_eq!(warning.count, 2);
+    }
+
+    #[test]
+    fn compressor_preserves_explicit_db_thresholds() {
+        for params in [
+            json!({"kParamThresh": -24.0}),
+            json!({"kParamThreshold": -24.0, "kParamThresh": 0.5}),
+        ] {
+            let patch = synthetic_preset(json!({
+                "FXRack0": {"FX": [{"FXComp": {"plainParams": params}}]}
+            }))
+            .to_synth_patch(None);
+            assert_eq!(patch.fx[0].param("threshold"), Some(-24.0));
+        }
     }
 
     #[test]
@@ -9918,6 +9940,7 @@ mod tests {
         let fx = &patch.fx[0];
         assert_eq!(fx.fx_type, SynthFxType::Multiband);
         assert_eq!(fx.param("band_count"), Some(1.0));
+        assert_eq!(fx.param("detector_link"), Some(0.0));
         assert_eq!(fx.param("crossover_1"), Some(150.0));
         assert_eq!(fx.param("crossover_2"), Some(3_000.0));
         assert_eq!(fx.param("mix"), Some(1.0));
@@ -9941,6 +9964,38 @@ mod tests {
         // The module has no range clamp; the device's zero range would disable
         // dynamics, so imported bands get the full window.
         assert_eq!(fx.param("band1_range"), Some(60.0));
+    }
+
+    #[test]
+    fn multiband_compressor_preserves_a_quiet_band_beside_a_loud_band() {
+        let patch = synthetic_preset(json!({
+            "FXRack0": {"FX": [{"FXComp": {"plainParams": {
+                "kParamMultiband": 1.0,
+                "kParamRatio": 4.0
+            }}}]}
+        }))
+        .to_synth_patch(None);
+        let render_high_tone = |low_amplitude| {
+            let mut rack = oc_synth_fx::SynthFxChain::new();
+            rack.sync_from_patch(&patch.fx);
+            let sample_rate = 48_000.0;
+            let mut high = 0.0;
+            for frame in 0..24_000 {
+                let time = f64::from(frame) / sample_rate;
+                let low = (std::f64::consts::TAU * 80.0 * time).sin();
+                let high_phase = std::f64::consts::TAU * 8_000.0 * time;
+                let input = low_amplitude * low + 0.02 * high_phase.sin();
+                let [left, _] = rack.process(input, input, sample_rate);
+                if frame >= 12_000 {
+                    high += left * high_phase.sin();
+                }
+            }
+            high
+        };
+        let quiet_only = render_high_tone(0.0);
+        let quiet_and_loud = render_high_tone(0.45);
+        assert!(quiet_only.abs() > 10.0);
+        assert!((quiet_and_loud / quiet_only - 1.0).abs() < 0.05);
     }
 
     #[test]

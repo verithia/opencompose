@@ -2370,19 +2370,24 @@ fn bode_swap_ab_exchanges_the_two_sidebands() {
 }
 
 #[test]
-fn multiband_global_makeup_is_a_static_gain() {
-    let mut fx = SynthFx::new(SynthFxType::Multiband);
-    fx.set_param("band_count", 1.0);
-    fx.set_param("mix", 1.0);
-    fx.set_param("level_out", 1.0);
-    fx.set_param("makeup", 0.0);
-    let (dry_left, dry_right) = sine_rms(fx.clone(), 440.0, 0.5);
-    fx.set_param("makeup", 6.0);
-    let (wet_left, wet_right) = sine_rms(fx, 440.0, 0.5);
-    let gain = 20.0 * (wet_left / dry_left).log10();
-    assert!((gain - 6.0).abs() < 0.2, "makeup gain {gain:+.2} dB");
-    assert!((wet_left - wet_right).abs() < 1e-9);
-    assert!(dry_right.is_finite());
+fn multiband_global_makeup_applies_only_to_the_wet_path() {
+    for phase_mode in [0.0, 2.0] {
+        let mut fx = SynthFx::new(SynthFxType::Multiband);
+        fx.set_param("phase_mode", phase_mode);
+        for mix in [0.0, 0.5, 1.0] {
+            fx.set_param("mix", mix);
+            fx.set_param("makeup", 0.0);
+            let (plain_left, plain_right) = sine_rms(fx.clone(), 440.0, 0.5);
+            fx.set_param("makeup", 6.0);
+            let (gain_left, gain_right) = sine_rms(fx.clone(), 440.0, 0.5);
+            let expected = 1.0 + mix * (10.0_f64.powf(6.0 / 20.0) - 1.0);
+            assert!(
+                (gain_left / plain_left - expected).abs() < 0.01,
+                "phase {phase_mode}, mix {mix}: gained {gain_left}, plain {plain_left}"
+            );
+            assert!((gain_right / plain_right - expected).abs() < 0.01);
+        }
+    }
 }
 
 /// Pearson correlation of two equal-length windows.
