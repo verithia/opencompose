@@ -2144,6 +2144,91 @@ fn supplied_convolution_impulses_preserve_channels_gain_and_timing() {
 }
 
 #[test]
+fn convolution_duration_scale_keeps_tap_timing_and_controls_aliasing() {
+    let mut taps = vec![0.0; 256];
+    taps[64] = 1.0;
+    let impulse = ConvolutionImpulse::new(48_000, taps, Vec::new()).unwrap();
+    let mut state = ConvState::new();
+    for (scale, tap) in [(0.25, 16), (1.0, 64), (2.0, 128)] {
+        let impulse = std::sync::Arc::new(impulse.clone().with_duration_scale(scale));
+        let json = serde_json::to_string(&impulse).unwrap();
+        let restored: ConvolutionImpulse = serde_json::from_str(&json).unwrap();
+        assert_eq!(&restored, &*impulse);
+        let mut fx = SynthFx::new(SynthFxType::Conv);
+        fx.set_param("mix", 1.0);
+        fx.set_param("predelay", 0.0);
+        fx.set_param("damp", 0.0);
+        fx.impulse = Some(impulse.clone());
+        state.set_impulse(Some(&impulse));
+        let operations = crate::test_alloc::operations(|| state.prepare(48_000.0, 0));
+        assert_eq!(operations, 0);
+        assert_eq!(
+            fx_rack_drain_samples(&[fx], 48_000.0),
+            CONV_LATENCY + state.taps(0).len() - 1,
+        );
+        let (peak, _) = state
+            .taps(0)
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap();
+        assert_eq!(peak, tap);
+    }
+
+    let measure = |frequency: f64| {
+        let signal: Vec<f32> = (0..256)
+            .map(|i| (TAU * frequency * f64::from(i)).cos() as f32)
+            .collect();
+        (16..48)
+            .map(|i| interpolate_impulse(&signal, f64::from(i) * 4.0, 4.0).powi(2))
+            .sum::<f64>()
+    };
+    assert!(measure(0.05) > 10.0);
+    assert!(measure(0.35) < 0.001);
+}
+
+#[test]
+fn convolution_tone_filters_only_the_wet_return_and_reports_its_tail() {
+    let mut fx = SynthFx::new(SynthFxType::Conv);
+    fx.set_param("predelay", 0.0);
+    fx.set_param("damp", 0.0);
+    fx.set_param("width", 1.0);
+    fx.impulse = Some(std::sync::Arc::new(
+        ConvolutionImpulse::new(48_000, vec![1.0], Vec::new()).unwrap(),
+    ));
+    let mut chain = SynthFxChain::new();
+    let mut run = |tone, mix, hz: f64| {
+        fx.set_param("tone", tone);
+        fx.set_param("mix", mix);
+        chain.sync_from_patch(std::slice::from_ref(&fx));
+        chain.reset();
+        let tail = fx_rack_drain_samples(std::slice::from_ref(&fx), 48_000.0);
+        let mut energy = 0.0;
+        let operations = crate::test_alloc::operations(|| {
+            for index in 0..4_800 {
+                let sample = (TAU * hz * f64::from(index) / 48_000.0).sin();
+                let [left, right] = chain.process(sample, sample, 48_000.0);
+                assert_eq!(left, right);
+                if index >= 2_400 {
+                    energy += left * left;
+                }
+            }
+        });
+        assert_eq!(operations, 0);
+        (energy, tail)
+    };
+    let (neutral, neutral_tail) = run(0.0, 1.0, 200.0);
+    assert_eq!(neutral_tail, CONV_LATENCY);
+    let (darker, dark_tail) = run(-1.0, 1.0, 200.0);
+    assert!(dark_tail > 2 * CONV_LATENCY);
+    assert!(darker < neutral * 0.05);
+    let (brighter_low, _) = run(0.8, 1.0, 200.0);
+    let (brighter_high, _) = run(0.8, 1.0, 8_000.0);
+    assert!(brighter_high > 100.0 * brighter_low);
+    assert_eq!(run(-1.0, 0.0, 200.0), run(1.0, 0.0, 200.0));
+}
+
+#[test]
 fn convolution_matches_direct_convolution() {
     let mut chain = SynthFxChain::new();
     let mut fx = SynthFx::new(SynthFxType::Conv);

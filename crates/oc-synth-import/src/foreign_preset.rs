@@ -3708,7 +3708,8 @@ fn configure_impulse(
     };
     match impulse {
         Ok((impulse, truncated)) => {
-            fx.impulse = Some(std::sync::Arc::new(impulse));
+            let scale = plain_num(Some(module), "kParamSize").unwrap_or(100.0) / 100.0;
+            fx.impulse = Some(std::sync::Arc::new(impulse.with_duration_scale(scale)));
             if plain_num(Some(module), "kParamPredelay").is_none()
                 && plain_num(Some(module), "kParamPreDelay").is_none()
             {
@@ -3731,7 +3732,7 @@ fn configure_impulse(
                 if truncated {
                     "The supplied impulse exceeds the convolution budget; OpenSynth uses its initial segment."
                 } else {
-                    "Convolution plays the supplied impulse at its stored duration within the playback budget. The imported size control retains that duration."
+                    "Convolution uses the supplied impulse and applies its imported duration scale within the playback budget."
                 },
                 ImportContext { kind: ImportWarningKind::Approximation, ..context },
             );
@@ -4848,8 +4849,7 @@ fn preset_fx_params(
             set("depth", number("kParamDetune").map(percent_or_normalized));
             set("mix", number("kParamWet").map(|value| value / 100.0));
         }
-        // Size selects one of the generated rooms/plates; the rest shape the
-        // wet path. Only the wet and output trims were mapped before.
+        // Size selects a generated room when no impulse is supplied.
         SynthFxType::Conv => {
             set(
                 "input_gain",
@@ -4872,6 +4872,7 @@ fn preset_fx_params(
                     .map(seconds),
             );
             set("width", number("kParamWidth").map(|value| value / 100.0));
+            set("tone", number("kParamTone").map(|value| value / 100.0));
             set("mix", number("kParamWet").map(|value| value / 100.0));
         }
     }
@@ -6119,10 +6120,16 @@ mod tests {
         let embedded = json!({
             "embeddedIR": [[1.0, 0.0], [0.0, 0.5]], "sampleRate": 48000,
             "relativePathToIR": "unavailable.wav",
+            "plainParams": { "kParamSize": 200.0, "kParamTone": -75.0 },
         });
         let patch = synthetic_preset(patch_data(embedded)).to_synth_patch(Some(&root));
         assert!(patch.fx[0].enabled);
-        assert!(patch.fx[0].impulse.is_some());
+        let impulse = patch.fx[0].impulse.as_ref().unwrap();
+        assert_eq!(
+            serde_json::to_value(impulse).unwrap()["duration_scale"],
+            2.0
+        );
+        assert_eq!(patch.fx[0].param("tone"), Some(-0.75));
 
         let mut diagnostics = ImportDiagnostics::default();
         let patch = synthetic_preset(patch_data(file("unavailable.wav")))

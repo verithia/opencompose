@@ -98,10 +98,18 @@ across more than a thousand taps.
 Preset import uses an embedded or locally resolved WAV or FLAC impulse when
 the source provides one. A mono impulse is applied to each channel. A stereo
 impulse preserves its left and right responses. Input trim applies to the wet
-path before convolution. The response is linearly resampled for playback and uses at
-most 38,400 samples per channel. An imported response retains its own length
-within that budget. Import findings report when a file exceeds
-the response budget or when an unreadable reference bypasses the effect.
+path before convolution. The imported size scales the impulse duration from
+10% to 500%. Playback resamples the response with a low-pass kernel when the
+effective impulse rate exceeds the playback rate. At unity size the resampling
+preserves the impulse's gain calibration. A square-root compensation limits the
+gain increase when you stretch a response. Both storage and playback are
+bounded to 38,400 samples per channel. Import findings report when a file
+exceeds the storage budget or when an unreadable reference bypasses the effect.
+
+Tone applies a first-order filter to the wet return. Negative settings move a
+low-pass cutoff down and positive settings move a high-pass cutoff up. Zero
+passes the return through at unity gain. The rack includes the filter decay in
+its drain time. This tone stage is separate from the damping low-pass.
 
 ### IR generation law
 
@@ -202,6 +210,10 @@ not per-sample. A rate change also clears the convolution state.
   direct FIR within `1e-9` of the peak.
 - `convolution_latency_and_crossfade_are_exact` — the one-block latency, the
   delayed dry path and the `mix = 0.5` crossfade are exact.
+- `convolution_duration_scale_keeps_tap_timing_and_controls_aliasing` — scaled
+  taps keep the expected timing and downsampling rejects out-of-band content.
+- `convolution_tone_filters_only_the_wet_return_and_reports_its_tail` — tone
+  shapes the return and the dry path retains unity gain at zero mix.
 - `convolution_tail_decays_below_minus_120_db` — every preset is below -120 dB
   after its documented length.
 - `convolution_reset_is_idempotent` — two resets followed by an impulse match a
@@ -219,9 +231,9 @@ Conv.
 - **HyperD has no long tail.** The allpass regenerators ring for tens of
   milliseconds; the rack reports a 150 ms tail, which covers the measured 37.8 ms
   response with margin.
-- **Conv has no file IO and no IR library.** The four synthetic rooms/plates are
-  generated deterministically from the law above. There is no way to load a
-  measured IR, and the bucket change is a switch, not a morph.
+- **Conv performs no file I/O during processing.** Preset import prepares
+  supplied responses. When a preset supplies no response, the four
+  deterministically generated rooms and plates provide fixed size buckets.
 - **Conv is short.** 240–400 ms keeps the memory and the -120 dB tail inside the
   fixed state budget. Longer halls would need a bigger `MAX_IR_SAMPLES` and more
   partitions; the partition scheme itself is unchanged.

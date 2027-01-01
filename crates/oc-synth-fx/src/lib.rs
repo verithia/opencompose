@@ -420,6 +420,7 @@ impl SynthFxType {
                 ("mix", 0.25),
                 ("level_out", 1.0),
                 ("input_gain", 1.0),
+                ("tone", 0.0),
             ],
             // Three-band compander over the oc-dsp device. `range` stays 0 so a
             // freshly inserted band is neutral; each band's makeup is static.
@@ -480,6 +481,16 @@ pub struct ConvolutionImpulse {
     left: Vec<f32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     right: Vec<f32>,
+    #[serde(skip_serializing_if = "impulse_scale_is_unity")]
+    duration_scale: f64,
+}
+
+fn unit_impulse_scale() -> f64 {
+    1.0
+}
+
+fn impulse_scale_is_unity(scale: &f64) -> bool {
+    *scale == 1.0
 }
 
 #[derive(Deserialize)]
@@ -490,6 +501,8 @@ struct ImpulseData {
     left: Vec<f32>,
     #[serde(default, deserialize_with = "impulse_channel")]
     right: Vec<f32>,
+    #[serde(default = "unit_impulse_scale")]
+    duration_scale: f64,
 }
 
 fn impulse_channel<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<f32>, D::Error> {
@@ -528,7 +541,10 @@ impl TryFrom<ImpulseData> for ConvolutionImpulse {
     type Error = &'static str;
 
     fn try_from(data: ImpulseData) -> Result<Self, Self::Error> {
-        Self::new(data.rate, data.left, data.right)
+        if !data.duration_scale.is_finite() {
+            return Err("invalid convolution impulse duration scale");
+        }
+        Ok(Self::new(data.rate, data.left, data.right)?.with_duration_scale(data.duration_scale))
     }
 }
 
@@ -548,12 +564,25 @@ impl ConvolutionImpulse {
         {
             return Err("invalid convolution impulse sample rate, channels, or samples");
         }
-        Ok(Self { rate, left, right })
+        Ok(Self {
+            rate,
+            left,
+            right,
+            duration_scale: 1.0,
+        })
+    }
+
+    /// Scale playback duration without replacing or duplicating the stored samples.
+    pub fn with_duration_scale(mut self, scale: f64) -> Self {
+        if scale.is_finite() {
+            self.duration_scale = scale.clamp(0.1, 5.0);
+        }
+        self
     }
 
     fn timing(&self) -> ImpulseTiming {
         ImpulseTiming {
-            rate: self.rate,
+            effective_rate: f64::from(self.rate) / self.duration_scale,
             frames: self.left.len(),
         }
     }
@@ -561,14 +590,13 @@ impl ConvolutionImpulse {
 
 #[derive(Debug, Clone, Copy)]
 struct ImpulseTiming {
-    rate: u32,
+    effective_rate: f64,
     frames: usize,
 }
 
 impl ImpulseTiming {
     fn frames_at(self, rate: f64) -> usize {
-        ((self.frames as f64 * rate / f64::from(self.rate)).ceil() as usize)
-            .clamp(1, MAX_IR_SAMPLES)
+        ((self.frames as f64 * rate / self.effective_rate).ceil() as usize).clamp(1, MAX_IR_SAMPLES)
     }
 }
 
@@ -2862,7 +2890,74 @@ fn conv_damping_coefficient(damping: f64, sr: f64) -> f64 {
     1.0 - (-TAU * cutoff / sr).exp()
 }
 
-/// Conv: true-stereo partitioned convolution of two generated IR channels.
+// A centred tone control selects a first-order high-pass or low-pass. Use
+// bilinear coefficients so the high-frequency endpoint tracks Nyquist.
+fn conv_tone_coefficients(tone: f64, sr: f64) -> (BiquadCoefficients, f64) {
+    let amount = tone.abs().min(1.0).powi(10);
+    if amount == 0.0 {
+        return (
+            BiquadCoefficients::from_raw(1.0, 0.0, 0.0, 1.0, 0.0, 0.0),
+            0.0,
+        );
+    }
+    // As cutoff leaves the usable band, fade the limiting filter to unity.
+    // This keeps near-centre settings continuous with a bounded settling time.
+    let (warped, blend, high_pass) = if tone > 0.0 {
+        let minimum = (PI * 20.0 / sr).tan();
+        let maximum = (PI * 20_000.0_f64.min(0.42 * sr) / sr).tan();
+        let target = maximum * amount;
+        (target.max(minimum), (target / minimum).min(1.0), true)
+    } else {
+        let maximum = (PI * 0.45).tan();
+        let target = (PI * 40.0 / sr).tan() / amount;
+        (target.min(maximum), (maximum / target).min(1.0), false)
+    };
+    let a0 = 1.0 + warped;
+    let a1 = warped - 1.0;
+    let (b0, b1) = if high_pass {
+        (1.0, -1.0)
+    } else {
+        (warped, warped)
+    };
+    (
+        BiquadCoefficients::from_raw(
+            a0 + blend * (b0 - a0),
+            a1 + blend * (b1 - a1),
+            0.0,
+            a0,
+            a1,
+            0.0,
+        ),
+        (a1 / a0).abs(),
+    )
+}
+
+fn interpolate_impulse(source: &[f32], position: f64, step: f64) -> f64 {
+    if step <= 1.0 {
+        let first = position as usize;
+        let fraction = position.fract();
+        let current = f64::from(source.get(first).copied().unwrap_or(0.0));
+        let next = f64::from(source.get(first + 1).copied().unwrap_or(0.0));
+        return current + (next - current) * fraction;
+    }
+
+    // Low-pass before downsampling. A finite Lanczos window bounds the work
+    // even for a large rate mismatch or a sharply shortened impulse.
+    let radius = (8.0 * step).ceil().min(32.0);
+    let first = ((position - radius).ceil() as usize).min(source.len());
+    let end = ((position + radius).ceil() as usize).min(source.len());
+    let sinc = |x: f64| if x == 0.0 { 1.0 } else { x.sin() / x };
+    source[first..end]
+        .iter()
+        .enumerate()
+        .map(|(offset, sample)| {
+            let distance = (first + offset) as f64 - position;
+            f64::from(*sample) * sinc(PI * distance / step) * sinc(PI * distance / radius) / step
+        })
+        .sum()
+}
+
+/// Conv: true-stereo partitioned convolution of generated or supplied IR channels.
 struct ConvState {
     fft: Fft,
     left: ConvolutionChannel,
@@ -2875,6 +2970,9 @@ struct ConvState {
     dry_write: usize,
     damp_left: f64,
     damp_right: f64,
+    tone_value: f64,
+    tone_coefficients: BiquadCoefficients,
+    tone: [BiquadState; 2],
     ir_rate: f64,
     ir_preset: usize,
     impulse: Option<std::sync::Arc<ConvolutionImpulse>>,
@@ -2898,6 +2996,9 @@ impl ConvState {
             dry_write: 0,
             damp_left: 0.0,
             damp_right: 0.0,
+            tone_value: f64::NAN,
+            tone_coefficients: BiquadCoefficients::default(),
+            tone: [BiquadState::default(); 2],
             ir_rate: 0.0,
             ir_preset: usize::MAX,
             impulse: None,
@@ -2916,6 +3017,8 @@ impl ConvState {
         self.dry_write = 0;
         self.damp_left = 0.0;
         self.damp_right = 0.0;
+        self.tone_value = f64::NAN;
+        self.tone = [BiquadState::default(); 2];
         self.diffusion_lines.fill(0.0);
     }
 
@@ -2945,17 +3048,16 @@ impl ConvState {
             } else {
                 impulse.right.as_slice()
             };
-            let frames = impulse.timing().frames_at(sr);
-            let ratio = f64::from(impulse.rate) / sr;
+            let timing = impulse.timing();
+            let frames = timing.frames_at(sr);
+            let step = timing.effective_rate / sr;
+            // Keep the response's calibration across rate changes. Energy
+            // compensation keeps stretching from adding wet gain by itself.
+            let gain = step * impulse.duration_scale.sqrt();
             for (channel, source) in [(&mut self.left, left), (&mut self.right, right)] {
                 channel.ir_samples = frames;
                 for (index, tap) in channel.taps[..frames].iter_mut().enumerate() {
-                    let position = index as f64 * ratio;
-                    let first = position as usize;
-                    let fraction = position.fract();
-                    let current = source.get(first).copied().unwrap_or(0.0) as f64;
-                    let next = source.get(first + 1).copied().unwrap_or(0.0) as f64;
-                    *tap = (current + (next - current) * fraction) * ratio;
+                    *tap = interpolate_impulse(source, index as f64 * step, step) * gain;
                 }
             }
         } else {
@@ -3011,9 +3113,16 @@ impl ConvState {
             self.damp_left = wet_left;
             self.damp_right = wet_right;
         }
+        let tone = values[7];
+        if tone != self.tone_value {
+            self.tone_value = tone;
+            self.tone_coefficients = conv_tone_coefficients(tone, sr).0;
+        }
+        let wet_left = self.tone[0].process(&self.tone_coefficients, self.damp_left);
+        let wet_right = self.tone[1].process(&self.tone_coefficients, self.damp_right);
         let width = values[3].clamp(0.0, 2.0);
-        let mid = (self.damp_left + self.damp_right) * 0.5;
-        let side = (self.damp_left - self.damp_right) * 0.5 * width;
+        let mid = (wet_left + wet_right) * 0.5;
+        let side = (wet_left - wet_right) * 0.5 * width;
 
         // Both paths carry the same one-block delay, so the crossfade aligns.
         let dry_left = self.dry_left[self.dry_write];
@@ -3846,12 +3955,16 @@ fn module_timing(module: &FxModule, sr: f64, mode: TimingMode) -> FxTiming {
             SynthFxType::HyperD if values[4] > 0.0 => (0.15 * sr).ceil() as usize,
             SynthFxType::Conv if values[4] > 0.0 => {
                 let damping = values[1].clamp(0.0, 1.0);
-                let filter = if damping > 0.0 {
-                    let pole = 1.0 - conv_damping_coefficient(damping, sr);
-                    (1e-6_f64.ln() / pole.ln()).ceil() as usize
+                let damping_pole = if damping > 0.0 {
+                    1.0 - conv_damping_coefficient(damping, sr)
                 } else {
-                    0
+                    0.0
                 };
+                let tone_pole = conv_tone_coefficients(values[7], sr).1;
+                let filter = [damping_pole, tone_pole]
+                    .into_iter()
+                    .map(|pole| (1e-6_f64.ln() / pole.ln()).ceil() as usize)
+                    .sum::<usize>();
                 conv_predelay_frames(values[2], sr)
                     + module.impulse_timing.map_or_else(
                         || conv_ir_frames(conv_preset_for_size(values[0]), sr),
@@ -3902,6 +4015,7 @@ fn affects_rack_timing(name: &str) -> bool {
             | "predelay"
             | "depth"
             | "damp"
+            | "tone"
             | "delay"
     )
 }
