@@ -771,11 +771,11 @@ fn stretch_segment(
     }
     // Frame zero continues from the flat head; only its tail is overlap-added.
     for offset in hop..window.min(out_frames) {
-        if !in_range(range, offset as isize) {
-            continue;
-        }
+        // Offsets count from this attack, even when the output slice
+        // starts deep into the source. The window fits inside this segment.
+        let source = (range.0 + offset) * 2;
+        let (left, right) = (samples[source], samples[source + 1]);
         let weight = hann(offset, window);
-        let (left, right) = sample_pair(samples, range, offset as isize);
         output[offset * 2] += weight * left;
         output[offset * 2 + 1] += weight * right;
         if let Some(weights) = weights.as_mut() {
@@ -967,6 +967,20 @@ mod tests {
                 (a[0] - b[0]).abs() < 1e-4 && (a[1] + b[1]).abs() < 1e-4,
                 "frame {i} {a:?} {b:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_late_attack_has_the_same_overlap_as_the_first_grain() {
+        let attack = 4 * WINDOW;
+        let mut input = vec![0.0; attack * 2];
+        input.extend((0..4 * WINDOW).flat_map(|_| [0.75, -0.5]));
+        for ratio in [0.78, 1.31] {
+            let output = wsola(&input, ratio).unwrap();
+            let start = scaled_frame(attack, ratio);
+            for pair in output[start * 2..(start + WINDOW) * 2].chunks_exact(2) {
+                assert!((pair[0] - 0.75).abs() < 1e-5 && (pair[1] + 0.5).abs() < 1e-5);
+            }
         }
     }
 

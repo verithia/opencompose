@@ -126,6 +126,8 @@ pub fn detect_onsets(samples: &[f32], sample_rate: u32) -> Vec<usize> {
         .map(|index| (energies[index] + 1e-12).ln() - (energies[index - 1] + 1e-12).ln())
         .map(|value| value.max(0.0))
         .collect();
+    // Compare a full window with the same minimum log rise per hop.
+    let minimum_rise = (MIN_STRENGTH * frame as f64 / hop as f64).exp();
     let min_gap = (MIN_ONSET_GAP * f64::from(sample_rate)).round() as usize;
     for index in 0..strengths.len() {
         let value = strengths[index];
@@ -152,6 +154,21 @@ pub fn detect_onsets(samples: &[f32], sample_rate: u32) -> Vec<usize> {
         };
         if onsets.last().is_some_and(|last| onset <= last + min_gap) {
             continue;
+        }
+        // A moving energy window can rise briefly on a decaying tone.
+        // Require a fresh attack above the preceding local envelope. Reuse
+        // the same energy windows and the minimum separation between hits.
+        let current = (onset / hop).min(energies.len() - 1);
+        if onset >= frame {
+            let prior_end = ((onset - frame) / hop).min(current);
+            let prior_start = onset.saturating_sub(min_gap).div_ceil(hop).min(prior_end);
+            let prior = energies[prior_start..=prior_end]
+                .iter()
+                .copied()
+                .fold(0.0, f64::max);
+            if energies[current] <= prior * minimum_rise {
+                continue;
+            }
         }
         onsets.push(onset);
     }
@@ -640,8 +657,16 @@ fn refine_onset(
     let block = (sample_rate as usize / 3000).max(8);
     let end = end.min(stereo.len());
     let floor = peak * 0.05;
-    if start + block > end {
-        return (start..end).find(|&index| stereo[index].iter().any(|s| s.abs() > floor));
+    let crosses = |&index: &usize| stereo[index].iter().any(|s| s.abs() > floor);
+    // When a window opens in silence, the first crossing is unambiguous.
+    // A later carrier cycle can otherwise win the block-energy comparison.
+    if start + block > end
+        || stereo[start..start + block]
+            .iter()
+            .flatten()
+            .all(|&s| s.abs() <= floor)
+    {
+        return (start..end).find(crosses);
     }
     let mut previous = block_energy(stereo, start.saturating_sub(block), block);
     let mut best = start;
@@ -658,7 +683,7 @@ fn refine_onset(
         position += block;
     }
     let search_end = (best + 2 * block).min(end);
-    (best..search_end).find(|&index| stereo[index].iter().any(|s| s.abs() > floor))
+    (best..search_end).find(crosses)
 }
 
 fn block_energy(stereo: &[[f32; 2]], start: usize, block: usize) -> f64 {
@@ -689,6 +714,32 @@ mod tests {
                 pair[1] = -pair[0];
             }
             assert_eq!(detect_onsets(&take, RATE), positions);
+        }
+    }
+
+    #[test]
+    fn a_quieter_hit_outside_the_minimum_gap_remains_an_attack() {
+        let mut input = clicks(4800, &[480, 1440], 0.8);
+        input[1440 * 2..1440 * 2 + 2].fill(0.15);
+        assert_eq!(detect_onsets(&input, RATE), vec![480, 1440]);
+    }
+
+    #[test]
+    fn a_decaying_attack_does_not_retrigger_on_small_envelope_ripples() {
+        for (rate, first) in [(44_100, 39_690), (48_000, 3000), (96_000, 32_000)] {
+            let mut input = vec![0.0; first * 2];
+            input.extend((0..rate / 8).flat_map(|frame| {
+                let t = frame as f32 / rate as f32;
+                let x = 0.45 * (std::f32::consts::TAU * 329.63 * t).cos() * (-24.0 * t).exp()
+                    + 0.22 * (std::f32::consts::TAU * 5000.0 * t).cos() * (-900.0 * t).exp();
+                [x, -x]
+            }));
+            assert_eq!(detect_onsets(&input, rate), vec![first]);
+            let stretched = crate::phase_vocoder::stretch(&input, 1.31).unwrap();
+            assert_eq!(
+                detect_onsets(&stretched, rate),
+                vec![crate::stretch::stretched_frames(first, 1.31)]
+            );
         }
     }
 

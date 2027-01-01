@@ -35,7 +35,10 @@ sample-level threshold. A 10 ms energy window with a 2.5 ms hop produces a log-e
 per frame. The threshold is `1.5 ×` the local median with a `0.05` floor and a
 local-maximum test. Each candidate is refined to a sample with a 16-sample block
 energy rise followed by the first sample above 5 % of the take's peak. Attacks
-closer than 15 ms merge. A clip whose first frame already carries sound gets an
+closer than 15 ms merge. A new candidate must rise above the strongest
+10 ms window contained in the preceding 15 ms by the log-energy floor scaled to a full window.
+This filters small fluctuations on a decaying note. After silence, the first
+threshold crossing marks the attack even if a later cycle is stronger. A clip whose first frame already carries sound gets an
 onset at sample 0. The detector returns ascending sample indices; the analysis
 converts them to seconds, so every number below is rate-independent.
 
