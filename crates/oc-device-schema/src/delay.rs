@@ -64,6 +64,13 @@ impl FeedbackFilter {
     }
 }
 
+/// Shortest physical tap in the synth rack, in seconds.
+pub const SYNTH_MIN_SECONDS: f64 = 0.001;
+/// Longest physical tap in the synth rack, in seconds.
+pub const SYNTH_MAX_SECONDS: f64 = 1.2;
+/// Largest per-channel time multiplier in a synth rack patch.
+pub const SYNTH_MAX_SCALE: f64 = 3.0;
+
 pub const MAX_TIME_MS: f64 = 2000.0;
 pub const MAX_GAIN_PERCENT: f64 = 200.0;
 pub const MIN_QUARTERS: f64 = 1.0 / 32.0;

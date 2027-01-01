@@ -182,7 +182,11 @@ fn delay_time_matches_seconds_from_the_editor_through_the_wet_tap() {
     fx.set_param("mix", 1.0);
     fx.set_param("feedback", 0.0);
     for rate in [44_100.0, 48_000.0, 96_000.0, 192_000.0] {
-        for seconds in [0.25, MIN_DELAY_SECONDS, MAX_DELAY_SECONDS] {
+        for seconds in [
+            0.25,
+            (MIN_DELAY_SECONDS * rate).ceil() / rate,
+            MAX_DELAY_SECONDS,
+        ] {
             fx.set_param("time", seconds);
             let module = FxModule::from_patch(&fx, 0);
             let mut state = DelayState::new();
@@ -203,6 +207,57 @@ fn delay_time_matches_seconds_from_the_editor_through_the_wet_tap() {
     }
     assert_eq!(delay_time_seconds(0.0), MIN_DELAY_SECONDS);
     assert_eq!(delay_time_seconds(2.0), MAX_DELAY_SECONDS);
+}
+
+#[test]
+fn stereo_delay_repeats_at_the_tap_period_after_one_alignment() {
+    let rate = 8_000.0;
+    let latency = delay_latency_samples(rate);
+    let left = 320;
+    let right = 560;
+    let feedback = 0.5;
+    for ping_pong in [false, true] {
+        let mut fx = SynthFx::new(SynthFxType::Delay);
+        fx.set_param("time", left as f64 / rate);
+        fx.set_param("time_right", right as f64 / rate);
+        fx.set_param("mix", 1.0);
+        fx.set_param("tone", 1.0);
+        fx.set_param("feedback", feedback);
+        fx.set_param("ping_pong", f64::from(ping_pong));
+        let period = if ping_pong { left + right } else { right };
+        let duration = latency + period * (1 + decay_repeats(feedback));
+        assert_eq!(
+            fx_rack_drain_samples(std::slice::from_ref(&fx), rate),
+            duration
+        );
+        let mut rack = SynthFxChain::new();
+        rack.sync_from_patch(&[fx]);
+        rack.prepare_live(rate);
+        assert_eq!(rack.latency_samples(), latency);
+        let mut peaks = [Vec::with_capacity(8), Vec::with_capacity(8)];
+        let allocations = crate::test_alloc::operations(|| {
+            for frame in 0..latency + 2 * (left + right) + 4 {
+                let input = f64::from(frame == 0);
+                let output = rack.process(input, input, rate);
+                for (channel, events) in output.into_iter().zip(&mut peaks) {
+                    if channel.abs() > 0.1 {
+                        events.push((frame, channel));
+                    }
+                }
+            }
+        });
+        assert_eq!(allocations, 0);
+        let expected = if ping_pong {
+            [[left, 2 * left + right], [left + right, 2 * (left + right)]]
+        } else {
+            [[left, 2 * left], [right, 2 * right]]
+        };
+        for (events, times) in peaks.into_iter().zip(expected) {
+            assert_eq!(events[0], (latency + times[0], 1.0));
+            assert_eq!(events[1].0, latency + times[1]);
+            assert!(events[1].1 > 0.45 && events[1].1 < 0.51);
+        }
+    }
 }
 
 #[test]

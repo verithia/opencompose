@@ -560,18 +560,19 @@ How the mapping behaves:
 - Macro value routes with global sources use an additive offset. Import
   diagnostics mark this mapping as an approximation and report per-voice
   or cyclic macro routes separately.
-- The imported rack Delay uses a shared first echo. Tempo-synced times
-  use an approximate straight division and follow the project tempo. Free
-  times use an approximate seconds conversion. The tap is limited to 10 ms–1.2 s.
-  Import reports independent stereo timing, offsets, alternate routing and
-  modulation of a tempo-synced delay division.
+- The imported rack Delay keeps separate left and right echo times and their
+  offsets. Stereo echoes repeat independently. In ping-pong mode, the right
+  echo follows the left, and each cycle spans both times. Each tap spans
+  1 ms–1.2 s. Synced times follow project tempo using approximate straight
+  divisions. Free times use an approximate conversion to seconds. Import
+  diagnostics cover alternate routing modes, bandwidth, and modulation of
+  right-channel time, offsets or synced divisions.
 - Some controls are deliberately not mapped: the Bode **Blur** and
   **Delay Balance** controls, **Retrig** (a rack after the voices receives no note
   events), **Beat Sync** for other rack effects, and some
   multiband compressor controls.
-- The internal Delay uses the converted left time for both channels.
-  Independent right time, mode, and bandwidth are unsupported. Reverb uses
-  the OpenSynth algorithm, with the mapped pre-delay where available.
+- Reverb uses the OpenSynth algorithm and applies the mapped pre-delay where
+  available.
 - Per-source bus sends collapse to the loudest send, because the rack after the
   voices has a single stereo sum. A bus effect therefore processes the whole voice
   sum.

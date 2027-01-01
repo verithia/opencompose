@@ -8,17 +8,17 @@ Both modules report their latency to the render graph for compensation.
 ### 1.1 Signal path
 
 ```
-x[n] ──┬──────────────────────────────► dry ring L ─► dry = √(1−w) ──┐
-       │                                                              ├─ out
-       └─► (+) ─► delay line ─► 8-tap/256-phase read ─► wet = √w·d ──┘
-            ▲                        │
-            └── feedback · ZDF damp ◄┘
+x[n] ─► alignment ring L ──┬────────────────► dry = √(1−w) ─┐
+                           │                                 ├─ out
+                           └─► (+) ─► delay line ─► tap ─────┘
+                                ▲                   │
+                                └── feedback · ZDF ◄┘
 ```
 
-- Each enabled Delay prepares a stereo line for 1.2 seconds plus 62.5 ms
-  of alignment at 192 kHz, with eight extra samples for interpolation.
-  Both channels together use 242,408 pairs of f64 samples (3.70 MiB).
-  The rack allocates them on the load path.
+- Each enabled Delay prepares two 1.2-second delay lines with an
+  eight-sample interpolation guard and two 62.5 ms alignment rings at
+  192 kHz. Together the rings use about 3.70 MiB. The rack allocates them
+  when preparing the patch.
 - The wet tap is the fractional read. The damping filter is in the feedback
   path only, so the first repeat is the input and later repeats darken. The dry
   path is delayed by the module latency (§1.6), so dry and wet stay aligned.
@@ -27,7 +27,7 @@ x[n] ──┬──────────────────────
 
 ### 1.2 Fractional read
 
-`pos = write - (t·fs + L)`; the read takes eight taps at integer offsets
+`pos = write - t·fs`; the read takes eight taps at integer offsets
 `floor(pos)-3 … floor(pos)+4`, selected from a **256-phase** table. The kernel
 is a Kaiser-windowed sinc (`β = 8`) over the eight taps, and every phase row is
 normalized to unity DC gain. The table is built once when the delay state is
@@ -47,15 +47,22 @@ regresses the period.
 
 ### 1.3 Time law
 
-The native `time` parameter stores seconds. The range is 0.01–1.2 s and
-the default is 0.25 s. At 48 kHz a dry impulse arrives at frame 3000
-and the first repeat at frame 15,000. The delay between them is 12,000
-frames (250 ms). The fixed alignment applies to both paths.
+The native `time` parameter stores seconds in the range 0.001–1.2 s and
+defaults to 0.25 s. Set `quarters` to a positive number of quarter notes
+to follow project tempo. A positive `time_right` or `quarters_right`
+provides an independent right tap. Each tap applies its own time scale
+before the physical delay is clamped to the prepared range.
 
-When importing a source preset with an exponential time control, the
-importer converts its value `x` to `2^(20x − 2)` seconds and limits it to
-1.2 s. For instance, a control value of 0.05 becomes 0.5 s. The editor,
-modulation and renderer use this converted time directly.
+At 48 kHz the default dry impulse arrives at frame 3000, the first
+repeat at frame 15,000 and the second at frame 27,000. Each stereo
+channel repeats at its own tap time. In ping-pong mode a mono fold
+enters the left tap. The left tap feeds the right line, and the right
+tap returns through the feedback filter to the left line. Each ensuing
+pair is spaced by the sum of the two tap times.
+
+On import, synced times map to approximate straight divisions. Free times
+map to seconds. The importer retains separate timings and offsets for both
+channels and preserves ping-pong routing where available.
 
 ### 1.4 ZDF feedback damping
 
@@ -103,9 +110,9 @@ uses 0.2/0.5/0.8.
 ### 1.6 Latency and PDC
 
 The module reports a fixed **62.5 ms** latency: `round(0.0625·fs)` samples,
-3000 at 48 kHz and 6000 at 96 kHz (2756 at 44.1 kHz). The dry path is delayed by
-that many samples and the wet read is at `t + L`, so the first echo is still
-`t` after the dry. It is not a hidden offset:
+3000 at 48 kHz and 6000 at 96 kHz (2756 at 44.1 kHz). The alignment ring
+feeds the dry output and the input to the wet loop. The first wet echo arrives
+at `t + L` and subsequent echoes follow the loop period.
 
 - `fx::fx_rack_latency` returns the enabled rack latency; `SynthFxChain::
   latency_samples` returns the same value for a live chain.
@@ -288,8 +295,8 @@ is not a hidden offset.
 
 ## 5. What is still missing
 
-- The delay's L/R offset, stereo cross-mix, bandwidth control, tempo sync and
-  tape modulation are not modelled.
+- Delay import diagnostics report bandwidth, tape modulation and other
+  routing modes beyond stereo and ping-pong where encountered.
 - The distortion's mode strings and pre/post tone switch are not imported.
 - The harsher shaper palettes remain alias-limited at hot levels.
 - The legacy `render::render_to_buffer` fallback (SoundFont, no plugin

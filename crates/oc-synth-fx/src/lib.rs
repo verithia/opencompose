@@ -28,9 +28,9 @@ pub(crate) const MAX_FX_VALUE_SLOTS: usize = 40;
 /// Largest sample rate the preallocated time-effect buffers are sized for.
 pub const MAX_FX_SAMPLE_RATE: f64 = 96_000.0;
 /// Shortest rack Delay time exposed in seconds.
-pub const MIN_DELAY_SECONDS: f64 = 0.01;
+pub const MIN_DELAY_SECONDS: f64 = oc_dsp::schema::delay::SYNTH_MIN_SECONDS;
 /// Longest rack Delay time exposed in seconds.
-pub const MAX_DELAY_SECONDS: f64 = 1.2;
+pub const MAX_DELAY_SECONDS: f64 = oc_dsp::schema::delay::SYNTH_MAX_SECONDS;
 const INITIAL_TIME_INSTANCES: usize = 2;
 const MAX_DELAY_SAMPLES: usize = 115_204; // 1.2 s at 96 kHz
 /// Cover the highest export rate without allocating when the rate changes.
@@ -40,10 +40,14 @@ const DELAY_LATENCY_SECONDS: f64 = 0.0625;
 const DELAY_LATENCY_MAX_SAMPLES: usize = (DELAY_LATENCY_SECONDS * DELAY_MAX_RATE as f64) as usize;
 const DELAY_INTERP_TAPS: usize = 8;
 const DELAY_QUARTERS_SLOT: usize = 5;
+const DELAY_RIGHT_TIME_SLOT: usize = 6;
+const DELAY_RIGHT_QUARTERS_SLOT: usize = 7;
+const DELAY_LEFT_SCALE_SLOT: usize = 8;
+const DELAY_RIGHT_SCALE_SLOT: usize = 9;
+const DELAY_PING_PONG_SLOT: usize = 10;
 const DEFAULT_DELAY_TEMPO: f64 = 120.0;
-const DELAY_LINE_SAMPLES: usize = (MAX_DELAY_SECONDS * DELAY_MAX_RATE as f64) as usize
-    + DELAY_LATENCY_MAX_SAMPLES
-    + DELAY_INTERP_TAPS;
+const DELAY_LINE_SAMPLES: usize =
+    (MAX_DELAY_SECONDS * DELAY_MAX_RATE as f64) as usize + DELAY_INTERP_TAPS;
 const DELAY_INTERP_PHASES: usize = 256;
 const MAX_PREDELAY_SAMPLES: usize = 19_204; // 0.2 s at 96 kHz
 const MAX_CHORUS_SAMPLES: usize = 5_764; // 60 ms at 96 kHz
@@ -258,6 +262,11 @@ impl SynthFxType {
                 ("mix", 0.3),
                 ("level_out", 1.0),
                 ("quarters", 0.0),
+                ("time_right", 0.0),
+                ("quarters_right", 0.0),
+                ("time_scale", 1.0),
+                ("time_scale_right", 1.0),
+                ("ping_pong", 0.0),
             ],
             SynthFxType::Reverb => &[
                 ("size", 0.5),
@@ -660,13 +669,36 @@ impl FxModule {
         }
     }
 
-    fn delay_seconds(&self) -> f64 {
+    fn delay_samples(&self, sr: f64) -> [f64; 2] {
         let quarters = self.values[DELAY_QUARTERS_SLOT];
-        if quarters > 0.0 {
+        let right_quarters = self.values[DELAY_RIGHT_QUARTERS_SLOT];
+        let seconds = |quarters: f64| {
             quarters.min(oc_dsp::schema::delay::MAX_QUARTERS) * self.seconds_per_quarter
+        };
+        let left = if quarters > 0.0 {
+            seconds(quarters)
         } else {
             self.values[0]
-        }
+        };
+        let right = if right_quarters > 0.0 {
+            seconds(right_quarters)
+        } else if self.values[DELAY_RIGHT_TIME_SLOT] > 0.0 {
+            self.values[DELAY_RIGHT_TIME_SLOT]
+        } else {
+            left
+        };
+        let scaled_samples = |time, slot: usize| {
+            let scale = self.values[slot].clamp(0.0, oc_dsp::schema::delay::SYNTH_MAX_SCALE);
+            delay_time_samples(time * scale, sr)
+        };
+        [
+            scaled_samples(left, DELAY_LEFT_SCALE_SLOT),
+            scaled_samples(right, DELAY_RIGHT_SCALE_SLOT),
+        ]
+    }
+
+    fn delay_ping_pong(&self) -> bool {
+        self.values[DELAY_PING_PONG_SLOT] >= 0.5
     }
 }
 
@@ -1884,11 +1916,10 @@ fn delay_time_seconds(seconds: f64) -> f64 {
     seconds.clamp(MIN_DELAY_SECONDS, MAX_DELAY_SECONDS)
 }
 
-/// Time control in samples, clamped to the preallocated line and the latency.
+/// Time control in samples, leaving room for the fractional read kernel.
 fn delay_time_samples(control: f64, sr: f64) -> f64 {
-    let latency = delay_latency_samples(sr) as f64;
-    let maximum = (DELAY_LINE_SAMPLES - DELAY_INTERP_TAPS) as f64 - latency;
-    (delay_time_seconds(control) * sr).clamp(1.0, maximum)
+    let maximum = (DELAY_LINE_SAMPLES - DELAY_INTERP_TAPS) as f64;
+    (delay_time_seconds(control) * sr).clamp(DELAY_INTERP_TAPS as f64, maximum)
 }
 
 /// Reported module latency in samples: 62.5 ms, rounded and capped at the
@@ -2025,21 +2056,10 @@ impl DelayState {
         }
         let len = self.left.len();
         let values = &module.values;
-        let delay = delay_time_samples(module.delay_seconds(), sr);
-        let read = self.write as f64 - delay - self.latency as f64;
+        let [time_left, time_right] = module.delay_samples(sr);
         let taps = self.taps.as_deref().expect("prepared delay table");
-        let delayed_left = sinc_read(&self.left, read, taps);
-        let delayed_right = sinc_read(&self.right, read, taps);
-
-        let tone = values[2].clamp(0.0, 1.0);
-        let cutoff = 250.0 * (18_000.0_f64 / 250.0).powf(tone);
-        let coefficient = damping_coefficient(cutoff, sr);
-        let damped_left = self.damping_left.process(delayed_left, coefficient);
-        let damped_right = self.damping_right.process(delayed_right, coefficient);
-        let feedback = values[1].clamp(0.0, 1.0);
-        self.left[self.write] = left + damped_left * feedback;
-        self.right[self.write] = right + damped_right * feedback;
-        self.write = (self.write + 1) % len;
+        let delayed_left = sinc_read(&self.left, self.write as f64 - time_left, taps);
+        let delayed_right = sinc_read(&self.right, self.write as f64 - time_right, taps);
 
         let dry_len = self.dry_left.len();
         let dry_read = (self.dry_write + dry_len - self.latency) % dry_len;
@@ -2048,6 +2068,22 @@ impl DelayState {
         self.dry_left[self.dry_write] = left;
         self.dry_right[self.dry_write] = right;
         self.dry_write = (self.dry_write + 1) % dry_len;
+
+        let tone = values[2].clamp(0.0, 1.0);
+        let cutoff = 250.0 * (18_000.0_f64 / 250.0).powf(tone);
+        let coefficient = damping_coefficient(cutoff, sr);
+        let feedback = values[1].clamp(0.0, 1.0);
+        let damped_right = self.damping_right.process(delayed_right, coefficient);
+        // Align the input once so the feedback period stays independent of rack latency.
+        if module.delay_ping_pong() {
+            self.left[self.write] = (dry_left + dry_right) * 0.5 + damped_right * feedback;
+            self.right[self.write] = delayed_left;
+        } else {
+            let damped_left = self.damping_left.process(delayed_left, coefficient);
+            self.left[self.write] = dry_left + damped_left * feedback;
+            self.right[self.write] = dry_right + damped_right * feedback;
+        }
+        self.write = (self.write + 1) % len;
 
         let mix = values[3].clamp(0.0, 1.0);
         if mix <= 0.0 {
@@ -3660,12 +3696,17 @@ fn module_timing(module: &FxModule, sr: f64, mode: TimingMode) -> FxTiming {
     } else {
         match module.fx_type {
             SynthFxType::Delay if values[3] > 0.0 => {
-                let tap = delay_time_samples(module.delay_seconds(), sr).ceil() as usize;
+                let [left, right] = module.delay_samples(sr);
+                let period = if module.delay_ping_pong() {
+                    left.ceil() + right.ceil()
+                } else {
+                    left.max(right).ceil()
+                } as usize;
                 let feedback = values[1].clamp(0.0, 1.0);
                 if feedback == 1.0 {
                     (TAIL_CAP_SECONDS * sr).ceil() as usize
                 } else {
-                    tap + (tap + latency) * decay_repeats(feedback)
+                    period * (1 + decay_repeats(feedback))
                 }
             }
             SynthFxType::Reverb if values[4] > 0.0 => {
@@ -3726,6 +3767,11 @@ fn affects_rack_timing(name: &str) -> bool {
             | "mix"
             | "time"
             | "quarters"
+            | "time_right"
+            | "quarters_right"
+            | "time_scale"
+            | "time_scale_right"
+            | "ping_pong"
             | "feedback"
             | "size"
             | "predelay"
@@ -3876,8 +3922,9 @@ impl SynthFxChain {
         let mut timed_delay = false;
         for module in &mut self.modules[..self.count] {
             module.seconds_per_quarter = 60.0 / tempo;
-            timed_delay |=
-                module.fx_type == SynthFxType::Delay && module.values[DELAY_QUARTERS_SLOT] > 0.0;
+            timed_delay |= module.fx_type == SynthFxType::Delay
+                && (module.values[DELAY_QUARTERS_SLOT] > 0.0
+                    || module.values[DELAY_RIGHT_QUARTERS_SLOT] > 0.0);
         }
         if timed_delay {
             self.refresh_timing();

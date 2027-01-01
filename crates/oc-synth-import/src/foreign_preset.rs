@@ -3681,7 +3681,6 @@ fn fx_mod_param(fx_type: SynthFxType, parameter: &str) -> Option<FxParam> {
         (SynthFxType::Delay | SynthFxType::Flanger | SynthFxType::Chorus, "kParamTimeL") => {
             FxParam::Time
         }
-        (SynthFxType::Delay, "kParamTimeR") => FxParam::Time,
         (SynthFxType::Compressor | SynthFxType::Multiband, "kParamMakeup") => FxParam::Makeup,
         (_, "kParamLevelOut") => FxParam::LevelOut,
         _ => return None,
@@ -3918,18 +3917,18 @@ fn eq_band_type(value: Option<f64>) -> Option<f64> {
     value.map(|value| value.round().clamp(0.0, 2.0))
 }
 
-// Quantize the stored sync control to straight note lengths. Boundary
-// positions approximate the step regions; live tempo determines the seconds.
+// Resolve the stored control into straight note lengths at the current tempo.
 fn import_delay_quarters(time: f64) -> f64 {
     match time {
-        time if time < 0.003 => 1.0 / 256.0,
-        time if time < 0.013 => 1.0 / 32.0,
-        time if time < 0.020 => 1.0 / 16.0,
-        time if time < 0.037 => 1.0 / 8.0,
-        time if time < 0.0625 => 1.0 / 4.0,
-        time if time < 0.1125 => 1.0 / 2.0,
-        time if time < 0.175 => 1.0,
-        time if time < 0.2875 => 2.0,
+        time if time < 0.00125 => 1.0 / 256.0,
+        time if time < 0.0025 => 1.0 / 64.0,
+        time if time < 0.00625 => 1.0 / 32.0,
+        time if time < 0.015625 => 1.0 / 16.0,
+        time if time < 0.032 => 1.0 / 8.0,
+        time if time < 0.062 => 1.0 / 4.0,
+        time if time < 0.109 => 1.0 / 2.0,
+        time if time < 0.18 => 1.0,
+        time if time < 0.279 => 2.0,
         _ => oc_device_schema::delay::MAX_QUARTERS,
     }
 }
@@ -4059,46 +4058,64 @@ fn preset_fx_params(
             );
         }
         SynthFxType::Delay => {
-            let left = number("kParamTimeL");
-            let right = number("kParamTimeR");
             let synced = number("kParamBeatSync").is_none_or(|value| value >= 0.5);
-            let alternate_mode = number("kParamMode").is_some_and(|value| value != 0.0);
-            let altered_offset = ["kParamOffsetL", "kParamOffsetR"]
-                .into_iter()
-                .filter_map(number)
-                .any(|offset| offset != 0.5);
-            if alternate_mode || altered_offset || left.zip(right).is_some_and(|(l, r)| l != r) {
-                diagnostics.record(
-                    "fx-delay-routing",
-                    "The delay uses a shared first tap; alternate routing, independent stereo timing and offsets are omitted.",
-                    ImportContext { kind: ImportWarningKind::Approximation, ..context },
-                );
-            }
-            if let Some(time) = left.or(right) {
-                let time = time.clamp(0.0, 1.0);
+            for (time_key, offset_key, seconds_key, quarters_key, scale_key) in [
+                (
+                    "kParamTimeL",
+                    "kParamOffsetL",
+                    "time",
+                    "quarters",
+                    "time_scale",
+                ),
+                (
+                    "kParamTimeR",
+                    "kParamOffsetR",
+                    "time_right",
+                    "quarters_right",
+                    "time_scale_right",
+                ),
+            ] {
+                let time = number(time_key).unwrap_or(0.075);
+                let scale = 2.0 * number(offset_key).unwrap_or(1.0).clamp(0.5, 1.5);
+                set(scale_key, Some(scale));
                 if synced {
-                    set("quarters", Some(import_delay_quarters(time)));
-                    diagnostics.record(
-                        "fx-delay-time-sync",
-                        "The delay uses an approximate quarter-note division at project tempo. Its time is limited to 10 ms–1.2 s.",
-                        ImportContext { kind: ImportWarningKind::Approximation, ..context },
-                    );
+                    set(quarters_key, Some(import_delay_quarters(time)));
                 } else {
-                    let seconds = time / 2.0;
-                    set(
-                        "time",
-                        Some(seconds.clamp(
-                            oc_synth_fx::MIN_DELAY_SECONDS,
-                            oc_synth_fx::MAX_DELAY_SECONDS,
-                        )),
-                    );
-                    diagnostics.record(
-                        "fx-delay-time-free",
-                        "The delay uses an approximate seconds conversion. Its time is limited to 10 ms–1.2 s.",
-                        ImportContext { kind: ImportWarningKind::Approximation, ..context },
-                    );
+                    let seconds = (time * 0.5).clamp(oc_synth_fx::MIN_DELAY_SECONDS, 0.25);
+                    set(seconds_key, Some(seconds));
                 }
             }
+            match number("kParamMode").unwrap_or(0.0) {
+                0.0 => {}
+                1.0 => set("ping_pong", Some(1.0)),
+                _ => diagnostics.record(
+                    "fx-delay-routing",
+                    "This delay routing mode uses independent stereo echoes.",
+                    ImportContext {
+                        kind: ImportWarningKind::Approximation,
+                        ..context
+                    },
+                ),
+            }
+            let (code, message) = if synced {
+                (
+                    "fx-delay-time-sync",
+                    "Delay times use approximate straight divisions at project tempo. Each tap is limited to 1 ms–1.2 s.",
+                )
+            } else {
+                (
+                    "fx-delay-time-free",
+                    "Delay times use an approximate conversion to seconds. Each tap is limited to 1 ms–1.2 s.",
+                )
+            };
+            diagnostics.record(
+                code,
+                message,
+                ImportContext {
+                    kind: ImportWarningKind::Approximation,
+                    ..context
+                },
+            );
             set(
                 "feedback",
                 number("kParamFeedback").map(|value| value / 100.0),
@@ -5587,34 +5604,68 @@ mod tests {
     }
 
     #[test]
-    fn imported_delay_first_tap_tracks_project_tempo_or_stored_seconds() {
+    fn imported_delay_first_taps_follow_independent_times_and_offsets() {
         let rate = 8_000.0;
-        for (raw, sync, tempo, seconds) in [
-            (0.025, None, 120.0, 0.0625),
-            (0.049337, None, 120.0, 0.125),
-            (0.075, None, 120.0, 0.25),
-            (0.125, None, 120.0, 0.5),
-            (0.25, None, 120.0, 1.0),
-            (0.25, None, 240.0, 0.5),
-            (0.25, None, 90.0, 1.2),
-            (0.4, None, 120.0, 1.2),
-            (0.001, None, 120.0, 0.01),
-            (0.049337, Some(0.0), 120.0, 0.0246685),
-            (0.25, Some(0.0), 90.0, 0.125),
-            (0.25, Some(0.0), 240.0, 0.125),
+        // Past the alignment delay, stereo taps are independent. Ping-pong
+        // sends the first left tap into the right delay even at zero feedback.
+        for (controls, tempo, expected) in [
+            (json!({}), 120.0, [0.5, 0.5]),
+            (
+                json!({"kParamTimeL": 0.047, "kParamOffsetL": 1.5}),
+                120.0,
+                [0.375, 0.5],
+            ),
+            (
+                json!({"kParamTimeL": 0.047, "kParamOffsetL": 1.5}),
+                240.0,
+                [0.1875, 0.25],
+            ),
+            (
+                json!({
+                    "kParamTimeL": 0.049, "kParamTimeR": 0.049,
+                    "kParamOffsetL": 0.5, "kParamOffsetR": 0.55, "kParamMode": 1.0
+                }),
+                120.0,
+                [0.125, 0.2625],
+            ),
+            (
+                json!({"kParamTimeR": 0.025, "kParamOffsetR": 0.5}),
+                120.0,
+                [0.5, 0.0625],
+            ),
+            (
+                json!({"kParamTimeL": 0.4, "kParamTimeR": 0.25, "kParamOffsetR": 0.5}),
+                240.0,
+                [1.2, 0.5],
+            ),
+            (
+                json!({
+                    "kParamTimeL": 0.001, "kParamTimeR": 0.006,
+                    "kParamOffsetL": 0.5, "kParamOffsetR": 0.5
+                }),
+                120.0,
+                [0.001953125, 0.015625],
+            ),
+            (
+                json!({"kParamBeatSync": 0, "kParamTimeL": 0.25, "kParamTimeR": 0.1,
+                "kParamOffsetL": 0.5}),
+                90.0,
+                [0.125, 0.1],
+            ),
+            (
+                json!({"kParamBeatSync": 0, "kParamTimeL": 0.25, "kParamTimeR": 0.1,
+                "kParamOffsetL": 0.25}),
+                240.0,
+                [0.125, 0.1],
+            ),
         ] {
-            let mut controls = json!({
-                "kParamTimeL": raw, "kParamTimeR": raw, "kParamMode": 1.0,
-                "kParamFeedback": 0.0, "kParamWet": 100.0,
-            });
-            if let Some(sync) = sync {
-                controls["kParamBeatSync"] = json!(sync);
-            }
-            let data = json!({
-                "FXRack0": { "FX": [
-                    { "type": 4, "FXDelay": { "plainParams": controls } }
-                ]}
-            });
+            let synced = controls.get("kParamBeatSync").is_none();
+            let mut controls = controls;
+            controls["kParamFeedback"] = json!(0.0);
+            controls["kParamWet"] = json!(100.0);
+            let data = json!({"FXRack0": {"FX": [
+                {"type": 4, "FXDelay": {"plainParams": controls}}
+            ]}});
             let mut diagnostics = ImportDiagnostics::default();
             let patch = synthetic_preset(data).to_synth_patch_diagnosed(None, &mut diagnostics);
             let mut rack = oc_synth_fx::SynthFxChain::new();
@@ -5623,27 +5674,29 @@ mod tests {
             let latency = rack.latency_samples();
             rack.set_tempo(tempo);
             assert_eq!(rack.latency_samples(), latency);
-            let expected = latency as f64 + rate * seconds;
-            let mut peak = (0, 0.0_f64);
-            for frame in 0..expected.ceil() as usize + 10 {
-                let input = f64::from(u8::from(frame == 0));
-                let [left, right] = rack.process(input, input, rate);
-                assert_eq!(left, right);
-                if left.abs() > peak.1 {
-                    peak = (frame, left.abs());
+            let expected = expected.map(|seconds| latency as f64 + rate * seconds);
+            let mut peaks = [(0, 0.0_f64); 2];
+            for frame in 0..expected[0].max(expected[1]).ceil() as usize + 10 {
+                let input = f64::from(frame == 0);
+                for (sample, peak) in rack.process(input, input, rate).into_iter().zip(&mut peaks) {
+                    if sample.abs() > peak.1 {
+                        *peak = (frame, sample.abs());
+                    }
                 }
             }
-            assert!(
-                peak.1 > 0.5 && (peak.0 as f64 - expected).abs() <= 1.0,
-                "{raw} {sync:?} at {tempo} BPM: {peak:?}, expected {expected}",
-            );
+            for (peak, expected) in peaks.into_iter().zip(expected) {
+                assert!(
+                    peak.1 > 0.5 && (peak.0 as f64 - expected).abs() <= 1.0,
+                    "{controls} at {tempo} BPM: {peak:?}, expected {expected}",
+                );
+            }
             let classes: Vec<_> = diagnostics
                 .warnings()
                 .iter()
                 .map(|warning| warning.class.as_str())
                 .collect();
-            assert!(classes.contains(&"fx-delay-routing"));
-            assert!(classes.contains(&if sync.is_none() {
+            assert!(!classes.contains(&"fx-delay-routing"));
+            assert!(classes.contains(&if synced {
                 "fx-delay-time-sync"
             } else {
                 "fx-delay-time-free"
