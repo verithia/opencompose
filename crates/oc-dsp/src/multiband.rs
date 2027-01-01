@@ -31,17 +31,23 @@ pub const MIN_RANGE_DB: f64 = -60.0;
 pub const MAX_RANGE_DB: f64 = 60.0;
 /// Lowest supported band threshold, in dBFS.
 pub const MIN_THRESHOLD_DB: f64 = -60.0;
+/// Extended synth-rack band threshold floor for high-depth global threshold sweeps.
+pub const SYNTH_MIN_THRESHOLD_DB: f64 = -120.0;
 /// Highest supported band threshold, in dBFS.
 pub const MAX_THRESHOLD_DB: f64 = 14.2;
 const MIN_RATIO: f64 = 1.0;
 const MAX_RATIO: f64 = 20.0;
+/// Extended synth-rack band ratio ceiling for brickwall imported multiband bands.
+pub const SYNTH_MAX_RATIO: f64 = 1_000.0;
 const MIN_ATTACK_MS: f64 = 0.1;
-const MAX_ATTACK_MS: f64 = 200.0;
+const MAX_ATTACK_MS: f64 = 500.0;
 const MIN_RELEASE_MS: f64 = 10.0;
 const MAX_RELEASE_MS: f64 = 2_000.0;
 const MIN_KNEE_DB: f64 = 0.0;
 const MAX_KNEE_DB: f64 = 24.0;
 const MIN_MAKEUP_DB: f64 = -12.0;
+/// Extended synth-rack per-band makeup floor (`-24 dB`) matching imported band trims.
+pub const SYNTH_MIN_MAKEUP_DB: f64 = -24.0;
 const MAX_MAKEUP_DB: f64 = 24.0;
 const MAX_CROSSOVER_HZ: f64 = 20_000.0;
 /// Longest shared lookahead line the device allocates, and its control range.
@@ -264,6 +270,9 @@ struct Band {
     makeup_db: f64,
     range_db: f64,
     detector_db: f64,
+    /// Linear-domain peak envelope state (Giannoulis et al. 2012 Fig. 7), avoiding
+    /// log-domain zero-crossing singularity drag on high-crest HF bands.
+    detector_lin: f64,
     fast_down: f64,
     slow_down: f64,
     fast_up: f64,
@@ -294,6 +303,7 @@ impl Band {
             makeup_db: 0.0,
             range_db: 0.0,
             detector_db: -96.0,
+            detector_lin: 0.0,
             fast_down: 0.0,
             slow_down: 0.0,
             fast_up: 0.0,
@@ -326,6 +336,7 @@ impl Band {
 
     fn reset(&mut self) {
         self.detector_db = -96.0;
+        self.detector_lin = 0.0;
         self.fast_down = 0.0;
         self.slow_down = 0.0;
         self.fast_up = 0.0;
@@ -382,17 +393,30 @@ impl Band {
         boost - cut
     }
 
-    fn process(&mut self, level_db: f64) -> f64 {
+    fn process(&mut self, level_db: f64, linear_peak: bool) -> f64 {
         if !self.enabled {
             self.last_gr_db = 0.0;
             return 0.0;
         }
-        let coefficient = if level_db > self.detector_db {
-            self.detector_attack
+        if linear_peak {
+            // Smooth rectified linear amplitude before taking log10 so zero
+            // crossings (0.0 instead of -600 dB) do not drag the HF peak detector down.
+            let level_lin = db_to_linear(level_db);
+            let coefficient = if level_lin > self.detector_lin {
+                self.detector_attack
+            } else {
+                self.detector_release
+            };
+            self.detector_lin = coefficient * self.detector_lin + (1.0 - coefficient) * level_lin;
+            self.detector_db = 20.0 * self.detector_lin.max(1e-30).log10();
         } else {
-            self.detector_release
-        };
-        self.detector_db = coefficient * self.detector_db + (1.0 - coefficient) * level_db;
+            let coefficient = if level_db > self.detector_db {
+                self.detector_attack
+            } else {
+                self.detector_release
+            };
+            self.detector_db = coefficient * self.detector_db + (1.0 - coefficient) * level_db;
+        }
         if self.mode == DetectorMode::Programme {
             return self.process_programme();
         }
@@ -532,6 +556,7 @@ pub struct MultibandCompressor {
     wet_gain: f64,
     detector_link: f64,
     detector: DetectorMode,
+    linear_peak_detector: bool,
     sample_rate: u32,
     last_gr_db: f64,
     in_left: Vec<f64>,
@@ -574,6 +599,7 @@ impl MultibandCompressor {
             wet_gain: 1.0,
             detector_link: 0.0,
             detector: DetectorMode::Peak,
+            linear_peak_detector: false,
             sample_rate,
             last_gr_db: 0.0,
             in_left: vec![0.0; LINEAR_MAX_BLOCK],
@@ -621,6 +647,107 @@ impl MultibandCompressor {
         if gain.is_finite() {
             self.wet_gain = gain;
         }
+    }
+
+    /// Enable the Giannoulis linear-domain peak envelope detector (eliminates
+    /// log-domain zero-crossing droop on high-crest HF bands).
+    pub fn set_linear_peak_detector(&mut self, enabled: bool) {
+        self.linear_peak_detector = enabled;
+    }
+
+    /// Update the IIR sample rate in place without heap allocations.
+    pub fn set_sample_rate_rt(&mut self, sample_rate: u32) {
+        let sr = sample_rate.max(8_000);
+        if self.sample_rate == sr {
+            return;
+        }
+        self.sample_rate = sr;
+        self.crossover.set_sample_rate_rt(sr);
+        for band in &mut self.bands {
+            band.update_times(sr);
+        }
+        self.lookahead_frames =
+            ((sr as f64 * self.lookahead_ms * 0.001) as usize).min(self.lookahead_capacity());
+        self.refresh_band_lookahead();
+        self.reset_delays();
+    }
+
+    /// Set a band's downward and upward thresholds with the extended synth-rack
+    /// floor (`-120 dBFS`), keeping `up_db <= down_db`.
+    pub fn set_synth_band_thresholds_db(&mut self, band: usize, down_db: f64, up_db: f64) {
+        if let Some(item) = self.bands.get_mut(band)
+            && down_db.is_finite()
+            && up_db.is_finite()
+        {
+            let down = down_db.clamp(SYNTH_MIN_THRESHOLD_DB, MAX_THRESHOLD_DB);
+            let up = up_db.clamp(SYNTH_MIN_THRESHOLD_DB, down);
+            item.threshold_db = down;
+            item.threshold_below_db = up;
+        }
+    }
+
+    /// Set a band's downward and upward ratios with the extended synth-rack
+    /// ceiling (`1000:1`).
+    pub fn set_synth_band_ratio(&mut self, band: usize, ratio: f64, ratio_below: f64) {
+        if let Some(item) = self.bands.get_mut(band) {
+            if ratio.is_finite() {
+                item.ratio = ratio.clamp(MIN_RATIO, SYNTH_MAX_RATIO);
+            }
+            if ratio_below.is_finite() {
+                item.ratio_below = ratio_below.clamp(MIN_RATIO, SYNTH_MAX_RATIO);
+            }
+        }
+    }
+
+    /// Set a band's static makeup trim with the extended synth-rack range (`-24..24 dB`).
+    pub fn set_synth_band_makeup_db(&mut self, band: usize, db: f64) {
+        if let Some(item) = self.bands.get_mut(band)
+            && db.is_finite()
+        {
+            item.makeup_db = db.clamp(SYNTH_MIN_MAKEUP_DB, MAX_MAKEUP_DB);
+        }
+    }
+
+    /// Process one native-`f64` stereo frame in IIR mode (`Minimum`/`Dynamic`),
+    /// avoiding `f32` truncation and block-dispatch overhead in per-sample racks.
+    pub fn process_frame(&mut self, left: f64, right: f64) -> (f64, f64) {
+        if self.phase.is_linear() {
+            let mut buffer = [left as f32, right as f32];
+            self.process(&mut buffer, self.sample_rate);
+            return (f64::from(buffer[0]), f64::from(buffer[1]));
+        }
+        let split = self.crossover.process_frame(left, right);
+        self.write_detectors(left, right, None, 0);
+        let any_solo = self.any_solo();
+        let linear_peak = self.linear_peak_detector;
+        let mut neutral = [0.0; 2];
+        let mut wet_left = 0.0;
+        let mut wet_right = 0.0;
+        let mut max_gr: f64 = 0.0;
+        for (index, &[split_left, split_right]) in split[..self.band_count].iter().enumerate() {
+            let [audio_left, audio_right, detector_left, detector_right] =
+                self.delay_band(index, split_left, split_right);
+            neutral[0] += audio_left;
+            neutral[1] += audio_right;
+            let level_db = self.detector_level_db(index, detector_left, detector_right, 0, false);
+            let gain_db = self.bands[index].process(level_db, linear_peak);
+            if self.audible(index, any_solo) {
+                let gain = db_to_linear(gain_db);
+                wet_left += audio_left * gain;
+                wet_right += audio_right * gain;
+                max_gr = max_gr.max(self.bands[index].last_gr_db.max(0.0));
+            }
+        }
+        self.last_gr_db = max_gr;
+        let (dry_left, dry_right) = self.dry_delayed(left, right, self.audio_delay());
+        let [out_left, out_right] = self.crossover.mix_bands(
+            [dry_left, dry_right],
+            neutral,
+            [wet_left * self.wet_gain, wet_right * self.wet_gain],
+            self.mix,
+        );
+        self.advance_delays();
+        (out_left, out_right)
     }
 
     /// Configured split slope.
@@ -831,7 +958,7 @@ impl MultibandCompressor {
                     0,
                     sidechain.is_some(),
                 );
-                let gain_db = self.bands[index].process(level_db);
+                let gain_db = self.bands[index].process(level_db, self.linear_peak_detector);
                 let audible = self.audible(index, any_solo);
                 if audible {
                     let gain = db_to_linear(gain_db);
@@ -953,7 +1080,7 @@ impl MultibandCompressor {
                         LINEAR_DELAY,
                         sidechain.is_some(),
                     );
-                    let gain_db = self.bands[index].process(level_db);
+                    let gain_db = self.bands[index].process(level_db, self.linear_peak_detector);
                     if self.audible(index, any_solo) {
                         let gain = db_to_linear(gain_db);
                         wet_left += audio_left * gain;

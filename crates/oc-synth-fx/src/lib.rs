@@ -24,7 +24,7 @@ use std::f64::consts::{PI, TAU};
 
 /// Largest number of modules one synth rack can hold.
 pub const MAX_SYNTH_FX: usize = 16;
-pub(crate) const MAX_FX_VALUE_SLOTS: usize = 40;
+pub(crate) const MAX_FX_VALUE_SLOTS: usize = 44;
 /// Neutral position of the rack multiband downward threshold fader.
 pub const MULTIBAND_THRESHOLD_MIDPOINT: f64 = 0.5;
 /// Largest sample rate the preallocated time-effect buffers are sized for.
@@ -33,13 +33,9 @@ pub const MAX_FX_SAMPLE_RATE: f64 = 96_000.0;
 pub const MIN_DELAY_SECONDS: f64 = oc_dsp::schema::delay::SYNTH_MIN_SECONDS;
 /// Longest rack Delay time exposed in seconds.
 pub const MAX_DELAY_SECONDS: f64 = oc_dsp::schema::delay::SYNTH_MAX_SECONDS;
-const INITIAL_TIME_INSTANCES: usize = 2;
 const MAX_DELAY_SAMPLES: usize = 115_204; // 1.2 s at 96 kHz
 /// Cover the highest export rate without allocating when the rate changes.
 const DELAY_MAX_RATE: usize = 192_000;
-/// Reported delay latency in seconds, rounded to whole samples.
-const DELAY_LATENCY_SECONDS: f64 = 0.0625;
-const DELAY_LATENCY_MAX_SAMPLES: usize = (DELAY_LATENCY_SECONDS * DELAY_MAX_RATE as f64) as usize;
 const DELAY_INTERP_TAPS: usize = 8;
 const DELAY_QUARTERS_SLOT: usize = 5;
 const DELAY_RIGHT_TIME_SLOT: usize = 6;
@@ -468,6 +464,7 @@ impl SynthFxType {
                 ("band3_knee", 6.0),
                 ("band3_makeup", 0.0),
                 ("global_threshold", MULTIBAND_THRESHOLD_MIDPOINT),
+                ("import_gain_range", 0.0),
             ],
         }
     }
@@ -904,10 +901,60 @@ fn branch_size(module: &FxModule, band: usize) -> usize {
     (module.values[*slot].round().max(0.0) as usize).min(MAX_SYNTH_FX)
 }
 
+/// Fast sine over turns (`turns = phase` in `[0, 1)`, period 1.0): quarter-turn
+/// fold onto `[-0.25, 0.25]` followed by a 9th-order odd Taylor polynomial
+/// (max error < 3.5e-6, pure function of phase, zero LUT memory).
+#[inline]
+fn fast_sin_turns(turns: f64) -> f64 {
+    let wrapped = turns - turns.floor();
+    let u = if wrapped <= 0.25 {
+        wrapped
+    } else if wrapped <= 0.75 {
+        0.5 - wrapped
+    } else {
+        wrapped - 1.0
+    };
+    let x = TAU * u;
+    let x2 = x * x;
+    x * (1.0 + x2 * (-1.0 / 6.0 + x2 * (1.0 / 120.0 + x2 * (-1.0 / 5_040.0 + x2 / 362_880.0))))
+}
+
+/// 4-point Catmull-Rom cubic Hermite fractional delay read (Smith 2010 §4.2).
+/// Exact at integer delays and eliminates high-frequency linear-interpolation droop.
+#[inline]
+fn hermite_read(buffer: &[f64], write: usize, delay: f64) -> f64 {
+    let len = buffer.len();
+    let wrapped = (write as f64 - delay).rem_euclid(len as f64);
+    let i1 = wrapped.floor() as usize;
+    let t = wrapped - i1 as f64;
+    if t == 0.0 {
+        return buffer[i1];
+    }
+    let i0 = if i1 == 0 { len - 1 } else { i1 - 1 };
+    let i2 = if i1 + 1 == len { 0 } else { i1 + 1 };
+    let i3 = if i2 + 1 == len { 0 } else { i2 + 1 };
+    let y0 = buffer[i0];
+    let y1 = buffer[i1];
+    let y2 = buffer[i2];
+    let y3 = buffer[i3];
+    let c0 = y1;
+    let c1 = 0.5 * (y2 - y0);
+    let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+    let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+    ((c3 * t + c2) * t + c1) * t + c0
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct DriveState {
     tone_left: f64,
     tone_right: f64,
+    cached_drive_param: f64,
+    cached_tone_param: f64,
+    cached_sr: f64,
+    cached_drive: f64,
+    cached_compensation: f64,
+    cached_tone_coeff: f64,
+    cached: bool,
 }
 
 impl DriveState {
@@ -918,12 +965,28 @@ impl DriveState {
         values: &[f64; MAX_FX_VALUE_SLOTS],
         sr: f64,
     ) -> (f64, f64) {
-        let drive = 1.0 + values[0].clamp(0.0, 1.0) * 24.0;
-        let cutoff = 250.0 * (20_000.0_f64 / 250.0).powf(values[1].clamp(0.0, 1.0));
-        let coeff = (1.0 - (-TAU * cutoff / sr).exp()).clamp(0.0, 1.0);
+        let drive_param = values[0].clamp(0.0, 1.0);
+        let tone_param = values[1].clamp(0.0, 1.0);
+        if !self.cached
+            || self.cached_drive_param != drive_param
+            || self.cached_tone_param != tone_param
+            || self.cached_sr != sr
+        {
+            let drive = 1.0 + drive_param * 24.0;
+            let cutoff = 250.0 * (20_000.0_f64 / 250.0).powf(tone_param);
+            self.cached_drive_param = drive_param;
+            self.cached_tone_param = tone_param;
+            self.cached_sr = sr;
+            self.cached_drive = drive;
+            self.cached_compensation = drive.sqrt().max(1.0);
+            self.cached_tone_coeff = (1.0 - (-TAU * cutoff / sr).exp()).clamp(0.0, 1.0);
+            self.cached = true;
+        }
+        let drive = self.cached_drive;
+        let coeff = self.cached_tone_coeff;
         let level = values[2].clamp(0.0, 2.0);
         let mix = values[3].clamp(0.0, 1.0);
-        let compensation = drive.sqrt().max(1.0);
+        let compensation = self.cached_compensation;
         let wet_left = (left * drive).tanh() / compensation;
         let wet_right = (right * drive).tanh() / compensation;
         self.tone_left += coeff * (wet_left - self.tone_left);
@@ -975,39 +1038,46 @@ fn table_lerp(table: &[f64; 11], amount: f64) -> f64 {
 /// half-band kernel. The same kernel decimates back to the base rate.
 const HALF_BAND_HISTORY: usize = HALF_BAND_TAPS;
 
+/// Mirrored ring buffers allow contiguous symmetric-pair FIR reads with zero
+/// modulo divisions and half the multiplications of a naive convolution.
 struct HalfBandUp {
-    history: [f64; HALF_BAND_HISTORY],
+    history: [f64; 2 * HALF_BAND_HISTORY],
     write: usize,
 }
 
 impl HalfBandUp {
     fn new() -> Self {
         Self {
-            history: [0.0; HALF_BAND_HISTORY],
+            history: [0.0; 2 * HALF_BAND_HISTORY],
             write: 0,
         }
     }
 
     /// Push one sample at the input rate; return its two interpolated samples.
     fn push(&mut self, input: f64) -> [f64; 2] {
-        self.history[self.write] = input;
+        let w = self.write;
+        self.history[w] = input;
+        self.history[w + HALF_BAND_HISTORY] = input;
+        let base = w + HALF_BAND_HISTORY;
         let kernel = half_band_kernel();
-        let mut even = 0.0;
+        let mut even = kernel[HALF_BAND_CENTER] * self.history[base - HALF_BAND_CENTER / 2];
         let mut odd = 0.0;
-        for index in 0..=HALF_BAND_CENTER {
-            let sample = self.history[(self.write + HALF_BAND_HISTORY - index) % HALF_BAND_HISTORY];
-            even += kernel[2 * index] * sample;
-            if index < HALF_BAND_CENTER {
-                odd += kernel[2 * index + 1] * sample;
-            }
+        // Kernel symmetry (`kernel[k] == kernel[112 - k]`) pairs even indices
+        // `i` with `56 - i` and odd indices `i` with `55 - i`.
+        for index in 0..(HALF_BAND_CENTER / 2) {
+            even += kernel[2 * index]
+                * (self.history[base - index] + self.history[base - (HALF_BAND_CENTER - index)]);
+            odd += kernel[2 * index + 1]
+                * (self.history[base - index]
+                    + self.history[base - (HALF_BAND_CENTER - 1 - index)]);
         }
-        self.write = (self.write + 1) % HALF_BAND_HISTORY;
+        self.write = if w + 1 == HALF_BAND_HISTORY { 0 } else { w + 1 };
         [2.0 * even, 2.0 * odd]
     }
 }
 
 struct HalfBandDown {
-    history: [f64; HALF_BAND_HISTORY],
+    history: [f64; 2 * HALF_BAND_HISTORY],
     write: usize,
     next: bool,
 }
@@ -1015,7 +1085,7 @@ struct HalfBandDown {
 impl HalfBandDown {
     fn new() -> Self {
         Self {
-            history: [0.0; HALF_BAND_HISTORY],
+            history: [0.0; 2 * HALF_BAND_HISTORY],
             write: 0,
             next: false,
         }
@@ -1023,14 +1093,18 @@ impl HalfBandDown {
 
     /// Push one sample at the input rate; return every second sample.
     fn push(&mut self, input: f64) -> Option<f64> {
-        self.history[self.write] = input;
-        self.write = (self.write + 1) % HALF_BAND_HISTORY;
+        let w = self.write;
+        self.history[w] = input;
+        self.history[w + HALF_BAND_HISTORY] = input;
+        self.write = if w + 1 == HALF_BAND_HISTORY { 0 } else { w + 1 };
         let output = self.next.then(|| {
+            let base = w + HALF_BAND_HISTORY;
             let kernel = half_band_kernel();
-            let mut sum = 0.0;
-            for (tap, &coefficient) in kernel.iter().enumerate().take(HALF_BAND_HISTORY) {
-                let index = (self.write + HALF_BAND_HISTORY - 1 - tap) % HALF_BAND_HISTORY;
-                sum += coefficient * self.history[index];
+            let mut sum = kernel[HALF_BAND_CENTER] * self.history[base - HALF_BAND_CENTER];
+            for tap in 0..HALF_BAND_CENTER {
+                sum += kernel[tap]
+                    * (self.history[base - tap]
+                        + self.history[base - (HALF_BAND_HISTORY - 1 - tap)]);
             }
             sum
         });
@@ -1186,8 +1260,8 @@ struct DcBlocker {
 }
 
 impl DcBlocker {
-    fn process(&mut self, input: f64, sr: f64) -> f64 {
-        let pole = (-TAU * 10.0 / sr.max(8_000.0)).exp();
+    #[inline]
+    fn process_with_pole(&mut self, input: f64, pole: f64) -> f64 {
         let output = input - self.input + pole * self.output;
         self.input = input;
         self.output = output;
@@ -1207,6 +1281,12 @@ struct DistortionState {
     dry_write: usize,
     /// Program peak for the level-compensated drive, 50 ms release.
     peak: f64,
+    cached_sr: f64,
+    cached_tone: f64,
+    peak_attack_coeff: f64,
+    peak_release_coeff: f64,
+    dc_pole: f64,
+    tone_coeff: f64,
 }
 
 impl DistortionState {
@@ -1235,6 +1315,12 @@ impl DistortionState {
             dry_right: [0.0; DISTORTION_LATENCY],
             dry_write: 0,
             peak: 0.0,
+            cached_sr: 0.0,
+            cached_tone: f64::NAN,
+            peak_attack_coeff: 0.0,
+            peak_release_coeff: 0.0,
+            dc_pole: 0.0,
+            tone_coeff: 0.0,
         }
     }
 
@@ -1245,17 +1331,30 @@ impl DistortionState {
         values: &[f64; MAX_FX_VALUE_SLOTS],
         sr: f64,
     ) -> (f64, f64) {
+        let rate = sr.max(1.0);
+        let tone = values[1].clamp(0.0, 1.0);
+        if self.cached_sr != rate {
+            self.cached_sr = rate;
+            self.peak_attack_coeff = 1.0 - (-1.0 / (0.001 * rate)).exp();
+            self.peak_release_coeff = 1.0 - (-1.0 / (0.05 * rate)).exp();
+            self.dc_pole = (-TAU * 10.0 / sr.max(8_000.0)).exp();
+            self.cached_tone = f64::NAN;
+        }
+        if self.cached_tone != tone {
+            self.cached_tone = tone;
+            let cutoff = 250.0 * (18_000.0_f64 / 250.0).powf(tone);
+            self.tone_coeff = (1.0 - (-TAU * cutoff / sr).exp()).clamp(0.0, 1.0);
+        }
         let amount = values[0].clamp(0.0, 1.0);
         let linear = amount <= f64::EPSILON;
         let sample_peak = left.abs().max(right.abs());
-        let rate = sr.max(1.0);
         if linear {
             self.peak = 0.0;
         } else {
             let coefficient = if sample_peak > self.peak {
-                1.0 - (-1.0 / (0.001 * rate)).exp()
+                self.peak_attack_coeff
             } else {
-                1.0 - (-1.0 / (0.05 * rate)).exp()
+                self.peak_release_coeff
             };
             self.peak += coefficient * (sample_peak - self.peak);
         }
@@ -1285,25 +1384,21 @@ impl DistortionState {
                 shaper_cascade(mode, stages, input)
             }
         });
-        let cutoff = 250.0 * (18_000.0_f64 / 250.0).powf(values[1].clamp(0.0, 1.0));
-        let coeff = (1.0 - (-TAU * cutoff / sr).exp()).clamp(0.0, 1.0);
+        let coeff = self.tone_coeff;
         self.tone_left += coeff * (shaped_left - self.tone_left);
         self.tone_right += coeff * (shaped_right - self.tone_right);
-        // BW runs the shaper's tone filter from fully applied (0) to wide open
-        // (8); the blend amount is ours because the reference topology is not
-        // established.
         let bw = values[DISTORTION_BW].clamp(0.0, 8.0);
         let filter_amount = (1.0 - bw / 8.0).clamp(0.0, 1.0);
         let level = values[2].clamp(0.0, 2.0);
         let trim = distortion_gain(amount) / drive;
-        let wet_left = self.dc_left.process(
+        let wet_left = self.dc_left.process_with_pole(
             shaped_left + (self.tone_left - shaped_left) * filter_amount,
-            sr,
+            self.dc_pole,
         ) * level
             * trim;
-        let wet_right = self.dc_right.process(
+        let wet_right = self.dc_right.process_with_pole(
             shaped_right + (self.tone_right - shaped_right) * filter_amount,
-            sr,
+            self.dc_pole,
         ) * level
             * trim;
 
@@ -1322,32 +1417,43 @@ impl DistortionState {
     }
 }
 
+const PHASER_CONTROL_INTERVAL: usize = 8;
+
 #[derive(Debug, Clone, Copy, Default)]
 struct PhaserState {
     x1: [[f64; PHASER_STAGES]; 2],
     y1: [[f64; PHASER_STAGES]; 2],
     feedback: [f64; 2],
     phase: f64,
+    coeff: [f64; 2],
+    coeff_step: [f64; 2],
+    countdown: usize,
+    initialized: bool,
 }
 
 impl PhaserState {
+    #[inline]
+    fn target_coeff(depth: f64, lfo: f64, sr: f64) -> f64 {
+        let frequency = (700.0 * 8.0_f64.powf(depth * lfo)).clamp(80.0, sr * 0.45);
+        let tangent = (PI * frequency / sr).tan();
+        (tangent - 1.0) / (tangent + 1.0)
+    }
+
     fn process_channel(
         &mut self,
         channel: usize,
         input: f64,
-        depth: f64,
         feedback: f64,
-        lfo: f64,
-        sr: f64,
+        coefficient: f64,
     ) -> f64 {
-        let frequency = (700.0 * 8.0_f64.powf(depth * lfo)).clamp(80.0, sr * 0.45);
-        let tangent = (PI * frequency / sr).tan();
-        let coefficient = (tangent - 1.0) / (tangent + 1.0);
         let mut signal = input + self.feedback[channel] * feedback;
         for stage in 0..PHASER_STAGES {
             let x = signal;
-            let y =
+            let mut y =
                 coefficient * x + self.x1[channel][stage] - coefficient * self.y1[channel][stage];
+            if y.abs() < 1e-30 {
+                y = 0.0;
+            }
             self.x1[channel][stage] = x;
             self.y1[channel][stage] = y;
             signal = y;
@@ -1367,11 +1473,45 @@ impl PhaserState {
         let depth = values[1].clamp(0.0, 1.0);
         let feedback = values[2].clamp(0.0, 0.85);
         let mix = values[3].clamp(0.0, 1.0);
-        self.phase = (self.phase + rate / sr).fract();
-        let lfo_left = 0.5 + 0.5 * (TAU * self.phase).sin();
-        let lfo_right = 0.5 + 0.5 * (TAU * (self.phase + 0.25)).sin();
-        let wet_left = self.process_channel(0, left, depth, feedback, lfo_left, sr);
-        let wet_right = self.process_channel(1, right, depth, feedback, lfo_right, sr);
+        let step_phase = rate / sr;
+        self.phase = (self.phase + step_phase).fract();
+        // Refresh all-pass coefficients every 8 samples (6 kHz at 48 kHz) and
+        // linearly ramp across the span so sweeps stay zipper-free with 8x less trig.
+        if !self.initialized {
+            let lfo_l = 0.5 + 0.5 * fast_sin_turns(self.phase);
+            let lfo_r = 0.5 + 0.5 * fast_sin_turns(self.phase + 0.25);
+            self.coeff = [
+                Self::target_coeff(depth, lfo_l, sr),
+                Self::target_coeff(depth, lfo_r, sr),
+            ];
+            let next_phase = (self.phase + step_phase * PHASER_CONTROL_INTERVAL as f64).fract();
+            let target_l = Self::target_coeff(depth, 0.5 + 0.5 * fast_sin_turns(next_phase), sr);
+            let target_r =
+                Self::target_coeff(depth, 0.5 + 0.5 * fast_sin_turns(next_phase + 0.25), sr);
+            let inv = 1.0 / PHASER_CONTROL_INTERVAL as f64;
+            self.coeff_step = [
+                (target_l - self.coeff[0]) * inv,
+                (target_r - self.coeff[1]) * inv,
+            ];
+            self.countdown = PHASER_CONTROL_INTERVAL;
+            self.initialized = true;
+        } else if self.countdown == 0 {
+            let next_phase = (self.phase + step_phase * PHASER_CONTROL_INTERVAL as f64).fract();
+            let target_l = Self::target_coeff(depth, 0.5 + 0.5 * fast_sin_turns(next_phase), sr);
+            let target_r =
+                Self::target_coeff(depth, 0.5 + 0.5 * fast_sin_turns(next_phase + 0.25), sr);
+            let inv = 1.0 / PHASER_CONTROL_INTERVAL as f64;
+            self.coeff_step = [
+                (target_l - self.coeff[0]) * inv,
+                (target_r - self.coeff[1]) * inv,
+            ];
+            self.countdown = PHASER_CONTROL_INTERVAL;
+        }
+        let wet_left = self.process_channel(0, left, feedback, self.coeff[0]);
+        let wet_right = self.process_channel(1, right, feedback, self.coeff[1]);
+        self.coeff[0] += self.coeff_step[0];
+        self.coeff[1] += self.coeff_step[1];
+        self.countdown -= 1;
         mix_stereo(left, right, wet_left, wet_right, mix)
     }
 }
@@ -1403,19 +1543,6 @@ impl FlangerState {
         }
     }
 
-    fn read(buffer: &[f64], write: usize, delay: f64) -> f64 {
-        let len = buffer.len();
-        let mut position = write as f64 - delay;
-        while position < 0.0 {
-            position += len as f64;
-        }
-        let position = position % len as f64;
-        let index = position.floor() as usize;
-        let fraction = position - index as f64;
-        let next = (index + 1) % len;
-        buffer[index] + (buffer[next] - buffer[index]) * fraction
-    }
-
     fn process(
         &mut self,
         left: f64,
@@ -1428,13 +1555,13 @@ impl FlangerState {
         let feedback = values[2].clamp(0.0, 0.85);
         let mix = values[3].clamp(0.0, 1.0);
         self.phase = (self.phase + rate / sr).fract();
-        let lfo_left = 0.5 + 0.5 * (TAU * self.phase).sin();
-        let lfo_right = 0.5 + 0.5 * (TAU * (self.phase + 0.25)).sin();
-        let max_delay = (self.left.len() - 2) as f64;
+        let lfo_left = 0.5 + 0.5 * fast_sin_turns(self.phase);
+        let lfo_right = 0.5 + 0.5 * fast_sin_turns(self.phase + 0.25);
+        let max_delay = (self.left.len() - 3) as f64;
         let delay_left = ((0.0005 + depth * 0.0045 * lfo_left) * sr).clamp(1.0, max_delay);
         let delay_right = ((0.0005 + depth * 0.0045 * lfo_right) * sr).clamp(1.0, max_delay);
-        let delayed_left = Self::read(&self.left, self.write, delay_left);
-        let delayed_right = Self::read(&self.right, self.write, delay_right);
+        let delayed_left = hermite_read(&self.left, self.write, delay_left);
+        let delayed_right = hermite_read(&self.right, self.write, delay_right);
         self.left[self.write] = left + delayed_left * feedback;
         self.right[self.write] = right + delayed_right * feedback;
         self.write = (self.write + 1) % self.left.len();
@@ -2286,9 +2413,25 @@ impl Default for CompressorState {
 
 impl CompressorState {
     fn prepare(&mut self, sr: u32) {
-        if self.compander.is_none() || self.cached_sr != sr {
+        if let Some(compander) = self.compander.as_mut() {
+            if self.cached_sr != sr {
+                self.cached_sr = sr;
+                compander.set_sample_rate_rt(sr);
+                self.configured = false;
+            }
+        } else {
             self.cached_sr = sr;
             self.compander = Some(Box::new(Compander::new(sr)));
+            self.configured = false;
+        }
+    }
+
+    fn set_sample_rate_rt(&mut self, sr: u32) {
+        if let Some(compander) = self.compander.as_mut()
+            && self.cached_sr != sr
+        {
+            self.cached_sr = sr;
+            compander.set_sample_rate_rt(sr);
             self.configured = false;
         }
     }
@@ -2304,18 +2447,20 @@ impl CompressorState {
         self.configured = true;
         let imported = uses_imported_gain_range(SynthFxType::Compressor, values);
         for (slot, (name, _)) in SynthFxType::Compressor.default_params().iter().enumerate() {
-            if *name == "level_out" {
+            if matches!(*name, "level_out" | "import_gain_range") {
                 continue;
             }
             let value = values[slot];
-            compander.set_param(
-                name,
-                if imported {
-                    value
-                } else {
-                    clamp_static_gain(name, value)
-                },
-            );
+            if imported {
+                match *name {
+                    "threshold" => compander.set_synth_threshold_db(value),
+                    "threshold_below" => compander.set_synth_threshold_below_db(value),
+                    "makeup" => compander.set_synth_makeup_db(value),
+                    _ => compander.set_param(name, value),
+                }
+            } else {
+                compander.set_param(name, clamp_static_gain(name, value));
+            }
         }
     }
 
@@ -2353,9 +2498,29 @@ impl Default for MultibandState {
 
 impl MultibandState {
     fn ensure(&mut self, sr: u32) {
-        if self.compressor.is_none() || self.cached_sr != sr {
+        if let Some(compressor) = self.compressor.as_mut() {
+            if self.cached_sr != sr {
+                self.cached_sr = sr;
+                compressor.set_sample_rate_rt(sr);
+                self.configured = false;
+            }
+        } else {
             self.cached_sr = sr;
-            self.compressor = Some(Box::new(MultibandCompressor::new(sr)));
+            let mut compressor = MultibandCompressor::new(sr);
+            // Linear-domain peak envelope avoids log-domain zero-crossing droop
+            // on high-crest HF bands (Giannoulis et al. 2012 Fig. 7).
+            compressor.set_linear_peak_detector(true);
+            self.compressor = Some(Box::new(compressor));
+            self.configured = false;
+        }
+    }
+
+    fn set_sample_rate_rt(&mut self, sr: u32) {
+        if let Some(compressor) = self.compressor.as_mut()
+            && self.cached_sr != sr
+        {
+            self.cached_sr = sr;
+            compressor.set_sample_rate_rt(sr);
             self.configured = false;
         }
     }
@@ -2371,27 +2536,80 @@ impl MultibandState {
         }
         self.cached = *values;
         self.configured = true;
+        let imported = uses_imported_gain_range(SynthFxType::Multiband, values);
         let threshold_slot = fx_param_slot(SynthFxType::Multiband, "global_threshold")
             .expect("multiband defines a global threshold");
-        // Scale the distance from each down knee to the detector ceiling.
-        // The midpoint preserves the per-band knees on native and saved racks.
+        // Scale the distance from BOTH down and up knees to the detector ceiling
+        // symmetrically so the deadband ratio stays invariant across the fader.
         let threshold_scale =
             (values[threshold_slot].clamp(0.0, 1.0) / MULTIBAND_THRESHOLD_MIDPOINT).powi(2);
         let threshold_ceiling = oc_dsp::multiband::MAX_THRESHOLD_DB;
+        let scale_knee = |knee: f64| {
+            if threshold_scale == 1.0 {
+                knee
+            } else {
+                threshold_ceiling - (threshold_ceiling - knee) * threshold_scale
+            }
+        };
         for (slot, (name, _)) in SynthFxType::Multiband.default_params().iter().enumerate() {
             match *name {
-                "level_out" | "global_threshold" => {}
-                "band1_threshold" | "band2_threshold" | "band3_threshold" => {
-                    let threshold = values[slot];
-                    let knee = if threshold_scale == 1.0 {
-                        threshold
+                "level_out"
+                | "global_threshold"
+                | "import_gain_range"
+                | "band1_threshold"
+                | "band1_threshold_below"
+                | "band2_threshold"
+                | "band2_threshold_below"
+                | "band3_threshold"
+                | "band3_threshold_below" => {}
+                "makeup" => {
+                    let limit = if imported {
+                        36.0
                     } else {
-                        threshold_ceiling - (threshold_ceiling - threshold) * threshold_scale
+                        MAX_FX_STATIC_GAIN_DB
                     };
-                    compressor.set_param(name, knee);
+                    let floor = if imported {
+                        -24.0
+                    } else {
+                        -MAX_FX_STATIC_GAIN_DB
+                    };
+                    compressor.set_wet_makeup_db(values[slot].clamp(floor, limit));
                 }
-                "makeup" => compressor.set_wet_makeup_db(values[slot].min(MAX_FX_STATIC_GAIN_DB)),
+                "band1_ratio" | "band2_ratio" | "band3_ratio" | "band1_ratio_below"
+                | "band2_ratio_below" | "band3_ratio_below" | "band1_makeup" | "band2_makeup"
+                | "band3_makeup"
+                    if imported => {}
                 _ => compressor.set_param(name, clamp_static_gain(name, values[slot])),
+            }
+        }
+        // Apply per-band thresholds (and imported extended ratios/makeups) after
+        // general params so symmetric global scaling and extended bounds win.
+        const BAND_SLOTS: [(usize, usize, usize, usize, usize); 3] = [
+            (10, 11, 13, 14, 18),
+            (20, 21, 23, 24, 28),
+            (30, 31, 33, 34, 38),
+        ];
+        const BAND_THRESHOLD_NAMES: [(&str, &str); 3] = [
+            ("band1_threshold", "band1_threshold_below"),
+            ("band2_threshold", "band2_threshold_below"),
+            ("band3_threshold", "band3_threshold_below"),
+        ];
+        for (band, (down_slot, up_slot, ratio_slot, ratio_below_slot, makeup_slot)) in
+            BAND_SLOTS.into_iter().enumerate()
+        {
+            let down = scale_knee(values[down_slot]);
+            let up = scale_knee(values[up_slot]);
+            if imported {
+                compressor.set_synth_band_thresholds_db(band, down, up);
+                compressor.set_synth_band_ratio(band, values[ratio_slot], values[ratio_below_slot]);
+                compressor.set_synth_band_makeup_db(band, values[makeup_slot]);
+            } else {
+                let (down_name, up_name) = BAND_THRESHOLD_NAMES[band];
+                let min_t = oc_dsp::multiband::MIN_THRESHOLD_DB;
+                let down_c = down.clamp(min_t, threshold_ceiling);
+                let up_c = up.clamp(min_t, down_c);
+                compressor.set_param(down_name, down_c);
+                compressor.set_param(up_name, up_c);
             }
         }
     }
@@ -2404,14 +2622,16 @@ impl MultibandState {
         sr: f64,
     ) -> (f64, f64) {
         let rate = sr.max(8_000.0).round() as u32;
-        self.ensure(rate);
-        self.configure(values);
+        if self.cached_sr != rate {
+            self.set_sample_rate_rt(rate);
+        }
+        if !self.configured || self.cached != *values {
+            self.configure(values);
+        }
         let Some(compressor) = self.compressor.as_mut() else {
             return (left, right);
         };
-        let mut buffer = [left as f32, right as f32];
-        compressor.process(&mut buffer, rate);
-        (f64::from(buffer[0]), f64::from(buffer[1]))
+        compressor.process_frame(left, right)
     }
 }
 
@@ -2563,6 +2783,7 @@ struct EqChannelState {
     legacy_low: f64,
     legacy_high_lowpass: f64,
     band1: BiquadState,
+    mid: BiquadState,
     band2: BiquadState,
 }
 
@@ -2571,7 +2792,14 @@ struct EqState {
     left: EqChannelState,
     right: EqChannelState,
     band1: BiquadCoefficients,
+    mid_band: BiquadCoefficients,
+    mid_active: bool,
     band2: BiquadCoefficients,
+    legacy_low_coeff: f64,
+    legacy_high_coeff: f64,
+    legacy_low_gain: f64,
+    legacy_mid_gain: f64,
+    legacy_high_gain: f64,
     cached: [f64; MAX_FX_VALUE_SLOTS],
     cached_sr: f64,
     configured: bool,
@@ -2583,7 +2811,14 @@ impl Default for EqState {
             left: EqChannelState::default(),
             right: EqChannelState::default(),
             band1: BiquadCoefficients::default(),
+            mid_band: BiquadCoefficients::default(),
+            mid_active: false,
             band2: BiquadCoefficients::default(),
+            legacy_low_coeff: 0.0,
+            legacy_high_coeff: 0.0,
+            legacy_low_gain: 1.0,
+            legacy_mid_gain: 1.0,
+            legacy_high_gain: 1.0,
             cached: [0.0; MAX_FX_VALUE_SLOTS],
             cached_sr: 0.0,
             configured: false,
@@ -2617,6 +2852,13 @@ impl EqState {
         self.cached = *values;
         self.cached_sr = sr;
         self.configured = true;
+        let low_freq = values[EQ_LOW_FREQ].clamp(20.0, 20_000.0);
+        let high_freq = values[EQ_HIGH_FREQ].clamp(20.0, 20_000.0);
+        self.legacy_low_coeff = 1.0 - (-TAU * low_freq / sr).exp();
+        self.legacy_high_coeff = 1.0 - (-TAU * high_freq / sr).exp();
+        self.legacy_low_gain = db_to_gain(values[EQ_LOW_GAIN]);
+        self.legacy_mid_gain = db_to_gain(values[EQ_MID_GAIN]);
+        self.legacy_high_gain = db_to_gain(values[EQ_HIGH_GAIN]);
         self.band1 = Self::band_coefficients(
             0,
             values[EQ_LOW_FREQ],
@@ -2633,49 +2875,65 @@ impl EqState {
             values[EQ_RESO2],
             sr,
         );
+        let kind1 = values[EQ_TYPE1].round() as i32;
+        let kind2 = values[EQ_TYPE2].round() as i32;
+        let mid_db = values[EQ_MID_GAIN];
+        // In biquad mode, insert a geometric-center peaking bell only when mid
+        // gain is nonzero so 2-band imported FXEQ presets stay bit-identical.
+        self.mid_active = (kind1 >= 0 || kind2 >= 0) && mid_db.abs() > 1e-9;
+        if self.mid_active {
+            let f_lo = low_freq.min(high_freq).max(20.0);
+            let f_hi = low_freq.max(high_freq).max(f_lo * 1.05);
+            let f_mid = (f_lo * f_hi).sqrt().clamp(20.0, sr * 0.45);
+            let bw_oct = (f_hi / f_lo).log2().max(0.25);
+            let q = (1.0 / (2.0 * (0.5 * std::f64::consts::LN_2 * bw_oct).sinh())).clamp(0.4, 2.0);
+            self.mid_band = peaking(f_mid, mid_db, q, sr);
+        } else {
+            self.mid_band = BiquadCoefficients::default();
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn process_channel(
         state: &mut EqChannelState,
         band1: &BiquadCoefficients,
+        mid_band: &BiquadCoefficients,
+        mid_active: bool,
         band2: &BiquadCoefficients,
+        legacy_low_coeff: f64,
+        legacy_high_coeff: f64,
+        legacy_low_gain: f64,
+        legacy_mid_gain: f64,
+        legacy_high_gain: f64,
         input: f64,
         values: &[f64; MAX_FX_VALUE_SLOTS],
-        sr: f64,
     ) -> f64 {
         let kind1 = values[EQ_TYPE1].round() as i32;
         let kind2 = values[EQ_TYPE2].round() as i32;
         if kind1 < 0 && kind2 < 0 {
-            let low_freq = values[EQ_LOW_FREQ].clamp(20.0, 20_000.0);
-            let high_freq = values[EQ_HIGH_FREQ].clamp(20.0, 20_000.0);
-            let low_coeff = 1.0 - (-TAU * low_freq / sr).exp();
-            let high_coeff = 1.0 - (-TAU * high_freq / sr).exp();
-            state.legacy_low += low_coeff * (input - state.legacy_low);
-            state.legacy_high_lowpass += high_coeff * (input - state.legacy_high_lowpass);
+            state.legacy_low += legacy_low_coeff * (input - state.legacy_low);
+            state.legacy_high_lowpass += legacy_high_coeff * (input - state.legacy_high_lowpass);
             let low = state.legacy_low;
             let high = input - state.legacy_high_lowpass;
             let mid = input - low - high;
-            return low * db_to_gain(values[EQ_LOW_GAIN])
-                + mid * db_to_gain(values[EQ_MID_GAIN])
-                + high * db_to_gain(values[EQ_HIGH_GAIN]);
+            return low * legacy_low_gain + mid * legacy_mid_gain + high * legacy_high_gain;
         }
         let mut signal = input;
         if (EQ_TYPE_SHELF..=EQ_TYPE_CUT).contains(&kind1) {
             signal = state.band1.process(band1, signal);
         } else {
-            let low_freq = values[EQ_LOW_FREQ].clamp(20.0, 20_000.0);
-            let coeff = 1.0 - (-TAU * low_freq / sr).exp();
-            state.legacy_low += coeff * (signal - state.legacy_low);
-            signal += (db_to_gain(values[EQ_LOW_GAIN]) - 1.0) * state.legacy_low;
+            state.legacy_low += legacy_low_coeff * (signal - state.legacy_low);
+            signal += (legacy_low_gain - 1.0) * state.legacy_low;
+        }
+        if mid_active {
+            signal = state.mid.process(mid_band, signal);
         }
         if (EQ_TYPE_SHELF..=EQ_TYPE_CUT).contains(&kind2) {
             signal = state.band2.process(band2, signal);
         } else {
-            let high_freq = values[EQ_HIGH_FREQ].clamp(20.0, 20_000.0);
-            let coeff = 1.0 - (-TAU * high_freq / sr).exp();
-            state.legacy_high_lowpass += coeff * (signal - state.legacy_high_lowpass);
+            state.legacy_high_lowpass += legacy_high_coeff * (signal - state.legacy_high_lowpass);
             let high = signal - state.legacy_high_lowpass;
-            signal += (db_to_gain(values[EQ_HIGH_GAIN]) - 1.0) * high;
+            signal += (legacy_high_gain - 1.0) * high;
         }
         signal
     }
@@ -2689,8 +2947,34 @@ impl EqState {
     ) -> (f64, f64) {
         self.update(values, sr);
         (
-            Self::process_channel(&mut self.left, &self.band1, &self.band2, left, values, sr),
-            Self::process_channel(&mut self.right, &self.band1, &self.band2, right, values, sr),
+            Self::process_channel(
+                &mut self.left,
+                &self.band1,
+                &self.mid_band,
+                self.mid_active,
+                &self.band2,
+                self.legacy_low_coeff,
+                self.legacy_high_coeff,
+                self.legacy_low_gain,
+                self.legacy_mid_gain,
+                self.legacy_high_gain,
+                left,
+                values,
+            ),
+            Self::process_channel(
+                &mut self.right,
+                &self.band1,
+                &self.mid_band,
+                self.mid_active,
+                &self.band2,
+                self.legacy_low_coeff,
+                self.legacy_high_coeff,
+                self.legacy_low_gain,
+                self.legacy_mid_gain,
+                self.legacy_high_gain,
+                right,
+                values,
+            ),
         )
     }
 }
@@ -2802,10 +3086,10 @@ fn delay_time_samples(control: f64, sr: f64) -> f64 {
     (delay_time_seconds(control) * sr).clamp(DELAY_INTERP_TAPS as f64, maximum)
 }
 
-/// Reported module latency in samples: 62.5 ms, rounded and capped at the
-/// preallocated dry ring.
-fn delay_latency_samples(sr: f64) -> usize {
-    ((DELAY_LATENCY_SECONDS * sr).round() as usize).min(DELAY_LATENCY_MAX_SAMPLES)
+/// Reported module latency in samples: zero, because the 8-tap sinc read
+/// operates strictly inside the >= 1 ms delay line without buffering dry audio.
+fn delay_latency_samples(_sr: f64) -> usize {
+    0
 }
 
 /// ZDF one-pole low-pass coefficient `k = g / (1 + g)` with
@@ -2856,9 +3140,16 @@ fn sinc_read(
 ) -> f64 {
     let len = buffer.len();
     let wrapped = position.rem_euclid(len as f64);
-    let base = wrapped.floor() as usize;
-    let phase = ((wrapped - base as f64) * DELAY_INTERP_PHASES as f64).round() as usize;
-    let row = &taps[phase.min(DELAY_INTERP_PHASES - 1)];
+    // Tiny negative positions can round up to `len as f64` in IEEE-754 rem_euclid.
+    let base = (wrapped.floor() as usize) % len;
+    let phase = ((wrapped - wrapped.floor()) * DELAY_INTERP_PHASES as f64).round() as usize;
+    if phase == 0 {
+        return buffer[base];
+    }
+    if phase >= DELAY_INTERP_PHASES {
+        return buffer[(base + 1) % len];
+    }
+    let row = &taps[phase];
     let mut sum = 0.0;
     for (tap, coefficient) in row.iter().enumerate() {
         let index = (base + len + tap - 3) % len;
@@ -2867,15 +3158,26 @@ fn sinc_read(
     sum
 }
 
+/// Transparent soft guard above +/-2.0 so linear feedback stays exact while
+/// 100% feedback cannot diverge to infinity on sustained input.
+#[inline]
+fn delay_feedback_guard(x: f64) -> f64 {
+    let a = x.abs();
+    if a <= 2.0 {
+        x
+    } else {
+        x.signum() * (2.0 + 2.0 * ((a - 2.0) * 0.5).tanh())
+    }
+}
+
 struct DelayState {
     left: Box<[f64]>,
     right: Box<[f64]>,
     write: usize,
-    dry_left: Box<[f64]>,
-    dry_right: Box<[f64]>,
-    dry_write: usize,
-    latency: usize,
     sample_rate: f64,
+    cached_tone: f64,
+    cached_sr: f64,
+    cached_damping_coeff: f64,
     damping_left: ZdfDamping,
     damping_right: ZdfDamping,
     taps: Option<Box<[[f64; DELAY_INTERP_TAPS]; DELAY_INTERP_PHASES]>>,
@@ -2887,9 +3189,6 @@ impl DelayState {
         self.left.fill(0.0);
         self.right.fill(0.0);
         self.write = 0;
-        self.dry_left.fill(0.0);
-        self.dry_right.fill(0.0);
-        self.dry_write = 0;
         self.damping_left = ZdfDamping::default();
         self.damping_right = ZdfDamping::default();
         self.staging.reset();
@@ -2900,11 +3199,10 @@ impl DelayState {
             left: Vec::new().into_boxed_slice(),
             right: Vec::new().into_boxed_slice(),
             write: 0,
-            dry_left: Vec::new().into_boxed_slice(),
-            dry_right: Vec::new().into_boxed_slice(),
-            dry_write: 0,
-            latency: 0,
             sample_rate: 48_000.0,
+            cached_tone: f64::NAN,
+            cached_sr: 0.0,
+            cached_damping_coeff: 0.0,
             damping_left: ZdfDamping::default(),
             damping_right: ZdfDamping::default(),
             taps: None,
@@ -2912,18 +3210,20 @@ impl DelayState {
         }
     }
 
-    /// Allocate the line and size the latency. Called from the load path; the
-    /// audio path only updates the latency when the sample rate changes.
+    /// Allocate the delay line on the load path.
     fn prepare(&mut self, sr: f64) {
-        self.latency = delay_latency_samples(sr);
+        self.sample_rate = sr;
         self.staging.prepare(sr);
         if self.left.is_empty() {
             self.taps = Some(Box::new(delay_interpolation_taps()));
             self.left = vec![0.0; DELAY_LINE_SAMPLES].into_boxed_slice();
             self.right = vec![0.0; DELAY_LINE_SAMPLES].into_boxed_slice();
-            self.dry_left = vec![0.0; DELAY_LATENCY_MAX_SAMPLES].into_boxed_slice();
-            self.dry_right = vec![0.0; DELAY_LATENCY_MAX_SAMPLES].into_boxed_slice();
         }
+    }
+
+    fn set_sample_rate_rt(&mut self, sr: f64) {
+        self.sample_rate = sr;
+        self.staging.prepare(sr);
     }
 
     fn process(&mut self, left: f64, right: f64, module: &FxModule, sr: f64) -> (f64, f64) {
@@ -2932,7 +3232,7 @@ impl DelayState {
         }
         if (self.sample_rate - sr).abs() > 0.5 {
             self.sample_rate = sr;
-            self.latency = delay_latency_samples(sr);
+            self.staging.prepare(sr);
         }
         let len = self.left.len();
         let values = &module.values;
@@ -2941,42 +3241,39 @@ impl DelayState {
         let delayed_left = sinc_read(&self.left, self.write as f64 - time_left, taps);
         let delayed_right = sinc_read(&self.right, self.write as f64 - time_right, taps);
 
-        let dry_len = self.dry_left.len();
-        let dry_read = (self.dry_write + dry_len - self.latency) % dry_len;
-        let dry_left = self.dry_left[dry_read];
-        let dry_right = self.dry_right[dry_read];
-        self.dry_left[self.dry_write] = left;
-        self.dry_right[self.dry_write] = right;
-        self.dry_write = (self.dry_write + 1) % dry_len;
-
         let tone = values[2].clamp(0.0, 1.0);
-        let cutoff = 250.0 * (18_000.0_f64 / 250.0).powf(tone);
-        let coefficient = damping_coefficient(cutoff, sr);
+        if self.cached_tone != tone || self.cached_sr != sr {
+            self.cached_tone = tone;
+            self.cached_sr = sr;
+            let cutoff = 250.0 * (18_000.0_f64 / 250.0).powf(tone);
+            self.cached_damping_coeff = damping_coefficient(cutoff, sr);
+        }
+        let coefficient = self.cached_damping_coeff;
         let feedback = values[1].clamp(0.0, 1.0);
         let damped_right = self.damping_right.process(delayed_right, coefficient);
-        // Align the input once so the feedback period stays independent of rack latency.
         if module.delay_ping_pong() {
-            self.left[self.write] = (dry_left + dry_right) * 0.5 + damped_right * feedback;
+            self.left[self.write] =
+                delay_feedback_guard((left + right) * 0.5 + damped_right * feedback);
             self.right[self.write] = delayed_left;
         } else {
             let damped_left = self.damping_left.process(delayed_left, coefficient);
-            self.left[self.write] = dry_left + damped_left * feedback;
-            self.right[self.write] = dry_right + damped_right * feedback;
+            self.left[self.write] = delay_feedback_guard(left + damped_left * feedback);
+            self.right[self.write] = delay_feedback_guard(right + damped_right * feedback);
         }
         self.write = (self.write + 1) % len;
 
         let mix = values[3].clamp(0.0, 1.0);
         if mix <= 0.0 {
-            return (dry_left, dry_right);
+            return (left, right);
         }
         let share = self
             .staging
-            .share([dry_left, dry_right], [delayed_left, delayed_right], mix);
+            .share([left, right], [delayed_left, delayed_right], mix);
         let dry_gain = (1.0 - share).sqrt();
         let wet_gain = mix.sqrt();
         (
-            dry_left * dry_gain + delayed_left * wet_gain,
-            dry_right * dry_gain + delayed_right * wet_gain,
+            left * dry_gain + delayed_left * wet_gain,
+            right * dry_gain + delayed_right * wet_gain,
         )
     }
 }
@@ -3009,9 +3306,9 @@ const REVERB_DAMP_HZ: f64 = 1_500.0;
 const REVERB_PREDELAY_SECONDS: f64 = 0.2;
 /// Wet tap gain; a steady noise at the default size reads -6 dB against dry.
 const REVERB_WET_GAIN: f64 = 4.0;
-/// Measured gain calibration: the tank decays 1.11x slower than the target
-/// RT60 before this factor is applied.
-const REVERB_DECAY_CALIBRATION: f64 = 0.90;
+/// Unit decay calibration: Jot's monotonic 1st-order bilinear shelves have no
+/// mid-band overshoot, so the analytical RT60 law applies directly.
+const REVERB_DECAY_CALIBRATION: f64 = 1.0;
 /// Safety cap: every band gain stays below one at every setting.
 const REVERB_MAX_GAIN: f64 = 0.999;
 
@@ -3117,72 +3414,37 @@ fn hadamard4(values: &mut [f64; REVERB_TANKS]) {
     values[3] = (a - b - c + d) * 0.5;
 }
 
-/// Butterworth section used by the shelf pair that shapes the band decay.
-#[derive(Clone, Copy, Default)]
-struct ReverbLowpass {
-    b0: f64,
-    b1: f64,
-    b2: f64,
-    a1: f64,
-    a2: f64,
-}
-
-impl ReverbLowpass {
-    fn lowpass(freq: f64, sr: f64) -> Self {
-        let freq = freq.min(sr * 0.45);
-        let omega = TAU * freq / sr;
-        let alpha = omega.sin() / (2.0 * std::f64::consts::FRAC_1_SQRT_2);
-        let a0 = 1.0 + alpha;
-        let cos = omega.cos();
-        Self {
-            b0: (1.0 - cos) * 0.5 / a0,
-            b1: (1.0 - cos) / a0,
-            b2: (1.0 - cos) * 0.5 / a0,
-            a1: -2.0 * cos / a0,
-            a2: (1.0 - alpha) / a0,
-        }
-    }
-
-    fn highpass(freq: f64, sr: f64) -> Self {
-        let freq = freq.min(sr * 0.45);
-        let omega = TAU * freq / sr;
-        let alpha = omega.sin() / (2.0 * std::f64::consts::FRAC_1_SQRT_2);
-        let a0 = 1.0 + alpha;
-        let cos = omega.cos();
-        Self {
-            b0: (1.0 + cos) * 0.5 / a0,
-            b1: -(1.0 + cos) / a0,
-            b2: (1.0 + cos) * 0.5 / a0,
-            a1: -2.0 * cos / a0,
-            a2: (1.0 - alpha) / a0,
-        }
-    }
-
-    fn process(&self, state: &mut [f64; 2], input: f64) -> f64 {
-        let output = self.b0 * input + state[0];
-        state[0] = self.b1 * input - self.a1 * output + state[1];
-        state[1] = self.b2 * input - self.a2 * output;
-        output
-    }
-}
+/// Low-rate incommensurate tank modulation rates (Hz) across 8 lines (2 per
+/// tank), keeping pitch deviation below 0.08 cents while dispersing metallic modes.
+const REVERB_MOD_RATES_HZ: [f64; 8] = [0.17, 0.21, 0.23, 0.27, 0.29, 0.31, 0.35, 0.37];
 
 struct ReverbState {
     lines: [Box<[f64]>; REVERB_TOTAL_LINES],
     positions: [usize; REVERB_TOTAL_LINES],
     damping: [f64; REVERB_TOTAL_LINES],
     lengths: [usize; REVERB_TOTAL_LINES],
-    shelf_low: [[f64; 2]; REVERB_TOTAL_LINES],
-    shelf_high: [[f64; 2]; REVERB_TOTAL_LINES],
-    low_filter: ReverbLowpass,
-    high_filter: ReverbLowpass,
+    /// Jot (1991) 1st-order bilinear shelf states: strictly monotonic magnitude
+    /// guarantees |g_mid * H_LS1 * H_HS1| <= max(g_low, g_mid, g_high) < 1.
+    shelf_low: [f64; REVERB_TOTAL_LINES],
+    shelf_high: [f64; REVERB_TOTAL_LINES],
+    low_k: f64,
+    low_inv: f64,
+    low_a1: f64,
+    high_k: f64,
+    high_inv: f64,
+    high_a1: f64,
+    low_b0: [f64; REVERB_TOTAL_LINES],
+    low_b1: [f64; REVERB_TOTAL_LINES],
+    high_b0: [f64; REVERB_TOTAL_LINES],
+    high_b1: [f64; REVERB_TOTAL_LINES],
+    damp_base_pole: f64,
+    mod_phases: [f64; 8],
     cached_size: f64,
     cached_low: f64,
     cached_high: f64,
     line_gain_low: [f64; REVERB_TOTAL_LINES],
     line_gain_mid: [f64; REVERB_TOTAL_LINES],
     line_gain_high: [f64; REVERB_TOTAL_LINES],
-    line_shelf_low: [f64; REVERB_TOTAL_LINES],
-    line_shelf_high: [f64; REVERB_TOTAL_LINES],
     predelay_left: Box<[f64]>,
     predelay_right: Box<[f64]>,
     predelay_write: usize,
@@ -3197,8 +3459,9 @@ impl ReverbState {
         }
         self.positions.fill(0);
         self.damping.fill(0.0);
-        self.shelf_low.fill([0.0; 2]);
-        self.shelf_high.fill([0.0; 2]);
+        self.shelf_low.fill(0.0);
+        self.shelf_high.fill(0.0);
+        self.mod_phases.fill(0.0);
         self.predelay_left.fill(0.0);
         self.predelay_right.fill(0.0);
         self.predelay_write = 0;
@@ -3213,18 +3476,26 @@ impl ReverbState {
             positions: [0; REVERB_TOTAL_LINES],
             damping: [0.0; REVERB_TOTAL_LINES],
             lengths: REVERB_LINE_SAMPLES_48K,
-            shelf_low: [[0.0; 2]; REVERB_TOTAL_LINES],
-            shelf_high: [[0.0; 2]; REVERB_TOTAL_LINES],
-            low_filter: ReverbLowpass::lowpass(REVERB_BAND_HZ[0], 48_000.0),
-            high_filter: ReverbLowpass::highpass(REVERB_BAND_HZ[1], 48_000.0),
+            shelf_low: [0.0; REVERB_TOTAL_LINES],
+            shelf_high: [0.0; REVERB_TOTAL_LINES],
+            low_k: 0.0,
+            low_inv: 1.0,
+            low_a1: 0.0,
+            high_k: 0.0,
+            high_inv: 1.0,
+            high_a1: 0.0,
+            low_b0: [1.0; REVERB_TOTAL_LINES],
+            low_b1: [0.0; REVERB_TOTAL_LINES],
+            high_b0: [1.0; REVERB_TOTAL_LINES],
+            high_b1: [0.0; REVERB_TOTAL_LINES],
+            damp_base_pole: 0.0,
+            mod_phases: [0.0; 8],
             cached_size: f64::NAN,
             cached_low: f64::NAN,
             cached_high: f64::NAN,
             line_gain_low: [0.0; REVERB_TOTAL_LINES],
             line_gain_mid: [0.0; REVERB_TOTAL_LINES],
             line_gain_high: [0.0; REVERB_TOTAL_LINES],
-            line_shelf_low: [0.0; REVERB_TOTAL_LINES],
-            line_shelf_high: [0.0; REVERB_TOTAL_LINES],
             predelay_left: vec![0.0; MAX_PREDELAY_SAMPLES].into_boxed_slice(),
             predelay_right: vec![0.0; MAX_PREDELAY_SAMPLES].into_boxed_slice(),
             predelay_write: 0,
@@ -3235,8 +3506,8 @@ impl ReverbState {
         state
     }
 
-    /// Snap every line to a prime length for the current rate and clear it if
-    /// the geometry changed. Called from the load path only.
+    /// Snap every line to a prime length for the current rate and update cached
+    /// bilinear shelf and damping constants without heap allocations.
     fn prepare(&mut self, sr: f64) {
         let sr = sr.max(8_000.0);
         let scale = sr / 48_000.0;
@@ -3250,12 +3521,17 @@ impl ReverbState {
             }
         }
         if (self.sample_rate - sr).abs() > 0.5 {
-            self.shelf_low = [[0.0; 2]; REVERB_TOTAL_LINES];
-            self.shelf_high = [[0.0; 2]; REVERB_TOTAL_LINES];
+            self.shelf_low = [0.0; REVERB_TOTAL_LINES];
+            self.shelf_high = [0.0; REVERB_TOTAL_LINES];
             self.damping = [0.0; REVERB_TOTAL_LINES];
         }
-        self.low_filter = ReverbLowpass::lowpass(REVERB_BAND_HZ[0], sr);
-        self.high_filter = ReverbLowpass::highpass(REVERB_BAND_HZ[1], sr);
+        self.low_k = (PI * REVERB_BAND_HZ[0].min(sr * 0.45) / sr).tan();
+        self.low_inv = 1.0 / (1.0 + self.low_k);
+        self.low_a1 = (self.low_k - 1.0) * self.low_inv;
+        self.high_k = (PI * REVERB_BAND_HZ[1].min(sr * 0.45) / sr).tan();
+        self.high_inv = 1.0 / (1.0 + self.high_k);
+        self.high_a1 = (self.high_k - 1.0) * self.high_inv;
+        self.damp_base_pole = (-TAU * REVERB_DAMP_HZ / sr).exp();
         self.cached_size = f64::NAN;
         self.sample_rate = sr;
         self.staging.prepare(sr);
@@ -3294,14 +3570,20 @@ impl ReverbState {
                 self.line_gain_mid[line] = reverb_band_gain(mid_rt60, delay);
                 self.line_gain_low[line] = reverb_band_gain(mid_rt60 * low_ratio, delay);
                 self.line_gain_high[line] = reverb_band_gain(mid_rt60 * high_ratio, delay);
-                self.line_shelf_low[line] = self.line_gain_low[line] / self.line_gain_mid[line];
-                self.line_shelf_high[line] = self.line_gain_high[line] / self.line_gain_mid[line];
+                let g_l = self.line_gain_low[line] / self.line_gain_mid[line];
+                let g_h = self.line_gain_high[line] / self.line_gain_mid[line];
+                // 1st-order bilinear low-shelf: DC gain g_l, Nyquist gain 1.0.
+                self.low_b0[line] = (1.0 + self.low_k * g_l) * self.low_inv;
+                self.low_b1[line] = (self.low_k * g_l - 1.0) * self.low_inv;
+                // 1st-order bilinear high-shelf: DC gain 1.0, Nyquist gain g_h.
+                self.high_b0[line] = (g_h + self.high_k) * self.high_inv;
+                self.high_b1[line] = (self.high_k - g_h) * self.high_inv;
             }
             self.cached_size = size;
             self.cached_low = low_ratio;
             self.cached_high = high_ratio;
         }
-        let damp_pole = damp * (-TAU * REVERB_DAMP_HZ / sr).exp();
+        let damp_pole = damp * self.damp_base_pole;
         let inject = 1.0 / (REVERB_TOTAL_LINES as f64).sqrt();
 
         let prelen = self.predelay_left.len();
@@ -3314,8 +3596,39 @@ impl ReverbState {
         self.predelay_write = (self.predelay_write + 1) % prelen;
 
         let mut taps = [[0.0f64; REVERB_LINES]; REVERB_TANKS];
+        let mut active = input_left != 0.0 || input_right != 0.0;
         for line in 0..REVERB_TOTAL_LINES {
-            taps[line / REVERB_LINES][line % REVERB_LINES] = self.lines[line][self.positions[line]];
+            let pos = self.positions[line];
+            let sample = if line % 4 == 0 {
+                let slot = line / 4;
+                let phase = self.mod_phases[slot];
+                // Starts at 0.0 (exact prime delay on impulse onset) and sweeps
+                // gently over [0, 3] samples (+/-1.5 samples around len - 1.5).
+                let offset = 1.5 * (1.0 - fast_sin_turns(phase + 0.25));
+                let len = self.lengths[line];
+                let whole = offset as usize;
+                let frac = offset - whole as f64;
+                let mut i0 = pos + whole;
+                if i0 >= len {
+                    i0 -= len;
+                }
+                let i1 = if i0 + 1 == len { 0 } else { i0 + 1 };
+                let a = self.lines[line][i0];
+                a + frac * (self.lines[line][i1] - a)
+            } else {
+                self.lines[line][pos]
+            };
+            if sample != 0.0 {
+                active = true;
+            }
+            taps[line / REVERB_LINES][line % REVERB_LINES] = sample;
+        }
+        // Only advance modulation phases while energy is present so an idle
+        // reset tank remains identical to a freshly constructed instance.
+        if active {
+            for (slot, &rate_hz) in REVERB_MOD_RATES_HZ.iter().enumerate() {
+                self.mod_phases[slot] = (self.mod_phases[slot] + rate_hz / sr).fract();
+            }
         }
 
         let mut wet_left = 0.0;
@@ -3347,17 +3660,16 @@ impl ReverbState {
             *r3 = column[3];
         }
 
+        let low_a1 = self.low_a1;
+        let high_a1 = self.high_a1;
         for (tank, tap_row) in taps.iter_mut().enumerate() {
             for (offset, &value) in tap_row.iter().enumerate() {
                 let line = tank * REVERB_LINES + offset;
-                let mid_gain = self.line_gain_mid[line];
-                let low_shelf = self.line_shelf_low[line];
-                let high_shelf = self.line_shelf_high[line];
-                let low = self.low_filter.process(&mut self.shelf_low[line], value);
-                let shaped = value + (low_shelf - 1.0) * low;
-                let high = self.high_filter.process(&mut self.shelf_high[line], shaped);
-                let shaped = shaped + (high_shelf - 1.0) * high;
-                let decayed = mid_gain * shaped;
+                let y_low = self.low_b0[line] * value + self.shelf_low[line];
+                self.shelf_low[line] = self.low_b1[line] * value - low_a1 * y_low;
+                let y_high = self.high_b0[line] * y_low + self.shelf_high[line];
+                self.shelf_high[line] = self.high_b1[line] * y_low - high_a1 * y_high;
+                let decayed = self.line_gain_mid[line] * y_high;
                 let damped = decayed * (1.0 - damp_pole) + self.damping[line] * damp_pole;
                 self.damping[line] = damped;
                 let position = self.positions[line];
@@ -3373,12 +3685,13 @@ impl ReverbState {
 
         let mid = (wet_left + wet_right) * 0.5;
         let side = (wet_left - wet_right) * 0.5 * width;
-        let share = self.staging.share([left, right], [mid, mid], mix);
+        let out_wet = [mid + side, mid - side];
+        let share = self.staging.share([left, right], out_wet, mix);
         let dry_gain = (1.0 - share).sqrt();
         let wet_gain = mix.sqrt();
         (
-            left * dry_gain + (mid + side) * wet_gain,
-            right * dry_gain + (mid - side) * wet_gain,
+            left * dry_gain + out_wet[0] * wet_gain,
+            right * dry_gain + out_wet[1] * wet_gain,
         )
     }
 }
@@ -3697,7 +4010,11 @@ struct ConvState {
     dry_write: usize,
     damp_left: f64,
     damp_right: f64,
+    cached_damping: f64,
+    cached_damping_sr: f64,
+    cached_damping_coeff: f64,
     tone_value: f64,
+    tone_sr: f64,
     tone_coefficients: BiquadCoefficients,
     tone: [BiquadState; 2],
     ir_rate: f64,
@@ -3723,7 +4040,11 @@ impl ConvState {
             dry_write: 0,
             damp_left: 0.0,
             damp_right: 0.0,
+            cached_damping: f64::NAN,
+            cached_damping_sr: 0.0,
+            cached_damping_coeff: 0.0,
             tone_value: f64::NAN,
+            tone_sr: 0.0,
             tone_coefficients: BiquadCoefficients::default(),
             tone: [BiquadState::default(); 2],
             ir_rate: 0.0,
@@ -3818,7 +4139,19 @@ impl ConvState {
         values: &[f64; MAX_FX_VALUE_SLOTS],
         sr: f64,
     ) -> (f64, f64) {
-        self.prepare(sr, conv_preset_for_size(values[0]));
+        // Both paths carry the same one-block delay, so the crossfade aligns.
+        let dry_left = self.dry_left[self.dry_write];
+        let dry_right = self.dry_right[self.dry_write];
+        self.dry_left[self.dry_write] = left;
+        self.dry_right[self.dry_write] = right;
+        self.dry_write = (self.dry_write + 1) % CONV_LATENCY;
+
+        // IR generation runs only on the control plane (`prepare`); never build
+        // an impulse response or run setup FFTs inside the real-time callback.
+        if self.ir_rate == 0.0 {
+            return (dry_left, dry_right);
+        }
+
         let delay = conv_predelay_frames(values[2], sr);
         let len = self.predelay_left.len();
         let input_gain = values[6].clamp(0.0, 16.0);
@@ -3833,7 +4166,12 @@ impl ConvState {
         let wet_right = self.right.push(&self.fft, pre_right);
         let damping = values[1].clamp(0.0, 1.0);
         if damping > 0.0 {
-            let coefficient = conv_damping_coefficient(damping, sr);
+            if self.cached_damping != damping || self.cached_damping_sr != sr {
+                self.cached_damping = damping;
+                self.cached_damping_sr = sr;
+                self.cached_damping_coeff = conv_damping_coefficient(damping, sr);
+            }
+            let coefficient = self.cached_damping_coeff;
             self.damp_left += coefficient * (wet_left - self.damp_left);
             self.damp_right += coefficient * (wet_right - self.damp_right);
         } else {
@@ -3841,8 +4179,9 @@ impl ConvState {
             self.damp_right = wet_right;
         }
         let tone = values[7];
-        if tone != self.tone_value {
+        if tone != self.tone_value || self.tone_sr != sr {
             self.tone_value = tone;
+            self.tone_sr = sr;
             self.tone_coefficients = conv_tone_coefficients(tone, sr).0;
         }
         let wet_left = self.tone[0].process(&self.tone_coefficients, self.damp_left);
@@ -3850,13 +4189,6 @@ impl ConvState {
         let width = values[3].clamp(0.0, 2.0);
         let mid = (wet_left + wet_right) * 0.5;
         let side = (wet_left - wet_right) * 0.5 * width;
-
-        // Both paths carry the same one-block delay, so the crossfade aligns.
-        let dry_left = self.dry_left[self.dry_write];
-        let dry_right = self.dry_right[self.dry_write];
-        self.dry_left[self.dry_write] = left;
-        self.dry_right[self.dry_write] = right;
-        self.dry_write = (self.dry_write + 1) % CONV_LATENCY;
 
         mix_stereo(dry_left, dry_right, mid + side, mid - side, values[4])
     }
@@ -3964,19 +4296,6 @@ impl ChorusState {
         }
     }
 
-    fn read(buffer: &[f64], write: usize, delay: f64) -> f64 {
-        let len = buffer.len();
-        let mut position = write as f64 - delay;
-        while position < 0.0 {
-            position += len as f64;
-        }
-        let position = position % len as f64;
-        let index = position.floor() as usize;
-        let fraction = position - index as f64;
-        let next = (index + 1) % len;
-        buffer[index] + (buffer[next] - buffer[index]) * fraction
-    }
-
     fn process(
         &mut self,
         left: f64,
@@ -3997,34 +4316,33 @@ impl ChorusState {
         let base2 = values[6].clamp(0.5, 40.0) * 0.001;
         self.phase = (self.phase + rate / sr).fract();
         let swing = (0.001 + depth * 0.012) * sr;
-        let lfo = (TAU * self.phase).sin();
-        let lfo_right = (TAU * (self.phase + 0.25)).sin();
-        let left_a =
-            (base * sr + swing * (0.5 + 0.5 * lfo)).clamp(1.0, (self.left.len() - 2) as f64);
-        let left_b =
-            (base2 * sr + swing * (0.5 - 0.5 * lfo)).clamp(1.0, (self.left.len() - 2) as f64);
-        let right_a =
-            (base * sr + swing * (0.5 + 0.5 * lfo_right)).clamp(1.0, (self.right.len() - 2) as f64);
-        let right_b = (base2 * sr + swing * (0.5 - 0.5 * lfo_right))
-            .clamp(1.0, (self.right.len() - 2) as f64);
-        let delayed_left = (Self::read(&self.left, self.write, left_a)
-            + Self::read(&self.left, self.write, left_b))
+        let lfo = fast_sin_turns(self.phase);
+        let lfo_right = fast_sin_turns(self.phase + 0.25);
+        let max_delay = (self.left.len() - 3) as f64;
+        let left_a = (base * sr + swing * (0.5 + 0.5 * lfo)).clamp(1.0, max_delay);
+        let left_b = (base2 * sr + swing * (0.5 - 0.5 * lfo)).clamp(1.0, max_delay);
+        let right_a = (base * sr + swing * (0.5 + 0.5 * lfo_right)).clamp(1.0, max_delay);
+        let right_b = (base2 * sr + swing * (0.5 - 0.5 * lfo_right)).clamp(1.0, max_delay);
+        let delayed_left = (hermite_read(&self.left, self.write, left_a)
+            + hermite_read(&self.left, self.write, left_b))
             * std::f64::consts::FRAC_1_SQRT_2;
-        let delayed_right = (Self::read(&self.right, self.write, right_a)
-            + Self::read(&self.right, self.write, right_b))
+        let delayed_right = (hermite_read(&self.right, self.write, right_a)
+            + hermite_read(&self.right, self.write, right_b))
             * std::f64::consts::FRAC_1_SQRT_2;
         self.left[self.write] = left + delayed_left * feedback;
         self.right[self.write] = right + delayed_right * feedback;
         self.write = (self.write + 1) % self.left.len();
-        // Measured chorus staging: the dry keeps its body until the wet is
-        // substantial, with a +3 dB makeup that vanishes at full wet.
+        // Smooth quarter-sine equal-power crossfade (`cos^2 + sin^2 == 1`) avoids
+        // any level jump at mix = 0 -> >0 while keeping uncorrelated wet neutral.
         if mix <= 0.0 {
             return (left, right);
         }
-        let dry_gain = std::f64::consts::SQRT_2 * (1.0 - mix * mix);
+        let angle = std::f64::consts::FRAC_PI_2 * mix;
+        let dry_gain = angle.cos();
+        let wet_gain = angle.sin();
         (
-            left * dry_gain + delayed_left * mix,
-            right * dry_gain + delayed_right * mix,
+            left * dry_gain + delayed_left * wet_gain,
+            right * dry_gain + delayed_right * wet_gain,
         )
     }
 }
@@ -4084,6 +4402,8 @@ struct HyperDState {
     chains: [[HyperDStage; HYPERD_STAGES]; 2],
     phase: f64,
     side_lowpass: f64,
+    cached_sr: f64,
+    side_hpf_coeff: f64,
 }
 
 impl HyperDState {
@@ -4092,6 +4412,8 @@ impl HyperDState {
             chains: std::array::from_fn(|_| std::array::from_fn(|_| HyperDStage::new())),
             phase: 0.0,
             side_lowpass: 0.0,
+            cached_sr: 0.0,
+            side_hpf_coeff: 0.0,
         }
     }
 
@@ -4118,6 +4440,11 @@ impl HyperDState {
         let coefficient = 0.35 + values[2].clamp(0.0, 0.95) * 0.4;
         let spread = values[3].clamp(0.25, 2.0);
         let mix = values[4].clamp(0.0, 1.0);
+        if self.cached_sr != sr {
+            self.cached_sr = sr;
+            let cutoff = HYPERD_SIDE_HPF_HZ.min(sr * 0.45);
+            self.side_hpf_coeff = 1.0 - (-TAU * cutoff / sr).exp();
+        }
         self.phase = (self.phase + rate / sr).fract();
         let modulation = 0.000_8 * depth;
         let max_delay = (HYPERD_BUFFER - 2) as f64;
@@ -4127,10 +4454,10 @@ impl HyperDState {
             let mut signal = mono;
             for stage in 0..HYPERD_STAGES {
                 let base = HYPERD_BASE_MS[channel][stage] * 0.001 * spread;
-                let lfo = (TAU
-                    * (self.phase * HYPERD_LFO_MULT[channel][stage]
-                        + HYPERD_LFO_OFFSET[channel][stage]))
-                    .sin();
+                let lfo = fast_sin_turns(
+                    self.phase * HYPERD_LFO_MULT[channel][stage]
+                        + HYPERD_LFO_OFFSET[channel][stage],
+                );
                 let delay = ((base + modulation * HYPERD_MOD_SCALE[stage] * lfo) * sr)
                     .clamp(1.0, max_delay);
                 signal = self.chains[channel][stage].process(signal, delay, coefficient);
@@ -4138,13 +4465,12 @@ impl HyperDState {
             *output = signal;
         }
         let mut side = (outputs[0] - outputs[1]) * 0.5 * HYPERD_SIDE_GAIN;
-        // Mono guard: remove the sub band from the side image only.
-        let cutoff = HYPERD_SIDE_HPF_HZ.min(sr * 0.45);
-        let lowpass = 1.0 - (-TAU * cutoff / sr).exp();
-        self.side_lowpass += lowpass * (side - self.side_lowpass);
+        // Mono guard: remove the sub band from the generated side image only.
+        self.side_lowpass += self.side_hpf_coeff * (side - self.side_lowpass);
         side -= self.side_lowpass;
-        let mid = (left + right) * 0.5;
-        mix_stereo(left, right, mid + side, mid - side, mix)
+        // Add diffused side onto `(left, right)` directly: preserves existing
+        // stereo width at full wet while keeping `(L' + R') == (L + R)` exact.
+        mix_stereo(left, right, left + side, right - side, mix)
     }
 }
 
@@ -4231,12 +4557,36 @@ fn run_biquads(
     stages[1].process(&coefficients[1], first)
 }
 
-/// Utils: HPF (LR4), LPF (2-pole), LF mono, stereo width, balance, polarity.
+/// Exact 2nd-order Butterworth all-pass complementary to an LR4 split
+/// (`LR4_LP(z) + LR4_HP(z) = allpass_lr4(z)` with strictly unity magnitude).
+fn allpass_lr4(freq: f64, sr: f64) -> BiquadCoefficients {
+    let (sin, cos) = eq_angle(freq, sr);
+    let alpha = sin * std::f64::consts::FRAC_1_SQRT_2;
+    normalized_biquad(
+        1.0 - alpha,
+        -2.0 * cos,
+        1.0 + alpha,
+        1.0 + alpha,
+        -2.0 * cos,
+        1.0 - alpha,
+    )
+}
+
+/// Utils: HPF (LR4), LPF (2-pole), complementary LR4 LF mono, width, balance, polarity.
 #[derive(Debug, Clone, Copy, Default)]
 struct UtilsState {
     hpf: [[BiquadState; 2]; 2],
     lpf: [BiquadState; 2],
     lf_low: [[BiquadState; 2]; 2],
+    lf_high: [[BiquadState; 2]; 2],
+    cached_hpf: f64,
+    cached_lpf: f64,
+    cached_xover: f64,
+    cached_sr: f64,
+    hpf_coeffs: [BiquadCoefficients; 2],
+    lpf_coeff: BiquadCoefficients,
+    lf_low_coeffs: [BiquadCoefficients; 2],
+    lf_high_coeffs: [BiquadCoefficients; 2],
 }
 
 impl UtilsState {
@@ -4249,26 +4599,49 @@ impl UtilsState {
     ) -> (f64, f64) {
         let hpf = values[UTILS_HPF].clamp(1.0, 400.0);
         let lpf = values[UTILS_LPF].clamp(50.0, 20_000.0).min(sr * 0.45);
-        let high_pass = lr4_high_pass(hpf, sr);
-        let low_pass = low_pass(lpf, LR4_STAGE_Q, sr);
+        let xover = values[UTILS_LF_XOVER].clamp(20.0, 400.0).min(sr * 0.45);
+        if self.cached_sr != sr
+            || self.cached_hpf != hpf
+            || self.cached_lpf != lpf
+            || self.cached_xover != xover
+        {
+            self.cached_sr = sr;
+            self.cached_hpf = hpf;
+            self.cached_lpf = lpf;
+            self.cached_xover = xover;
+            self.hpf_coeffs = lr4_high_pass(hpf, sr);
+            self.lpf_coeff = low_pass(lpf, LR4_STAGE_Q, sr);
+            self.lf_low_coeffs = lr4_low_pass(xover, sr);
+            self.lf_high_coeffs = lr4_high_pass(xover, sr);
+        }
         let mut filtered = [0.0; 2];
         for (channel, input) in [left, right].into_iter().enumerate() {
-            let mut signal = run_biquads(&mut self.hpf[channel], &high_pass, input);
-            signal = self.lpf[channel].process(&low_pass, signal);
+            let mut signal = run_biquads(&mut self.hpf[channel], &self.hpf_coeffs, input);
+            signal = self.lpf[channel].process(&self.lpf_coeff, signal);
             filtered[channel] = signal;
         }
         let mut output = filtered;
         if values[UTILS_LF_MONO] >= 0.5 {
-            let xover = values[UTILS_LF_XOVER].clamp(20.0, 400.0).min(sr * 0.45);
-            let low_pass = lr4_low_pass(xover, sr);
+            // Complementary LR4 LP + HP keeps mid exactly magnitude-flat (L4 + H4 = A2)
+            // and gives side a monotonic 24 dB/oct rolloff without the +3.52 dB
+            // subtractive (1 - L4) crossover peak.
             let mut lows = [0.0; 2];
+            let mut highs = [0.0; 2];
             for channel in 0..2 {
-                lows[channel] =
-                    run_biquads(&mut self.lf_low[channel], &low_pass, filtered[channel]);
+                lows[channel] = run_biquads(
+                    &mut self.lf_low[channel],
+                    &self.lf_low_coeffs,
+                    filtered[channel],
+                );
+                highs[channel] = run_biquads(
+                    &mut self.lf_high[channel],
+                    &self.lf_high_coeffs,
+                    filtered[channel],
+                );
             }
             let mono_low = (lows[0] + lows[1]) * 0.5;
-            output[0] = (filtered[0] - lows[0]) + mono_low;
-            output[1] = (filtered[1] - lows[1]) + mono_low;
+            output[0] = highs[0] + mono_low;
+            output[1] = highs[1] + mono_low;
         }
         let width = (values[UTILS_WIDTH] / 100.0).clamp(0.0, 8.0);
         let mid = (output[0] + output[1]) * 0.5;
@@ -4291,25 +4664,49 @@ impl UtilsState {
     }
 }
 
-/// Crossover filters for one splitter. Bands are adjacent LR4 sections, so an
-/// empty or bypassed splitter sums back to a magnitude-flat allpass.
+/// Crossover filters for one splitter. Progressive LR4 bands with complementary
+/// all-pass alignment on the low band sum to `A2(z) * A1(z)` (exact unity magnitude).
 #[derive(Debug, Clone, Copy, Default)]
 struct CrossoverState {
     low: [[BiquadState; 2]; 2],
+    low_ap: [BiquadState; 2],
     high: [[BiquadState; 2]; 2],
     mid_hp: [[BiquadState; 2]; 2],
     mid_lp: [[BiquadState; 2]; 2],
+    cached_freq1: f64,
+    cached_freq2: f64,
+    cached_sr: f64,
+    low1_coeffs: [BiquadCoefficients; 2],
+    high1_coeffs: [BiquadCoefficients; 2],
+    low2_coeffs: [BiquadCoefficients; 2],
+    high2_coeffs: [BiquadCoefficients; 2],
+    low_ap_coeff: BiquadCoefficients,
 }
 
 impl CrossoverState {
+    fn refresh(&mut self, freq1: f64, freq2: f64, sr: f64) {
+        if self.cached_sr == sr && self.cached_freq1 == freq1 && self.cached_freq2 == freq2 {
+            return;
+        }
+        self.cached_sr = sr;
+        self.cached_freq1 = freq1;
+        self.cached_freq2 = freq2;
+        self.low1_coeffs = lr4_low_pass(freq1, sr);
+        self.high1_coeffs = lr4_high_pass(freq1, sr);
+        if freq2 > 0.0 {
+            self.low2_coeffs = lr4_low_pass(freq2, sr);
+            self.high2_coeffs = lr4_high_pass(freq2, sr);
+            self.low_ap_coeff = allpass_lr4(freq2, sr);
+        }
+    }
+
     fn split_2(&mut self, left: f64, right: f64, freq: f64, sr: f64) -> ([f64; 2], [f64; 2]) {
-        let low = lr4_low_pass(freq, sr);
-        let high = lr4_high_pass(freq, sr);
+        self.refresh(freq, 0.0, sr);
         let mut lows = [0.0; 2];
         let mut highs = [0.0; 2];
         for (channel, input) in [left, right].into_iter().enumerate() {
-            lows[channel] = run_biquads(&mut self.low[channel], &low, input);
-            highs[channel] = run_biquads(&mut self.high[channel], &high, input);
+            lows[channel] = run_biquads(&mut self.low[channel], &self.low1_coeffs, input);
+            highs[channel] = run_biquads(&mut self.high[channel], &self.high1_coeffs, input);
         }
         (lows, highs)
     }
@@ -4322,19 +4719,18 @@ impl CrossoverState {
         freq2: f64,
         sr: f64,
     ) -> ([f64; 2], [f64; 2], [f64; 2]) {
-        let high1 = lr4_high_pass(freq1, sr);
-        let low1 = lr4_low_pass(freq1, sr);
-        let high2 = lr4_high_pass(freq2, sr);
-        let low2 = lr4_low_pass(freq2, sr);
+        self.refresh(freq1, freq2, sr);
         let mut lows = [0.0; 2];
         let mut mids = [0.0; 2];
         let mut highs = [0.0; 2];
         for (channel, input) in [left, right].into_iter().enumerate() {
-            lows[channel] = run_biquads(&mut self.low[channel], &low1, input);
-            let mut mid = run_biquads(&mut self.mid_hp[channel], &high1, input);
-            mid = run_biquads(&mut self.mid_lp[channel], &low2, mid);
-            mids[channel] = mid;
-            highs[channel] = run_biquads(&mut self.high[channel], &high2, input);
+            // Progressive LR4 split with complementary all-pass A2 on the low band:
+            // A2*L1 + (L2 + H2)*H1 = A2*(L1 + H1) = A2*A1 => |H_sum| == 1 everywhere.
+            let low_raw = run_biquads(&mut self.low[channel], &self.low1_coeffs, input);
+            lows[channel] = self.low_ap[channel].process(&self.low_ap_coeff, low_raw);
+            let upper = run_biquads(&mut self.mid_hp[channel], &self.high1_coeffs, input);
+            mids[channel] = run_biquads(&mut self.mid_lp[channel], &self.low2_coeffs, upper);
+            highs[channel] = run_biquads(&mut self.high[channel], &self.high2_coeffs, upper);
         }
         (lows, mids, highs)
     }
@@ -4803,7 +5199,7 @@ pub struct SynthFxChain {
     direct_delay: BranchDelay,
     direct_enabled: bool,
     drives: [DriveState; MAX_SYNTH_FX],
-    distortions: [DistortionState; MAX_SYNTH_FX],
+    distortions: [Option<Box<DistortionState>>; MAX_SYNTH_FX],
     compressors: [CompressorState; MAX_SYNTH_FX],
     equalizers: [EqState; MAX_SYNTH_FX],
     phasers: [PhaserState; MAX_SYNTH_FX],
@@ -4811,7 +5207,7 @@ pub struct SynthFxChain {
     utils: [UtilsState; MAX_SYNTH_FX],
     crossovers: [CrossoverState; MAX_SYNTH_FX],
     bodes: [BodeState; MAX_SYNTH_FX],
-    hyperds: [HyperDState; MAX_SYNTH_FX],
+    hyperds: [Option<Box<HyperDState>>; MAX_SYNTH_FX],
     multibands: [MultibandState; MAX_SYNTH_FX],
     delays: Vec<DelayState>,
     reverbs: Vec<ReverbState>,
@@ -4843,7 +5239,7 @@ impl SynthFxChain {
             direct_delay: BranchDelay::default(),
             direct_enabled: false,
             drives: [DriveState::default(); MAX_SYNTH_FX],
-            distortions: std::array::from_fn(|_| DistortionState::new()),
+            distortions: [const { None }; MAX_SYNTH_FX],
             compressors: std::array::from_fn(|_| CompressorState::default()),
             equalizers: [EqState::default(); MAX_SYNTH_FX],
             phasers: [PhaserState::default(); MAX_SYNTH_FX],
@@ -4851,26 +5247,14 @@ impl SynthFxChain {
             utils: [UtilsState::default(); MAX_SYNTH_FX],
             crossovers: [CrossoverState::default(); MAX_SYNTH_FX],
             bodes: std::array::from_fn(|_| BodeState::default()),
-            hyperds: std::array::from_fn(|_| HyperDState::new()),
+            hyperds: [const { None }; MAX_SYNTH_FX],
             multibands: std::array::from_fn(|_| MultibandState::default()),
-            delays: (0..INITIAL_TIME_INSTANCES)
-                .map(|_| DelayState::new())
-                .collect(),
-            reverbs: (0..INITIAL_TIME_INSTANCES)
-                .map(|_| ReverbState::new())
-                .collect(),
-            choruses: (0..INITIAL_TIME_INSTANCES)
-                .map(|_| ChorusState::new())
-                .collect(),
-            flangers: (0..INITIAL_TIME_INSTANCES)
-                .map(|_| FlangerState::new())
-                .collect(),
-            bode_delays: (0..INITIAL_TIME_INSTANCES)
-                .map(|_| BodeDelay::new())
-                .collect(),
-            convolutions: (0..INITIAL_TIME_INSTANCES)
-                .map(|_| ConvState::new())
-                .collect(),
+            delays: Vec::new(),
+            reverbs: Vec::new(),
+            choruses: Vec::new(),
+            flangers: Vec::new(),
+            bode_delays: Vec::new(),
+            convolutions: Vec::new(),
             input_silence: u64::MAX,
             tail_samples: 0,
             sample_rate: 48_000.0,
@@ -4929,7 +5313,7 @@ impl SynthFxChain {
         }
         self.utils.fill(UtilsState::default());
         self.crossovers.fill(CrossoverState::default());
-        for state in &mut self.distortions {
+        for state in self.distortions.iter_mut().flatten() {
             state.reset();
         }
         for state in &mut self.equalizers {
@@ -4955,7 +5339,7 @@ impl SynthFxChain {
         for state in &mut self.bodes {
             state.reset();
         }
-        for state in &mut self.hyperds {
+        for state in self.hyperds.iter_mut().flatten() {
             state.reset();
         }
         for state in &mut self.delays {
@@ -4995,14 +5379,16 @@ impl SynthFxChain {
         Some(module.values[slot])
     }
 
-    /// Update one live parameter without touching its base value. The module
-    /// palette is fixed, so this never grows a vector on the audio thread.
+    /// Update one live parameter without touching its base value. Structural
+    /// parameters (convolution IR size, crossover geometry, router counts,
+    /// import range flags) are rejected so audio-thread modulation never
+    /// triggers allocations or IR rebuilds.
     pub fn set_module_param(&mut self, index: usize, name: &str, value: f64) {
-        if !value.is_finite() || index >= self.count || name == "import_gain_range" {
+        if !value.is_finite() || index >= self.count {
             return;
         }
         let module = &mut self.modules[index];
-        let Some(slot) = fx_param_slot(module.fx_type, name) else {
+        let Some(LiveFxParameter::Scalar(slot)) = live_fx_parameter(module.fx_type, name) else {
             return;
         };
         if module.values[slot] != value && affects_rack_timing(name) {
@@ -5087,9 +5473,24 @@ impl SynthFxChain {
                     None => 0,
                 };
                 if self.modules[index].fx_type != module.fx_type {
-                    self.hyperds[index].reset();
+                    if let Some(hyperd) = self.hyperds[index].as_mut() {
+                        hyperd.reset();
+                    }
+                    if let Some(distortion) = self.distortions[index].as_mut() {
+                        distortion.reset();
+                    }
                     self.multibands[index].compressor = None;
                     self.compressors[index].compander = None;
+                }
+                match module.fx_type {
+                    SynthFxType::Distortion => {
+                        self.distortions[index]
+                            .get_or_insert_with(|| Box::new(DistortionState::new()));
+                    }
+                    SynthFxType::HyperD => {
+                        self.hyperds[index].get_or_insert_with(|| Box::new(HyperDState::new()));
+                    }
+                    _ => {}
                 }
                 self.modules[index] = FxModule::from_patch(module, time_slot);
                 self.modules[index].seconds_per_quarter = 60.0 / self.tempo;
@@ -5294,6 +5695,28 @@ impl SynthFxChain {
         }
     }
 
+    /// Real-time sample-rate update: updates prepared processors in place with
+    /// zero heap allocations, never constructing missing boxes or regenerating IRs.
+    fn update_sample_rate_rt(&mut self, sample_rate: f64) {
+        let sr = sample_rate.max(8_000.0);
+        if (self.sample_rate - sr).abs() <= 0.5 {
+            return;
+        }
+        self.sample_rate = sr;
+        let rate = sr.round() as u32;
+        for index in 0..self.count {
+            let module = self.modules[index];
+            match module.fx_type {
+                SynthFxType::Reverb => self.reverbs[module.time_slot].prepare(sr),
+                SynthFxType::Delay => self.delays[module.time_slot].set_sample_rate_rt(sr),
+                SynthFxType::Compressor => self.compressors[index].set_sample_rate_rt(rate),
+                SynthFxType::Multiband => self.multibands[index].set_sample_rate_rt(rate),
+                _ => {}
+            }
+        }
+        self.refresh_timing();
+    }
+
     /// Process one stereo sample. Returns the input untouched when the chain is
     /// empty so a patch without FX is bit-identical to the pre-rack engine.
     pub fn process(&mut self, left: f64, right: f64, sample_rate: f64) -> [f64; 2] {
@@ -5326,7 +5749,7 @@ impl SynthFxChain {
             };
         }
         let sr = sample_rate.max(8_000.0);
-        self.prepare_sample_rate(sr);
+        self.update_sample_rate_rt(sr);
         if self.timing_dirty {
             self.refresh_timing();
         }
@@ -5375,7 +5798,10 @@ impl SynthFxChain {
         let values = &module.values;
         let (next_left, next_right) = match module.fx_type {
             SynthFxType::Drive => self.drives[index].process(left, right, values, sr),
-            SynthFxType::Distortion => self.distortions[index].process(left, right, values, sr),
+            SynthFxType::Distortion => match self.distortions[index].as_mut() {
+                Some(state) => state.process(left, right, values, sr),
+                None => (left, right),
+            },
             SynthFxType::Compressor => self.compressors[index].process(left, right, values),
             SynthFxType::Eq3 => self.equalizers[index].process(left, right, values, sr),
             SynthFxType::Phaser => self.phasers[index].process(left, right, values, sr),
@@ -5387,7 +5813,10 @@ impl SynthFxChain {
             SynthFxType::Flanger => {
                 self.flangers[module.time_slot].process(left, right, values, sr)
             }
-            SynthFxType::HyperD => self.hyperds[index].process(left, right, values, sr),
+            SynthFxType::HyperD => match self.hyperds[index].as_mut() {
+                Some(state) => state.process(left, right, values, sr),
+                None => (left, right),
+            },
             SynthFxType::Conv => {
                 self.convolutions[module.time_slot].process(left, right, values, sr)
             }

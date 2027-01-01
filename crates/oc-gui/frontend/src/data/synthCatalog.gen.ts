@@ -8250,6 +8250,19 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "kind": "continuous",
           "control": "slider",
           "options": []
+        },
+        {
+          "key": "import_gain_range",
+          "label": "synth.param.import_gain_range",
+          "unit": "none",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 1.0,
+          "default": 0.0,
+          "kind": "bool",
+          "control": "none",
+          "options": [],
+          "note": "Enables extended threshold, ratio and makeup ranges for imported patches."
         }
       ]
     }

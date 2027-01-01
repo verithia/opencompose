@@ -700,6 +700,36 @@ impl MultibandCrossover {
         }
     }
 
+    /// Update the IIR crossover sample rate in place without heap allocations.
+    pub fn set_sample_rate_rt(&mut self, sample_rate: u32) {
+        let sr = f64::from(sample_rate.max(1));
+        if (self.sample_rate - sr).abs() < 0.5 {
+            return;
+        }
+        self.sample_rate = sr;
+        self.mix_transition_frames = (sr * 0.003).round().max(1.0) as u32;
+        self.freqs = self.sorted_frequencies(self.freqs);
+        self.allpass = [[Chain::default(); MAX_BANDS]; MAX_BANDS - 1];
+        for (index, (split, freq)) in self.splits[..self.bands - 1]
+            .iter_mut()
+            .zip(self.freqs)
+            .enumerate()
+        {
+            *split = Split::new(freq, self.slope, sr);
+            split.design_compensation(&mut self.allpass[index][..index]);
+        }
+        self.iir_motion = IirFrequencyMotion::new(sr, self.freqs);
+        self.transient.configure(sr);
+        self.transient.reset();
+        for row in &mut self.dynamic_stages {
+            for stage in row {
+                stage.configure(sr);
+                stage.reset();
+            }
+        }
+        self.mix_position = None;
+    }
+
     /// Set frequency targets for the existing topology and preserve its render history.
     pub fn set_frequencies(&mut self, freqs: [f64; MAX_BANDS - 1]) {
         let sorted = self.sorted_frequencies(freqs);

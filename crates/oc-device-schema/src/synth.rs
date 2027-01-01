@@ -6913,6 +6913,13 @@ const MULTIBAND_PARAMS: &[FxParamSpec] = &[
         0.5,
         SLIDER,
     ),
+    fx_toggle(
+        "import_gain_range",
+        "synth.param.import_gain_range",
+        0.0,
+        NONE,
+    )
+    .with_note("Enables extended threshold, ratio and makeup ranges for imported patches."),
 ];
 
 const FX_TYPES: &[FxTypeSpec] = &[

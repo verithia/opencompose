@@ -12484,3 +12484,17 @@ fn voice_formant_comb_h6n_dj_mixer_scream_and_wasp_process_without_allocating() 
         );
     }
 }
+
+#[test]
+fn apply_fx_params_last_fx_count_wins_for_inherited_presets() {
+    let mut patch = SynthPatch::default();
+    let params = vec![
+        ("fx.count".to_string(), ParamValue::Number(2.0)),
+        ("fx.1.type".to_string(), ParamValue::String("drive".into())),
+        ("fx.2.type".to_string(), ParamValue::String("reverb".into())),
+        ("fx.count".to_string(), ParamValue::Number(1.0)),
+    ];
+    patch.apply_fx_params(&params);
+    assert_eq!(patch.fx.len(), 1);
+    assert_eq!(patch.fx[0].fx_type, fx::SynthFxType::Drive);
+}

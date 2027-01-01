@@ -714,7 +714,7 @@ impl BlockSource {
             }
             Some(oc_synth::synth::PLUGIN_ID) => {
                 let patch = oc_synth::synth::load_project_patch(params, root)?;
-                let synth = match preparation {
+                let mut synth = match preparation {
                     Some(prep) => {
                         let mut synth = PreparedSynthPatch::try_new_in(
                             patch,
@@ -728,6 +728,9 @@ impl BlockSource {
                     None => OpenSynth::try_new_with_tempo(patch, tempo)
                         .map_err(|error| error.to_string())?,
                 };
+                // Prepare rack state, convolution IRs and sample-rate buffers on
+                // the control plane before entering the real-time audio callback.
+                synth.prepare_live_parameters(sample_rate);
                 Ok(Self::Synth(Box::new(synth)))
             }
             _ if crate::soundfont::is_streaming_source(preset) => {

@@ -66,6 +66,7 @@ fn source_engines_render_without_allocating() {
         random_gain: 0.1,
         reverse: false,
         pitch_track: true,
+        gain: 1.0,
         seed: 9,
     };
     let sample = SourceSample::load_for_patch(&granular_patch).unwrap();
@@ -99,6 +100,7 @@ fn source_engines_render_without_allocating() {
         low_hz: 0.0,
         high_hz: 0.0,
         band_smooth: false,
+        gain: 1.0,
         seed: 1,
     };
     let mut spectral_voice = SpectralVoice::new();
@@ -168,6 +170,7 @@ fn source_patch(waveform: Waveform, sample: &std::path::Path) -> SynthPatch {
                 random_gain: 0.1,
                 reverse: false,
                 pitch_track: true,
+                gain: 1.0,
                 seed: 12_345,
             });
         }
@@ -191,6 +194,7 @@ fn source_patch(waveform: Waveform, sample: &std::path::Path) -> SynthPatch {
                 low_hz: 0.0,
                 high_hz: 0.0,
                 band_smooth: false,
+                gain: 1.0,
                 seed: 1,
             });
         }

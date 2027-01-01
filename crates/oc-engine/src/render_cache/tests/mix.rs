@@ -271,8 +271,8 @@ fn builtin_synth_fx_latency_is_reported_for_source_compensation() {
         None,
     )
     .expect("builtin render");
-    // 62.5 ms delay at 48 kHz plus the 8x shaper's 97 samples.
-    assert_eq!(latency, 3_000 + 97);
+    // Delay introduces zero dry latency; only the 8x shaper's 97 samples remain.
+    assert_eq!(latency, 97);
 }
 
 #[test]

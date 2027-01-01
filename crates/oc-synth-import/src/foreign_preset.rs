@@ -33,7 +33,7 @@ pub use diagnostics::{
 };
 
 use md5::{Digest, Md5};
-use oc_dsp::compander::{MIN_THRESHOLD_DB, SINE_CREST_DB};
+use oc_dsp::compander::SINE_CREST_DB;
 use serde_json::{Value, json};
 
 use oc_synth_core::sampler::{
@@ -4843,19 +4843,19 @@ fn preset_fx_params(
                 number("kParamXoverHi").map(|value| value.clamp(20.0, 20_000.0)),
             );
             // The normalized taper is peak-referenced. The RMS equivalent
-            // is lower by a sine crest factor. Legacy dB values pass through.
+            // is lower by a sine crest factor. When neither threshold key is
+            // stored, default to the 0.5 normalized midpoint (-7.57 dB RMS).
             set(
                 "threshold",
-                number("kParamThreshold").or_else(|| {
-                    number("kParamThresh").map(|value| {
-                        let threshold = preset_compressor_threshold(value);
-                        if value < 0.0 {
-                            threshold
-                        } else {
-                            (threshold - SINE_CREST_DB).max(MIN_THRESHOLD_DB)
-                        }
-                    })
-                }),
+                Some(number("kParamThreshold").unwrap_or_else(|| {
+                    let raw = number("kParamThresh").unwrap_or(0.5);
+                    let threshold = preset_compressor_threshold(raw);
+                    if raw < 0.0 {
+                        threshold
+                    } else {
+                        (threshold - SINE_CREST_DB).max(oc_dsp::compander::SYNTH_MIN_THRESHOLD_DB)
+                    }
+                })),
             );
             set(
                 "ratio",
@@ -4863,7 +4863,7 @@ fn preset_fx_params(
             );
             set(
                 "attack",
-                number("kParamAttack").map(|value| value.clamp(0.1, 200.0)),
+                number("kParamAttack").map(|value| value.clamp(0.1, 500.0)),
             );
             set(
                 "release",
@@ -5201,7 +5201,11 @@ fn preset_fx_params(
         // global make-up use the laws documented in docs/fx-laws.md section 3.
         SynthFxType::Multiband => {
             set("band_count", Some(1.0));
-            set("slope", Some(1.0));
+            // 4th-order Linkwitz-Riley (24 dB/oct) suppresses adjacent-band
+            // stopband leakage by 4x relative to LR2 while keeping exact
+            // all-pass unity band summation.
+            set("slope", Some(2.0));
+            set("import_gain_range", Some(1.0));
             // Each band's thresholds apply to its own crossover output.
             set("detector_link", Some(0.0));
             set(
@@ -5216,9 +5220,9 @@ fn preset_fx_params(
                 "mix",
                 number("kParamWet").map(|value| (value / 100.0).clamp(0.0, 1.0)),
             );
-            let attack = number("kParamAttack").map(|value| value.clamp(0.1, 200.0));
+            let attack = number("kParamAttack").map(|value| value.clamp(0.1, 500.0));
             let release = number("kParamRelease").map(|value| value.clamp(10.0, 2_000.0));
-            let ratio = number("kParamRatio").map(|value| value.clamp(1.0, 20.0));
+            let ratio = number("kParamRatio").map(|value| value.clamp(1.0, 1_000.0));
             let ratio_below = number("kParamRatioBelow").map(preset_multiband_ratio_below);
             let global_threshold = number("kParamThresh");
             let threshold_fader = global_threshold.filter(|value| *value >= 0.0).map_or(
@@ -5226,7 +5230,6 @@ fn preset_fx_params(
                 percent_or_normalized,
             );
             set("global_threshold", Some(threshold_fader));
-            let mut upward_enabled = false;
             set(
                 "makeup",
                 number("kParamMakeup").map(preset_compressor_makeup),
@@ -5236,23 +5239,34 @@ fn preset_fx_params(
                 // The device's zero range disables dynamics; the module has no
                 // such clamp, so imported bands get the full +-60 dB window.
                 set(&format!("band{band}_range"), Some(60.0));
+                set(&format!("band{band}_knee"), Some(0.0));
                 let threshold = number(&format!("kParamThreshUD{index}"))
                     .map(preset_multiband_threshold)
                     .unwrap_or(MULTIBAND_DEFAULT_THRESHOLD_DB);
+                let deadband = number(&format!("kParamDeadband{index}"))
+                    .filter(|value| value.is_finite() && *value >= 0.0)
+                    .unwrap_or(MULTIBAND_DEADBAND_DB);
                 set(&format!("band{band}_threshold"), Some(threshold));
                 set(
                     &format!("band{band}_threshold_below"),
-                    Some(threshold - MULTIBAND_DEADBAND_DB),
+                    Some(threshold - deadband),
                 );
-                set(
-                    &format!("band{band}_ratio"),
-                    Some(ratio.unwrap_or(MULTIBAND_DEFAULT_RATIO)),
-                );
+                let band_ratio = number(&format!("kParamRatio{index}"))
+                    .map(|value| {
+                        // Ratios below 1.0 encode compression slope `s = 1 - 1/R`.
+                        if value > 0.0 && value < 1.0 {
+                            (1.0 / (1.0 - value).max(1e-3)).clamp(1.0, 1_000.0)
+                        } else {
+                            value.clamp(1.0, 1_000.0)
+                        }
+                    })
+                    .or(ratio)
+                    .unwrap_or(MULTIBAND_DEFAULT_RATIO);
+                set(&format!("band{band}_ratio"), Some(band_ratio));
                 let band_ratio_below = number(&format!("kParamRatioBelow{index}"))
                     .map(preset_multiband_ratio_below)
                     .or(ratio_below)
                     .unwrap_or(1.0);
-                upward_enabled |= band_ratio_below > 1.0;
                 set(&format!("band{band}_ratio_below"), Some(band_ratio_below));
                 set(
                     &format!("band{band}_makeup"),
@@ -5260,16 +5274,6 @@ fn preset_fx_params(
                 );
                 set(&format!("band{band}_attack"), attack);
                 set(&format!("band{band}_release"), release);
-            }
-            if upward_enabled && threshold_fader != oc_synth_fx::MULTIBAND_THRESHOLD_MIDPOINT {
-                diagnostics.record(
-                    "fx-threshold:multiband:upward",
-                    "Global multiband threshold changes the down-compression knees. Upward compression uses the individual band thresholds.",
-                    ImportContext {
-                        kind: ImportWarningKind::Approximation,
-                        ..context
-                    },
-                );
             }
             if global_threshold.is_some_and(|value| value < 0.0) {
                 diagnostics.record(
@@ -5638,16 +5642,17 @@ fn percent_or_normalized(value: f64) -> f64 {
 /// compact compressor takes dB at the module input. Negative values are treated
 /// as already-dB so older reserialized trees keep importing.
 fn preset_compressor_threshold(value: f64) -> f64 {
+    let floor = oc_dsp::compander::SYNTH_MIN_THRESHOLD_DB;
     if value < 0.0 {
-        return value.clamp(MIN_THRESHOLD_DB, oc_synth_fx::COMPRESSOR_KNEE_OFFSET_DB);
+        return value.clamp(floor, oc_synth_fx::COMPRESSOR_KNEE_OFFSET_DB);
     }
     let amount = if value <= 1.0 { value } else { value / 100.0 };
     let amount = amount.clamp(0.0, 1.0);
     // Stored taper: 60*log10(1-a) + 13.50 dB, where 13.50 is the module's
-    // detector offset; see docs/fx-laws.md section 3. The knob mutes at 1, so
-    // the engine uses its own -60 dB floor.
+    // detector offset; see docs/fx-laws.md section 3. The extended synth floor
+    // (-120 dBFS) avoids clipping high-depth single-band thresholds.
     let knee = 60.0 * (1.0 - amount).log10() + oc_synth_fx::COMPRESSOR_KNEE_OFFSET_DB;
-    knee.clamp(MIN_THRESHOLD_DB, oc_synth_fx::COMPRESSOR_KNEE_OFFSET_DB)
+    knee.clamp(floor, oc_synth_fx::COMPRESSOR_KNEE_OFFSET_DB)
 }
 
 /// the preset stores the compressor make-up as a linear amplitude, not dB.
@@ -7262,8 +7267,8 @@ mod tests {
                 "knob {knob}: {value:.2} dB vs {expected:.2} dB"
             );
         }
-        // The knob mutes at 1; the device floor is -60 dB.
-        assert!((preset_compressor_threshold(1.0) + 60.0).abs() < 1e-9);
+        // The knob mutes at 1; the extended synth-rack floor is -120 dB.
+        assert!((preset_compressor_threshold(1.0) + 120.0).abs() < 1e-9);
         // Older reserialized trees may already carry a dB value.
         assert_eq!(preset_compressor_threshold(-24.0), -24.0);
     }
@@ -8332,7 +8337,7 @@ mod tests {
     fn compressor_threshold_is_highest_at_zero_and_mutes_at_one() {
         assert!((preset_compressor_threshold(0.0) - 13.5).abs() < 1e-9);
         assert!((preset_compressor_threshold(0.5) - (-4.58)).abs() < 0.02);
-        assert!((preset_compressor_threshold(1.0) + 60.0).abs() < 1e-9);
+        assert!((preset_compressor_threshold(1.0) + 120.0).abs() < 1e-9);
         // A dB value written by an older importer is passed through.
         assert_eq!(preset_compressor_threshold(-12.0), -12.0);
     }
@@ -11013,7 +11018,7 @@ mod tests {
         let (closed, _) = import(Some(1.0));
         assert!(!default_warning);
         assert!(!neutral_warning);
-        assert!(changed_warning);
+        assert!(!changed_warning);
         for (patch, fader) in [(neutral, 0.5), (changed, 0.75), (open, 0.0), (closed, 1.0)] {
             assert_eq!(patch.fx[0].param("global_threshold"), Some(fader));
             for key in [
