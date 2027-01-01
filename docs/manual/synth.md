@@ -232,7 +232,8 @@ Unknown labels fail validation.
 Sub-oscillator keys are `sub.level`, `sub.semitones`, `sub.fine`, `sub.pan`,
 `sub.waveform` (`0` sine, `1` round rect, `2` triangle, `3` saw, `4` square,
 `5` pulse), `sub.initial_phase` and `sub.contiguous_phase`. The noise source and
-the ring modulator have `noise.level` and `ring.level`.
+the ring modulator have `noise.level`, `noise.pan` and `ring.level`.
+The sub and noise pan controls scale from −1 (left) to +1 (right).
 
 `wavetable.file` loads a custom wavetable; the wavetable browser in the editor
 sets it. A relative path resolves against the project directory, as described
@@ -363,7 +364,7 @@ The routes are `mod.1` … `mod.64`. Each one has these fields:
 | Field | Meaning |
 |---|---|
 | `mod.N.source` | `0` LFO 1, `1` filter envelope, `2` velocity, `3`–`6` macro 1–4, `7` keytrack, `8` aftertouch, `9` mod wheel, `10` step sequencer, `11`–`19` LFO 2–10, `20` env 3, `21` env 4, `22`–`25` macro 5–8, `26` amp envelope, `27` pitch bend, `28` timbre (CC74), `29`–`38` LFO 1–10 path Y, `39`–`40` note random 1–2, `41`–`42` alternate 1–2, `43` constant, `44` note number |
-| `mod.N.destination` | `0` filter cutoff, `1` global pitch, `2` oscillator mix, `3` resonance, `4` stereo width, `5` pulse width A, `6` ring mod level, `7` wavetable position A, `8` oscillator B tuning, `9` filter drive, `10` oscillator C level, `11` wavetable position C, `12`–`14` filter 2 cutoff/resonance/drive, `15` voice amp, `16`–`21` warp and warp-2 amounts A/B/C, `22` wavetable position B, `23`–`34` source density/position/morph/bend A/B/C, `35` oscillator A level, `36` noise level, `37` sub level, `38` filter wet, `39` filter 2 wet, `40`–`42` oscillator pitch A/B/C, `43`–`45` oscillator fine tune A/B/C, `46`–`48` oscillator pan A/B/C, `49`–`64` Env 1–4 attack/decay/sustain/release in groups of four, `65`–`67` oscillator A/B/C unison detune, `68` sub pitch, `69` sub fine tune, `70`–`79` LFO 1–10 rates, `80` filter 1 output level, `81` filter 2 output level, `82`–`89` macro 1–8 values |
+| `mod.N.destination` | `0` filter cutoff, `1` global pitch, `2` oscillator mix, `3` resonance, `4` stereo width, `5` pulse width A, `6` ring mod level, `7` wavetable position A, `8` oscillator B tuning, `9` filter drive, `10` oscillator C level, `11` wavetable position C, `12`–`14` filter 2 cutoff/resonance/drive, `15` voice amp, `16`–`21` warp and warp-2 amounts A/B/C, `22` wavetable position B, `23`–`34` source density/position/morph/bend A/B/C, `35` oscillator A level, `36` noise level, `37` sub level, `38` filter wet, `39` filter 2 wet, `40`–`42` oscillator pitch A/B/C, `43`–`45` oscillator fine tune A/B/C, `46`–`48` oscillator pan A/B/C, `49`–`64` Env 1–4 attack/decay/sustain/release in groups of four, `65`–`67` oscillator A/B/C unison detune, `68` sub pitch, `69` sub fine tune, `70`–`79` LFO 1–10 rates, `80` filter 1 output level, `81` filter 2 output level, `82`–`89` macro 1–8 values, `90`–`91` filter 1 and 2 variation, `92` sub pan, `93` noise pan |
 | `mod.N.amount` | −1…1 |
 | `mod.N.pitch_range` | 0…96 semitones (default `12`; full-scale depth for global pitch, oscillator pitch A/B/C and sub pitch) |
 | `mod.N.bipolar` | recenter a unipolar source on zero |

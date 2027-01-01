@@ -27,6 +27,7 @@ impl SynthPatch {
                 self.oscillator_b_pan,
                 self.oscillator_c_pan,
                 self.sub_pan,
+                self.noise_pan,
             ]
             .iter()
             .any(|p| *p != 0.0)

@@ -1547,6 +1547,27 @@ const PARAMS: &[SynthParam] = &[
         aliases: &[],
     },
     SynthParam {
+        ids: &["noise.pan"],
+        label: "synth.param.pan",
+        group: "amp",
+        unit: SynthUnit::None,
+        min: -1.0,
+        max: 1.0,
+        step: 0.01,
+        default: 0.0,
+        curve: LIN,
+        dsp_normalization: None,
+        dsp_normalization_floor: None,
+        dsp_normalization_span: None,
+        dsp_runtime_bounds: None,
+        kind: CONT,
+        control: SLIDER,
+        status: WORK,
+        enum_id: None,
+        note: None,
+        aliases: &[],
+    },
+    SynthParam {
         ids: &["voice.amp"],
         label: "synth.param.voice_amp",
         group: "amp",
@@ -4279,6 +4300,8 @@ const MOD_LEARN_TARGETS: &[ModLearnTarget] = &[
     ModLearnTarget::new("osc.c.warp_amount", 18),
     ModLearnTarget::new("osc.c.warp2_amount", 21),
     ModLearnTarget::new("noise.level", 36),
+    ModLearnTarget::new("sub.pan", 92),
+    ModLearnTarget::new("noise.pan", 93),
     ModLearnTarget::new("sub.level", 37),
     ModLearnTarget::new("sub.semitones", 68),
     ModLearnTarget::new("sub.fine", 69),
@@ -4429,6 +4452,8 @@ const MOD_DESTINATIONS: SynthEnum = SynthEnum {
         opt(89, "Macro 8 Value", WORK),
         opt(90, "Filter 1 Variation", WORK),
         opt(91, "Filter 2 Variation", WORK),
+        opt(92, "Sub Pan", WORK),
+        opt(93, "Noise Pan", WORK),
     ],
 };
 
@@ -6448,7 +6473,7 @@ mod tests {
     fn catalog_shape_is_pinned() {
         let catalog = synth_catalog();
         assert_eq!(catalog.version, 5);
-        assert_eq!(catalog.params.len(), 130);
+        assert_eq!(catalog.params.len(), 131);
         for (key, default) in [
             ("osc.a.waveform", 1.0),
             ("osc.b.waveform", 2.0),
@@ -6461,13 +6486,13 @@ mod tests {
             assert_eq!(param.ids, &[key]);
             assert_eq!(param.default, default, "{key}");
         }
-        assert_eq!(parameter_keys().len(), 1594);
+        assert_eq!(parameter_keys().len(), 1595);
         assert_eq!(catalog.families.len(), 7);
         assert_eq!(catalog.groups.len(), 12);
         assert_eq!(catalog.mod_sources.options.len(), 45);
-        assert_eq!(catalog.mod_destinations.options.len(), 92);
+        assert_eq!(catalog.mod_destinations.options.len(), 94);
         assert_eq!(catalog.mod_aux.options.len(), 46);
-        assert_eq!(catalog.mod_learn_targets.len(), 75);
+        assert_eq!(catalog.mod_learn_targets.len(), 77);
         assert_eq!(catalog.unmapped_mod_destinations.len(), 0);
         assert_eq!(catalog.filter_models.options.len(), 22);
         assert_eq!(catalog.filter_modes.options.len(), 4);

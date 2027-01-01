@@ -7515,13 +7515,13 @@ fn sub_phase_resets_per_note_unless_contiguous() {
 
 #[test]
 fn sub_pan_uses_the_centre_compensated_law() {
-    let (left, right) = sub_pan_gains(0.0);
+    let (left, right) = mono_source_pan_gains(0.0);
     assert!((left - 1.0).abs() < 1e-12 && (right - 1.0).abs() < 1e-12);
     let centre = 0.5 + UNISON_PAN_BASIS * 0.25;
-    let (left, right) = sub_pan_gains(-1.0);
+    let (left, right) = mono_source_pan_gains(-1.0);
     assert!(right.abs() < 1e-12);
     assert!((left - 1.0 / centre).abs() < 1e-12);
-    let (left, right) = sub_pan_gains(1.0);
+    let (left, right) = mono_source_pan_gains(1.0);
     assert!(left.abs() < 1e-12);
     assert!((right - 1.0 / centre).abs() < 1e-12);
 

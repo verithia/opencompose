@@ -927,6 +927,23 @@ export const SYNTH_CATALOG: SynthCatalog = {
     },
     {
       "ids": [
+        "noise.pan"
+      ],
+      "label": "synth.param.pan",
+      "group": "amp",
+      "unit": "none",
+      "min": -1.0,
+      "max": 1.0,
+      "step": 0.01,
+      "default": 0.0,
+      "curve": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
         "voice.amp"
       ],
       "label": "synth.param.voice_amp",
@@ -2837,7 +2854,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "label": "synth.param.mod_destination",
           "unit": "none",
           "min": 0.0,
-          "max": 91.0,
+          "max": 93.0,
           "step": 1.0,
           "default": 0.0,
           "curve": "linear",
@@ -3845,6 +3862,16 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 91,
         "label": "Filter 2 Variation",
+        "status": "working"
+      },
+      {
+        "id": 92,
+        "label": "Sub Pan",
+        "status": "working"
+      },
+      {
+        "id": 93,
+        "label": "Noise Pan",
         "status": "working"
       }
     ]
@@ -5929,6 +5956,14 @@ export const SYNTH_CATALOG: SynthCatalog = {
     {
       "control": "noise.level",
       "destination": 36
+    },
+    {
+      "control": "sub.pan",
+      "destination": 92
+    },
+    {
+      "control": "noise.pan",
+      "destination": 93
     },
     {
       "control": "sub.level",

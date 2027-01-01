@@ -1016,6 +1016,8 @@ pub enum ModDestination {
     Macro8Value,
     FilterVariation,
     Filter2Variation,
+    SubPan,
+    NoisePan,
 }
 
 impl ModDestination {
@@ -1052,6 +1054,8 @@ impl ModDestination {
                 | Self::OscillatorCDetune
                 | Self::SubPitch
                 | Self::SubFineTune
+                | Self::SubPan
+                | Self::NoisePan
         )
     }
 }
@@ -1793,6 +1797,8 @@ pub struct SynthPatch {
     #[serde(default)]
     pub sub_contiguous_phase: bool,
     pub noise_level: f64,
+    #[serde(default)]
+    pub noise_pan: f64,
     /// Initial voice fader position, before matrix offsets and the FX rack.
     #[serde(default = "default_voice_amp")]
     pub voice_amp: f64,
@@ -2059,6 +2065,7 @@ impl Default for SynthPatch {
             sub_initial_phase: 0.0,
             sub_contiguous_phase: schema_discrete_default("sub.contiguous_phase") >= 0.5,
             noise_level: schema_dsp_default("noise.level"),
+            noise_pan: schema_discrete_default("noise.pan"),
             voice_amp: default_voice_amp(),
             squared_sustain_controls: false,
             gain: schema_dsp_default("output.gain"),
@@ -2636,6 +2643,7 @@ impl SynthPatch {
             "sub.initial_phase" => self.sub_initial_phase = value.clamp(0.0, 1.0),
             "sub.contiguous_phase" => self.sub_contiguous_phase = value >= 0.5,
             "noise.level" => self.noise_level = schema_dsp_clamp(name, value),
+            "noise.pan" => self.noise_pan = value.clamp(-1.0, 1.0),
             "output.gain" | "gain" => self.gain = schema_dsp_clamp(name, value),
             "amp.attack" | "attack" => self.attack = schema_dsp_clamp(name, value),
             "amp.decay" | "decay" => self.decay = schema_dsp_clamp(name, value),
@@ -4208,7 +4216,7 @@ fn mod_source_from_value(value: f64) -> ModSource {
 }
 
 /// Project-parameter destination order. Append entries to preserve stored ids.
-const MOD_DESTINATION_TABLE: [ModDestination; 92] = [
+const MOD_DESTINATION_TABLE: [ModDestination; 94] = [
     ModDestination::FilterCutoff,
     ModDestination::Pitch,
     ModDestination::OscillatorMix,
@@ -4301,6 +4309,8 @@ const MOD_DESTINATION_TABLE: [ModDestination; 92] = [
     ModDestination::Macro8Value,
     ModDestination::FilterVariation,
     ModDestination::Filter2Variation,
+    ModDestination::SubPan,
+    ModDestination::NoisePan,
 ];
 
 fn mod_destination_value(destination: ModDestination) -> Option<u8> {
@@ -5097,10 +5107,8 @@ impl EnvelopeCurve {
     }
 }
 
-/// The stack sends every non-centre unison voice to one side; width is the pan
-/// amount, so full width hard-pans every voice and odd counts keep a centre.
-/// Centre compensation keeps `table * level * master` at unity.
-fn sub_pan_gains(pan: f64) -> (f64, f64) {
+/// Pan a mono source while keeping each channel at unity at the centre.
+fn mono_source_pan_gains(pan: f64) -> (f64, f64) {
     let p = (pan.clamp(-1.0, 1.0) + 1.0) * 0.5;
     let comp = UNISON_PAN_BASIS * p * (1.0 - p);
     let centre = 0.5 + UNISON_PAN_BASIS * 0.25;
@@ -9024,6 +9032,8 @@ impl OpenSynth {
             let mut matrix_pitch = 0.0;
             let mut sub_pitch = 0.0;
             let mut sub_fine = 0.0;
+            let mut sub_pan = self.patch.sub_pan;
+            let mut noise_pan = self.patch.noise_pan;
             let mut controls = self.voice_controls;
             // Source-oscillator offsets, indexed by oscillator A/B/C.
             let mut source_density = [0.0f64; 3];
@@ -9046,6 +9056,8 @@ impl OpenSynth {
                             }
                             ModDestination::SubPitch => sub_pitch += value,
                             ModDestination::SubFineTune => sub_fine += value,
+                            ModDestination::SubPan => sub_pan += value,
+                            ModDestination::NoisePan => noise_pan += value,
                             ModDestination::OscillatorMix => controls.oscillator_mix += value,
                             ModDestination::Resonance => controls.resonance += value,
                             ModDestination::StereoWidth => controls.stereo_width += value,
@@ -9864,13 +9876,19 @@ impl OpenSynth {
             let signal_b_left = b_left * b_gain * (1.0 - pan_b.max(0.0));
             let signal_b_right = b_right * b_gain * (1.0 + pan_b.min(0.0));
             let sub_gain = sub_level * sub_level;
-            let (sub_left_gain, sub_right_gain) = sub_pan_gains(self.patch.sub_pan);
+            let (sub_left_gain, sub_right_gain) = mono_source_pan_gains(sub_pan);
             let signal_sub_left = sample_sub * sub_gain * sub_left_gain;
             let signal_sub_right = sample_sub * sub_gain * sub_right_gain;
             let c_gain = oscillator_c_level * oscillator_c_level;
             let signal_c_left = c_left * c_gain * (1.0 - pan_c.max(0.0));
             let signal_c_right = c_right * c_gain * (1.0 + pan_c.min(0.0));
             let signal_noise = noise * (noise_level * noise_level);
+            let signal_noise = if noise_pan == 0.0 {
+                [signal_noise; 2]
+            } else {
+                let (left, right) = mono_source_pan_gains(noise_pan);
+                [signal_noise * left, signal_noise * right]
+            };
             let signal_ring = ring * ring_mod_level;
             let sample = sample_frame
                 .map(|sample| [sample.left / velocity_gain, sample.right / velocity_gain]);
@@ -9963,7 +9981,7 @@ impl OpenSynth {
                     (1, Some([signal_b_left, signal_b_right])),
                     (4, Some([signal_sub_left, signal_sub_right])),
                     (2, Some([signal_c_left, signal_c_right])),
-                    (3, Some([signal_noise, signal_noise])),
+                    (3, Some(signal_noise)),
                     (0, Some([signal_ring, signal_ring])),
                 ];
                 let mut voice_buses = VoiceFxFrame::default();
@@ -10041,9 +10059,12 @@ impl OpenSynth {
             } else {
                 // Legacy global routing: all sources share the same filter path.
                 let mono_left =
-                    signal_b_left + signal_sub_left + signal_c_left + signal_noise + signal_ring;
-                let mono_right =
-                    signal_b_right + signal_sub_right + signal_c_right + signal_noise + signal_ring;
+                    signal_b_left + signal_sub_left + signal_c_left + signal_noise[0] + signal_ring;
+                let mono_right = signal_b_right
+                    + signal_sub_right
+                    + signal_c_right
+                    + signal_noise[1]
+                    + signal_ring;
                 voice_left = source_a[0] + mono_left;
                 voice_right = source_a[1] + mono_right;
                 if let Some(sample) = sample {

@@ -167,7 +167,12 @@ fn fx_type_labels_match_their_numeric_ids() {
 #[test]
 fn destination_abi_stops_where_the_catalog_says() {
     let ids = synth::synth_catalog().mod_destinations.options.len();
-    assert_eq!(ids, 92);
+    assert_eq!(ids, 94);
+    for (id, expected) in [(92.0, "SubPan"), (93.0, "NoisePan")] {
+        let mut patch = SynthPatch::default();
+        patch.set_param("mod.1.destination", id);
+        assert_eq!(as_json(&patch)["mod_routes"][0]["destination"], expected);
+    }
     for id in ids..ids + 5 {
         let mut patch = SynthPatch::default();
         patch.set_param("mod.1.destination", id as f64);

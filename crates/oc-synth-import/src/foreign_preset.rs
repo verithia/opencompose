@@ -642,6 +642,7 @@ impl ForeignPreset {
             patch.sub_contiguous_phase = flag(mode, "kParamContiguousPhase", false);
         }
         let noise = data.get("Oscillator3");
+        patch.noise_pan = oscillator_pan(noise);
         if enabled(noise, false) {
             let volume = plain_num(noise, "kParamVolume").unwrap_or(0.0625);
             patch.noise_level = volume.clamp(0.0, 1.0);
@@ -3027,6 +3028,8 @@ impl OscillatorRouteControl {
                 ModDestination::oscillator_pitch(index)
             }
             Self::FineTune => ModDestination::oscillator_fine_tune(index),
+            Self::Pan if index == 3 => Some(ModDestination::NoisePan),
+            Self::Pan if index == 4 => Some(ModDestination::SubPan),
             Self::Pan => ModDestination::oscillator_pan(index),
             Self::Detune => ModDestination::oscillator_detune(index),
         }
@@ -3077,6 +3080,7 @@ fn oscillator_route_control(module: &str, parameter: &str) -> Option<OscillatorR
         ("Global", "kParamMasterTuning") => Some(MasterTune),
         ("SubOsc", "kParamOctave") => Some(Octave),
         ("SubOsc", "kParamFine") => Some(FineTune),
+        ("NoiseOsc" | "SubOsc", "kParamPan") => Some(Pan),
         (
             "WTOsc" | "Oscillator" | "GranularOsc" | "SpectralOsc" | "SampleOsc" | "MultiSampleOsc",
             parameter,
@@ -3116,7 +3120,12 @@ fn oscillator_level_destination(instance: i64) -> Option<ModDestination> {
 
 fn mod_destination(module: &str, instance: i64, parameter: &str) -> Option<ModDestination> {
     if let Some(control) = oscillator_route_control(module, parameter) {
-        if module == "SubOsc" && instance != 4 {
+        if (module == "SubOsc" && instance != 4)
+            || (module == "NoiseOsc" && instance != 3)
+            || (matches!(control, OscillatorRouteControl::Pan)
+                && instance >= 3
+                && !matches!(module, "Oscillator" | "NoiseOsc" | "SubOsc"))
+        {
             return None;
         }
         return control.destination(instance);
@@ -8185,6 +8194,56 @@ mod tests {
         let quiet = assert_gain(&patch, 64, ((0.75f64 - 0.5) * 64.0 / 127.0).powi(2));
         let ratio = rms(&quiet[480..800]) / rms(&loud[480..800]);
         assert!((ratio - (64.0f64 / 127.0).powi(2)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn import_noise_and_sub_pan_routes_preserve_source_scope_and_pcm() {
+        let render = |patch, velocity| {
+            let mut synth = oc_synth_core::synth::OpenSynth::new(patch);
+            synth.note_on(0, 60, velocity);
+            (0..1024)
+                .map(|_| synth.next_stereo(48_000))
+                .collect::<Vec<_>>()
+        };
+        for (slot, family, destination) in [
+            (3, "NoiseOsc", ModDestination::NoisePan),
+            (4, "SubOsc", ModDestination::SubPan),
+        ] {
+            for destination_family in ["Oscillator", family] {
+                let mut data = json!({
+                    "Oscillator0": {"plainParams": {"kParamEnable": 0.0}},
+                    "Macro0": {"plainParams": {"kParamValue": 100.0}},
+                    "ModSlot0": {
+                        "source": [25, 16], "destModuleTypeString": destination_family,
+                        "destModuleID": slot, "destModuleParamName": "kParamPan",
+                        "plainParams": {"kParamAmount": 100.0},
+                    }
+                });
+                data[format!("Oscillator{slot}")] = json!({
+                    "plainParams": {"kParamEnable": 1.0, "kParamVolume": 0.5}
+                });
+                let mut diagnostics = ImportDiagnostics::default();
+                let patch =
+                    synthetic_preset(data.clone()).to_synth_patch_diagnosed(None, &mut diagnostics);
+                assert_eq!(patch.mod_routes.len(), 1);
+                assert_eq!(patch.mod_routes[0].destination, destination);
+                assert_eq!(patch.mod_routes[0].auxiliary, Some(ModSource::Velocity));
+                let output = render(patch.clone(), 127);
+                assert!(output.iter().all(|[left, _]| *left == 0.0));
+                assert!(output.iter().any(|[_, right]| right.abs() > 0.001));
+
+                data.as_object_mut().unwrap().remove("ModSlot0");
+                data[format!("Oscillator{slot}")]["plainParams"]["kParamPan"] = json!(50.0);
+                let expected = render(synthetic_preset(data.clone()).to_synth_patch(None), 127);
+                assert_eq!(output, expected);
+                data[format!("Oscillator{slot}")]["plainParams"]["kParamPan"] =
+                    json!(50.0 * 64.0 / 127.0);
+                let expected = render(synthetic_preset(data).to_synth_patch(None), 64);
+                let scaled = render(patch, 64);
+                assert_eq!(scaled, expected);
+                assert!(scaled.iter().any(|[left, _]| left.abs() > 0.001));
+            }
+        }
     }
 
     #[test]
