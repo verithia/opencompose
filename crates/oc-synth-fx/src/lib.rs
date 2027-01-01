@@ -243,6 +243,7 @@ impl SynthFxType {
                 ("mix", 1.0),
                 ("limiter", 1.0),
                 ("level_out", 1.0),
+                ("import_gain_range", 0.0),
             ],
             SynthFxType::Eq3 => &[
                 ("low_freq", 250.0),
@@ -856,7 +857,7 @@ fn live_fx_parameter(fx_type: SynthFxType, name: &str) -> Option<LiveFxParameter
                 SynthFxType::Multiband,
                 "band_count" | "slope" | "phase_mode" | "crossover_1" | "crossover_2"
             )
-            | (_, "count1" | "count2" | "count3")
+            | (_, "count1" | "count2" | "count3" | "import_gain_range")
     ) {
         return None;
     }
@@ -1629,11 +1630,20 @@ impl CompressorState {
         }
         self.cached = *values;
         self.configured = true;
+        let imported = uses_imported_gain_range(SynthFxType::Compressor, values);
         for (slot, (name, _)) in SynthFxType::Compressor.default_params().iter().enumerate() {
             if *name == "level_out" {
                 continue;
             }
-            compander.set_param(name, clamp_static_gain(name, values[slot]));
+            let value = values[slot];
+            compander.set_param(
+                name,
+                if imported {
+                    value
+                } else {
+                    clamp_static_gain(name, value)
+                },
+            );
         }
     }
 
@@ -1733,9 +1743,12 @@ impl MultibandState {
     }
 }
 
-/// Largest static gain a compressor make-up or band-gain control may add
-/// (+12 dB). The ceiling bounds the makeup each stage can contribute to a
-/// series of effects. See `docs/synth-levels.md`.
+fn uses_imported_gain_range(fx_type: SynthFxType, values: &[f64; MAX_FX_VALUE_SLOTS]) -> bool {
+    fx_param_slot(fx_type, "import_gain_range").is_some_and(|slot| values[slot] >= 0.5)
+}
+
+/// Largest static gain a native rack compressor may add per gain control
+/// (+12 dB). The ceiling bounds what each stage adds to a series of effects.
 const MAX_FX_STATIC_GAIN_DB: f64 = 12.0;
 
 /// Clamp the gain-bearing compressor parameters. `makeup` is a make-up gain and
@@ -4311,7 +4324,7 @@ impl SynthFxChain {
     /// Update one live parameter without touching its base value. The module
     /// palette is fixed, so this never grows a vector on the audio thread.
     pub fn set_module_param(&mut self, index: usize, name: &str, value: f64) {
-        if !value.is_finite() || index >= self.count {
+        if !value.is_finite() || index >= self.count || name == "import_gain_range" {
             return;
         }
         let module = &mut self.modules[index];

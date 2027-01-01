@@ -33,7 +33,13 @@ x ──► 3-band crossover (120 Hz, 2.5 kHz) ──► RMS detector + static g
 - The wet signal is the sum of the three bands. `mix` is the rack's shared
   linear crossfade (`dry = 1 − mix`, `wet = mix`); the limiter is after the
   crossfade, so wet 0 is a delayed dry pass, not a bit-exact bypass.
-- The limiter delay is the module's reported latency (§5).
+- The limiter delay is the module's reported latency (§5). Native rack
+  compressors enable this limiter by default. Imported single-band
+  compressors start with it disabled and contribute zero lookahead latency.
+  You can enable it explicitly in the rack state. The synth master ceiling
+  still applies after the rack.
+- Imported compressors retain authored wet make-up and band trims within
+  ±24 dB. The native rack uses a ±12 dB safety range for these gains.
 
 ## 2. Crossover flatness
 

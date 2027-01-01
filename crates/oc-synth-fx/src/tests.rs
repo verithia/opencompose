@@ -1450,6 +1450,48 @@ fn compressor_makeup_stays_in_decibels() {
     assert!((last.1 + 0.1995).abs() < 1e-3);
 }
 
+#[test]
+fn dynamics_preserve_native_and_imported_gain_ranges() {
+    let fx_type = SynthFxType::Compressor;
+    assert!(!SynthFxChain::supports_live_parameter(
+        fx_type,
+        "import_gain_range"
+    ));
+    let mut fx = SynthFx::new(fx_type);
+    fx.set_param("ratio", 1.0);
+    fx.set_param("limiter", 0.0);
+    fx.set_param("mix", 1.0);
+    let mut chain = SynthFxChain::new();
+    let mut measure = |fx: &SynthFx| {
+        chain.sync_from_patch(std::slice::from_ref(fx));
+        chain.reset();
+        let mut last = [0.0; 2];
+        let operations = crate::test_alloc::operations(|| {
+            for _ in 0..4_800 {
+                last = chain.process(0.01, -0.01, 48_000.0);
+            }
+        });
+        assert_eq!(operations, 0);
+        last[0]
+    };
+    let reference = measure(&fx);
+
+    fx.set_param("makeup", 30.0);
+    let native_db = 20.0 * (measure(&fx) / reference).log10();
+    assert!((native_db - 12.0).abs() < 1e-4);
+    fx.set_param("import_gain_range", 1.0);
+    let imported_db = 20.0 * (measure(&fx) / reference).log10();
+    assert!((imported_db - 24.0).abs() < 1e-4);
+
+    fx.set_param("makeup", 0.0);
+    fx.set_param("band1_gain", -19.5);
+    let imported_db = 20.0 * (measure(&fx) / reference).log10();
+    assert!((imported_db + 19.5).abs() < 1e-4);
+    fx.set_param("import_gain_range", 0.0);
+    let native_db = 20.0 * (measure(&fx) / reference).log10();
+    assert!((native_db + 12.0).abs() < 1e-4);
+}
+
 fn rms_of(samples: &[f64]) -> f64 {
     (samples.iter().map(|value| value * value).sum::<f64>() / samples.len() as f64).sqrt()
 }

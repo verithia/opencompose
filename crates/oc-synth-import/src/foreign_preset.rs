@@ -4421,6 +4421,10 @@ fn preset_fx_params(
             );
         }
         SynthFxType::Compressor => {
+            // The preset has no lookahead output limiter. Native rack modules
+            // keep the limiter enabled by default.
+            set("limiter", Some(0.0));
+            set("import_gain_range", Some(1.0));
             // Crossovers default to the stored 120 Hz / 2.5 kHz pair; a
             // module that stores its own pair overrides them.
             set(
@@ -7712,7 +7716,16 @@ mod tests {
         assert!((fx.param("makeup").unwrap() - 6.0206).abs() < 0.01);
         assert_eq!(fx.param("mix"), Some(1.0));
         assert_eq!(fx.param("band2_gain"), Some(3.5));
-        assert_eq!(fx.param("limiter"), Some(1.0));
+        assert_eq!(fx.param("limiter"), Some(0.0));
+        assert_eq!(patch.fx[1].param("limiter"), Some(0.0));
+        assert_eq!(fx.param("import_gain_range"), Some(1.0));
+        assert_eq!(patch.fx_latency_samples(48_000), 0);
+        let mut explicit = patch.clone();
+        explicit.fx[0].set_param("limiter", 1.0);
+        assert_eq!(
+            explicit.fx_latency_samples(48_000),
+            oc_dsp::compander::lookahead_samples(48_000.0),
+        );
         // One deduplicated warning for the two unmapped compensation flags.
         let warning = diagnostics
             .warnings()
