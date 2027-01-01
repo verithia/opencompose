@@ -1475,6 +1475,8 @@ fn fx_param_from_value(value: f64) -> FxParam {
     FxParam::ALL.get(index).copied().unwrap_or_default()
 }
 
+const FULL_SWEEP_FX_PARAMS: [FxParam; 3] = [FxParam::Cutoff, FxParam::Freq1, FxParam::Freq2];
+
 /// A live depth multiplier for an effect-rack modulation route.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -6590,7 +6592,7 @@ impl OpenSynth {
                 parameter: FxParam::Wet,
                 amount: 0.0,
                 bipolar: false,
-                full_filter_cutoff: false,
+                full_frequency_index: None,
                 auxiliary_row: None,
             }),
             compiled_fx_mod_route_count: 0,
@@ -8238,8 +8240,13 @@ impl OpenSynth {
                 amount: route.amount,
                 bipolar: route.bipolar,
                 auxiliary_row: route.auxiliary.as_ref().map(|_| route_index as u8),
-                full_filter_cutoff: route.parameter == FxParam::Cutoff
-                    && module.filter_cutoff == fx::RackFilterCutoff::FullRange,
+                full_frequency_index: FULL_SWEEP_FX_PARAMS
+                    .iter()
+                    .position(|parameter| {
+                        *parameter == route.parameter
+                            && module.filter_cutoff == fx::RackFilterCutoff::FullRange
+                    })
+                    .map(|index| index as u8),
             };
             self.compiled_fx_mod_route_count += 1;
             self.fx_mod_source_mask |= 1 << (route.source as u32);
@@ -8335,7 +8342,7 @@ impl OpenSynth {
         self.fx_chain.reset_modulation();
         let sources = self.fx_modulation_sources();
         let mut output_offsets = [None; fx::MAX_SYNTH_FX];
-        let mut cutoff_offsets = [None; fx::MAX_SYNTH_FX];
+        let mut frequency_offsets = [[None; fx::MAX_SYNTH_FX]; FULL_SWEEP_FX_PARAMS.len()];
         for route_index in 0..self.compiled_fx_mod_route_count {
             let route = self.compiled_fx_mod_routes[route_index];
             let source_enum = MOD_SOURCE_TABLE[route.source as usize];
@@ -8356,8 +8363,8 @@ impl OpenSynth {
                     )
                 });
             let offset = source * depth * route.amount;
-            if route.full_filter_cutoff {
-                *cutoff_offsets[fx_index].get_or_insert(0.0) += offset;
+            if let Some(index) = route.full_frequency_index {
+                *frequency_offsets[usize::from(index)][fx_index].get_or_insert(0.0) += offset;
             } else if route.parameter == FxParam::LevelOut {
                 // Add every route in the fader coordinate before clamping or squaring.
                 *output_offsets[fx_index].get_or_insert(0.0) += offset;
@@ -8372,16 +8379,20 @@ impl OpenSynth {
                 }
             }
         }
-        let name = FxParam::Cutoff.native_name();
-        for (index, offset) in cutoff_offsets.into_iter().enumerate() {
-            if let Some(offset) = offset
-                && let Some(base) = self.fx_chain.module_value(index, name)
-            {
-                self.fx_chain.set_module_param(
-                    index,
-                    name,
-                    fx::RackFilterCutoff::FullRange.modulated_cutoff(base, offset),
-                );
+        for (parameter, offsets) in FULL_SWEEP_FX_PARAMS.into_iter().zip(frequency_offsets) {
+            let name = parameter.native_name();
+            for (index, offset) in offsets.into_iter().enumerate() {
+                if let Some(offset) = offset
+                    && let Some(base) = self.fx_chain.module_value(index, name)
+                {
+                    let frequency = if parameter == FxParam::Cutoff {
+                        fx::RackFilterCutoff::FullRange.modulated_cutoff(base, offset)
+                    } else {
+                        let (min, max) = parameter.range();
+                        (base * (max / min).powf(offset)).clamp(min, max)
+                    };
+                    self.fx_chain.set_module_param(index, name, frequency);
+                }
             }
         }
         let name = FxParam::LevelOut.native_name();
@@ -11368,7 +11379,7 @@ struct CompiledFxModRoute {
     parameter: FxParam,
     amount: f64,
     bipolar: bool,
-    full_filter_cutoff: bool,
+    full_frequency_index: Option<u8>,
     // The authored route owns its curve. Keep only a bounded row index here.
     auxiliary_row: Option<u8>,
 }

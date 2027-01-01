@@ -10,6 +10,7 @@ overlapping repeats.
 | Distortion | Drive and tone feed an oversampled cascade of nonlinear stages. The mix aligns the dry path to the shaper's group delay. |
 | Chorus | Modulated taps move in opposite directions. Summing taps at different delays spreads the comb response and adds movement. |
 | Compressor | The detector tracks the input envelope. Threshold and ratio set the target gain, attack and release smooth its motion, and the module applies output gain after the dynamics stage. |
+| EQ | Imported frequency routes move the two bands through the EQ's logarithmic 20 Hz to 20 kHz control range. Offsets to each band add before the frequency reaches an endpoint. |
 | Delay | Fractional delay taps follow the delay time. Feedback filters shape successive repeats, and the mix controls the direct and delayed signals. |
 
 The rack adds the algorithmic delays of inserts in series. At a split or

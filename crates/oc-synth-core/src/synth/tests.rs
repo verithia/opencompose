@@ -11394,3 +11394,53 @@ fn full_range_rack_cutoff_accumulates_offsets_before_clamping() {
     synth.next_stereo(48_000);
     assert_eq!(synth.fx_chain.module_value(0, "cutoff"), Some(10_000.0));
 }
+
+#[test]
+fn full_range_eq_sweeps_each_frequency_in_its_own_control_domain() {
+    let mut effect = SynthFx::new(SynthFxType::Eq3);
+    effect.set_param("type2", 2.0);
+    effect.set_param("low_freq", 200.0);
+    effect.set_param("high_freq", 100.0);
+    let mut patch = SynthPatch {
+        fx: vec![effect],
+        ..SynthPatch::default()
+    };
+    patch.macros[0] = 1.0;
+    for (parameter, amount) in [
+        (FxParam::Freq1, -0.125),
+        (FxParam::Freq2, 0.9),
+        (FxParam::Freq2, -0.65),
+    ] {
+        patch.fx_mod_routes.push(FxModRoute {
+            source: ModSource::Macro1,
+            parameter,
+            amount,
+            ..FxModRoute::default()
+        });
+    }
+    let render = |mut patch: SynthPatch, domain| {
+        patch.fx[0].filter_cutoff = domain;
+        let mut synth = OpenSynth::new(patch);
+        synth.note_on(0, 69, 96);
+        synth.next_stereo(48_000);
+        let low = synth.fx_chain.module_value(0, "low_freq").unwrap();
+        let high = synth.fx_chain.module_value(0, "high_freq").unwrap();
+        let energy: f64 = (0..9_600)
+            .map(|_| {
+                let [left, right] = synth.next_stereo(48_000);
+                f64::from(left).powi(2) + f64::from(right).powi(2)
+            })
+            .sum();
+        (low, high, energy)
+    };
+    let (native_low, native_high, native_energy) =
+        render(patch.clone(), fx::RackFilterCutoff::Native);
+    let (full_low, full_high, full_energy) = render(patch, fx::RackFilterCutoff::FullRange);
+    let ratio = 20_000.0_f64 / 20.0;
+    assert!((full_low - 200.0 * ratio.powf(-0.125)).abs() < 1e-9);
+    assert!((full_high - 100.0 * ratio.powf(0.25)).abs() < 1e-9);
+    assert!((native_low - 200.0 * 2.0_f64.powf(-0.5)).abs() < 1e-9);
+    assert!((native_high - 200.0).abs() < 1e-9);
+    assert!(native_energy > 0.0);
+    assert!(full_energy > 2.0 * native_energy);
+}

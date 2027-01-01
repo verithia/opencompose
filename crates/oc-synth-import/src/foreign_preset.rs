@@ -1371,9 +1371,12 @@ impl ForeignPreset {
             import_fx_mod_routes(data, &imported_fx, &available_path_outputs, diagnostics);
         patch.fx = imported_fx.modules;
         for route in &patch.fx_mod_routes {
-            if route.parameter == FxParam::Cutoff
-                && let Some(module) = patch.fx.get_mut(route.fx_index)
-                && module.fx_type == SynthFxType::Filter
+            if let Some(module) = patch.fx.get_mut(route.fx_index)
+                && matches!(
+                    (module.fx_type, route.parameter),
+                    (SynthFxType::Filter, FxParam::Cutoff)
+                        | (SynthFxType::Eq3, FxParam::Freq1 | FxParam::Freq2)
+                )
             {
                 module.filter_cutoff = RackFilterCutoff::FullRange;
             }
@@ -7189,6 +7192,31 @@ mod tests {
                 warning.class == format!("voice-filter-model:{id}")
                     && warning.message.contains("variation control is unavailable")
             }));
+        }
+    }
+
+    #[test]
+    fn source_backed_eq_uses_the_full_sweep_for_each_frequency_destination() {
+        for (key, parameter) in [
+            ("kParamFreq1", FxParam::Freq1),
+            ("kParamFreq2", FxParam::Freq2),
+        ] {
+            let patch = synthetic_preset(json!({
+                "FXRack0": {"FX": [{"FXEQ": {"plainParams": {
+                    "kParamFreq1": 120.0, "kParamFreq2": 600.0
+                }}}]},
+                "ModSlot0": {
+                    "source": [25, 0], "destModuleTypeString": "FXEQ",
+                    "destModuleID": 0, "destModuleParamName": key,
+                    "plainParams": {"kParamAmount": 25.0}
+                }
+            }))
+            .to_synth_patch(None);
+            let restored: SynthPatch =
+                serde_json::from_value(serde_json::to_value(&patch).unwrap()).unwrap();
+            assert_eq!(restored.fx[0].filter_cutoff, RackFilterCutoff::FullRange);
+            assert_eq!(restored.fx_mod_routes[0].parameter, parameter);
+            assert_eq!(restored.fx_mod_routes[0].amount, 0.25);
         }
     }
 
