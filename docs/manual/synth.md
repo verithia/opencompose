@@ -332,7 +332,9 @@ measured slope of each family are in
 | Env 3 | `env3.attack`, `.decay`, `.sustain`, `.release`, `.curve` |
 | Env 4 | `env4.attack`, `.decay`, `.sustain`, `.release`, `.curve` |
 
-`curve` bends every stage of its envelope. The amplitude attack has a 1 ms floor,
+The shared `curve` control bends every stage of its envelope. Imported patches
+can carry separate attack, decay and release curves. Setting `curve` applies
+the shared shape to all three stages. The amplitude attack has a 1 ms floor,
 so a zero attack still starts from silence. The modulation envelopes keep
 instant attacks. See [Modulation](../modulation.md).
 

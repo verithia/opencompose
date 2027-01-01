@@ -134,6 +134,9 @@ impl SynthPatch {
             if p.squared_sustain_controls {
                 return Err("squared sustain controls require a native state document".into());
             }
+            if p.envelope_stage_curves.iter().any(Option::is_some) {
+                return Err("independent envelope stages require a native state document".into());
+            }
             if p.source_filter_routes.is_some() || p.voice_fx_routing.is_some() {
                 return Err("per-source signal routes require a native state document".into());
             }
@@ -190,7 +193,7 @@ impl SynthPatch {
             "noise.level" => noise_level, "noise.pan" => noise_pan, "output.gain" => gain, "voice.amp" => voice_amp,
             "velocity.to_amp" => velocity_to_amp,
             "amp.attack" => attack, "amp.decay" => decay, "amp.sustain" => sustain,
-            "amp.release" => release, "amp.curve" => amp_curve, "amp.damping" => amp_damping,
+            "amp.release" => release, "amp.damping" => amp_damping,
             "unison.detune" => detune_cents,
             "unison.voices" => unison_voices, "unison.width" => stereo_width,
             "filter.cutoff" => filter_cutoff, "filter.resonance" => filter_resonance,
@@ -206,13 +209,10 @@ impl SynthPatch {
             "filter.env.amount" => filter_envelope_amount,
             "filter_env.attack" => filter_attack, "filter_env.decay" => filter_decay,
             "filter_env.sustain" => filter_sustain, "filter_env.release" => filter_release,
-            "filter_env.curve" => filter_curve,
             "env3.attack" => env3_attack, "env3.decay" => env3_decay,
             "env3.sustain" => env3_sustain, "env3.release" => env3_release,
-            "env3.curve" => env3_curve,
             "env4.attack" => env4_attack, "env4.decay" => env4_decay,
             "env4.sustain" => env4_sustain, "env4.release" => env4_release,
-            "env4.curve" => env4_curve,
             "lfo.rate" => lfo_rate,
             "lfo.pitch" => lfo_pitch_cents,
             "lfo.division" => lfo_division, "step.rate" => step_rate,
@@ -409,6 +409,21 @@ impl SynthPatch {
                     format!("{prefix}.{field}"),
                     oc_dsl::ast::ParamValue::Number(value),
                 ));
+            }
+        }
+        // Source-backed projects restore independent stages from the source.
+        // Applying a shared control would replace those curves.
+        for ((name, amount), stages) in [
+            ("amp.curve", p.amp_curve),
+            ("filter_env.curve", p.filter_curve),
+            ("env3.curve", p.env3_curve),
+            ("env4.curve", p.env4_curve),
+        ]
+        .into_iter()
+        .zip(p.envelope_stage_curves)
+        {
+            if stages.is_none() {
+                values.push((name.to_string(), oc_dsl::ast::ParamValue::Number(amount)));
             }
         }
         Ok(values)
@@ -644,6 +659,15 @@ pub(super) fn validate_signal_patch(p: &SynthPatch) -> Result<(), String> {
     range!(0.0, 20.0; env3_release, env4_release);
     range!(0.0, 1.0; env3_sustain, env4_sustain);
     range!(-1.0, 1.0; env3_curve, env4_curve);
+    let curve_range = super::BIPOLAR_MODULATION;
+    for stages in p.envelope_stage_curves.iter().flatten() {
+        if [stages.attack, stages.decay, stages.release]
+            .into_iter()
+            .any(|amount| !(curve_range.min..=curve_range.max).contains(&amount))
+        {
+            return Err("out-of-range independent envelope curve".into());
+        }
+    }
     range!(0.0, 100.0; detune_cents);
     range!(8.0, 22050.0; filter_cutoff, filter2_cutoff);
     range!(-8.0, 8.0; filter_envelope_amount);
@@ -1178,6 +1202,31 @@ mod tests {
         v["patch"]["polyphony"] = serde_json::json!(16);
         v["patch"].as_object_mut().unwrap().remove("gain");
         assert!(PatchDocument::from_json(&serde_json::to_vec(&v).unwrap()).is_err());
+    }
+
+    #[test]
+    fn independent_envelope_stages_round_trip_in_native_state_and_source_backed_projects() {
+        let mut doc = document();
+        let curves = super::super::EnvelopeStageCurves {
+            attack: 0.0,
+            decay: 0.5,
+            release: -0.25,
+        };
+        doc.patch.envelope_stage_curves[1] = Some(curves);
+        let decoded = PatchDocument::from_json(&doc.to_json().unwrap()).unwrap();
+        assert_eq!(decoded.patch.envelope_stage_curves[1], Some(curves));
+        assert!(decoded.to_ocp_params().is_err());
+        let params = decoded.patch.to_project_params().unwrap();
+        assert!(params.iter().all(|(name, _)| name != "filter_env.curve"));
+        assert!(params.iter().any(|(name, _)| name == "amp.curve"));
+        let mut reloaded = doc.patch.clone();
+        reloaded.try_apply_params(&params).unwrap();
+        assert_eq!(reloaded.envelope_stage_curves[1], Some(curves));
+
+        for invalid in [f64::NAN, f64::INFINITY, -1.01] {
+            doc.patch.envelope_stage_curves[1].as_mut().unwrap().decay = invalid;
+            assert!(doc.to_json().is_err());
+        }
     }
 
     #[test]

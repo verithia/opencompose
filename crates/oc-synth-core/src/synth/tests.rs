@@ -3829,10 +3829,8 @@ fn envelope_curves_change_shape_without_changing_stage_duration() {
     let mut fast_stage = EnvStage::Attack;
     let mut fast_level = 0.0;
     let mut fast_phase = 0.0;
-    let mut slow_curve = EnvelopeCurve::default();
-    slow_curve.rebuild(-1.0);
-    let mut fast_curve = EnvelopeCurve::default();
-    fast_curve.rebuild(1.0);
+    let slow_curve = EnvelopeCurves::new(-1.0, None);
+    let fast_curve = EnvelopeCurves::new(1.0, None);
     let steps = EnvelopeStageSteps::new(1.0, 0.1, 0.5, 0.2, 100.0);
     for _ in 0..50 {
         assert!(tick_envelope(
@@ -3876,6 +3874,87 @@ fn envelope_curves_change_shape_without_changing_stage_duration() {
     assert_eq!(fast_stage, EnvStage::Decay);
     assert_eq!(slow_level, 1.0);
     assert_eq!(fast_level, 1.0);
+}
+
+#[test]
+fn independent_envelope_curves_shape_decay_and_release_without_affecting_attack() {
+    let native = SynthPatch {
+        oscillator_a_waveform: Waveform::Sine,
+        oscillator_a_level: 1.0,
+        unison_voices: 1,
+        filter_wet: 0.0,
+        attack: 0.125,
+        decay: 0.25,
+        sustain: 0.25,
+        release: 0.25,
+        amp_curve: 0.0,
+        amp_damping: 0.0,
+        ..Default::default()
+    };
+    let serialized = serde_json::to_value(&native).unwrap();
+    assert!(serialized.get("envelope_stage_curves").is_none());
+    let mut split = native.clone();
+    split.envelope_stage_curves[0] = Some(EnvelopeStageCurves {
+        attack: 0.0,
+        decay: 0.8,
+        release: -0.8,
+    });
+    let serialized = serde_json::to_value(&split).unwrap();
+    let split: SynthPatch = serde_json::from_value(serialized).unwrap();
+    assert_eq!(split.envelope_stage_curves[0].unwrap().release, -0.8);
+
+    const SAMPLE_RATE: u32 = 8192;
+    let mut shared = OpenSynth::new(native.clone());
+    let mut independent = OpenSynth::new(split.clone());
+    for synth in [&mut shared, &mut independent] {
+        synth.note_on(0, 72, 127);
+    }
+    for _ in 0..1024 {
+        assert_eq!(
+            independent.next_stereo(SAMPLE_RATE),
+            shared.next_stereo(SAMPLE_RATE)
+        );
+    }
+    for synth in [&shared, &independent] {
+        assert_eq!(synth.voices[0].amplitude_stage, EnvStage::Decay);
+        assert_eq!(synth.voices[0].amplitude_level, 1.0);
+    }
+
+    let mut energy_ratio = |frames, releases: bool| {
+        let mut shared_energy = 0.0;
+        let mut independent_energy = 0.0;
+        for _ in 0..frames {
+            shared_energy += f64::from(shared.next_stereo(SAMPLE_RATE)[0]).powi(2);
+            independent_energy += f64::from(independent.next_stereo(SAMPLE_RATE)[0]).powi(2);
+        }
+        for synth in [&mut shared, &mut independent] {
+            if releases {
+                assert!(synth.voices.is_empty());
+            } else {
+                assert_eq!(synth.voices[0].amplitude_stage, EnvStage::Sustain);
+                assert_eq!(synth.voices[0].amplitude_level, 0.25);
+                synth.note_off(0, 72);
+            }
+        }
+        independent_energy / shared_energy
+    };
+    assert!(energy_ratio(2048, false) < 0.5);
+    assert!(energy_ratio(2048, true) > 1.5);
+
+    let mut edited = OpenSynth::new(split);
+    let mut shared = OpenSynth::new(native);
+    edited.set_param("amp.curve", -0.25);
+    shared.set_param("amp.curve", -0.25);
+    assert!(edited.patch.envelope_stage_curves[0].is_none());
+    for synth in [&mut shared, &mut edited] {
+        synth.note_on(0, 72, 127);
+    }
+    for _ in 0..3072 {
+        assert_eq!(
+            edited.next_stereo(SAMPLE_RATE),
+            shared.next_stereo(SAMPLE_RATE)
+        );
+    }
 }
 
 #[test]

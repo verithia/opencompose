@@ -45,12 +45,12 @@ use oc_synth_core::synth::filter_id::{mode as filter_mode, model as filter_model
 use oc_synth_core::synth::granular::{GrainWindow, GranularPatch};
 use oc_synth_core::synth::spectral::{SpectralPatch, SpectralWarp};
 use oc_synth_core::synth::{
-    CustomWavetable, FilterMode, FilterModel, FilterRouting, FxAuxiliary, FxModRoute, FxParam,
-    LFO_POINT_BUSES, LfoPointAssignment, LfoPointAxis, LfoRateState, LfoSettings, LfoShape,
-    LfoShapeType, LfoSyncGrid, MacroRouteError, MacroRouteGraph, ModDestination, ModRoute,
-    ModSource, NoteRatioPitch, SourceFilterRoute, SourceFilterTarget, SubShape, SynthFx,
-    SynthFxType, SynthPatch, VoiceFxRoute, VoiceFxRouting, VoiceOutput, VoiceSendTarget, WarpMode,
-    Waveform, mod_source_is_bipolar, modulation_auxiliary_depth,
+    CustomWavetable, EnvelopeStageCurves, FilterMode, FilterModel, FilterRouting, FxAuxiliary,
+    FxModRoute, FxParam, LFO_POINT_BUSES, LfoPointAssignment, LfoPointAxis, LfoRateState,
+    LfoSettings, LfoShape, LfoShapeType, LfoSyncGrid, MacroRouteError, MacroRouteGraph,
+    ModDestination, ModRoute, ModSource, NoteRatioPitch, SourceFilterRoute, SourceFilterTarget,
+    SubShape, SynthFx, SynthFxType, SynthPatch, VoiceFxRoute, VoiceFxRouting, VoiceOutput,
+    VoiceSendTarget, WarpMode, Waveform, mod_source_is_bipolar, modulation_auxiliary_depth,
 };
 use oc_synth_fx::{MAX_SYNTH_FX, RackFilterCutoff, RackFilterSlope};
 
@@ -742,43 +742,37 @@ impl ForeignPreset {
         patch.filter_routing = detect_filter_routing(data);
 
         // ---- envelopes ---------------------------------------------------
-        let (a_attack, a_decay, a_sustain, a_release, _) = envelope(data, 0);
-        patch.attack = a_attack;
-        patch.decay = a_decay;
-        // the preset Env 1 stores the control value; its signal is amplitude gain.
+        let [amp, filter, env3, env4] = std::array::from_fn(|index| envelope(data, index));
+        patch.attack = amp.attack;
+        patch.decay = amp.decay;
+        // Amplitude and filter sustain signals are the square of the controls.
         patch.squared_sustain_controls = true;
-        patch.sustain = (a_sustain * a_sustain).clamp(0.0, 1.0);
-        patch.release = a_release;
-        // The amp shape is dominated by its decay stage. The engine has one
-        // shared curve, so use Curve2 (decay) rather than Curve1 (attack).
-        let amp_curve = (plain_num(data.get("Env0"), "kParamCurve2").unwrap_or(50.0) - 50.0) / 50.0;
-        patch.amp_curve = amp_curve.clamp(-1.0, 1.0);
+        patch.sustain = amp.sustain * amp.sustain;
+        patch.release = amp.release;
+        patch.amp_curve = amp.curves.decay;
 
-        let (f_attack, f_decay, f_sustain, f_release, f_curve) = envelope(data, 1);
-        patch.filter_attack = f_attack;
-        patch.filter_decay = f_decay;
-        // Like the amplitude envelope, the filter envelope's signal is the
-        // square of the stored sustain control.
-        patch.filter_sustain = (f_sustain * f_sustain).clamp(0.0, 1.0);
-        patch.filter_release = f_release;
-        patch.filter_curve = f_curve;
+        patch.filter_attack = filter.attack;
+        patch.filter_decay = filter.decay;
+        patch.filter_sustain = filter.sustain * filter.sustain;
+        patch.filter_release = filter.release;
+        patch.filter_curve = filter.curves.attack;
 
-        // the preset Env 2 and Env 3 are the two free modulation envelopes. They
-        // keep the raw control sustain (only Env 1 has the squared amplitude
-        // signal) and use `kParamCurve1` for the normalized curve amount.
-        let (e3_attack, e3_decay, e3_sustain, e3_release, e3_curve) = envelope(data, 2);
-        patch.env3_attack = e3_attack;
-        patch.env3_decay = e3_decay;
-        patch.env3_sustain = e3_sustain;
-        patch.env3_release = e3_release;
-        patch.env3_curve = e3_curve;
+        patch.env3_attack = env3.attack;
+        patch.env3_decay = env3.decay;
+        patch.env3_sustain = env3.sustain;
+        patch.env3_release = env3.release;
+        patch.env3_curve = env3.curves.attack;
 
-        let (e4_attack, e4_decay, e4_sustain, e4_release, e4_curve) = envelope(data, 3);
-        patch.env4_attack = e4_attack;
-        patch.env4_decay = e4_decay;
-        patch.env4_sustain = e4_sustain;
-        patch.env4_release = e4_release;
-        patch.env4_curve = e4_curve;
+        patch.env4_attack = env4.attack;
+        patch.env4_decay = env4.decay;
+        patch.env4_sustain = env4.sustain;
+        patch.env4_release = env4.release;
+        patch.env4_curve = env4.curves.attack;
+
+        patch.envelope_stage_curves = [amp, filter, env3, env4].map(|envelope| {
+            let curves = envelope.curves;
+            (curves.attack != curves.decay || curves.attack != curves.release).then_some(curves)
+        });
 
         // ---- LFO 1 --------------------------------------------------------
         // LFO0 keeps the original flat `lfo_*` fields; LFO1..LFO9 are stored in
@@ -2699,22 +2693,36 @@ fn source_filter_routes(data: &Value, required: bool) -> Option<[SourceFilterRou
     Some(routes)
 }
 
-fn envelope(data: &Value, index: usize) -> (f64, f64, f64, f64, f64) {
+struct ImportedEnvelope {
+    attack: f64,
+    decay: f64,
+    sustain: f64,
+    release: f64,
+    curves: EnvelopeStageCurves,
+}
+
+fn envelope(data: &Value, index: usize) -> ImportedEnvelope {
     let module = data.get(format!("Env{index}"));
-    let attack = plain_num(module, "kParamAttack")
-        .unwrap_or(if index == 0 { 0.001 } else { 0.0005 })
-        .clamp(0.0, 10.0);
-    let decay = plain_num(module, "kParamDecay")
-        .unwrap_or(1.0)
-        .clamp(0.0, 10.0);
-    let sustain = plain_num(module, "kParamSustain")
-        .unwrap_or(1.0)
-        .clamp(0.0, 1.0);
-    let release = plain_num(module, "kParamRelease")
-        .unwrap_or(0.015)
-        .clamp(0.0, 20.0);
-    let curve = (plain_num(module, "kParamCurve1").unwrap_or(50.0) - 50.0) / 50.0;
-    (attack, decay, sustain, release, curve.clamp(-1.0, 1.0))
+    let curve = |key| ((plain_num(module, key).unwrap_or(50.0) - 50.0) / 50.0).clamp(-1.0, 1.0);
+    ImportedEnvelope {
+        attack: plain_num(module, "kParamAttack")
+            .unwrap_or(if index == 0 { 0.001 } else { 0.0005 })
+            .clamp(0.0, 10.0),
+        decay: plain_num(module, "kParamDecay")
+            .unwrap_or(1.0)
+            .clamp(0.0, 10.0),
+        sustain: plain_num(module, "kParamSustain")
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0),
+        release: plain_num(module, "kParamRelease")
+            .unwrap_or(0.015)
+            .clamp(0.0, 20.0),
+        curves: EnvelopeStageCurves {
+            attack: curve("kParamCurve1"),
+            decay: curve("kParamCurve2"),
+            release: curve("kParamCurve3"),
+        },
+    }
 }
 
 /// The preset stores the free rate in real Hz (1:1); `kParamRate10x` is the
@@ -5644,24 +5652,38 @@ mod tests {
     }
 
     #[test]
-    fn amp_curve_uses_the_decay_stage_not_the_attack_stage() {
+    fn envelope_import_preserves_each_stage_shape() {
         let data = serde_json::json!({
-            "Env0": {
-                "plainParams": {
-                    "kParamAttack": 0.003,
-                    "kParamDecay": 1.2,
-                    "kParamSustain": 0.15,
-                    "kParamRelease": 1.46,
-                    "kParamCurve1": 50.0,
-                    "kParamCurve2": 67.8,
-                    "kParamCurve3": 66.6
-                }
-            }
+            "Env0": { "plainParams": { "kParamCurve2": 75.0, "kParamCurve3": 25.0 } },
+            "Env1": { "plainParams": { "kParamCurve1": 25.0, "kParamCurve2": 75.0 } },
+            "Env2": { "plainParams": { "kParamCurve3": 150.0 } },
+            "Env3": { "plainParams": { "kParamCurve1": 25.0, "kParamCurve2": 25.0, "kParamCurve3": 25.0 } }
         });
         let patch = synthetic_preset(data).to_synth_patch(None);
-        // (67.8 - 50) / 50 = 0.356: linear attack curves were leaving a 1.2 s
-        // decay almost flat, so the render stayed loud between plucks.
-        assert!((patch.amp_curve - 0.356).abs() < 1e-12);
+        assert_eq!(patch.amp_curve, 0.5);
+        assert_eq!(patch.filter_curve, -0.5);
+        assert_eq!(patch.env4_curve, -0.5);
+        assert_eq!(
+            patch.envelope_stage_curves,
+            [
+                Some(EnvelopeStageCurves {
+                    attack: 0.0,
+                    decay: 0.5,
+                    release: -0.5
+                }),
+                Some(EnvelopeStageCurves {
+                    attack: -0.5,
+                    decay: 0.5,
+                    release: 0.0
+                }),
+                Some(EnvelopeStageCurves {
+                    attack: 0.0,
+                    decay: 0.0,
+                    release: 1.0
+                }),
+                None,
+            ]
+        );
     }
 
     #[test]

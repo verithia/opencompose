@@ -280,7 +280,14 @@ They report omitted rows with per-voice sources or cyclic dependencies.
 Imported bipolar routes from unipolar sources center the input at half travel
 while keeping the same depth across the full sweep.
 
-## 5. Envelope minimum attack
+## 5. Envelope stage shapes and minimum attack
+
+Each native envelope has a shared curve control for its attack, decay and
+release. An imported patch can carry a separate curve for each of those stages.
+The phase still advances over the programmed stage duration. Release starts
+from the level at note-off, including when the note ends during attack or
+decay. Setting the shared curve control applies that curve to all three
+stages of its envelope.
 
 The amplitude envelope's attack length is floored at 1 ms:
 
@@ -291,7 +298,7 @@ A_effective = max(A, 0.001 s)
 When the requested attack is below the floor (including 0), the attack phase is
 a straight linear ramp of the floored length instead of the exponential curve;
 this guarantees a silent first sample even when the curve parameter is extreme.
-The table-driven attack for `A >= 1 ms` remains the same curve as before and is
+The table-driven attack for `A >= 1 ms` uses the selected attack shape and is
 monotonic by construction. The filter, Env 3 and Env 4 envelopes keep immediate
 zero attacks because they are modulation sources, not the amplitude stage.
 

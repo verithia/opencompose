@@ -1898,6 +1898,10 @@ pub struct SynthPatch {
     pub sustain: f64,
     pub release: f64,
     pub amp_curve: f64,
+    /// Per-stage shapes for amplitude, filter, Env 3 and Env 4, in that order.
+    /// Without an override, an envelope uses its shared curve at every stage.
+    #[serde(default, skip_serializing_if = "shared_envelope_curves")]
+    pub envelope_stage_curves: [Option<EnvelopeStageCurves>; 4],
     /// How far note damping follows the played key: 0 gives every note the same
     /// decay and release; 1 halves the decay per octave above C4 and damps notes
     /// held under 0.4 s faster. Applied per note at note-on and note-off, so a
@@ -2154,6 +2158,7 @@ impl Default for SynthPatch {
             sustain: schema_dsp_default("amp.sustain"),
             release: schema_dsp_default("amp.release"),
             amp_curve: schema_dsp_default("amp.curve"),
+            envelope_stage_curves: [None; 4],
             amp_damping: schema_dsp_default("amp.damping"),
             detune_cents: schema_dsp_default("unison.detune"),
             unison_voices: schema_discrete_default("unison.voices") as usize,
@@ -2735,7 +2740,10 @@ impl SynthPatch {
             "amp.attack" | "attack" => self.attack = schema_dsp_clamp(name, value),
             "amp.decay" | "decay" => self.decay = schema_dsp_clamp(name, value),
             "amp.sustain" | "sustain" => self.sustain = schema_dsp_clamp(name, value),
-            "amp.curve" => self.amp_curve = schema_dsp_clamp(name, value),
+            "amp.curve" => {
+                self.amp_curve = schema_dsp_clamp(name, value);
+                self.envelope_stage_curves[0] = None;
+            }
             "amp.damping" => self.amp_damping = schema_dsp_clamp(name, value),
             "voice.amp" => self.voice_amp = schema_dsp_clamp(name, value),
             "velocity.to_amp" => self.velocity_to_amp = schema_dsp_clamp(name, value),
@@ -2757,17 +2765,26 @@ impl SynthPatch {
             "filter_env.decay" => self.filter_decay = schema_dsp_clamp(name, value),
             "filter_env.sustain" => self.filter_sustain = schema_dsp_clamp(name, value),
             "filter_env.release" => self.filter_release = schema_dsp_clamp(name, value),
-            "filter_env.curve" => self.filter_curve = schema_dsp_clamp(name, value),
+            "filter_env.curve" => {
+                self.filter_curve = schema_dsp_clamp(name, value);
+                self.envelope_stage_curves[1] = None;
+            }
             "env3.attack" => self.env3_attack = schema_dsp_clamp(name, value),
             "env3.decay" => self.env3_decay = schema_dsp_clamp(name, value),
             "env3.sustain" => self.env3_sustain = schema_dsp_clamp(name, value),
             "env3.release" => self.env3_release = schema_dsp_clamp(name, value),
-            "env3.curve" => self.env3_curve = schema_dsp_clamp(name, value),
+            "env3.curve" => {
+                self.env3_curve = schema_dsp_clamp(name, value);
+                self.envelope_stage_curves[2] = None;
+            }
             "env4.attack" => self.env4_attack = schema_dsp_clamp(name, value),
             "env4.decay" => self.env4_decay = schema_dsp_clamp(name, value),
             "env4.sustain" => self.env4_sustain = schema_dsp_clamp(name, value),
             "env4.release" => self.env4_release = schema_dsp_clamp(name, value),
-            "env4.curve" => self.env4_curve = schema_dsp_clamp(name, value),
+            "env4.curve" => {
+                self.env4_curve = schema_dsp_clamp(name, value);
+                self.envelope_stage_curves[3] = None;
+            }
             "filter2.enabled" => self.filter2_enabled = value >= 0.5,
             "filter.level_out" => self.filter_output_level = schema_dsp_clamp(name, value),
             "filter2.level_out" => self.filter2_output_level = schema_dsp_clamp(name, value),
@@ -4904,7 +4921,7 @@ impl Voice {
     fn tick_envelopes<const FIXED: bool>(
         &mut self,
         steps: &EnvelopeSteps,
-        curves: &[EnvelopeCurve; 4],
+        curves: &[EnvelopeCurves; 4],
         aux_envelopes: u8,
     ) -> bool {
         let use_env3 = !FIXED && aux_envelopes & 0b010 != 0;
@@ -4972,7 +4989,7 @@ impl Voice {
     }
 
     #[inline]
-    fn tick_amplitude(&mut self, mut steps: EnvelopeStageSteps, curve: &EnvelopeCurve) -> bool {
+    fn tick_amplitude(&mut self, mut steps: EnvelopeStageSteps, curve: &EnvelopeCurves) -> bool {
         // The damping scales are time multipliers, so they divide the phase advance.
         match self.amplitude_stage {
             EnvStage::Decay if self.amplitude_decay_scale != 1.0 => {
@@ -5072,7 +5089,7 @@ fn tick_envelope(
     phase: &mut f64,
     release_start: f64,
     steps: EnvelopeStageSteps,
-    curve: &EnvelopeCurve,
+    curve: &EnvelopeCurves,
 ) -> bool {
     match stage {
         EnvStage::Attack => {
@@ -5082,7 +5099,7 @@ fn tick_envelope(
                 *level = if steps.attack_linear {
                     next
                 } else {
-                    1.0 - curve.sample(next)
+                    1.0 - curve.sample(TimedEnvelopeStage::Attack, next)
                 };
             } else {
                 *level = 1.0;
@@ -5094,7 +5111,8 @@ fn tick_envelope(
             let next = *phase + steps.decay;
             if next < 1.0 {
                 *phase = next;
-                *level = steps.sustain + (1.0 - steps.sustain) * curve.sample(next);
+                *level = steps.sustain
+                    + (1.0 - steps.sustain) * curve.sample(TimedEnvelopeStage::Decay, next);
             } else {
                 *phase = 1.0;
                 *level = steps.sustain;
@@ -5106,7 +5124,7 @@ fn tick_envelope(
             let next = *phase + steps.release;
             if next < 1.0 {
                 *phase = next;
-                *level = release_start * curve.sample(next);
+                *level = release_start * curve.sample(TimedEnvelopeStage::Release, next);
             } else {
                 *phase = 1.0;
                 *level = 0.0;
@@ -5134,6 +5152,57 @@ pub enum NativeVoiceEvent {
         token: u64,
         semitones: f64,
     },
+}
+
+/// Independent curve amounts for the timed stages of an envelope.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct EnvelopeStageCurves {
+    pub attack: f64,
+    pub decay: f64,
+    pub release: f64,
+}
+
+fn shared_envelope_curves(curves: &[Option<EnvelopeStageCurves>; 4]) -> bool {
+    curves.iter().all(Option::is_none)
+}
+
+enum TimedEnvelopeStage {
+    Attack,
+    Decay,
+    Release,
+}
+
+#[derive(Debug, Clone)]
+struct EnvelopeCurves {
+    shared: EnvelopeCurve,
+    independent: Option<Box<[EnvelopeCurve; 3]>>,
+    use_independent: bool,
+}
+
+impl EnvelopeCurves {
+    fn new(shared: f64, stages: Option<EnvelopeStageCurves>) -> Self {
+        let build = |amount| {
+            let mut curve = EnvelopeCurve::default();
+            curve.rebuild(amount);
+            curve
+        };
+        Self {
+            shared: build(shared),
+            independent: stages
+                .map(|stages| Box::new([stages.attack, stages.decay, stages.release].map(build))),
+            use_independent: stages.is_some(),
+        }
+    }
+
+    #[inline]
+    fn sample(&self, stage: TimedEnvelopeStage, phase: f64) -> f64 {
+        if self.use_independent
+            && let Some(curves) = &self.independent
+        {
+            return curves[stage as usize].sample(phase);
+        }
+        self.shared.sample(phase)
+    }
 }
 
 /// Precomputed envelope shape: 1 at the stage start, 0 at the end.
@@ -5734,7 +5803,7 @@ pub struct OpenSynth {
     /// Auxiliary envelope lanes that can contribute to a fixed offline program.
     aux_envelopes: u8,
     /// Amplitude, filter, Env3 and Env4 curves.
-    envelope_curves: [EnvelopeCurve; 4],
+    envelope_curves: [EnvelopeCurves; 4],
     /// Precomputed envelope phase advances for `envelope_steps_sample_rate`.
     envelope_steps: EnvelopeSteps,
     envelope_steps_sample_rate: u32,
@@ -6533,6 +6602,16 @@ impl OpenSynth {
             .map_or([false; 3], crate::sampler::SamplerPatch::oscillator_slots);
         let sample_player = sources.sampler.take().map(PreparedSampler::into_sampler);
         let tempo = tempo.clamp(*PROJECT_TEMPO_BPM.start(), *PROJECT_TEMPO_BPM.end());
+        let shared_curves = [
+            patch.amp_curve,
+            patch.filter_curve,
+            patch.env3_curve,
+            patch.env4_curve,
+        ];
+        let envelope_curves = std::array::from_fn(|index| {
+            EnvelopeCurves::new(shared_curves[index], patch.envelope_stage_curves[index])
+        });
+
         let mut synth = Self {
             voice_send_bases: patch
                 .voice_fx_routing
@@ -6633,7 +6712,7 @@ impl OpenSynth {
             envelope_source_mask: 0,
             audio_source_mask: 0,
             aux_envelopes: 0b111,
-            envelope_curves: std::array::from_fn(|_| EnvelopeCurve::default()),
+            envelope_curves,
             envelope_steps: EnvelopeSteps::default(),
             envelope_steps_sample_rate: 0,
             render_sample_rate: 0,
@@ -6681,7 +6760,6 @@ impl OpenSynth {
             preview_capture: None,
         };
         synth.refresh_active_mod_routes();
-        synth.rebuild_envelope_curves();
         synth.refresh_oscillator_a_ratio();
         synth.refresh_oscillator_b_ratio();
         synth.refresh_sub_ratio();
@@ -8444,10 +8522,18 @@ impl OpenSynth {
     }
 
     fn rebuild_envelope_curves(&mut self) {
-        self.envelope_curves[0].rebuild(self.patch.amp_curve);
-        self.envelope_curves[1].rebuild(self.patch.filter_curve);
-        self.envelope_curves[2].rebuild(self.patch.env3_curve);
-        self.envelope_curves[3].rebuild(self.patch.env4_curve);
+        let shared = [
+            self.patch.amp_curve,
+            self.patch.filter_curve,
+            self.patch.env3_curve,
+            self.patch.env4_curve,
+        ];
+        for (index, curve) in self.envelope_curves.iter_mut().enumerate() {
+            curve.shared.rebuild(shared[index]);
+            // Keep the prepared tables resident so a live curve edit does
+            // not deallocate on the audio thread.
+            curve.use_independent = self.patch.envelope_stage_curves[index].is_some();
+        }
     }
 
     fn rebuild_envelope_steps(&mut self, sample_rate: u32) {
