@@ -3681,7 +3681,8 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 11,
         "label": "Remap 1",
-        "status": "working"
+        "status": "noOp",
+        "note": "One cycle preserves the input phase."
       },
       {
         "id": 12,
@@ -3937,8 +3938,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 57,
         "label": "Self PD",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "working"
       },
       {
         "id": 58,
@@ -3991,22 +3991,26 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 66,
         "label": "RM Noise",
-        "status": "working"
+        "status": "partial",
+        "note": "Applies a fixed gain of 1 - amount. No modulator is connected."
       },
       {
         "id": 67,
         "label": "RM Sub",
-        "status": "working"
+        "status": "partial",
+        "note": "Applies a fixed gain of 1 - amount. No modulator is connected."
       },
       {
         "id": 68,
         "label": "RM Filt1",
-        "status": "working"
+        "status": "partial",
+        "note": "Applies a fixed gain of 1 - amount. No modulator is connected."
       },
       {
         "id": 69,
         "label": "RM Filt2",
-        "status": "working"
+        "status": "partial",
+        "note": "Applies a fixed gain of 1 - amount. No modulator is connected."
       }
     ]
   },

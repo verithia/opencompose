@@ -7657,10 +7657,23 @@ fn two_slots_apply_slot_two_before_slot_one() {
 #[test]
 fn inert_warp_families_are_off_or_a_flat_gain() {
     let off = warp_render(WarpMode::Off, 0.0);
+    use oc_device_schema::synth::{SupportStatus, synth_catalog};
+    let options = synth_catalog().warp_modes.options;
     for mode in WarpMode::ALL {
-        if matches!(mode as u8, 33..=56 | 58..=65) {
-            assert_eq!(warp_render(mode, 0.5), off, "{mode:?} must be inert");
+        let option = &options[mode as usize];
+        assert_eq!(option.id as usize, mode as usize);
+        if mode == WarpMode::Off {
+            continue;
         }
+        let signal = warp_render(mode, 0.73);
+        let status = if signal == off {
+            SupportStatus::NoOp
+        } else if mode.is_rm_gain() {
+            SupportStatus::Partial
+        } else {
+            SupportStatus::Working
+        };
+        assert_eq!(option.status, status, "{mode:?}");
     }
     for mode in [
         WarpMode::RmNoise,

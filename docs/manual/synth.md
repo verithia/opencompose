@@ -199,15 +199,20 @@ and `warp_var` is the secondary control of the shape. The second slot
 |---|---|
 | `0` | off |
 | `1` | sync |
-| `2`–`15` | phase maps: bend, PWM, asymmetry, flip, delay line, remap, quantize, even/odd |
-| `17`–`18` | filter warps; selectable, not implemented |
+| `2`–`10` | bend, PWM, asymmetry, flip and delay line |
+| `11` | Remap 1 preserves the original phase |
+| `12`–`16` | remap, quantize and even/odd |
+| `17`–`18` | inactive filter warps |
 | `19`–`32` | waveshapers |
-| `33`–`65` | FM, PD, AM and RM families; selectable, the readout is unchanged |
-| `66`–`69` | a flat `1 - amount` gain |
+| `33`–`56` | inactive FM and PD modes |
+| `57` | Self PD offsets the oscillator phase using its own waveform |
+| `58`–`65` | inactive AM and RM modes |
+| `66`–`69` | partial RM support, fixed gain of `1 - amount` |
 
-Warp modes `17`–`18` and `33`–`65` currently have no audible effect and are
-marked inactive in the editor. Authored validation reports selections that
-have no playback effect. Use the OpenSynth catalog status to choose a mode.
+The editor marks modes that leave the signal unchanged with **(no effect)**.
+Project validation warns about these choices. **(partial)** on RM means the
+amount controls gain only. These modes have no modulation source.
+
 Granular and spectral oscillators require a loaded patch containing the sample
 for that oscillator. The waveform selection alone leaves that slot silent.
 Authored validation warns when the project declares no patch source.
