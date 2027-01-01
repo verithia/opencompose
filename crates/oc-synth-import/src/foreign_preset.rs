@@ -427,7 +427,7 @@ impl ForeignPreset {
         patch.oscillator_a_semitones = oscillator_semitones(osc_a);
 
         diagnostics.asset_slot = 1;
-        let b_level = osc_level(osc_b, 0.0);
+        let b_level = osc_level_enabled(osc_b, false, 0.5625);
         let mut b_sample = false;
         if let Some((kind, mode)) = mode_b {
             match kind {
@@ -510,6 +510,16 @@ impl ForeignPreset {
         // level.
         let osc_c = data.get("Oscillator2");
         let mode_c = osc_mode(osc_c, 2);
+        for (oscillator, module) in [("a", osc_a), ("b", osc_b), ("c", osc_c)] {
+            for (bound, key) in [
+                ("min", "kParamVelocityZoneMin"),
+                ("max", "kParamVelocityZoneMax"),
+            ] {
+                if let Some(value) = plain_num(module, key) {
+                    patch.set_param(&format!("osc.{oscillator}.velocity_{bound}"), value);
+                }
+            }
+        }
         diagnostics.asset_slot = 2;
         let c_level = osc_level_enabled(osc_c, false, 0.5625);
         let mut c_sample = false;
@@ -5864,6 +5874,36 @@ mod tests {
             ModDestination::Filter2Cutoff
         );
         assert!((patch.mod_routes[0].amount - 0.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn imports_oscillator_velocity_zones() {
+        let preset = synthetic_preset(json!({
+            "Oscillator0": {"plainParams": {"kParamVelocityZoneMax": 7.0}},
+            "Oscillator1": {"plainParams": {"kParamEnable": 1.0, "kParamVelocityZoneMin": 8.0}}
+        }));
+        let patch = preset.to_synth_patch(None);
+        let zones = patch.oscillator_velocity_zones.unwrap();
+        assert_eq!((zones[0].min, zones[0].max), (0, 7));
+        assert_eq!((zones[1].min, zones[1].max), (8, 127));
+        assert_eq!((zones[2].min, zones[2].max), (0, 127));
+    }
+
+    #[test]
+    fn enabled_oscillators_b_and_c_keep_the_default_level_when_omitted() {
+        for (plain_params, expected) in [
+            (json!({"kParamEnable": 1.0}), 0.5625),
+            (json!({"kParamEnable": 1.0, "kParamVolume": 0.0}), 0.0),
+            (json!({"kParamVolume": 0.25}), 0.0),
+        ] {
+            let preset = synthetic_preset(json!({
+                "Oscillator1": {"plainParams": plain_params.clone(), "WTOsc1": {"plainParams": "default"}},
+                "Oscillator2": {"plainParams": plain_params, "WTOsc2": {"plainParams": "default"}}
+            }));
+            let patch = preset.to_synth_patch(None);
+            assert_eq!(patch.oscillator_b_level, expected);
+            assert_eq!(patch.oscillator_c_level, expected);
+        }
     }
 
     #[test]

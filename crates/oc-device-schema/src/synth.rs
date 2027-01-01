@@ -337,6 +337,12 @@ pub const FILTER_ENVELOPE_DEPTH: SynthNumericDomain = SynthNumericDomain {
 /// rounding unit from subtracting the stored 0.05 and 0.95 endpoints.
 pub const OSC_PULSE_WIDTH_SPAN: f64 = 0.9;
 
+/// The inclusive MIDI velocity range available to each oscillator.
+pub const OSC_VELOCITY_RANGE: SynthNumericDomain = SynthNumericDomain {
+    min: 0.0,
+    max: 127.0,
+    default: 0.0,
+};
 /// Authored filter cutoff range.
 pub const FILTER_CUTOFF_HZ: SynthNumericDomain = SynthNumericDomain {
     min: 20.0,
@@ -1108,6 +1114,48 @@ const PARAMS: &[SynthParam] = &[
         dsp_runtime_bounds: None,
         kind: CONT,
         control: SLIDER,
+        status: WORK,
+        enum_id: None,
+        note: None,
+        aliases: &[],
+    },
+    SynthParam {
+        ids: &["osc.a.velocity_min", "osc.b.velocity_min", "osc.c.velocity_min"],
+        label: "synth.param.velocity_min",
+        group: "osc",
+        unit: SynthUnit::None,
+        min: OSC_VELOCITY_RANGE.min,
+        max: OSC_VELOCITY_RANGE.max,
+        step: 1.0,
+        default: OSC_VELOCITY_RANGE.min,
+        curve: LIN,
+        dsp_normalization: None,
+        dsp_normalization_floor: None,
+        dsp_normalization_span: None,
+        dsp_runtime_bounds: None,
+        kind: CONT,
+        control: NONE,
+        status: WORK,
+        enum_id: None,
+        note: None,
+        aliases: &[],
+    },
+    SynthParam {
+        ids: &["osc.a.velocity_max", "osc.b.velocity_max", "osc.c.velocity_max"],
+        label: "synth.param.velocity_max",
+        group: "osc",
+        unit: SynthUnit::None,
+        min: OSC_VELOCITY_RANGE.min,
+        max: OSC_VELOCITY_RANGE.max,
+        step: 1.0,
+        default: OSC_VELOCITY_RANGE.max,
+        curve: LIN,
+        dsp_normalization: None,
+        dsp_normalization_floor: None,
+        dsp_normalization_span: None,
+        dsp_runtime_bounds: None,
+        kind: CONT,
+        control: NONE,
         status: WORK,
         enum_id: None,
         note: None,
@@ -6273,7 +6321,7 @@ mod tests {
     fn catalog_shape_is_pinned() {
         let catalog = synth_catalog();
         assert_eq!(catalog.version, 5);
-        assert_eq!(catalog.params.len(), 125);
+        assert_eq!(catalog.params.len(), 127);
         for (key, default) in [
             ("osc.a.waveform", 1.0),
             ("osc.b.waveform", 2.0),
@@ -6286,7 +6334,7 @@ mod tests {
             assert_eq!(param.ids, &[key]);
             assert_eq!(param.default, default, "{key}");
         }
-        assert_eq!(parameter_keys().len(), 1583);
+        assert_eq!(parameter_keys().len(), 1589);
         assert_eq!(catalog.families.len(), 7);
         assert_eq!(catalog.groups.len(), 12);
         assert_eq!(catalog.mod_sources.options.len(), 39);

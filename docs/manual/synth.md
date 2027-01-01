@@ -181,6 +181,7 @@ B or C so you can check that oscillator's source.
 |---|---|
 | `osc.<x>.waveform` | `0` sine, `1` saw, `2` square, `3` triangle, `4` wavetable, `5` granular, `6` spectral |
 | `osc.<x>.level` | 0–1 |
+| `osc.<x>.velocity_min`, `osc.<x>.velocity_max` | inclusive MIDI note-on velocity bounds, 0–127 by default |
 | `osc.<x>.semitones` | coarse tuning (A: ±48, B/C: −24…+24) |
 | `osc.<x>.pan` | −1…1 |
 | `osc.<x>.pulse_width` | 0.05–0.95 |

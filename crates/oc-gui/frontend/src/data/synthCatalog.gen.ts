@@ -558,6 +558,44 @@ export const SYNTH_CATALOG: SynthCatalog = {
     },
     {
       "ids": [
+        "osc.a.velocity_min",
+        "osc.b.velocity_min",
+        "osc.c.velocity_min"
+      ],
+      "label": "synth.param.velocity_min",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 127.0,
+      "step": 1.0,
+      "default": 0.0,
+      "curve": "linear",
+      "kind": "continuous",
+      "control": "none",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.velocity_max",
+        "osc.b.velocity_max",
+        "osc.c.velocity_max"
+      ],
+      "label": "synth.param.velocity_max",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 127.0,
+      "step": 1.0,
+      "default": 127.0,
+      "curve": "linear",
+      "kind": "continuous",
+      "control": "none",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
         "osc.a.semitones"
       ],
       "label": "synth.param.semitones",

@@ -1,5 +1,7 @@
 /** OpenSynth editor copy. Engine parameter keys and enum values live in the catalog. */
 const rows = [
+  ["synth.param.velocity_min", "Minimum velocity", "最低力度", "最低力度", "最小ベロシティ", "Velocidad mínima"],
+  ["synth.param.velocity_max", "Maximum velocity", "最高力度", "最高力度", "最大ベロシティ", "Velocidad máxima"],
   ["synth.ui.ownerChanged", "The selected preset or project changed; this edit was canceled.", "所选音色或工程已更改；本次编辑已取消。", "所選音色或專案已變更；本次編輯已取消。", "選択したプリセットまたはプロジェクトが変更されたため、この編集をキャンセルしました。", "El preset o proyecto seleccionado ha cambiado; se canceló esta edición."],
   ["synth.automation.outsideRange", "Automation supports {min}–{max}. Use a static value outside this range.", "自动化支持 {min}–{max}。超出此范围的值请作为静态值设置。", "自動化支援 {min}–{max}。超出此範圍的值請設為靜態值。", "オートメーションの範囲は {min}〜{max} です。範囲外の値は固定値として設定してください。", "La automatización admite {min}–{max}. Usa un valor fijo fuera de este intervalo."],
   ["synth.ui.renameMenu", "Rename…", "重命名…", "重新命名…", "名前を変更…", "Renombrar…"],

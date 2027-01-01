@@ -744,3 +744,79 @@ fn filter_output_level_routes_apply_to_each_filter_in_serial_and_parallel() {
         }
     }
 }
+
+#[test]
+fn filter_cutoff_matrix_routes_address_each_filter_independently() {
+    let mut patch = SynthPatch {
+        gain: 0.025,
+        filter_wet: 1.0,
+        filter2_enabled: true,
+        filter2_wet: 1.0,
+        filter2_cutoff: 600.0,
+        filter_routing: FilterRouting::Parallel,
+        source_filter_routes: Some(
+            [SourceFilterRoute {
+                target: SourceFilterTarget::Filter2,
+                ..SourceFilterRoute::default()
+            }; 5],
+        ),
+        ..stage_patch()
+    };
+    let render = |patch: &SynthPatch| render_notes(patch, &[60], 0.08);
+    let baseline = render(&patch);
+    assert!(rms_dbfs(&baseline).is_finite());
+    patch.macros[0] = 1.0;
+    patch.mod_routes.push(ModRoute {
+        source: ModSource::Macro1,
+        destination: ModDestination::FilterCutoff,
+        amount: -0.4,
+        ..ModRoute::default()
+    });
+    assert_eq!(render(&patch), baseline);
+
+    patch.mod_routes.last_mut().unwrap().destination = ModDestination::Filter2Cutoff;
+    assert!(rms_dbfs(&render(&patch)) < rms_dbfs(&baseline) - 20.0);
+}
+
+#[test]
+fn oscillator_velocity_zones_split_at_inclusive_boundaries_after_modulation() {
+    let mut patch = SynthPatch {
+        gain: 0.025,
+        oscillator_a_level: 0.0,
+        oscillator_b_level: 0.4,
+        oscillator_a_pan: -1.0,
+        oscillator_b_pan: 1.0,
+        velocity_to_amp: 0.0,
+        ..stage_patch()
+    };
+    assert!(patch.set_param("osc.a.velocity_max", 7.0));
+    assert!(patch.set_param("osc.b.velocity_min", 8.0));
+    patch.macros[0] = 1.0;
+    patch.mod_routes.push(ModRoute {
+        source: ModSource::Macro1,
+        destination: ModDestination::OscillatorALevel,
+        amount: 0.5,
+        ..ModRoute::default()
+    });
+
+    for (velocity, active_channel) in [(7, 0), (8, 1)] {
+        let event = MidiEvent {
+            time_samples: 0,
+            event: MidiMessage::NoteOn {
+                channel: 0,
+                note: 60,
+                velocity,
+            },
+            track_index: 0,
+        };
+        let pcm = render_track_with_patch(&[&event], 2048, RATE, patch.clone(), 120.0);
+        assert!(
+            pcm.chunks_exact(2)
+                .any(|frame| frame[active_channel].abs() > 1e-3)
+        );
+        assert!(
+            pcm.chunks_exact(2)
+                .all(|frame| frame[1 - active_channel] == 0.0)
+        );
+    }
+}

@@ -242,6 +242,16 @@ impl SynthPatch {
             p.lfo_rise,
             p.lfo_delay,
         );
+        if let Some(zones) = p.oscillator_velocity_zones {
+            for (oscillator, zone) in ["a", "b", "c"].into_iter().zip(zones) {
+                for (bound, value) in [("min", zone.min), ("max", zone.max)] {
+                    values.push((
+                        format!("osc.{oscillator}.velocity_{bound}"),
+                        oc_dsl::ast::ParamValue::Number(f64::from(value)),
+                    ));
+                }
+            }
+        }
         for (index, lfo) in p.extra_lfos.iter().enumerate() {
             let prefix = format!("lfo{}", index + 2);
             values.push((
@@ -1231,6 +1241,20 @@ mod tests {
             restored.filter2_model,
             super::super::FilterModel::DirtyLadder
         );
+    }
+
+    #[test]
+    fn oscillator_velocity_zones_round_trip_through_ocp_parameters() {
+        let mut d = document();
+        assert!(d.patch.set_param("osc.a.velocity_max", 7.0));
+        assert!(d.patch.set_param("osc.b.velocity_min", 8.0));
+        let params = d.to_ocp_params().unwrap();
+        let mut restored = SynthPatch::default();
+        restored.apply_params(Some(&params));
+        let zones = restored.oscillator_velocity_zones.unwrap();
+        assert_eq!((zones[0].min, zones[0].max), (0, 7));
+        assert_eq!((zones[1].min, zones[1].max), (8, 127));
+        assert_eq!((zones[2].min, zones[2].max), (0, 127));
     }
 
     #[test]

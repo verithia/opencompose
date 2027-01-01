@@ -15,8 +15,9 @@ use crate::sampler::{PreparedSampler, SamplePool};
 use oc_device_schema::midi::DEFAULT_BEND_RANGE_SEMITONES;
 use oc_device_schema::synth::{
     AMPLITUDE_FRACTION, BIPOLAR_MODULATION, FILTER_CUTOFF_HZ, FILTER_OUTPUT_LEVEL,
-    FILTER_RUNTIME_BOUNDS, LFO_RATE_HZ, MOD_ROUTE_PITCH_RANGE, NATIVE_PITCH_OFFSET, STEP_RATE_HZ,
-    TUNING_FINE, TUNING_REFERENCE_HZ, TUNING_TRANSPOSE, UNISON_DETUNE_HALF_SPAN, UNIT_FRACTION,
+    FILTER_RUNTIME_BOUNDS, LFO_RATE_HZ, MOD_ROUTE_PITCH_RANGE, NATIVE_PITCH_OFFSET,
+    OSC_VELOCITY_RANGE, STEP_RATE_HZ, TUNING_FINE, TUNING_REFERENCE_HZ, TUNING_TRANSPOSE,
+    UNISON_DETUNE_HALF_SPAN, UNIT_FRACTION,
 };
 use oc_dsl::ast::ParamValue;
 use oc_dsl::timing::{PROJECT_TEMPO_BPM, valid_tempo};
@@ -211,6 +212,23 @@ impl Default for SourceFilterRoute {
         Self {
             target: SourceFilterTarget::Filter1,
             balance: 0.0,
+        }
+    }
+}
+
+/// Inclusive velocity interval for one primary oscillator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OscillatorVelocityZone {
+    pub min: u8,
+    pub max: u8,
+}
+
+impl Default for OscillatorVelocityZone {
+    fn default() -> Self {
+        Self {
+            min: OSC_VELOCITY_RANGE.min as u8,
+            max: OSC_VELOCITY_RANGE.max as u8,
         }
     }
 }
@@ -1595,6 +1613,8 @@ pub struct SynthPatch {
     pub oscillator_c_detune_cents: f64,
     #[serde(default = "default_oscillator_fraction")]
     pub oscillator_c_stereo_width: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oscillator_velocity_zones: Option<[OscillatorVelocityZone; 3]>,
     pub ring_mod_level: f64,
     pub sub_level: f64,
     /// Sub oscillator transpose in semitones, with a default of -12.
@@ -1855,6 +1875,7 @@ impl Default for SynthPatch {
             oscillator_c_unison: schema_discrete_default("osc.c.unison") as usize,
             oscillator_c_detune_cents: schema_dsp_default("osc.c.detune"),
             oscillator_c_stereo_width: schema_dsp_default("osc.c.width"),
+            oscillator_velocity_zones: None,
             ring_mod_level: schema_dsp_default("ring.level"),
             sub_level: schema_dsp_default("sub.level"),
             sub_semitones: -12.0,
@@ -2273,6 +2294,16 @@ impl SynthPatch {
     fn set_signal_param(&mut self, name: &str, value: f64) -> bool {
         // Invalid automation must not poison persistent patch state or DSP caches.
         if !value.is_finite() {
+            return true;
+        }
+        if let Some((slot, upper)) = oscillator_velocity_param(name) {
+            let zones = self.oscillator_velocity_zones.get_or_insert_default();
+            let value = schema_discrete_index(name, value) as u8;
+            if upper {
+                zones[slot].max = value;
+            } else {
+                zones[slot].min = value;
+            }
             return true;
         }
         if let Some(index) = oscillator_waveform_slot(name) {
@@ -3781,6 +3812,18 @@ impl CustomWavetable {
         };
         let a = interpolate(first_frame);
         a + (interpolate(second_frame) - a) * frame_mix
+    }
+}
+
+fn oscillator_velocity_param(name: &str) -> Option<(usize, bool)> {
+    match name {
+        "osc.a.velocity_min" => Some((0, false)),
+        "osc.b.velocity_min" => Some((1, false)),
+        "osc.c.velocity_min" => Some((2, false)),
+        "osc.a.velocity_max" => Some((0, true)),
+        "osc.b.velocity_max" => Some((1, true)),
+        "osc.c.velocity_max" => Some((2, true)),
+        _ => None,
     }
 }
 
@@ -8306,13 +8349,14 @@ impl OpenSynth {
             let expressive_pressure = voice.note_expression.pressure.max(voice.channel_pressure);
             // The starting cutoff only contributes on coefficient refreshes.
             // Keep it before the matrix additions to preserve their rounding.
-            let mut cutoff_octaves = if refresh_filter {
+            let shared_cutoff_octaves = if refresh_filter {
                 self.patch.filter_envelope_amount * voice.filter_level
                     + (voice.note_expression.brightness.unwrap_or(0.5) - 0.5) * 4.0
                     + expressive_pressure * 1.5
             } else {
                 0.0
             };
+            let mut cutoff_octaves = shared_cutoff_octaves;
             let mut pitch_semitones = bend + lfo_pitch + voice.note_expression.tuning;
             let mut matrix_pitch = 0.0;
             let mut sub_pitch = 0.0;
@@ -8471,6 +8515,24 @@ impl OpenSynth {
                 voice_amp = voice_amp.clamp(0.0, MAX_VOICE_AMP);
                 if self.dynamic_voice_controls {
                     controls.clamp();
+                }
+            }
+            // Zoning follows the note's attack velocity and gates the result
+            // of the matrix, including routes that raise a zero base level.
+            if let Some(zones) = self.patch.oscillator_velocity_zones {
+                let velocity = (voice.velocity * 127.0).round() as u8;
+                let [a, b, c] = zones.map(|zone| (zone.min..=zone.max).contains(&velocity));
+                if !a {
+                    controls.oscillator_a_level = 0.0;
+                }
+                if !b {
+                    controls.oscillator_mix = 0.0;
+                }
+                if !c {
+                    controls.oscillator_c_level = 0.0;
+                }
+                if !a || !b {
+                    controls.ring_mod_level = 0.0;
                 }
             }
             let VoiceControls {
@@ -9138,12 +9200,14 @@ impl OpenSynth {
                     FILTER_RUNTIME_BOUNDS.clamp(self.patch.filter_cutoff * 2f64.powf(octaves), sr);
                 voice.filter_coefficients =
                     FilterCoefficients::new(self.patch.filter_model, cutoff, resonance, sr);
-                // Filter 2 reuses filter 1's keytrack and envelope shape but
-                // adds its own matrix cutoff offset and keeps its own base
-                // cutoff and resonance.
+                // Key tracking, expression and the dedicated filter envelope
+                // feed both filters. Matrix cutoff routes address individual filters.
                 if prepare_filter2 {
                     let cutoff2 = FILTER_RUNTIME_BOUNDS.clamp(
-                        self.patch.filter2_cutoff * 2f64.powf(octaves + filter2_cutoff_octaves),
+                        self.patch.filter2_cutoff
+                            * 2f64.powf(
+                                shared_cutoff_octaves + keytrack_octaves + filter2_cutoff_octaves,
+                            ),
                         sr,
                     );
                     voice.filter2_coefficients = FilterCoefficients::new(
