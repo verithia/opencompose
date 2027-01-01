@@ -3642,12 +3642,13 @@ fn collect_rack_modules(
             filter_slope: if fx_type == SynthFxType::Filter {
                 let id = plain_str(Some(module), "kParamType")
                     .or_else(|| plain_str(Some(module), "kParamMode"))
-                    .unwrap_or_default();
+                    // The rack's omitted type is a single pole, unlike the voice filter.
+                    .unwrap_or("MgL6");
                 match id.to_ascii_uppercase().as_str() {
-                    "L6" | "H6" => Some(RackFilterSlope::Db6),
-                    "L12" | "H12" => Some(RackFilterSlope::Db12),
-                    "L18" | "H18" => Some(RackFilterSlope::Db18),
-                    "L24" | "H24" => Some(RackFilterSlope::Db24),
+                    "L6" | "H6" | "MGL6" => Some(RackFilterSlope::Db6),
+                    "L12" | "H12" | "MGL12" => Some(RackFilterSlope::Db12),
+                    "L18" | "H18" | "MGL18" => Some(RackFilterSlope::Db18),
+                    "L24" | "H24" | "MGL24" => Some(RackFilterSlope::Db24),
                     _ => None,
                 }
             } else {
@@ -5354,11 +5355,20 @@ mod tests {
 
     #[test]
     fn rack_filter_preserves_order_and_omitted_resonance_across_patch_reload() {
+        let omitted = synthetic_preset(
+            json!({"FXRack0":{"FX":[{"FXFilter":{"plainParams":{"kParamFreq":0.43}}}]}}),
+        )
+        .to_synth_patch(None);
+        assert_eq!(omitted.fx[0].filter_slope, Some(RackFilterSlope::Db6));
         for (name, slope) in [
             ("H6", RackFilterSlope::Db6),
             ("L12", RackFilterSlope::Db12),
             ("L18", RackFilterSlope::Db18),
             ("H24", RackFilterSlope::Db24),
+            ("MgL6", RackFilterSlope::Db6),
+            ("MgL12", RackFilterSlope::Db12),
+            ("MgL18", RackFilterSlope::Db18),
+            ("MgL24", RackFilterSlope::Db24),
         ] {
             let patch = synthetic_preset(
                 json!({"FXRack0":{"FX":[{"FXFilter":{"plainParams":{"kParamType":name}}}]}}),
