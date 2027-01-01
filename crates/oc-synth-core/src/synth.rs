@@ -1379,6 +1379,10 @@ fn default_mod_routes() -> Vec<ModRoute> {
     vec![ModRoute::default(); 16]
 }
 
+fn default_voice_amp() -> f64 {
+    schema_dsp_default("voice.amp")
+}
+
 fn default_velocity_to_amp() -> f64 {
     schema_dsp_default("velocity.to_amp")
 }
@@ -1612,6 +1616,9 @@ pub struct SynthPatch {
     #[serde(default)]
     pub sub_contiguous_phase: bool,
     pub noise_level: f64,
+    /// Initial voice fader position, before matrix offsets and the FX rack.
+    #[serde(default = "default_voice_amp")]
+    pub voice_amp: f64,
     pub gain: f64,
     /// Linear gain the engine's per-patch loudness law applies after `gain`.
     ///
@@ -1857,6 +1864,7 @@ impl Default for SynthPatch {
             sub_initial_phase: 0.0,
             sub_contiguous_phase: schema_discrete_default("sub.contiguous_phase") >= 0.5,
             noise_level: schema_dsp_default("noise.level"),
+            voice_amp: default_voice_amp(),
             gain: schema_dsp_default("output.gain"),
             loudness_gain: 1.0,
             velocity_to_amp: schema_dsp_default("velocity.to_amp"),
@@ -2351,6 +2359,7 @@ impl SynthPatch {
             "amp.sustain" | "sustain" => self.sustain = schema_dsp_clamp(name, value),
             "amp.curve" => self.amp_curve = schema_dsp_clamp(name, value),
             "amp.damping" => self.amp_damping = schema_dsp_clamp(name, value),
+            "voice.amp" => self.voice_amp = schema_dsp_clamp(name, value),
             "velocity.to_amp" => self.velocity_to_amp = schema_dsp_clamp(name, value),
             "unison.detune" | "detune" => self.detune_cents = schema_dsp_clamp(name, value),
             "unison.width" | "stereo_width" => self.stereo_width = schema_dsp_clamp(name, value),
@@ -8314,7 +8323,7 @@ impl OpenSynth {
             let mut source_position = [0.0f64; 3];
             let mut source_morph = [0.0f64; 3];
             let mut source_bend = [0.0f64; 3];
-            let mut voice_amp = 1.0;
+            let mut voice_amp = self.patch.voice_amp * MAX_VOICE_AMP;
             let mut oscillator_modulation = OscillatorModulation::default();
             if !FIXED && self.route_group_count != 0 {
                 let source_values = matrix_sources.values(self.audio_source_mask, voice);

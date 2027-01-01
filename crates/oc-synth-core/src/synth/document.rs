@@ -146,7 +146,7 @@ impl SynthPatch {
             "osc.c.width" => oscillator_c_stereo_width,
             "ring.level" => ring_mod_level,
             "sub.level" => sub_level, "sub.semitones" => sub_semitones,
-            "noise.level" => noise_level, "output.gain" => gain,
+            "noise.level" => noise_level, "output.gain" => gain, "voice.amp" => voice_amp,
             "velocity.to_amp" => velocity_to_amp,
             "amp.attack" => attack, "amp.decay" => decay, "amp.sustain" => sustain,
             "amp.release" => release, "amp.curve" => amp_curve, "amp.damping" => amp_damping,
@@ -536,7 +536,7 @@ pub(super) fn validate_signal_patch(p: &SynthPatch) -> Result<(), String> {
             oscillator_a_warp_var, oscillator_b_warp_var, oscillator_c_warp_var,
             oscillator_a_warp2_amount, oscillator_b_warp2_amount, oscillator_c_warp2_amount,
             oscillator_a_warp2_var, oscillator_b_warp2_var, oscillator_c_warp2_var,
-            ring_mod_level, sub_level, noise_level, gain,
+            ring_mod_level, sub_level, noise_level, gain, voice_amp,
             sustain, stereo_width, filter_resonance, filter_drive, filter2_resonance,
             filter2_drive, filter_wet, filter2_wet, filter_keytrack, filter_sustain, step_smoothing,
             oscillator_start_phase, oscillator_random_phase, amp_damping);

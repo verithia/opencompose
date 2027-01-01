@@ -796,13 +796,26 @@ impl ForeignPreset {
         patch.glide_time = plain_num(global, "kParamPortamentoTime")
             .unwrap_or(0.0)
             .clamp(0.0, 4.0);
-        // the preset's master volume is a linear gain. The controller default is
-        // 50 % = -9 dB, so an omitted key must not keep the 0.22 patch default.
-        let master = plain_num(global, "kParamMasterVolume").unwrap_or(MASTER_VOLUME_DEFAULT);
-        patch.gain = master.clamp(0.0, 1.0);
-        // Voice Amp is centred at 0.5 in the preset; 1.0 is the engine's unity.
-        let voice_amp = plain_num(global, "kParamVoiceAmp").unwrap_or(0.5) / 0.5;
-        patch.gain = (patch.gain * voice_amp).clamp(0.0, 1.0);
+        // The stored master is linear, with 0.25 at the default -9 dB.
+        // An explicit default must give the same level as an omitted key.
+        let master = plain_num(global, "kParamMasterVolume").unwrap_or(MASTER_CONTROL_DEFAULT);
+        let output = master * (MASTER_VOLUME_DEFAULT / MASTER_CONTROL_DEFAULT);
+        patch.gain = output.clamp(0.0, 1.0);
+        if output != patch.gain {
+            diagnostics.record(
+                "master-level:Global.kParamMasterVolume",
+                "Master level exceeds the output fader range and was clamped.",
+                ImportContext {
+                    kind: ImportWarningKind::Approximation,
+                    scope: ImportScope::Preset,
+                    activity: ImportActivity::Active,
+                },
+            );
+        }
+        // A zero initial voice level can still be raised by a matrix source.
+        patch.voice_amp = plain_num(global, "kParamVoiceAmp")
+            .unwrap_or(0.5)
+            .clamp(0.0, 1.0);
         // the preset has no implicit velocity gain; `Velo -> Amp` is a matrix route.
         patch.velocity_to_amp = 0.0;
         patch.polyphony = plain_num(global, "kParamPolyCount")
@@ -2201,6 +2214,7 @@ fn oscillator_semitones(module: Option<&Value>) -> f64 {
 /// the preset's `Main Vol` controller default: 50 % on the UI, -9 dB of gain.
 /// the preset's sample-oscillator Level is 0 dB at 0.5, so it is 2x the wavetable Level.
 const SAMPLE_OSCILLATOR_LEVEL_GAIN: f64 = 2.0;
+const MASTER_CONTROL_DEFAULT: f64 = 0.25;
 const MASTER_VOLUME_DEFAULT: f64 = 0.354_813_389_233_575_47;
 
 fn cutoff_hz(normalized: f64) -> f64 {
@@ -6330,7 +6344,8 @@ mod tests {
         assert!(patch.mod_routes[0].bipolar);
         assert!((patch.mod_routes[0].amount - 1.0).abs() < 1e-9);
         // Voice Amp is a 0.5-centred gain in the preset; 0.43 is 0.86 of unity.
-        assert!((patch.gain - 0.43).abs() < 1e-9);
+        assert_eq!(patch.voice_amp, 0.43);
+        assert_eq!(patch.gain, 2.0 * MASTER_VOLUME_DEFAULT);
     }
 
     #[test]
@@ -6341,7 +6356,7 @@ mod tests {
             "Global0": { "plainParams": { "kParamMasterVolume": 0.2 } }
         }))
         .to_synth_patch(None);
-        assert!((patch.gain - 0.2).abs() < 1e-12);
+        assert!((patch.gain - 0.8 * MASTER_VOLUME_DEFAULT).abs() < 1e-12);
     }
 
     #[test]
@@ -7798,20 +7813,25 @@ mod tests {
         // Drive/resonance are percent.
         assert!((patch.filter_drive - 0.140350878).abs() < 1e-6);
         assert!((patch.filter_resonance - 0.038671147).abs() < 1e-6);
-        // Portamento time and master volume are stored in DSP units.
+        // Portamento is in seconds. Master level is relative to the stored default.
         assert!((patch.glide_time - 0.07517805662784978).abs() < 1e-9);
-        assert!((patch.gain - 0.19551098293192926).abs() < 1e-9);
+        assert!((patch.gain - 0.19551098293192926 * 4.0 * MASTER_VOLUME_DEFAULT).abs() < 1e-9);
     }
 
     #[test]
     fn master_volume_is_a_linear_amplitude() {
-        // 0.354813 is the controller default (-9 dB) and 1.0 the engine ceiling.
-        for value in [0.0, 0.152_814_798_532_009_63, 0.354_813_389_233_575_47, 1.0] {
+        for (value, expected) in [
+            (0.0, 0.0),
+            (0.125, 0.5 * MASTER_VOLUME_DEFAULT),
+            (0.25, MASTER_VOLUME_DEFAULT),
+            (0.5, 2.0 * MASTER_VOLUME_DEFAULT),
+            (1.0, 1.0),
+        ] {
             let data = serde_json::json!({
                 "Global0": { "plainParams": { "kParamMasterVolume": value } }
             });
             let patch = synthetic_preset(data).to_synth_patch(None);
-            assert!((patch.gain - value).abs() < 1e-12);
+            assert!((patch.gain - expected).abs() < 1e-12);
         }
     }
 

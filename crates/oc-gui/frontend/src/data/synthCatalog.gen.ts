@@ -870,6 +870,25 @@ export const SYNTH_CATALOG: SynthCatalog = {
     },
     {
       "ids": [
+        "voice.amp"
+      ],
+      "label": "synth.param.voice_amp",
+      "group": "amp",
+      "unit": "fraction",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "default": 0.5,
+      "curve": "linear",
+      "dspNormalization": "identity",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "note": "Per-voice amplitude before the effects rack. 0.5 is unity. Modulation adds to this control.",
+      "aliases": []
+    },
+    {
+      "ids": [
         "output.gain"
       ],
       "label": "synth.param.gain",
@@ -5588,6 +5607,10 @@ export const SYNTH_CATALOG: SynthCatalog = {
     {
       "control": "osc.c.pan",
       "destination": 48
+    },
+    {
+      "control": "voice.amp",
+      "destination": 15
     },
     {
       "control": "amp.attack",

@@ -394,6 +394,7 @@ The FX rack has its own modulation slots, `fxmod.N.*`, with the fields `source`,
 | `osc.start_phase`, `osc.random_phase` | oscillator start phase and its random spread |
 | `tuning.reference_hz`, `tuning.transpose`, `tuning.fine` | tuning |
 | `mpe.enabled`, `mpe.bend_range`, `mpe.lower_first`/`lower_last`, `mpe.upper_first`/`upper_last` | MPE zones |
+| `voice.amp` | voice level before the FX rack. 0.5 is unity. Destination 15 adds to the starting level, even at zero. |
 | `output.gain` | authored patch output level, as a linear fraction |
 
 Automatic loudness trim can compensate for changes to the authored patch gain.

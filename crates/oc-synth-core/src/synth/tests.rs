@@ -7081,6 +7081,28 @@ fn velocity_to_amp_is_linear_and_zero_keeps_the_level_constant() {
 }
 
 #[test]
+fn muted_voice_fader_can_be_opened_by_velocity_before_the_master() {
+    let mut patch = super::SynthPatch {
+        voice_amp: 0.0,
+        velocity_to_amp: 0.0,
+        ..super::SynthPatch::default()
+    };
+    assert_eq!(render_velocity_rms(patch.clone(), 96), 0.0);
+    patch.mod_routes = vec![super::ModRoute {
+        source: super::ModSource::Velocity,
+        destination: super::ModDestination::VoiceAmp,
+        amount: 0.5,
+        bipolar: false,
+        ..super::ModRoute::default()
+    }];
+    let routed = render_velocity_rms(patch.clone(), 96);
+    assert!(routed > 0.0);
+    patch.mod_routes.clear();
+    patch.voice_amp = 0.5 * 96.0 / 127.0;
+    assert!((routed - render_velocity_rms(patch, 96)).abs() < 1e-6);
+}
+
+#[test]
 fn velocity_routed_to_voice_amp_follows_the_depth_law() {
     let render_at = |bipolar: bool, velocity: u8| {
         let patch = super::SynthPatch {
@@ -10880,7 +10902,8 @@ fn lfo_path_y_only_route_keeps_last_lane_running_across_reset() {
     assert_eq!(synth.lfo_runtime[9].path_y, 0.5);
     assert_eq!(synth.lfo_runtime[9].output, 0.5);
     synth.extra_lfo_phases[8] = 0.25;
-    synth.update_lfo_runtime(1.0 / 48_000.0);
+    let increments = synth.modulator_increments;
+    synth.update_lfo_runtime(1.0 / 48_000.0, &increments, super::ALL_LFO_LANES);
     assert!((synth.lfo_runtime[9].output - 0.9).abs() < 1e-6);
     assert!((synth.lfo_runtime[9].path_y - 0.1).abs() < 1e-6);
 }

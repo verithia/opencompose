@@ -231,6 +231,7 @@ const catalogRows = [
   ["synth.param.feedback", "フィードバック", "Realimentación"],
   ["synth.param.filter_drive", "サチュレーション", "Saturación"],
   ["synth.param.fine", "微調整", "Afinación fina"],
+  ["synth.param.voice_amp", "ボイスレベル", "Nivel de voz"],
   ["synth.param.gain", "ゲイン", "Ganancia"],
   ["synth.param.glide", "グライド", "Deslizamiento"],
   ["synth.param.high", "高域", "Agudos"],

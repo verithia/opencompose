@@ -244,6 +244,7 @@ LFO 速率目标调节共享的自由速率时钟。两个输入均可使用 LFO
 | `osc.start_phase`、`osc.random_phase` | 振荡器起始相位及其随机分布 |
 | `tuning.reference_hz`、`tuning.transpose`、`tuning.fine` | 调音 |
 | `mpe.enabled`、`mpe.bend_range`、`mpe.lower_first`/`lower_last`、`mpe.upper_first`/`upper_last` | MPE 分区 |
+| `voice.amp` | 效果器链之前的声部电平。0.5 为单位增益。调制目标 15 在初始值上叠加，即使初始值为零也可调高。 |
 | `output.gain` | 编写的预设输出电平，采用线性比例 |
 
 自动响度微调可能会补偿预设增益的变化。调整混音平衡时，请更改轨道音量。比较增益时，可将 `output.loudness_trim_db` 固定为不带后缀的分贝数值。`output.loudness_trim_db: 0` 表示使用单位增益。

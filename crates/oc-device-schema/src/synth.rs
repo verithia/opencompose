@@ -1474,6 +1474,27 @@ const PARAMS: &[SynthParam] = &[
         aliases: &[],
     },
     SynthParam {
+        ids: &["voice.amp"],
+        label: "synth.param.voice_amp",
+        group: "amp",
+        unit: SynthUnit::Fraction,
+        min: AMPLITUDE_FRACTION.min,
+        max: AMPLITUDE_FRACTION.max,
+        step: 0.01,
+        default: 0.5,
+        curve: LIN,
+        dsp_normalization: Some(SynthDspLaw::Identity),
+        dsp_normalization_floor: None,
+        dsp_normalization_span: None,
+        dsp_runtime_bounds: None,
+        kind: CONT,
+        control: SLIDER,
+        status: WORK,
+        enum_id: None,
+        note: Some("Per-voice amplitude before the effects rack. 0.5 is unity. Modulation adds to this control."),
+        aliases: &[],
+    },
+    SynthParam {
         ids: &["output.gain"],
         label: "synth.param.gain",
         group: "amp",
@@ -4141,6 +4162,7 @@ const MOD_LEARN_TARGETS: &[ModLearnTarget] = &[
     ModLearnTarget::new("osc.a.pan", 46),
     ModLearnTarget::new("osc.b.pan", 47),
     ModLearnTarget::new("osc.c.pan", 48),
+    ModLearnTarget::new("voice.amp", 15),
     ModLearnTarget::new("amp.attack", 49),
     ModLearnTarget::new("amp.decay", 50),
     ModLearnTarget::new("amp.sustain", 51),
@@ -6251,7 +6273,7 @@ mod tests {
     fn catalog_shape_is_pinned() {
         let catalog = synth_catalog();
         assert_eq!(catalog.version, 5);
-        assert_eq!(catalog.params.len(), 124);
+        assert_eq!(catalog.params.len(), 125);
         for (key, default) in [
             ("osc.a.waveform", 1.0),
             ("osc.b.waveform", 2.0),
@@ -6264,13 +6286,13 @@ mod tests {
             assert_eq!(param.ids, &[key]);
             assert_eq!(param.default, default, "{key}");
         }
-        assert_eq!(parameter_keys().len(), 1582);
+        assert_eq!(parameter_keys().len(), 1583);
         assert_eq!(catalog.families.len(), 7);
         assert_eq!(catalog.groups.len(), 12);
         assert_eq!(catalog.mod_sources.options.len(), 39);
         assert_eq!(catalog.mod_destinations.options.len(), 82);
         assert_eq!(catalog.mod_aux.options.len(), 40);
-        assert_eq!(catalog.mod_learn_targets.len(), 64);
+        assert_eq!(catalog.mod_learn_targets.len(), 65);
         assert_eq!(catalog.unmapped_mod_destinations.len(), 0);
         assert_eq!(catalog.filter_models.options.len(), 12);
         assert_eq!(catalog.filter_modes.options.len(), 4);

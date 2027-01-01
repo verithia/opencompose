@@ -2817,6 +2817,7 @@ export function OpenSynthEditor(props: {
               {Range({ name: "tuning.transpose", label: paramLabel("tuning.transpose") })}
               {Range({ name: "tuning.fine", label: paramLabel("tuning.fine") })}
               {Range({ name: "filter.keytrack", label: paramLabel("filter.keytrack") })}
+              {CatalogRange("voice.amp")}
               {Range({ name: "output.gain", label: paramLabel("output.gain") })}
             </div>
 
