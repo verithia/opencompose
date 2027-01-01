@@ -38,9 +38,9 @@ StretchKey = MediaKey                     # source file version
 - The on-disk name is `md5(stamp).ocd` in the media cache directory; the file
   is an `OCMD` v1 entry: 26-byte header (magic, version, flags, access stamp,
   rate, frames) followed by interleaved f32 samples.
-- `ALGO_VERSION` invalidates old variants when the DSP changes. Version 3
-  includes local formant correction, and the key distinguishes the live and
-  export resampling rungs.
+- `ALGO_VERSION` invalidates old variants when the DSP changes. Version 12
+  covers stereo attack detection and phase locking. The key also distinguishes
+  the live and export resampling rungs.
 
 ## 3. Load-time byte budget
 
@@ -83,7 +83,7 @@ next load.
 ## 5. Percussive WSOLA
 
 - 1920-sample Hann analysis window, 960 hop (50 % overlap, windows sum to 1),
-  ±480-sample similarity search, coarse on a 4× decimated copy then refined to
+  ±480-sample similarity search, coarse at a stride of four frames then refined to
   one sample.
 - **Transient anchoring.** The input is cut at detected attacks. Each segment
   starts with a flat copy of its attack at `round(ratio × onset)` and then
@@ -91,8 +91,9 @@ next load.
   spreads an impulse over the neighbouring windows: a 2:1 click train produced
   half-amplitude copies up to 10 ms early. Segment boundaries get a 32-sample
   fade so the splice cannot click.
-- The similarity search correlates the mono sum so both channels move together;
-  a hard-panned signal keeps its image. Hann windows, zero-padded source outside
+- Attack detection adds the power of the two channels. The similarity search
+  sums the two channel dot products and normalizes by the joint energies.
+  Both channels move by the same lag, even when their waveforms cancel in mono. Hann windows, zero-padded source outside
   the segment, and a normalised tail on the final segment. Media shorter than
   40 ms uses a proportionally shorter window and hop.
 - Everything runs offline or at load. `ClipLane::mix_into` still only copies
@@ -123,11 +124,14 @@ one-to-one splice around each attack.
 
 ### 6.2 Phase advance and identity locking
 
-Per bin and frame the deviation is `princarg(phi_m - phi_{m-1} - 2*pi*k*hop/N)`,
-the instantaneous angular frequency is `2*pi*k/N + deviation/hop`, and the
-synthesis phase advances by `omega * 512`. The complex spectrum is rebuilt from
-the analysis magnitude and the accumulated phase, with conjugate symmetry and
-real DC/Nyquist bins.
+For each bin, take the argument of
+`L_now * conj(L_prev) + R_now * conj(R_prev)` as the phase advance.
+Subtract the expected advance `2*pi*k*hop/N`, wrap to the principal angle,
+then divide by the analysis hop and add `2*pi*k/N` to estimate the angular
+frequency `omega`. Accumulate `omega * (512 - hop)` as a rotation and apply
+it to both analysis spectra. This keeps the stereo phase difference intact.
+An onset or a zero cross spectrum resets the rotation. DC and Nyquist stay
+real.
 
 Locking is identity phase locking: peaks are 3-bin local maxima above -60 dB of
 the frame peak, and every bin between two adjacent magnitude valleys takes its
@@ -139,6 +143,10 @@ to both channels, so a hard-panned source keeps its image.
 
 - Spectral flux on 1024-point Hann frames at a 256 hop:
   `F(m) = sum(max(0, log(1+|X_m|) - log(1+|X_{m-1}|))) / (1 + sum(log(1+|X_m|)))`.
+  For stereo, `|X|` is the root mean square of the two channel magnitudes.
+  One complex FFT packs left and right into its real and imaginary inputs.
+  Averaging the power of mirrored bins and dividing by two removes the cross
+  terms, so an opposite-polarity attack remains visible.
   The rise is normalised by the frame's own log energy, so the threshold does
   not depend on the clip level.
 - An onset is `F(m) > 1.5 * median(F(m-10..m+10)) + 0.05`. The median tracks a

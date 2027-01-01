@@ -11,7 +11,7 @@ mod rate;
 pub use rate::{check_transposition_changes, check_transposition_changes_for_tracks};
 
 /// Bumped whenever the stretch DSP changes, so old derived entries are ignored.
-pub const ALGO_VERSION: u32 = 11;
+pub const ALGO_VERSION: u32 = 12;
 /// Accepted ratios. Outside this range the render refuses instead of allocating.
 pub const MIN_RATIO: f64 = *AUDIO_CLIP_STRETCH_RATIO.start();
 /// Largest accepted stretch ratio.
@@ -662,11 +662,7 @@ fn wsola_cancellable(
     if frames == 0 || ratio == 1.0 {
         return Ok(samples.to_vec());
     }
-    let mono: Vec<f32> = samples
-        .chunks_exact(2)
-        .map(|frame| 0.5 * (frame[0] + frame[1]))
-        .collect();
-    let anchors = detect_transients(&mono, cancellation)?;
+    let anchors = detect_transients(samples.as_chunks::<2>().0, cancellation)?;
     let out_frames = stretched_frames(frames, ratio);
     let mut output = vec![0.0_f32; out_frames * 2];
     for (index, &start) in anchors.iter().enumerate() {
@@ -683,7 +679,6 @@ fn wsola_cancellable(
         let last = anchors.get(index + 1).is_none();
         stretch_segment(
             samples,
-            &mono,
             (start, end),
             &mut output[out_start * 2..out_end * 2],
             ratio,
@@ -696,28 +691,30 @@ fn wsola_cancellable(
 
 /// Cut points: sample zero plus every energy rise above −20 dB of the peak.
 fn detect_transients(
-    mono: &[f32],
+    stereo: &[[f32; 2]],
     cancellation: ClipCancellation<'_>,
 ) -> Result<Vec<usize>, String> {
     let mut anchors = vec![0];
-    if mono.len() < ONSET_WINDOW {
+    if stereo.len() < ONSET_WINDOW {
         return Ok(anchors);
     }
-    let mut energy = Vec::with_capacity(mono.len().div_ceil(ONSET_HOP));
-    for start in (0..mono.len()).step_by(ONSET_HOP) {
+    let mut energy = Vec::with_capacity(stereo.len().div_ceil(ONSET_HOP));
+    for start in (0..stereo.len()).step_by(ONSET_HOP) {
         if start.is_multiple_of(4096) {
             cancellation.check()?;
         }
         energy.push(
-            mono[start..(start + ONSET_WINDOW).min(mono.len())]
+            stereo[start..(start + ONSET_WINDOW).min(stereo.len())]
                 .iter()
+                .flatten()
                 .map(|sample| f64::from(*sample).powi(2))
                 .sum(),
         );
     }
     let peak_energy = energy.iter().copied().fold(0.0_f64, f64::max);
-    let peak_amplitude = mono
+    let peak_amplitude = stereo
         .iter()
+        .flatten()
         .fold(0.0_f32, |max, sample| max.max(sample.abs()));
     if peak_energy <= 0.0 || peak_amplitude <= 0.0 {
         return Ok(anchors);
@@ -729,9 +726,9 @@ fn detect_transients(
             continue;
         }
         let window_start = (index - 1) * ONSET_HOP;
-        let window_end = (index * ONSET_HOP + ONSET_WINDOW).min(mono.len());
+        let window_end = (index * ONSET_HOP + ONSET_WINDOW).min(stereo.len());
         let candidate = (window_start..window_end)
-            .find(|&frame| mono[frame].abs() > amplitude_floor)
+            .find(|&frame| stereo[frame].iter().any(|s| s.abs() > amplitude_floor))
             .unwrap_or(window_start);
         if candidate > anchors.last().copied().unwrap_or(0) + ONSET_GAP {
             anchors.push(candidate);
@@ -743,7 +740,6 @@ fn detect_transients(
 /// Stretch one transient-bounded segment into `output` (already sliced).
 fn stretch_segment(
     samples: &[f32],
-    mono: &[f32],
     range: (usize, usize),
     output: &mut [f32],
     ratio: f64,
@@ -797,8 +793,15 @@ fn stretch_segment(
         // the source before the output reaches an authored warp boundary.
         let nominal = (range.0 as f64 + frame as f64 * analysis_hop).round() as isize;
         let target = previous.round() as isize + hop as isize;
-        let mut position = best_position(mono, range, nominal, target, overlap.max(1), search)
-            .max(range.0 as isize);
+        let mut position = best_position(
+            samples.as_chunks::<2>().0,
+            range,
+            nominal,
+            target,
+            overlap.max(1),
+            search,
+        )
+        .max(range.0 as isize);
         let destination_start = frame * hop;
         let remaining = (out_frames - destination_start).min(window);
         let last_full_grain = range.1 - remaining;
@@ -866,7 +869,7 @@ fn sample_pair(samples: &[f32], range: (usize, usize), index: isize) -> (f32, f3
 /// Only samples inside the segment are compared: zero padding at the segment
 /// end must not become evidence that shifts the last frames forward.
 fn similarity(
-    mono: &[f32],
+    stereo: &[[f32; 2]],
     range: (usize, usize),
     candidate: isize,
     target: isize,
@@ -882,11 +885,15 @@ fn similarity(
         let candidate_index = candidate + offset as isize;
         let target_index = target + offset as isize;
         if in_range(range, candidate_index) && in_range(range, target_index) {
-            let candidate_sample = f64::from(mono[candidate_index as usize]);
-            let target_sample = f64::from(mono[target_index as usize]);
-            dot += candidate_sample * target_sample;
-            candidate_energy += candidate_sample * candidate_sample;
-            target_energy += target_sample * target_sample;
+            // One lag for both channels. Downmixing first loses side-only attacks.
+            let candidate_pair = stereo[candidate_index as usize];
+            let target_pair = stereo[target_index as usize];
+            for (a, b) in candidate_pair.into_iter().zip(target_pair) {
+                let (a, b) = (f64::from(a), f64::from(b));
+                dot += a * b;
+                candidate_energy += a * a;
+                target_energy += b * b;
+            }
             compared += 1;
         }
         offset += stride;
@@ -899,7 +906,7 @@ fn similarity(
 
 /// Coarse decimated search then one-sample refinement; zero lag wins ties.
 fn best_position(
-    mono: &[f32],
+    stereo: &[[f32; 2]],
     range: (usize, usize),
     nominal: isize,
     target: isize,
@@ -907,11 +914,11 @@ fn best_position(
     search: isize,
 ) -> isize {
     let mut best_delta = 0;
-    let mut best_score = similarity(mono, range, nominal, target, length, DECIMATION);
+    let mut best_score = similarity(stereo, range, nominal, target, length, DECIMATION);
     let mut delta = -search;
     while delta <= search {
         if delta != 0 {
-            let score = similarity(mono, range, nominal + delta, target, length, DECIMATION);
+            let score = similarity(stereo, range, nominal + delta, target, length, DECIMATION);
             if score > best_score + 1e-6 {
                 best_score = score;
                 best_delta = delta;
@@ -920,12 +927,12 @@ fn best_position(
         delta += DECIMATION as isize;
     }
     let mut refined = best_delta;
-    let mut refined_score = similarity(mono, range, nominal + best_delta, target, length, 1);
+    let mut refined_score = similarity(stereo, range, nominal + best_delta, target, length, 1);
     for delta in best_delta - (DECIMATION as isize - 1)..=best_delta + (DECIMATION as isize - 1) {
         if delta == best_delta || delta < -search || delta > search {
             continue;
         }
-        let score = similarity(mono, range, nominal + delta, target, length, 1);
+        let score = similarity(stereo, range, nominal + delta, target, length, 1);
         if score > refined_score + 1e-6 {
             refined_score = score;
             refined = delta;
@@ -937,6 +944,41 @@ fn best_position(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn check_stereo_stretch(mode: StretchMode) {
+        // Identical timing evidence in the mid and side channels. An onset
+        // projection that sums the channels loses the entire second signal.
+        let mut mono = vec![0.0_f32; 24_000];
+        for at in [2093, 8547, 16253] {
+            for (i, sample) in mono[at..at + 3500].iter_mut().enumerate() {
+                *sample = (i as f32 * 0.121).cos() * (-0.0007 * i as f32).exp();
+            }
+        }
+        let render = |sign: f32| {
+            let samples: Vec<_> = mono.iter().flat_map(|&x| [x, sign * x]).collect();
+            super::render(&samples, 1.37, mode).unwrap()
+        };
+        let mid = render(1.0);
+        let side = render(-1.0);
+        assert_eq!(side.len(), 32_880 * 2);
+        assert!(side.iter().any(|v| v.abs() > 0.5));
+        for (i, (a, b)) in mid.chunks_exact(2).zip(side.chunks_exact(2)).enumerate() {
+            assert!(
+                (a[0] - b[0]).abs() < 1e-4 && (a[1] + b[1]).abs() < 1e-4,
+                "frame {i} {a:?} {b:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn opposite_polarity_preserves_percussive_timing() {
+        check_stereo_stretch(StretchMode::Percussive);
+    }
+
+    #[test]
+    fn opposite_polarity_preserves_musical_timing() {
+        check_stereo_stretch(StretchMode::Musical);
+    }
 
     fn make_project(tempo: f64, stretch: f64, mode: StretchMode, tempo_follow: bool) -> Project {
         let text = format!(

@@ -91,11 +91,8 @@ pub fn detect_onsets(samples: &[f32], sample_rate: u32) -> Vec<usize> {
     if sample_rate == 0 || !samples.len().is_multiple_of(2) {
         return Vec::new();
     }
-    let mono: Vec<f32> = samples
-        .chunks_exact(2)
-        .map(|frame| 0.5 * (frame[0] + frame[1]))
-        .collect();
-    let peak = mono
+    let stereo = samples.as_chunks::<2>().0;
+    let peak = samples
         .iter()
         .fold(0.0_f32, |max, sample| max.max(sample.abs()));
     if peak <= 1e-6 {
@@ -103,11 +100,11 @@ pub fn detect_onsets(samples: &[f32], sample_rate: u32) -> Vec<usize> {
     }
     let frame = (sample_rate as usize * 10 / 1000).max(8);
     let hop = (sample_rate as usize * 5 / 2000).max(2);
-    let energies = frame_energies(&mono, frame, hop);
+    let energies = frame_energies(stereo, frame, hop);
     if energies.len() < 3 {
         let floor = peak * 0.1;
-        return (0..mono.len())
-            .find(|&index| mono[index].abs() > floor)
+        return (0..stereo.len())
+            .find(|&index| stereo[index].iter().any(|s| s.abs() > floor))
             .into_iter()
             .collect();
     }
@@ -115,8 +112,13 @@ pub fn detect_onsets(samples: &[f32], sample_rate: u32) -> Vec<usize> {
     let mut onsets = Vec::new();
     if max_energy > 0.0
         && energies[0] >= max_energy * 0.01
-        && let Some(onset) =
-            refine_onset(&mono, 0, (hop + frame).min(mono.len()), sample_rate, peak)
+        && let Some(onset) = refine_onset(
+            stereo,
+            0,
+            (hop + frame).min(stereo.len()),
+            sample_rate,
+            peak,
+        )
     {
         onsets.push(onset);
     }
@@ -144,8 +146,8 @@ pub fn detect_onsets(samples: &[f32], sample_rate: u32) -> Vec<usize> {
         }
         let frame_index = index + 1;
         let start = (frame_index - 1) * hop;
-        let end = (frame_index * hop + frame).min(mono.len());
-        let Some(onset) = refine_onset(&mono, start, end, sample_rate, peak) else {
+        let end = (frame_index * hop + frame).min(stereo.len());
+        let Some(onset) = refine_onset(stereo, start, end, sample_rate, peak) else {
             continue;
         };
         if onsets.last().is_some_and(|last| onset <= last + min_gap) {
@@ -604,23 +606,24 @@ fn median(values: &mut [f64]) -> f64 {
     }
 }
 
-fn frame_energies(mono: &[f32], frame: usize, hop: usize) -> Vec<f64> {
-    if mono.len() < frame {
+fn frame_power([left, right]: &[f32; 2]) -> f64 {
+    (f64::from(*left).powi(2) + f64::from(*right).powi(2)) * 0.5
+}
+
+fn frame_energies(stereo: &[[f32; 2]], frame: usize, hop: usize) -> Vec<f64> {
+    if stereo.len() < frame {
         return Vec::new();
     }
-    let count = (mono.len() - frame) / hop + 1;
+    let count = (stereo.len() - frame) / hop + 1;
     let mut energies = Vec::with_capacity(count);
-    let mut sum: f64 = mono[..frame]
-        .iter()
-        .map(|sample| f64::from(*sample).powi(2))
-        .sum();
+    let mut sum: f64 = stereo[..frame].iter().map(frame_power).sum();
     energies.push(sum);
     for index in 1..count {
         let leaving = (index - 1) * hop;
         let entering = leaving + frame;
         for offset in 0..hop {
-            sum -= f64::from(mono[leaving + offset]).powi(2);
-            sum += f64::from(mono[entering + offset]).powi(2);
+            sum -= frame_power(&stereo[leaving + offset]);
+            sum += frame_power(&stereo[entering + offset]);
         }
         energies.push(sum);
     }
@@ -628,24 +631,24 @@ fn frame_energies(mono: &[f32], frame: usize, hop: usize) -> Vec<f64> {
 }
 
 fn refine_onset(
-    mono: &[f32],
+    stereo: &[[f32; 2]],
     start: usize,
     end: usize,
     sample_rate: u32,
     peak: f32,
 ) -> Option<usize> {
     let block = (sample_rate as usize / 3000).max(8);
-    let end = end.min(mono.len());
+    let end = end.min(stereo.len());
     let floor = peak * 0.05;
     if start + block > end {
-        return (start..end).find(|&index| mono[index].abs() > floor);
+        return (start..end).find(|&index| stereo[index].iter().any(|s| s.abs() > floor));
     }
-    let mut previous = block_energy(mono, start.saturating_sub(block), block);
+    let mut previous = block_energy(stereo, start.saturating_sub(block), block);
     let mut best = start;
     let mut best_rise = f64::NEG_INFINITY;
     let mut position = start;
     while position + block <= end {
-        let current = block_energy(mono, position, block);
+        let current = block_energy(stereo, position, block);
         let rise = current - previous;
         if rise > best_rise {
             best_rise = rise;
@@ -655,15 +658,12 @@ fn refine_onset(
         position += block;
     }
     let search_end = (best + 2 * block).min(end);
-    (best..search_end).find(|&index| mono[index].abs() > floor)
+    (best..search_end).find(|&index| stereo[index].iter().any(|s| s.abs() > floor))
 }
 
-fn block_energy(mono: &[f32], start: usize, block: usize) -> f64 {
-    let end = (start + block).min(mono.len());
-    mono[start.min(end)..end]
-        .iter()
-        .map(|sample| f64::from(*sample).powi(2))
-        .sum()
+fn block_energy(stereo: &[[f32; 2]], start: usize, block: usize) -> f64 {
+    let end = (start + block).min(stereo.len());
+    stereo[start.min(end)..end].iter().map(frame_power).sum()
 }
 
 #[cfg(test)]
@@ -679,6 +679,17 @@ mod tests {
             samples[position * 2 + 1] = amplitude;
         }
         samples
+    }
+
+    #[test]
+    fn onsets_survive_polarity_reversal_even_in_a_short_take() {
+        for (frames, positions) in [(100, &[32][..]), (24000, &[480, 4800, 12000])] {
+            let mut take = clicks(frames, positions, 0.9);
+            for pair in take.chunks_exact_mut(2) {
+                pair[1] = -pair[0];
+            }
+            assert_eq!(detect_onsets(&take, RATE), positions);
+        }
     }
 
     #[test]

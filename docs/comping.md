@@ -29,7 +29,9 @@ All of this runs offline (CLI or worker thread), on the project-rate media from
 the media cache. Only the part a clip can play at 1.0x is analysed:
 `min(media frames, clip range frames)` from the start of the media.
 
-**Onsets.** A 10 ms energy window with a 2.5 ms hop produces a log-energy rise
+**Onsets.** Combine left and right channel power so a wide attack survives
+even when a mono downmix would cancel it. Either channel can trigger the
+sample-level threshold. A 10 ms energy window with a 2.5 ms hop produces a log-energy rise
 per frame. The threshold is `1.5 ×` the local median with a `0.05` floor and a
 local-maximum test. Each candidate is refined to a sample with a 16-sample block
 energy rise followed by the first sample above 5 % of the take's peak. Attacks

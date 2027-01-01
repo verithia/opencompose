@@ -76,11 +76,7 @@ pub(crate) fn continuous_window(
         return Err("Invalid musical stretch window".into());
     }
     let frames_out = (out_frames + FFT_SIZE / 2).div_ceil(HOP) + 1;
-    let mono: Vec<f32> = samples
-        .chunks_exact(2)
-        .map(|frame| 0.5 * (frame[0] + frame[1]))
-        .collect();
-    let onsets = detect_onsets_cancellable(&mono, cancellation)?;
+    let onsets = detect_onsets_cancellable(samples.as_chunks::<2>().0, cancellation)?;
     let anchors = anchors(&onsets, frames_in, out_frames, ratio, frames_out);
     let (positions, reset) = analysis_positions(&anchors, frames_out, ratio);
     let mut output = resynthesize(
@@ -182,16 +178,9 @@ fn resynthesize(
     let inverse = planner.plan_fft_inverse(FFT_SIZE);
     let mut analysis_buffer = vec![Complex::new(0.0, 0.0); FFT_SIZE];
     let mut right_buffer = vec![Complex::new(0.0, 0.0); FFT_SIZE];
-    let mut synthesis_left = vec![Complex::new(0.0, 0.0); FFT_SIZE];
-    let mut synthesis_right = vec![Complex::new(0.0, 0.0); FFT_SIZE];
-    let mut magnitude_left = vec![0.0_f64; BINS];
-    let mut magnitude_right = vec![0.0_f64; BINS];
-    let mut analysis_left = vec![0.0_f64; BINS];
-    let mut analysis_right = vec![0.0_f64; BINS];
-    let mut phase_left = vec![0.0_f64; BINS];
-    let mut phase_right = vec![0.0_f64; BINS];
-    let mut previous_left = vec![0.0_f64; BINS];
-    let mut previous_right = vec![0.0_f64; BINS];
+    let mut rotation = vec![0.0_f64; BINS];
+    let mut previous_left = vec![Complex::<f64>::default(); BINS];
+    let mut previous_right = vec![Complex::<f64>::default(); BINS];
     let mut mid = vec![0.0_f64; BINS];
     let out_frames = range.len();
     let mut output = vec![0.0_f32; out_frames * 2];
@@ -202,7 +191,7 @@ fn resynthesize(
 
     // A hop contributes [centre - half, centre + half). Start the phase
     // recurrence at the last reset no later than the first contributing hop.
-    // A reset overwrites both phases and saves both analysis spectra.
+    // A reset clears the rotation and saves both analysis spectra.
     let first = range.start.saturating_sub(FFT_SIZE / 2 - 1).div_ceil(HOP);
     let begin = reset[..=first].iter().rposition(|&r| r).unwrap_or(0);
     let end = (range.end + FFT_SIZE / 2).div_ceil(HOP);
@@ -227,47 +216,36 @@ fn resynthesize(
         forward.process(&mut right_buffer);
 
         for bin in 0..BINS {
-            magnitude_left[bin] = analysis_buffer[bin].norm();
-            magnitude_right[bin] = right_buffer[bin].norm();
-            analysis_left[bin] = analysis_buffer[bin].arg();
-            analysis_right[bin] = right_buffer[bin].arg();
-            mid[bin] = magnitude_left[bin] + magnitude_right[bin];
-        }
-        for bin in 0..BINS {
-            if reset[frame] {
-                phase_left[bin] = analysis_left[bin];
-                phase_right[bin] = analysis_right[bin];
+            let left = analysis_buffer[bin];
+            let right = right_buffer[bin];
+            mid[bin] = left.norm() + right.norm();
+            // The argument of the stereo cross spectrum estimates one phase
+            // advance. Independent phases drift apart after a silent frame.
+            let cross = left * previous_left[bin].conj() + right * previous_right[bin].conj();
+            previous_left[bin] = left;
+            previous_right[bin] = right;
+            if reset[frame] || cross == Complex::default() || bin == 0 || bin == BINS - 1 {
+                rotation[bin] = 0.0;
             } else {
-                let expected = TAU * bin as f64 * hop / FFT_SIZE as f64;
-                let deviation = princarg(analysis_left[bin] - previous_left[bin] - expected);
-                let omega = TAU * bin as f64 / FFT_SIZE as f64 + deviation / hop;
-                phase_left[bin] = princarg(phase_left[bin] + omega * HOP as f64);
-                let deviation = princarg(analysis_right[bin] - previous_right[bin] - expected);
-                let omega = TAU * bin as f64 / FFT_SIZE as f64 + deviation / hop;
-                phase_right[bin] = princarg(phase_right[bin] + omega * HOP as f64);
+                let center = TAU * bin as f64 / FFT_SIZE as f64;
+                let omega = center + princarg(cross.arg() - center * hop) / hop;
+                rotation[bin] = princarg(rotation[bin] + omega * (HOP as f64 - hop));
             }
         }
-        lock_regions(
-            &mid,
-            &analysis_left,
-            &analysis_right,
-            &mut phase_left,
-            &mut phase_right,
-        );
-        previous_left.copy_from_slice(&analysis_left);
-        previous_right.copy_from_slice(&analysis_right);
+        lock_regions(&mid, &mut rotation);
         if frame < first {
             continue;
         }
 
         for bin in 0..BINS {
-            synthesis_left[bin] = Complex::from_polar(magnitude_left[bin], phase_left[bin]);
-            synthesis_right[bin] = Complex::from_polar(magnitude_right[bin], phase_right[bin]);
+            let shift = Complex::from_polar(1.0, rotation[bin]);
+            analysis_buffer[bin] *= shift;
+            right_buffer[bin] *= shift;
         }
-        make_real(&mut synthesis_left);
-        make_real(&mut synthesis_right);
-        inverse.process(&mut synthesis_left);
-        inverse.process(&mut synthesis_right);
+        make_real(&mut analysis_buffer);
+        make_real(&mut right_buffer);
+        inverse.process(&mut analysis_buffer);
+        inverse.process(&mut right_buffer);
 
         let start = frame as isize * HOP as isize - half - range.start as isize;
         for index in 0..FFT_SIZE {
@@ -280,8 +258,8 @@ fn resynthesize(
                 break;
             }
             let gain = window[index];
-            output[destination * 2] += (synthesis_left[index].re * scale * gain) as f32;
-            output[destination * 2 + 1] += (synthesis_right[index].re * scale * gain) as f32;
+            output[destination * 2] += (analysis_buffer[index].re * scale * gain) as f32;
+            output[destination * 2 + 1] += (right_buffer[index].re * scale * gain) as f32;
             covered[destination] += weight[index];
         }
     }
@@ -298,55 +276,28 @@ fn resynthesize(
     Ok(output)
 }
 
-/// Identity phase locking: every bin takes its region peak's synthesis phase
-/// plus its own analysis offset from that peak.
-fn lock_regions(
-    mid: &[f64],
-    analysis_left: &[f64],
-    analysis_right: &[f64],
-    phase_left: &mut [f64],
-    phase_right: &mut [f64],
-) {
-    let peak = mid.iter().copied().fold(0.0_f64, f64::max);
-    if peak <= 0.0 {
-        return;
-    }
-    let floor = peak * PEAK_FLOOR;
-    let mut peaks: Vec<usize> = Vec::new();
-    for bin in 1..BINS - 1 {
-        if mid[bin] > mid[bin - 1] && mid[bin] >= mid[bin + 1] && mid[bin] > floor {
-            peaks.push(bin);
-        }
-    }
-    if peaks.is_empty() {
-        return;
-    }
-    let mut bounds = Vec::with_capacity(peaks.len() + 1);
-    bounds.push(0);
-    for pair in peaks.windows(2) {
-        let (left, right) = (pair[0], pair[1]);
-        let mut valley = left + 1;
-        for bin in left + 1..right {
+/// Apply each region peak's rotation to both channels, preserving the
+/// inter-channel and inter-bin phase offsets without allocating per hop.
+fn lock_regions(mid: &[f64], rotation: &mut [f64]) {
+    let floor = mid.iter().copied().fold(0.0_f64, f64::max) * PEAK_FLOOR;
+    let mut peaks = (1..BINS - 1)
+        .filter(|&bin| mid[bin] > mid[bin - 1] && mid[bin] >= mid[bin + 1] && mid[bin] > floor);
+    let Some(mut peak) = peaks.next() else { return };
+    let mut start = 1;
+    for next in peaks {
+        let mut valley = peak + 1;
+        for bin in peak + 1..next {
             if mid[bin] < mid[valley] {
                 valley = bin;
             }
         }
-        bounds.push(valley);
+        let shift = rotation[peak];
+        rotation[start..valley].fill(shift);
+        start = valley;
+        peak = next;
     }
-    bounds.push(BINS);
-    for (index, &region_peak) in peaks.iter().enumerate() {
-        let anchor_left = phase_left[region_peak];
-        let anchor_right = phase_right[region_peak];
-        let offset_left = analysis_left[region_peak];
-        let offset_right = analysis_right[region_peak];
-        for bin in bounds[index]..bounds[index + 1] {
-            if bin == 0 || bin == BINS - 1 {
-                continue;
-            }
-            phase_left[bin] = anchor_left + (analysis_left[bin] - offset_left);
-            phase_right[bin] = anchor_right + (analysis_right[bin] - offset_right);
-        }
-    }
+    let shift = rotation[peak];
+    rotation[start..BINS - 1].fill(shift);
 }
 
 /// DC and Nyquist must stay real for the inverse transform.
@@ -424,14 +375,15 @@ fn princarg(phase: f64) -> f64 {
 /// Onset positions in samples: spectral flux on 1024/256 frames plus a 64-sample
 /// energy-rise refinement. Threshold `1.5 x the 21-frame median + 0.05`.
 pub fn detect_onsets(mono: &[f32]) -> Vec<usize> {
-    detect_onsets_cancellable(mono, Default::default()).expect("Onset analysis is not cancellable")
+    detect_onsets_cancellable(mono.as_chunks::<1>().0, Default::default())
+        .expect("Onset analysis is not cancellable")
 }
 
-fn detect_onsets_cancellable(
-    mono: &[f32],
+fn detect_onsets_cancellable<const N: usize>(
+    input: &[[f32; N]],
     cancellation: crate::clip_pcm::ClipCancellation<'_>,
 ) -> Result<Vec<usize>, String> {
-    let flux = spectral_flux(mono, cancellation)?;
+    let flux = spectral_flux(input, cancellation)?;
     if flux.is_empty() {
         return Ok(Vec::new());
     }
@@ -439,7 +391,7 @@ fn detect_onsets_cancellable(
     let mut candidates = Vec::new();
     for frame in 0..frames {
         let center = frame * ONSET_HOP;
-        if center + ONSET_FFT / 2 > mono.len() {
+        if center + ONSET_FFT / 2 > input.len() {
             break;
         }
         let low = frame.saturating_sub(FLUX_WINDOW);
@@ -454,7 +406,7 @@ fn detect_onsets_cancellable(
     }
     let mut onsets = Vec::with_capacity(candidates.len());
     for frame in candidates {
-        let refined = refine(mono, frame);
+        let refined = refine(input, frame);
         if onsets
             .last()
             .is_none_or(|&previous| refined > previous + MIN_ONSET_GAP)
@@ -466,14 +418,14 @@ fn detect_onsets_cancellable(
 }
 
 /// Positive log-magnitude rise per frame, divided by the frame's log energy.
-fn spectral_flux(
-    mono: &[f32],
+fn spectral_flux<const N: usize>(
+    input: &[[f32; N]],
     cancellation: crate::clip_pcm::ClipCancellation<'_>,
 ) -> Result<Vec<f64>, String> {
-    if mono.len() < ONSET_FFT {
+    if input.len() < ONSET_FFT {
         return Ok(Vec::new());
     }
-    let frames = (mono.len() + ONSET_HOP / 2).div_ceil(ONSET_HOP);
+    let frames = (input.len() + ONSET_HOP / 2).div_ceil(ONSET_HOP);
     let window: Vec<f64> = (0..ONSET_FFT)
         .map(|index| 0.5 - 0.5 * (TAU * index as f64 / ONSET_FFT as f64).cos())
         .collect();
@@ -487,18 +439,27 @@ fn spectral_flux(
         let start = frame as isize * ONSET_HOP as isize - (ONSET_FFT / 2) as isize;
         for index in 0..ONSET_FFT {
             let source = start + index as isize;
-            let sample = if source >= 0 && (source as usize) < mono.len() {
-                f64::from(mono[source as usize])
+            buffer[index] = if source >= 0 && (source as usize) < input.len() {
+                let frame = &input[source as usize];
+                let right = if N == 2 { f64::from(frame[1]) } else { 0.0 };
+                Complex::new(f64::from(frame[0]), right) * window[index]
             } else {
-                0.0
+                Complex::default()
             };
-            buffer[index] = Complex::new(sample * window[index], 0.0);
         }
         forward.process(&mut buffer);
         let mut rise = 0.0;
         let mut total = 0.0;
         for bin in 0..=ONSET_FFT / 2 {
-            let magnitude = (1.0 + buffer[bin].norm()).ln();
+            // Pack L + iR into one FFT. Combining mirrored bins cancels
+            // cross terms, leaving the mean channel power, even for L = -R.
+            let amplitude = if N == 2 {
+                let mirror = (ONSET_FFT - bin) % ONSET_FFT;
+                (0.25 * (buffer[bin].norm_sqr() + buffer[mirror].norm_sqr())).sqrt()
+            } else {
+                buffer[bin].norm()
+            };
+            let magnitude = (1.0 + amplitude).ln();
             rise += (magnitude - previous[bin]).max(0.0);
             total += magnitude;
             previous[bin] = magnitude;
@@ -517,13 +478,14 @@ fn median(values: &mut [f64]) -> f64 {
 }
 
 /// Sample-accurate attack: the last sample of the largest 64-sample energy rise.
-fn refine(mono: &[f32], frame: usize) -> usize {
+fn refine<const N: usize>(input: &[[f32; N]], frame: usize) -> usize {
     let center = frame * ONSET_HOP;
     let start = center.saturating_sub(ONSET_FFT / 2);
-    let end = (center + ONSET_FFT / 2).min(mono.len());
+    let end = (center + ONSET_FFT / 2).min(input.len());
     let energy = |from: usize, to: usize| -> f64 {
-        mono[from..to]
+        input[from..to]
             .iter()
+            .flatten()
             .map(|sample| f64::from(*sample) * f64::from(*sample))
             .sum()
     };
@@ -531,7 +493,7 @@ fn refine(mono: &[f32], frame: usize) -> usize {
     let mut best_rise = f64::NEG_INFINITY;
     for sample in start..end {
         let before = energy(sample.saturating_sub(REFINE_WINDOW), sample);
-        let after = energy(sample, (sample + REFINE_WINDOW).min(mono.len()));
+        let after = energy(sample, (sample + REFINE_WINDOW).min(input.len()));
         let rise = after - before;
         if rise >= best_rise {
             best_rise = rise;
