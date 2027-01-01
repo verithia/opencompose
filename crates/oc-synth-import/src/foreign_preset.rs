@@ -4889,10 +4889,9 @@ fn preset_fx_params(
         }
         // Size selects a generated room when no impulse is supplied.
         SynthFxType::Conv => {
-            set(
-                "input_gain",
-                number("kParamIpTrim").map(|db| 10.0_f64.powf(db.clamp(-120.0, 24.0) / 20.0)),
-            );
+            // An omitted trim uses the source insert's wet-path headroom.
+            let input_trim_db = number("kParamIpTrim").unwrap_or(-18.0).clamp(-120.0, 24.0);
+            set("input_gain", Some(10.0_f64.powf(input_trim_db / 20.0)));
             set(
                 "size",
                 number("kParamSize").map(|value| (value / 100.0).clamp(0.0, 1.0)),
@@ -6186,6 +6185,18 @@ mod tests {
             2.0
         );
         assert_eq!(patch.fx[0].param("tone"), Some(-0.75));
+        let gain = patch.fx[0].param("input_gain").unwrap();
+        assert!((gain - 10.0_f64.powf(-0.9)).abs() < 1e-9);
+        let zero_trim = json!({
+            "relativePathToIR": "mono.wav",
+            "plainParams": { "kParamIpTrim": 0.0 },
+        });
+        let patch = synthetic_preset(patch_data(zero_trim)).to_synth_patch(Some(&root));
+        assert_eq!(patch.fx[0].param("input_gain"), Some(1.0));
+        assert_eq!(
+            SynthFx::new(SynthFxType::Conv).param("input_gain"),
+            Some(1.0)
+        );
 
         let mut diagnostics = ImportDiagnostics::default();
         let patch = synthetic_preset(patch_data(file("unavailable.wav")))

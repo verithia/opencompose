@@ -98,7 +98,8 @@ across more than a thousand taps.
 Preset import uses an embedded or locally resolved WAV or FLAC impulse when
 the source provides one. A mono impulse is applied to each channel. A stereo
 impulse preserves its left and right responses. Input trim applies to the wet
-path before convolution. The imported size scales the impulse duration from
+path before convolution. An omitted trim in an imported preset uses −18 dB.
+Native Conv starts with unity input gain. The imported size scales the impulse duration from
 10% to 500%. Playback resamples the response with a low-pass kernel when the
 effective impulse rate exceeds the playback rate. At unity size the resampling
 preserves the impulse's gain calibration. A square-root compensation limits the
