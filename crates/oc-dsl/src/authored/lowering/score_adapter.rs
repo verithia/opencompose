@@ -632,6 +632,35 @@ fn device_params(
         .collect()
 }
 
+impl PresetDefinition {
+    /// Resolve one definition's parameter values in playback coordinates.
+    /// The caller does not need to prepare the project or load patch assets.
+    pub fn playback_parameters(&self) -> Result<Vec<(String, ParamValue)>> {
+        let plugin = match &self.source {
+            PresetSource::Device { plugin, .. } => plugin.as_deref(),
+            PresetSource::Kit { .. } => None,
+        };
+        device_params(&self.params, &mut control_discovery_budget(), plugin)
+    }
+}
+
+impl Effect {
+    /// Read a single insert using the same parameter and bypass mapping as playback.
+    pub fn playback_definition(&self) -> Result<score::Effect> {
+        let mut definitions =
+            mixer::effects(std::slice::from_ref(self), &mut control_discovery_budget())?;
+        definitions.pop().ok_or(LowerError::InvalidProject)
+    }
+}
+
+fn control_discovery_budget() -> Budget {
+    let limits = crate::source_map::SourceLimits::default();
+    Budget {
+        work: limits.max_index_entries,
+        payload: limits.document.max_decoded_bytes,
+    }
+}
+
 fn preset(
     key: &str,
     p: &PresetDefinition,

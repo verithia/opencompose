@@ -26,10 +26,10 @@ A bare track is a row. For a sounding test, place notes inside an instrument tha
   clip: answer [1:1 - 2:1]
 ```
 
-Read `devices_catalog` with `instrument: "builtin.open_synth"` and one parameter prefix per query.
+Query `devices_catalog` with an OpenSynth `preset`, an `intent` or exact `key`. Check `activity` and `requires`. Use `instrument: "builtin.open_synth"` with a prefix for schema and family lookup.
+In a clip project, pass the returned `path` to `project_extract` and `edit_subtree` to change the preset.
 Inspect every instrument using the preset. For a variation, copy the settings into a new named preset and reassign only the intended part.
-For a single occurrence first isolate its clip as described in `dsl-subtree-paths`. Preserve asset paths and insert order.
-For a library reuse check, read `prepare-project-media`.
+For a single occurrence isolate the clip as described in `dsl-subtree-paths`. Preserve asset paths and insert order. For library reuse, read `prepare-project-media`.
 For a level check, render a held C4 followed by short C4 repeats at fixed velocity. Use `audio_analyze({path, level_window: {start, duration}})` at matching file offsets for the attack and held body. Hear the release too.
 The editor's dry keys can play at the authored gain while calibration is pending. Judge the arrangement using its rendered track, including the preset inserts.
 

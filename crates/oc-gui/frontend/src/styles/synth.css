@@ -346,6 +346,28 @@
   font: 500 10px/1.3 var(--font-mono);
 }
 
+.patch-action-review {
+  width: 440px;
+  overflow-wrap: anywhere;
+}
+
+.synth-import-summary {
+  margin: 0;
+  color: var(--text-primary);
+}
+
+.synth-import-findings {
+  display: grid;
+  gap: 8px;
+  max-height: min(36vh, 280px);
+  overflow: auto;
+  margin: 0;
+  padding: 6px 8px;
+  list-style: none;
+  border: 1px solid var(--border-strong);
+  color: var(--text-secondary);
+}
+
 .synth-library-warning {
   margin: 0;
   padding: 3px 8px;

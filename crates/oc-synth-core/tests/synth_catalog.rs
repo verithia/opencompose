@@ -159,13 +159,13 @@ fn fx_type_labels_match_their_numeric_ids() {
     }
 }
 
-/// Every voice destination (0..=39) is mapped; ids past the catalog fall back
+/// Every voice destination is mapped. IDs past the catalog fall back
 /// to Filter Cutoff. Pin the boundary so extending the engine forces a catalog update.
 #[test]
 fn destination_abi_stops_where_the_catalog_says() {
     let ids = synth::synth_catalog().mod_destinations.options.len();
-    assert_eq!(ids, 40);
-    for id in ids..45 {
+    assert_eq!(ids, 70);
+    for id in ids..ids + 5 {
         let mut patch = SynthPatch::default();
         patch.set_param("mod.1.destination", id as f64);
         let value = as_json(&patch)["mod_routes"][0]["destination"].clone();

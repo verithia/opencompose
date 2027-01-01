@@ -275,7 +275,14 @@ fn lanes_emit_every_normalized_enum_position() {
         ("osc.a.waveform", 6usize),
         ("filter.model", 11),
         ("mod.1.source", 28),
-        ("mod.1.destination", 39),
+        (
+            "mod.1.destination",
+            oc_engine::dsp::schema::synth::synth_catalog()
+                .mod_destinations
+                .options
+                .len()
+                - 1,
+        ),
     ] {
         for value in 0..=max {
             let normalized = value as f64 / max as f64;

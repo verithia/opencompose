@@ -617,7 +617,7 @@ pub fn catalog() -> Vec<ToolSpec> {
             "Load a preset\'s CLAP/VST2/VST3 instrument and return its parameters.",
         ),
         arguments::tool::<crate::agent_tools::plugins::PluginsParamsArgs>(
-            "Return parameters for an already-loaded external plugin preset. For built-in OpenSynth use devices_catalog with instrument builtin.open_synth; it needs no plugin loading.",
+            "Rank loaded plugin parameters by intent or query, or look up a native id. For OpenSynth use devices_catalog.",
         ),
         arguments::tool::<crate::agent_tools::plugins::PluginsOpenGuiArgs>(
             "Open the native plugin editor (macOS VST3 editor support is qualified).",
@@ -724,7 +724,7 @@ pub fn catalog() -> Vec<ToolSpec> {
             "Read the live mixer's current published meters without starting playback or rendering. Returns the same available/reason/playing state, master channels, mono state, master/track/bus peak and RMS levels in dBFS, gain reduction/effect bands and ceiling margins in dB, clipping latches, optional short-term LUFS (3-second window), stereo correlation and goniometer, and spectrum when already enabled. Unavailable or absent readings are not zero or silence measurements; paused readings may retain the last published chunk. This is live monitoring, not an offline analysis of current edits. For a reproducible headless measurement use render_range then audio_analyze.",
         ),
         arguments::tool::<crate::device_catalog::Query>(
-            "Without arguments, list built-in mixer effects. Query builtin.sampler for sample source keys or builtin.drumkit for pads and synthesized voices. For authoritative OpenSynth parameters use instrument builtin.open_synth, optionally prefix (e.g. osc.a. or mod.1.), query, or group. Returns bounded pages with ranges, units, defaults, enums, aliases, indexed families and implementation status; use next_offset for more. Defaults are not current preset values. Every entry carries primary: the ten to twenty parameters that carry the device — start there instead of reading every page. Prefer prefix or query over paging: pages hold 24 entries and the syntax has hundreds.",
+            "List built-ins or query a device, instrument, OpenSynth preset or target + effect_index. Rank by intent or request a key.",
         ),
         arguments::tool::<crate::agent_tools::device::DevicePresetsListArgs>(
             "List mixer insert presets, or choose device builtin.open_synth for paged factory and profile user patch discovery. For OpenSynth, filter by source and query, then pass a listed factory id to get a portable authored preset declaration. User patches return metadata and desktop loading guidance.",

@@ -322,7 +322,7 @@ pub async fn set_preset_params(
             name,
             params,
             replace_synth,
-            effects.unwrap_or_default(),
+            effects,
             patch_label,
             ticket,
         )
@@ -337,7 +337,7 @@ pub(crate) fn set_preset_params_blocking(
     name: String,
     params: Vec<(String, Option<String>)>,
     replace_synth: bool,
-    effects: Vec<ast::Effect>,
+    effects: impl Into<Option<Vec<ast::Effect>>>,
     patch_label: Option<String>,
     ticket: Option<u64>,
 ) -> Result<ProjectSnapshot, String> {
@@ -347,7 +347,7 @@ pub(crate) fn set_preset_params_blocking(
             name,
             params,
             replace_synth,
-            effects,
+            effects: effects.into(),
             patch_label,
             ticket,
         },
@@ -547,15 +547,14 @@ pub(crate) fn macro_learn_inner(
     })
 }
 
-/// Replace a preset's whole patch in one undoable step: parameters, effect
-/// chain, and the provenance label. Replacing (not merging) is what makes
-/// load A → B → A produce the same parameter set every time.
+/// Replace a preset's parameters and provenance in one undoable step.
+/// A caller may also supply a replacement host effect chain.
 pub(crate) fn load_synth_patch_into_project(
     project: &mut ast::Project,
     name: &str,
     patch_label: Option<&str>,
     params: Vec<(String, Option<String>)>,
-    effects: Vec<ast::Effect>,
+    effects: impl Into<Option<Vec<ast::Effect>>>,
 ) -> Result<(), String> {
     replace_synth_patch(project, name, params)?;
     let label = patch_label
@@ -567,7 +566,9 @@ pub(crate) fn load_synth_patch_into_project(
         .iter_mut()
         .find(|preset| preset.name == name)
         .ok_or_else(|| format!("Preset '{name}' not found"))?;
-    preset.effects = effects;
+    if let Some(effects) = effects.into() {
+        preset.effects = effects;
+    }
     preset.patch = label;
     Ok(())
 }
@@ -1013,8 +1014,8 @@ pub struct ExternalPresetImport {
     /// Whole-patch batch: `serum_file` plus every numeric value the file
     /// declares. Keys absent here are reset by the load.
     pub params: Vec<(String, Option<String>)>,
-    /// Mapping notes for values the engine could not express.
-    pub warnings: Vec<String>,
+    /// Bounded mapping review shown before changing the current preset.
+    pub diagnostics: oc_synth::synth::foreign_preset::ImportDiagnostics,
 }
 
 /// External preset formats the importer crate reads.
@@ -1081,16 +1082,7 @@ pub(crate) fn import_external_preset_at(
         name: metadata.name,
         author: metadata.author,
         params,
-        warnings: diagnostics
-            .warnings()
-            .iter()
-            .map(|warning| {
-                format!(
-                    "{} (×{}): {}",
-                    warning.class, warning.count, warning.message
-                )
-            })
-            .collect(),
+        diagnostics,
     })
 }
 

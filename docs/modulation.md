@@ -174,6 +174,43 @@ different times. The step is a convex combination, so the state is monotonic
 toward the target and never overshoots. Slew state is per voice and per compiled
 route, initialised to 0 at note-on; it is never allocated.
 
+### Oscillator pitch, fine tune, unison detune and pan
+
+A pitch destination applies `mod.N.pitch_range` in semitones. A fine-tune
+destination applies a 100-cent full-scale offset. Oscillator A, B and C routes
+change the phase advance of the selected oscillator, the pitch of its granular
+or spectral source, or the read increment of its tagged sample layers. The
+sample layers keep their selected zones and loop positions. `Sub Pitch` and
+`Sub Fine Tune` use destination IDs 68 and 69. The global `Pitch` destination
+also reaches the sub oscillator and untagged sample layers.
+
+Pan adds a signed balance offset to a tonal oscillator. Zero keeps both
+channel gains at unity. Full left or right attenuates the opposite channel to
+zero.
+
+For imported routes, coarse and master tuning use a continuous 24-semitone
+full-scale range and octave modulation uses a continuous 48-semitone range.
+The importer reports these depth conversions as approximations.
+
+Unison detune destinations 65–67 change the spacing for oscillator A, B,
+or C. Add 100 cents per unit of route signal to the stored half-span and
+clamp the result to 0–100 cents. With two or more tonal voices, the outermost
+voices are that far from center. The pitch-range control is used by pitch
+routes. Granular and spectral engines do not take the unison detune route.
+
+### Envelope modulation
+
+The four envelopes each accept attack, decay, sustain and release routes. Add
+the route signal to the control's normalized base position and clamp it to
+`0..1`. At position `u`, attack or decay takes `10 * u^3` seconds, release takes
+`20 * u^3` seconds and sustain has level `u`.
+
+The engine evaluates envelope destinations before ticking the stages. An
+envelope source feeding an envelope destination therefore uses the previous
+sample. The resulting envelope outputs feed oscillator, filter and other
+voice destinations in the current sample. Change LFO speed with its free rate
+or its tempo-synced division.
+
 ## 5. Envelope minimum attack
 
 The amplitude envelope's attack length is floored at 1 ms:

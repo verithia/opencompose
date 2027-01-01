@@ -85,10 +85,22 @@ pub enum LoopMode {
     LoopPingPong,
 }
 
+/// OpenSynth oscillator that owns a sample layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(usize)]
+pub enum OscillatorSlot {
+    A,
+    B,
+    C,
+}
+
 /// One SFZ region after sample-path resolution.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SampleRegion {
     pub sample: PathBuf,
+    /// Tagged layers replace this oscillator's tonal signal in OpenSynth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oscillator_slot: Option<OscillatorSlot>,
     #[serde(default)]
     pub lokey: u8,
     #[serde(default = "hikey_default")]
@@ -235,6 +247,20 @@ impl Default for SamplerPatch {
 }
 
 impl SamplerPatch {
+    /// Which oscillators belong to this patch, independent of the current
+    /// note, region selection, or whether a sample frame is audible.
+    pub fn oscillator_slots(&self) -> [bool; 3] {
+        let mut slots = [false; 3];
+        for slot in self
+            .regions
+            .iter()
+            .filter_map(|region| region.oscillator_slot)
+        {
+            slots[slot as usize] = true;
+        }
+        slots
+    }
+
     /// Longest release across regions.
     pub fn max_release_seconds(&self) -> f64 {
         self.regions
@@ -800,16 +826,20 @@ fn unison_pan(position: f64, width: f64) -> f64 {
     side * width
 }
 
-/// Per-voice gain for a sample-layer unison stack. Detuned voices are mutually
-/// incoherent, so the stack's power is `N * g^2`; the incoherent normalisation
-/// `g = 1 / sqrt(N)` keeps that power flat instead of letting the layer grow as
-/// `N^0.68` (+16 dB at sixteen voices). See `docs/synth-levels.md`.
-fn sample_unison_voice_gain(count: u32) -> f64 {
+/// Identical reads add as amplitudes with symmetric pan. Detuned reads
+/// approach a power sum. A side voice contributes (1-w)^2 and (1+w)^2
+/// across stereo, averaging 1+w^2. An odd stack keeps one centre voice.
+/// Interpolate between these limits at note-on without analysing the PCM.
+fn sample_unison_voice_gain(count: u32, detune_cents: f64, width: f64) -> f64 {
     if count <= 1 {
-        1.0
-    } else {
-        f64::from(count).sqrt().recip()
+        return 1.0;
     }
+    let n = f64::from(count);
+    let coherent = n.recip();
+    let side_voices = f64::from(count - count % 2);
+    let power = (n + side_voices * width * width).sqrt().recip();
+    let spread = (detune_cents.abs() / crate::synth::UNISON_POWER_SPREAD_CENTS).min(1.);
+    coherent + (power - coherent) * spread
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1128,6 +1158,7 @@ fn finish_region(
     let resolved = sample.is_some();
     let region = SampleRegion {
         sample: sample.unwrap_or_default(),
+        oscillator_slot: None,
         lokey,
         hikey,
         lovel,
@@ -1621,6 +1652,7 @@ pub fn patch_from_params_in(
         SamplerPatch {
             regions: vec![SampleRegion {
                 sample,
+                oscillator_slot: None,
                 lokey: 0,
                 hikey: 127,
                 lovel: 0,
@@ -1674,6 +1706,7 @@ pub fn params_tail_seconds(params: &[(String, ParamValue)], root: Option<&Path>)
 struct RuntimeRegion {
     sample: Arc<DecodedSample>,
     trigger: RegionTrigger,
+    oscillator_slot: Option<OscillatorSlot>,
     root: f64,
     tune_cents: f64,
     gain: f64,
@@ -1706,8 +1739,24 @@ enum EnvStage {
 pub struct OwnedSample {
     /// Owning synth voice id; `0` for the standalone sampler instrument.
     pub owner: u64,
+    /// Stereo sum of untagged sample layers.
     pub left: f64,
     pub right: f64,
+    /// Tagged stereo sums in oscillator A, B, C order.
+    pub slots: [[f64; 2]; 3],
+}
+
+impl OwnedSample {
+    fn add(&mut self, slot: Option<OscillatorSlot>, left: f64, right: f64) {
+        if let Some(slot) = slot {
+            let [sum_left, sum_right] = &mut self.slots[slot as usize];
+            *sum_left += left;
+            *sum_right += right;
+        } else {
+            self.left += left;
+            self.right += right;
+        }
+    }
 }
 
 struct SampleVoice {
@@ -2201,6 +2250,7 @@ impl PreparedSampler {
             regions.push(RuntimeRegion {
                 sample,
                 trigger,
+                oscillator_slot: spec.oscillator_slot,
                 root: spec.pitch_keycenter,
                 tune_cents: spec.tune_cents,
                 gain: spec.gain,
@@ -2329,6 +2379,12 @@ impl Sampler {
                 self.start_voice(channel, note, velocity_gain, index, owner, onset_age);
             }
         }
+        // Usually new owner ids already append in order. Stealing can
+        // replace an older member in place, so restore contiguous groups.
+        if !self.voices.is_sorted_by_key(|voice| voice.owner) {
+            self.voices
+                .sort_unstable_by_key(|voice| (voice.owner, voice.age));
+        }
     }
 
     fn start_voice(
@@ -2363,7 +2419,7 @@ impl Sampler {
                     || self.regions[voice.region].off_by != Some(group)
             });
         }
-        let unison_gain = sample_unison_voice_gain(voices);
+        let unison_gain = sample_unison_voice_gain(voices, detune, width);
         for voice_index in 0..voices {
             let position = unison_position(voice_index, voices);
             let note_ratio = base_ratio * 2f64.powf(position * detune / 1200.0);
@@ -2554,7 +2610,7 @@ impl Sampler {
         let mut right = 0.0;
         for voice in &mut self.voices {
             let Some((voice_left, voice_right)) =
-                render_sample_voice(voice, &self.regions, rate, gain, pan, self.mono)
+                render_sample_voice(voice, &self.regions, rate, gain, pan, self.mono, 1.0)
             else {
                 continue;
             };
@@ -2565,8 +2621,8 @@ impl Sampler {
         [left as f32, right as f32]
     }
 
-    /// Render one frame with voices grouped by owning synth voice. `output` is
-    /// reserved by the caller, so this never allocates.
+    /// Render one frame grouped by synth voice and oscillator slot. The
+    /// caller reserves `output` so this never allocates.
     pub fn next_owned_stereo(&mut self, sample_rate: u32, output: &mut Vec<OwnedSample>) -> usize {
         self.ensure_sample_rate(sample_rate);
         let rate = f64::from(sample_rate.max(1));
@@ -2575,31 +2631,84 @@ impl Sampler {
         output.clear();
         for voice in &mut self.voices {
             let Some((left, right)) =
-                render_sample_voice(voice, &self.regions, rate, gain, pan, self.mono)
+                render_sample_voice(voice, &self.regions, rate, gain, pan, self.mono, 1.0)
             else {
                 continue;
             };
             let owner = voice.owner;
-            match output.iter().position(|slot| slot.owner == owner) {
-                Some(index) => {
-                    output[index].left += left;
-                    output[index].right += right;
+            let oscillator = self.regions[voice.region].oscillator_slot;
+            match output.iter().position(|sample| sample.owner == owner) {
+                Some(index) => output[index].add(oscillator, left, right),
+                None if output.len() < output.capacity() => {
+                    let mut sample = OwnedSample {
+                        owner,
+                        ..OwnedSample::default()
+                    };
+                    sample.add(oscillator, left, right);
+                    output.push(sample);
                 }
-                None => {
-                    if output.len() < output.capacity() {
-                        output.push(OwnedSample { owner, left, right });
-                    }
-                }
+                None => {}
             }
         }
         self.voices.retain(|voice| !voice.finished);
         output.len()
     }
 
+    /// Read and advance one synth voice's layers with their frame-local pitch
+    /// ratios. Tagged layers use their own ratio; untagged ones use the common
+    /// ratio. A sampler voice keeps its zone, phase, loop and envelope state.
+    pub(crate) fn next_owner_stereo(
+        &mut self,
+        sample_rate: u32,
+        owner: u64,
+        common_pitch: f64,
+        slot_pitch: [f64; 3],
+    ) -> OwnedSample {
+        self.ensure_sample_rate(sample_rate);
+        let mut mix = OwnedSample {
+            owner,
+            ..OwnedSample::default()
+        };
+        let start = self.voices.partition_point(|voice| voice.owner < owner);
+        for voice in self.voices[start..]
+            .iter_mut()
+            .take_while(|voice| voice.owner == owner)
+        {
+            let slot = self.regions[voice.region].oscillator_slot;
+            let pitch = slot.map_or(common_pitch, |slot| slot_pitch[slot as usize]);
+            let Some((left, right)) = render_sample_voice(
+                voice,
+                &self.regions,
+                f64::from(sample_rate.max(1)),
+                self.gain,
+                self.pan,
+                self.mono,
+                pitch,
+            ) else {
+                continue;
+            };
+            mix.add(slot, left, right);
+        }
+        mix
+    }
+
     /// Drop owned voices whose synth voice is gone. Unowned voices are kept.
     pub fn retain_owners(&mut self, live: &[u64]) {
-        self.voices
-            .retain(|voice| voice.owner == 0 || live.contains(&voice.owner));
+        if !live.is_sorted() {
+            self.voices.retain(|voice| {
+                !voice.finished && (voice.owner == 0 || live.contains(&voice.owner))
+            });
+            return;
+        }
+        let mut live = live.iter().copied().peekable();
+        // Both lists are in owner order. Advance past each absent owner once,
+        // including when several sampler voices share one synth voice.
+        self.voices.retain(|voice| {
+            while live.peek().is_some_and(|owner| *owner < voice.owner) {
+                live.next();
+            }
+            !voice.finished && (voice.owner == 0 || live.peek() == Some(&voice.owner))
+        });
     }
 
     /// Render an interleaved stereo block. Only the output buffer is allocated.
@@ -2695,6 +2804,7 @@ fn render_sample_voice(
     gain: f64,
     pan: f64,
     mono: bool,
+    pitch_multiplier: f64,
 ) -> Option<(f64, f64)> {
     if voice.finished || !voice.advance_envelope(sample_rate) {
         return None;
@@ -2717,7 +2827,7 @@ fn render_sample_voice(
         (region.end.saturating_sub(1) as usize, None)
     };
     let sample = read_stereo_through(&region.sample, voice.position, last_frame, loop_head);
-    let step = voice.increment();
+    let step = voice.increment() * pitch_multiplier;
     voice.position += if voice.reverse { -step } else { step };
     if looping {
         region.fold_loop_position(voice);
@@ -2858,6 +2968,7 @@ impl Sampler {
                         self.gain,
                         self.pan,
                         self.mono,
+                        1.0,
                     ) else {
                         break;
                     };
@@ -3074,6 +3185,7 @@ mod tests {
     pub(super) fn region(sample: PathBuf, lokey: u8, hikey: u8) -> SampleRegion {
         SampleRegion {
             sample,
+            oscillator_slot: None,
             lokey,
             hikey,
             lovel: 0,
@@ -3103,6 +3215,116 @@ mod tests {
                 release_shape: oc_device_schema::sampler::RELEASE_SHAPE.default,
             },
         }
+    }
+
+    #[test]
+    fn oscillator_slots_round_trip_and_untagged_regions_keep_legacy_json() {
+        let legacy = serde_json::json!({"sample": "tone.wav"});
+        let region: SampleRegion = serde_json::from_value(legacy).unwrap();
+        assert_eq!(region.oscillator_slot, None);
+        assert!(
+            serde_json::to_value(&region)
+                .unwrap()
+                .get("oscillator_slot")
+                .is_none()
+        );
+        let mut tagged = region.clone();
+        tagged.oscillator_slot = Some(OscillatorSlot::B);
+        let patch = patch_with_regions(vec![region, tagged]);
+        let restored: SamplerPatch =
+            serde_json::from_slice(&serde_json::to_vec(&patch).unwrap()).unwrap();
+        assert_eq!(restored.regions[0].oscillator_slot, None);
+        assert_eq!(restored.regions[1].oscillator_slot, Some(OscillatorSlot::B));
+        assert_eq!(restored.oscillator_slots(), [false, true, false]);
+    }
+
+    #[test]
+    fn matrix_owned_sampler_orders_stolen_voices_and_keeps_unowned_layers() {
+        let dir = TempDir::new("owned-pitch-stealing");
+        let path = dir.join("level.wav");
+        write_stereo_dc(&path, 32, 0.125);
+        let patch = patch_with_regions(vec![region(path, 60, 60)]);
+        let mut sampler = Sampler::from_patch(&patch).unwrap();
+        for index in 1..MAX_VOICES {
+            sampler.note_on_owned(0, 60, 127, index as u64);
+        }
+        sampler.note_on(0, 60, 127);
+        sampler.note_on_owned(0, 60, 127, 100);
+        assert!(sampler.voices.is_sorted_by_key(|voice| voice.owner));
+        assert!(!sampler.voices.iter().any(|voice| voice.owner == 1));
+        sampler.retain_owners(&[100, 3]);
+        assert_eq!(
+            sampler
+                .voices
+                .iter()
+                .map(|voice| voice.owner)
+                .collect::<Vec<_>>(),
+            [0, 3, 100]
+        );
+        assert!(sampler.next_owner_stereo(44_100, 100, 2.0, [2.0; 3]).left > 0.0);
+        assert_eq!(sampler.voices[0].position, 0.0);
+        assert_eq!(sampler.voices[1].position, 0.0);
+        assert_eq!(sampler.voices[2].position, 2.0);
+        sampler.retain_owners(&[3]);
+        assert_eq!(sampler.voices.len(), 2);
+    }
+
+    #[test]
+    fn owned_sampler_groups_tagged_slots_without_changing_standalone_output() {
+        let dir = TempDir::new("owned-oscillator-slots");
+        let file = dir.join("level.wav");
+        write_stereo_dc(&file, 16, 0.125);
+        let layer = |key, oscillator_slot, pan, gain| SampleRegion {
+            oscillator_slot,
+            pan,
+            gain,
+            ..region(file.clone(), key, key)
+        };
+        let patch = patch_with_regions(vec![
+            layer(60, Some(OscillatorSlot::A), -1.0, 1.0),
+            layer(60, Some(OscillatorSlot::A), -1.0, 0.5),
+            layer(60, Some(OscillatorSlot::B), 1.0, 2.0),
+            layer(60, None, 0.0, 0.25),
+            layer(62, Some(OscillatorSlot::C), 0.0, 1.0),
+        ]);
+        let mut owned = Sampler::from_patch(&patch).unwrap();
+        let mut standalone = Sampler::from_patch(&patch).unwrap();
+        let mut output = Vec::with_capacity(MAX_VOICES);
+        assert_eq!(patch.oscillator_slots(), [true; 3]);
+        assert_eq!(owned.next_owned_stereo(44_100, &mut output), 0);
+        owned.note_on_owned(0, 60, 100, 17);
+        owned.note_on_owned(0, 62, 100, 19);
+        standalone.note_on(0, 60, 100);
+        standalone.note_on(0, 62, 100);
+        let capacity = output.capacity();
+        assert_eq!(owned.next_owned_stereo(44_100, &mut output), 2);
+        assert_eq!(output.capacity(), capacity);
+        let [a, b] = output.as_slice() else {
+            panic!("expected two owners")
+        };
+        assert_eq!((a.owner, b.owner), (17, 19));
+        let approx =
+            |left: f64, right: f64| assert!((left - right).abs() < 0.0001, "{left} vs {right}");
+        approx(a.left, a.right);
+        assert!(a.left > 0.0);
+        approx(a.slots[0][0], 6.0 * a.left);
+        approx(a.slots[1][1], 8.0 * a.right);
+        assert_eq!(a.slots[0][1], 0.0);
+        assert_eq!(a.slots[1][0], 0.0);
+        assert_eq!(a.slots[2], [0.0; 2]);
+        assert_eq!([b.left, b.right], [0.0; 2]);
+        assert_eq!(b.slots[0], [0.0; 2]);
+        assert_eq!(b.slots[1], [0.0; 2]);
+        assert!(b.slots[2][0] > 0.0);
+        let reference = standalone.next_stereo(44_100);
+        approx(
+            f64::from(reference[0]),
+            a.left + a.slots[0][0] + b.slots[2][0],
+        );
+        approx(
+            f64::from(reference[1]),
+            a.right + a.slots[1][1] + b.slots[2][1],
+        );
     }
 
     #[test]
@@ -3188,7 +3410,7 @@ mod tests {
             region(second.clone(), 61, 61),
         ]);
         let mut pool = SamplePool::default();
-        let state = 2 * size_of::<RuntimeRegion>() + MAX_VOICES * size_of::<SampleVoice>();
+        let state = sampler_state_bytes(2, 0, MAX_VOICES);
         let limit = state + 2 * size_of::<DecodedSample>() + 1500 * size_of::<f32>();
         assert!(
             Sampler::try_from_patch_in(&patch, &mut pool, limit, &|| false)
@@ -3428,6 +3650,7 @@ mod tests {
                         gain,
                         pan,
                         mono,
+                        1.0,
                     ) {
                         expected[0] += left;
                         expected[1] += right;
@@ -4674,41 +4897,65 @@ default_path=Upright Piano Samples/\n\
         assert_eq!(steal_sampler.voices.capacity(), initial_cap);
     }
 
-    /// The sample-layer unison law: `1/sqrt(N)` keeps the stack's power flat,
-    /// so 1/2/4/8 detuned voices sit within 0.5 dB of each other on a sine.
-    /// The width stays zero so the linear pan law does not enter the reading.
     #[test]
-    fn unison_law_keeps_the_mono_level_flat() {
+    fn coherent_unison_preserves_both_channels_sample_for_sample() {
+        let dir = TempDir::new("coherent-unison");
+        let path = dir.join("tone.wav");
+        write_tone(&path, 330.0, 2048, 0.1);
+        let render = |count, width| {
+            let mut layer = region(path.clone(), 60, 60);
+            layer.unison = count;
+            layer.unison_width = width;
+            layer.unison_detune_cents = 0.0;
+            let mut sampler = Sampler::from_patch(&patch_with_regions(vec![layer])).unwrap();
+            sampler.note_on(0, 60, 100);
+            (0..2048)
+                .map(|_| sampler.next_stereo(44_100))
+                .collect::<Vec<_>>()
+        };
+        let reference = render(1, 0.);
+        assert!(reference.iter().any(|pair| pair[0].abs() > 0.01));
+        for count in [2, 3, 8, 16] {
+            for width in [0., 0.5, 1.] {
+                let actual = render(count, width);
+                for (one, stack) in reference.iter().flatten().zip(actual.iter().flatten()) {
+                    assert!(
+                        (one - stack).abs() < 1e-7,
+                        "{count} voices at {width}: {stack} vs {one}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A wide detune separates voices over a four-second window. The pan law
+    /// changes the power of the side voices but leaves the centre voice alone.
+    #[test]
+    fn unison_law_keeps_detuned_stereo_power_flat() {
         let dir = TempDir::new("unison");
         let path = dir.join("tone.wav");
-        // Four seconds so the RMS window averages the beat between voices.
         write_tone(&path, 220.0, 176_400, 0.5);
-        let rms = |unison: u32| {
+        let rms = |unison: u32, width| {
             let mut region = region(path.clone(), 60, 60);
             region.unison = unison;
-            // A wide detune makes the voices mutually incoherent, which is
-            // the sum the normalisation is derived from.
             region.unison_detune_cents = 100.0;
-            region.unison_width = 0.0;
+            region.unison_width = width;
             let mut sampler = Sampler::from_patch(&patch_with_regions(vec![region])).unwrap();
             sampler.note_on(0, 60, 100);
             assert_eq!(sampler.voices.len() as u32, unison);
             let mut sum = 0.0;
-            let mut count = 0.0;
-            // Long enough to average the beat of a 100-cent detune.
             for _ in 0..176_400 {
                 let [left, right] = sampler.next_stereo(44_100);
                 sum += left * left + right * right;
-                count += 2.0;
             }
-            (sum / count).sqrt()
+            (sum / 352_800.).sqrt()
         };
-        let single = rms(1);
-        for count in [1, 2, 4, 8] {
-            let level = 20.0 * (rms(count) / single).log10();
+        let single = rms(1, 0.);
+        for (count, width) in [(2, 0.), (4, 0.), (8, 0.), (3, 0.5), (4, 1.), (8, 1.)] {
+            let level = 20.0 * (rms(count, width) / single).log10();
             assert!(
                 level.abs() <= 0.5,
-                "{count} voices: {level:+.2} dB from one voice"
+                "{count} voices at {width}: {level:+.2} dB from one voice"
             );
         }
     }

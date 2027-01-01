@@ -71,6 +71,7 @@ pub const MAX_QUARTERS: f64 = 4.0;
 pub const MIN_CUTOFF_HZ: f64 = 20.0;
 pub const MAX_CUTOFF_HZ: f64 = 20_000.0;
 pub const DEFAULT_CUTOFF_HZ: f64 = 10_000.0;
+pub const TEMPO_SYNC_THRESHOLD: f64 = 0.5;
 
 pub const PARAMS: &[ParamSchema] = &[
     with_aliases(

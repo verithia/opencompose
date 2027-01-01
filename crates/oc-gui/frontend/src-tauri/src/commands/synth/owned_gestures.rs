@@ -13,7 +13,7 @@ pub(super) struct PresetParameterBatch {
     pub(super) name: String,
     pub(super) params: Vec<(String, Option<String>)>,
     pub(super) replace_synth: bool,
-    pub(super) effects: Vec<ast::Effect>,
+    pub(super) effects: Option<Vec<ast::Effect>>,
     pub(super) patch_label: Option<String>,
     pub(super) ticket: Option<u64>,
 }
@@ -189,7 +189,7 @@ pub(super) fn apply_parameter_batch(
     oc_diag::diag_info!(
         "cmd: set_preset_params preset={name:?} params={} replace_synth={replace_synth} effects={}",
         params.len(),
-        effects.len()
+        effects.as_ref().map_or(0, Vec::len)
     );
     let current = |inner: &AppStateInner| -> Result<bool, String> {
         if let Some(token) = owner {
@@ -292,7 +292,7 @@ pub async fn set_preset_params_owned(
         name,
         params,
         replace_synth,
-        effects: effects.unwrap_or_default(),
+        effects,
         patch_label,
         ticket,
     };

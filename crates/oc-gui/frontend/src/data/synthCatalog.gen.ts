@@ -69,6 +69,7 @@ export interface SynthEnumOption {
   status: SupportStatus;
   note?: string;
   requiresSource?: boolean;
+  usesPitchRange?: boolean;
 }
 
 export interface SynthEnum {
@@ -629,9 +630,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
     },
     {
       "ids": [
-        "osc.a.detune",
-        "unison.detune",
-        "detune"
+        "osc.a.detune"
       ],
       "label": "synth.param.detune",
       "group": "osc",
@@ -645,7 +644,10 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "kind": "continuous",
       "control": "slider",
       "status": "working",
-      "aliases": []
+      "aliases": [
+        "unison.detune",
+        "detune"
+      ]
     },
     {
       "ids": [
@@ -2689,10 +2691,11 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "label": "synth.param.mod_destination",
           "unit": "none",
           "min": 0.0,
-          "max": 39.0,
+          "max": 69.0,
           "step": 1.0,
           "default": 0.0,
           "curve": "linear",
+          "dspNormalization": "linear",
           "kind": "enum",
           "control": "select",
           "status": "working",
@@ -3161,7 +3164,8 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 1,
         "label": "Pitch",
-        "status": "working"
+        "status": "working",
+        "usesPitchRange": true
       },
       {
         "id": 2,
@@ -3351,6 +3355,160 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 39,
         "label": "Filter 2 Wet",
+        "status": "working"
+      },
+      {
+        "id": 40,
+        "label": "Oscillator A Pitch",
+        "status": "working",
+        "usesPitchRange": true
+      },
+      {
+        "id": 41,
+        "label": "Oscillator B Pitch",
+        "status": "working",
+        "usesPitchRange": true
+      },
+      {
+        "id": 42,
+        "label": "Oscillator C Pitch",
+        "status": "working",
+        "usesPitchRange": true
+      },
+      {
+        "id": 43,
+        "label": "Oscillator A Fine Tune",
+        "status": "working"
+      },
+      {
+        "id": 44,
+        "label": "Oscillator B Fine Tune",
+        "status": "working"
+      },
+      {
+        "id": 45,
+        "label": "Oscillator C Fine Tune",
+        "status": "working"
+      },
+      {
+        "id": 46,
+        "label": "Oscillator A Pan",
+        "status": "working"
+      },
+      {
+        "id": 47,
+        "label": "Oscillator B Pan",
+        "status": "working"
+      },
+      {
+        "id": 48,
+        "label": "Oscillator C Pan",
+        "status": "working"
+      },
+      {
+        "id": 49,
+        "label": "Env 1 Attack",
+        "status": "working"
+      },
+      {
+        "id": 50,
+        "label": "Env 1 Decay",
+        "status": "working"
+      },
+      {
+        "id": 51,
+        "label": "Env 1 Sustain",
+        "status": "working"
+      },
+      {
+        "id": 52,
+        "label": "Env 1 Release",
+        "status": "working"
+      },
+      {
+        "id": 53,
+        "label": "Env 2 Attack",
+        "status": "working"
+      },
+      {
+        "id": 54,
+        "label": "Env 2 Decay",
+        "status": "working"
+      },
+      {
+        "id": 55,
+        "label": "Env 2 Sustain",
+        "status": "working"
+      },
+      {
+        "id": 56,
+        "label": "Env 2 Release",
+        "status": "working"
+      },
+      {
+        "id": 57,
+        "label": "Env 3 Attack",
+        "status": "working"
+      },
+      {
+        "id": 58,
+        "label": "Env 3 Decay",
+        "status": "working"
+      },
+      {
+        "id": 59,
+        "label": "Env 3 Sustain",
+        "status": "working"
+      },
+      {
+        "id": 60,
+        "label": "Env 3 Release",
+        "status": "working"
+      },
+      {
+        "id": 61,
+        "label": "Env 4 Attack",
+        "status": "working"
+      },
+      {
+        "id": 62,
+        "label": "Env 4 Decay",
+        "status": "working"
+      },
+      {
+        "id": 63,
+        "label": "Env 4 Sustain",
+        "status": "working"
+      },
+      {
+        "id": 64,
+        "label": "Env 4 Release",
+        "status": "working"
+      },
+      {
+        "id": 65,
+        "label": "Oscillator A Detune",
+        "status": "working"
+      },
+      {
+        "id": 66,
+        "label": "Oscillator B Detune",
+        "status": "working"
+      },
+      {
+        "id": 67,
+        "label": "Oscillator C Detune",
+        "status": "working"
+      },
+      {
+        "id": 68,
+        "label": "Sub Pitch",
+        "status": "working",
+        "usesPitchRange": true
+      },
+      {
+        "id": 69,
+        "label": "Sub Fine Tune",
         "status": "working"
       }
     ]
@@ -5153,7 +5311,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
     },
     {
       "control": "osc.b.semitones",
-      "destination": 8
+      "destination": 41
     },
     {
       "control": "osc.b.wavetable_position",
@@ -5192,8 +5350,116 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "destination": 37
     },
     {
+      "control": "sub.semitones",
+      "destination": 68
+    },
+    {
+      "control": "sub.fine",
+      "destination": 69
+    },
+    {
+      "control": "tuning.transpose",
+      "destination": 1
+    },
+    {
       "control": "ring.level",
       "destination": 6
+    },
+    {
+      "control": "osc.a.semitones",
+      "destination": 40
+    },
+    {
+      "control": "osc.c.semitones",
+      "destination": 42
+    },
+    {
+      "control": "osc.a.pan",
+      "destination": 46
+    },
+    {
+      "control": "osc.b.pan",
+      "destination": 47
+    },
+    {
+      "control": "osc.c.pan",
+      "destination": 48
+    },
+    {
+      "control": "amp.attack",
+      "destination": 49
+    },
+    {
+      "control": "amp.decay",
+      "destination": 50
+    },
+    {
+      "control": "amp.sustain",
+      "destination": 51
+    },
+    {
+      "control": "amp.release",
+      "destination": 52
+    },
+    {
+      "control": "filter_env.attack",
+      "destination": 53
+    },
+    {
+      "control": "filter_env.decay",
+      "destination": 54
+    },
+    {
+      "control": "filter_env.sustain",
+      "destination": 55
+    },
+    {
+      "control": "filter_env.release",
+      "destination": 56
+    },
+    {
+      "control": "env3.attack",
+      "destination": 57
+    },
+    {
+      "control": "env3.decay",
+      "destination": 58
+    },
+    {
+      "control": "env3.sustain",
+      "destination": 59
+    },
+    {
+      "control": "env3.release",
+      "destination": 60
+    },
+    {
+      "control": "env4.attack",
+      "destination": 61
+    },
+    {
+      "control": "env4.decay",
+      "destination": 62
+    },
+    {
+      "control": "env4.sustain",
+      "destination": 63
+    },
+    {
+      "control": "env4.release",
+      "destination": 64
+    },
+    {
+      "control": "osc.a.detune",
+      "destination": 65
+    },
+    {
+      "control": "osc.b.detune",
+      "destination": 66
+    },
+    {
+      "control": "osc.c.detune",
+      "destination": 67
     }
   ],
   "unmappedModDestinations": []

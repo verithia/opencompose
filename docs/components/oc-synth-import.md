@@ -19,8 +19,8 @@ parameter list, including a state or preset file path, into a `SynthPatch`.
 | Type | Role |
 |---|---|
 | `load_project_patch` | Preset parameters plus optional state file to a `SynthPatch`. |
-| [`ImportWarning`](../api/oc_synth_import/index.html) | One field that could not be mapped, and why. |
-| `ImportDiagnostics` | The complete report for one import: warnings plus the counts behind them. |
+| [`ImportWarning`](../api/oc_synth_import/index.html) | A mapping finding with its scope, activity, kind, and count. |
+| `ImportDiagnostics` | Bounded import review with deduplicated findings and the count beyond the report limit. |
 | `ForeignPreset`, `PresetMetadata` | The parsed foreign preset document. |
 
 ## Depends on
@@ -31,8 +31,8 @@ for the container and its integrity hash.
 
 ## Rules
 
-- An unmapped field produces a warning, never silence. A user has to be able to
-  tell "not supported" from "supported and different".
+- Describe the audible consequence of unsupported controls, approximations,
+  and missing assets in the bounded import review.
 - Do not change `oc-synth-core`'s parameter ABI to make a mapping easier. If a
   mapping needs a new patch field, add the field first, with its own meaning.
 - Import is one-way. Exporting to a foreign format is not in scope and would

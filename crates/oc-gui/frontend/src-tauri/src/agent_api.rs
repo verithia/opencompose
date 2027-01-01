@@ -4616,7 +4616,8 @@ fn dispatch_builtin_tool(
         ToolId::PluginsParams => {
             let request = crate::agent_tools::plugins::PluginsParamsArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::get_plugin_params(request.preset, state(app))?)
+            crate::agent_tools::plugins::parameter_discovery(request, state(app))
+                .map_err(ToolError::from)
         }
         ToolId::PluginsOpenGui => {
             let request = crate::agent_tools::plugins::PluginsOpenGuiArgs::decode(args)
@@ -4810,7 +4811,8 @@ fn dispatch_builtin_tool(
         ToolId::DevicesCatalog => {
             let request =
                 crate::device_catalog::Query::decode(args).map_err(|error| error.to_string())?;
-            crate::device_catalog::catalog_request(&request).map_err(ToolError::from)
+            crate::device_catalog::catalog_request(&request, Some(state(app).inner()))
+                .map_err(ToolError::from)
         }
         ToolId::DevicePresetsList => {
             let request = crate::agent_tools::device::DevicePresetsListArgs::decode(args)
@@ -6810,7 +6812,10 @@ providers:
         for entry in tools() {
             let name = entry["name"].as_str().unwrap();
             let property = &entry["inputSchema"]["properties"]["expected_revision"];
-            if matches!(name, "project_get" | "query") {
+            if matches!(
+                name,
+                "project_get" | "query" | "devices_catalog" | "plugins_params"
+            ) {
                 // An initial read binds subsequent pages to the same document version.
                 assert!(!is_mutation_tool(name));
                 assert_eq!(property["type"], "integer");

@@ -190,6 +190,41 @@ phrase, it searches with the words it knows. It gets back a bounded list of hits
 each with an addressable `path`; for sections and markers the `path` points
 into `sections`.
 
+### Find controls for the current task
+
+Start with `devices_catalog {}` for built-in mixer device IDs and control
+counts. Use `{"device":"delay","intent":"time"}` for the delay schema or
+`{"target":"bus:echo","effect_index":0,"intent":"time"}` for an existing
+insert. The insert query reports the authored value in its physical unit and
+puts the applicable controls first. Free delay times are in milliseconds.
+Synced times are in quarter notes.
+
+Use `{"preset":"lead","intent":"decay"}` to see an OpenSynth envelope and
+its relevant controls. `key` finds an exact parameter, such as
+`"amp.release"` or `"mod.3.amount"`, and includes enumeration choices when
+available. In a clip project, pass the returned `path`, such as
+`"preset:1"`, to `project_extract` and use that path for your replacement.
+A row's `activity` and `requires` fields describe the conditions
+for hearing a change. The `value_source` identifies authored values, schema
+defaults and unknown values. A file-backed state with unspecified values
+returns `external_state_unread` and marks those values unknown. Use
+`instrument: "builtin.open_synth"` with a prefix or group to read the
+underlying schema and indexed family templates.
+
+Use `plugins_params` with a loaded external preset and optionally `intent`
+or `query`. Pass `id` for an exact native parameter lookup. The result
+includes the plugin's names, display values and reported access flags.
+`include_read_only: true` also lists read-only or hidden controls when their
+flags are known. A discovery call can read an existing instance and never
+loads a plugin or opens an editor.
+
+Ranked results start with up to eight controls. For a further page, keep
+the same filters and pass `next_offset` as `offset`. For a project-state
+query, also pass the returned `revision` and `content_epoch` as
+`expected_revision` and `expected_content_epoch`. Restart if the project
+changes. A row's `key` or native `id` identifies the parameter each time
+you read or edit it.
+
 ## Edit receipts
 
 For an external [terminal session](terminal-sessions.md#find-a-lost-request),

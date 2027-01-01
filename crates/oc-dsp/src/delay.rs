@@ -335,7 +335,9 @@ impl AudioEffect for StereoDelay {
                     self.routing = routing;
                 }
             }
-            "tempo_sync" => self.tempo_sync = value >= 0.5,
+            "tempo_sync" => {
+                self.tempo_sync = value >= oc_device_schema::delay::TEMPO_SYNC_THRESHOLD
+            }
             "quarters_l" => self.quarters_l = value.clamp(MIN_QUARTERS, MAX_QUARTERS),
             "quarters_r" => self.quarters_r = value.clamp(MIN_QUARTERS, MAX_QUARTERS),
             "feedback_filter" => {

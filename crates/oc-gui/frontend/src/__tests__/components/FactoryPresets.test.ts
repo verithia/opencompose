@@ -127,6 +127,8 @@ describe("OpenSynth extra factory presets", () => {
     expect(init.size).toBeGreaterThan(140);
     const known = catalogKeys();
     for (const key of init) expect(known, key).toContain(key);
+    expect(factoryParams("Init")).toContainEqual(["osc.a.detune", "7"]);
+    expect(init.has("unison.detune")).toBe(false);
   });
 
   it("resets route, macro, step, rack and asset state while retaining patch overrides", () => {

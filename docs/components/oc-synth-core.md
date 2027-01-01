@@ -27,6 +27,7 @@ and keeps the source for state those controls cannot express.
 |---|---|
 | [`OpenSynth`](../api/oc_synth_core/synth/struct.OpenSynth.html) | The polyphonic instrument: note events in, stereo audio out. Single-threaded by contract. |
 | [`SynthPatch`](../api/oc_synth_core/synth/struct.SynthPatch.html) | The full parameter set, including the FX chain tree and the mod matrix. |
+| [`PreparedSynthPatch`](../api/oc_synth_core/synth/struct.PreparedSynthPatch.html) | A patch with loaded source assets that can be shared by independent instruments. |
 | [`PatchDocument`](../api/oc_synth_core/synth/document/struct.PatchDocument.html) | A portable voice state with metadata and optional sibling sample files. |
 | [`SamplerPatch`](../api/oc_synth_core/sampler/struct.SamplerPatch.html) | Sample regions, loop modes, velocity curves and the amp envelope for `source: sample`. |
 | `WaveformPreview`, `waveform_preview` | One-screen preview data for the patch editor. |
@@ -62,6 +63,16 @@ The dry oscillator reads its waveform directly. All three oscillators call
 the same multi-stage kernel when a warp slot is active.
 Fixed unison weights and channel gains are prepared when their controls
 change. Width modulation still updates the active spread.
+The oscillator pitch and fine-tune routes feed only the selected oscillator's
+phase advance. The oscillator applies its output-band gain guard after
+combining the note, oscillator and unison pitch. With zero pitch modulation,
+it reuses the cached ratio. Pan routes enter the same per-oscillator balance
+stage as the static pan controls. A unison detune route updates the selected
+oscillator's tonal voice spacing, reusing the static ratios when the offset
+is zero. Imported sample layers with an oscillator slot keep separate stereo
+sums for each owning voice, so its oscillator level route can scale the
+layer before the voice enters the filter. Untagged sampler audio keeps its
+original gain path.
 An immutable offline note program can omit unused LFOs after checking the
 voice and rack routes. Live processing and parameter events keep the clocks
 available for later edits.
@@ -100,6 +111,12 @@ The sample layer releases only regions owned by that voice. Sustain and
 one-shot rules still apply. MIDI receivers that release by channel and key
 need separate channels for independent releases.
 
+Preparing an OpenSynth sample layer loads its region table and audio before
+instrument creation. Cloning a prepared patch shares those immutable assets.
+Each instrument starts with its own voices, controllers and round-robin state.
+The streaming graph also reuses decoded PCM across lanes through its build's
+sample pool. Strict preparation reports an unusable sample bank as an error.
+
 A mono legato voice preserves its envelope while its gate is open, including
 under the sustain pedal. A note arriving during release starts a new attack.
 If you release the top note while holding another, the voice returns to the
@@ -126,6 +143,13 @@ voice sum. Live controls and parameter events keep the full modulation
 state. Each oscillator prepares its phase map when the warp settings
 change and shares that map across the unison voices.
 
+When an envelope destination is active, the synth evaluates its routes before
+the voice's envelope tick. Envelope sources in these routes read the previous
+sample, which gives feedback a defined delay. Other routes read the current
+envelope output. The synth caches each envelope's normalized base controls
+and converts the modulated controls for the current stage to phase advances.
+Routes and their slew state use fixed-size storage.
+
 ## Dry note windows
 
 For a fixed-tempo polyphonic program with a dry patch, you can use
@@ -138,7 +162,11 @@ phases and filter history. Free-running triangle LFOs without smoothing,
 rise, delay or phase shaping use their absolute fixed-point clocks, even
 through idle gaps. This lets a voice resume at the correct phase without
 copying its audio to a later placement. Retriggered or stateful LFOs and
-insert racks still require the ordinary renderer.
+insert racks still require the ordinary renderer. So do routes that change
+the amplitude envelope, because their modulation can change which released
+voices survive into the window. Full render preparation sizes a modulated
+amplitude release from the base release, the sum of possible route excursions
+and the damping bound, subject to the render's tail budget.
 
 For a fixed mono patch without clock modulation, a new attack after all
 keys lift resets the oscillators and filters. With legato disabled every

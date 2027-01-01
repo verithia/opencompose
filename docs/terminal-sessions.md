@@ -694,6 +694,17 @@ are available through the desktop workflow. For sampler source keys and
 drum-kit voices, query `devices_catalog` with `instrument: "builtin.sampler"`
 or `instrument: "builtin.drumkit"`.
 
+For a delay on the first insert of an `echo` bus, ask the same catalog for
+the stored timing controls.
+
+```sh
+session call devices_catalog --id echo-controls <<<'{"target":"bus:echo","effect_index":0,"intent":"time"}'
+```
+
+Use `key` to look up one parameter. For another page, send the same query
+with the returned `next_offset`, `revision` and `content_epoch` as
+`offset`, `expected_revision` and `expected_content_epoch`.
+
 A structured clip operation that introduces a playback gap fails with
 `clip.playback`. The host rolls back the batch, including earlier steps.
 Explicit source edits can leave a valid clip document that cannot play. In that

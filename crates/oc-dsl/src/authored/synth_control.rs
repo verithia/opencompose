@@ -19,7 +19,7 @@ impl PresetSource {
 impl PresetDefinition {
     /// Static validation can verify that the preset declares a source patch.
     /// Loading the patch establishes whether its oscillator contains valid media.
-    pub(super) fn declares_synth_patch(&self) -> bool {
+    pub fn declares_synth_patch(&self) -> bool {
         self.state
             .as_deref()
             .is_some_and(|path| !path.trim().is_empty())

@@ -331,16 +331,39 @@ The routes are `mod.1` … `mod.64`. Each one has these fields:
 | Field | Meaning |
 |---|---|
 | `mod.N.source` | `0` LFO 1, `1` filter envelope, `2` velocity, `3`–`6` macro 1–4, `7` keytrack, `8` aftertouch, `9` mod wheel, `10` step sequencer, `11`–`19` LFO 2–10, `20` env 3, `21` env 4, `22`–`25` macro 5–8, `26` amp envelope, `27` pitch bend, `28` timbre (CC74) |
-| `mod.N.destination` | `0` filter cutoff, `1` pitch, `2` oscillator mix, `3` resonance, `4` stereo width, `5` pulse width A, `6` ring mod level, `7` wavetable position A, `8` oscillator B tuning, `9` filter drive, `10` oscillator C level, `11` wavetable position C, `12`–`14` filter 2 cutoff/resonance/drive, `15` voice amp, `16`–`21` warp and warp-2 amounts A/B/C, `22` wavetable position B, `23`–`34` source density/position/morph/bend A/B/C, `35` oscillator A level, `36` noise level, `37` sub level, `38` filter wet, `39` filter 2 wet |
+| `mod.N.destination` | `0` filter cutoff, `1` global pitch, `2` oscillator mix, `3` resonance, `4` stereo width, `5` pulse width A, `6` ring mod level, `7` wavetable position A, `8` oscillator B tuning, `9` filter drive, `10` oscillator C level, `11` wavetable position C, `12`–`14` filter 2 cutoff/resonance/drive, `15` voice amp, `16`–`21` warp and warp-2 amounts A/B/C, `22` wavetable position B, `23`–`34` source density/position/morph/bend A/B/C, `35` oscillator A level, `36` noise level, `37` sub level, `38` filter wet, `39` filter 2 wet, `40`–`42` oscillator pitch A/B/C, `43`–`45` oscillator fine tune A/B/C, `46`–`48` oscillator pan A/B/C, `49`–`64` Env 1–4 attack/decay/sustain/release in groups of four, `65`–`67` oscillator A/B/C unison detune, `68` sub pitch, `69` sub fine tune |
 | `mod.N.amount` | −1…1 |
-| `mod.N.pitch_range` | 0…96 semitones (default `12`; full-scale pitch depth when destination is `1`) |
+| `mod.N.pitch_range` | 0…96 semitones (default `12`; full-scale depth for global pitch, oscillator pitch A/B/C and sub pitch) |
 | `mod.N.bipolar` | recenter a unipolar source on zero |
 | `mod.N.curve` | −1…1 shaping exponent around identity |
 | `mod.N.slew_up`, `mod.N.slew_down` | one-pole rise/fall in seconds |
 | `mod.N.aux`, `mod.N.aux_invert` | second source that multiplies the route depth: `0` none, `1`–`29` the source ids above plus one; `aux_invert` negates it |
 
-Every voice destination (`0`–`39`) has a stable numeric id shared by `.ocp`
+Every voice destination (`0`–`69`) has a stable numeric id shared by `.ocp`
 project routes, macro learn, and the editor's destination menu.
+
+Choose the oscillator A, B or C pitch target to tune that oscillator within
+each voice, including any sample layers assigned to that oscillator. The sub
+has its own pitch and fine-tune targets. Fine tune has a fixed full-scale depth
+of 100 cents. Global pitch also tunes the sub and sample layers. Oscillator B
+tuning at destination `8` has a fixed full-scale depth of 24 semitones.
+An oscillator pan route adds to its stereo balance. At center both channels
+keep their level. At either end the opposite channel reaches silence.
+
+Unison detune changes the spacing of the selected oscillator's unison voices.
+A route signal of +1 adds 100 cents to the distance from the center pitch to
+the outermost voice. OpenSynth clamps that distance to 0–100 cents. Use at
+least two unison voices to hear the change. Granular and spectral sources use
+separate engines without this unison control. For the destination selector's
+normalized automation, the current full range maps ID 0 to 0 and ID 69 to 1.
+
+You can modulate attack, decay, sustain and release independently on all four
+envelopes. Depth adds to the knob position in its 0–1 range. Sustain maps
+linearly to level. Attack and decay map cubically to 0–10 seconds, and release
+maps cubically to 0–20 seconds. An envelope that modulates itself or another
+envelope uses the preceding sample's output. Set LFO speed through its free
+rate or its synced division. Import diagnostics identify unsupported LFO
+rate routes.
 
 The macros are `macro.1` … `macro.8`. The step sequencer has `step.rate`,
 `step.sync`, `step.division` and `step.smoothing`.
@@ -416,19 +439,17 @@ and import one external preset file into the current project preset. The file
 name becomes the provenance label in the workbench header. The path is
 stored as `serum_file`, so a reopened project still names its source file.
 
-The importer reads one external preset format: `.SerumPreset`, the preset format
-of a wavetable synthesizer. The factory bank and the user library never load
-through this path. A file with any other extension is rejected, and the message
-names the file and the supported format.
+The external importer reads `.SerumPreset` files. The factory bank, the user
+library, and portable `.ocppatch` bundles use their own load paths.
+Importing older `.fxp` files is unsupported.
 
-An import is a whole-patch load and follows the same rule as a load from the
-browser:
+An external import replaces the current OpenSynth patch in one undo step.
 
-- Every value the file declares is applied, including its modulation routes and
-  its internal FX rack (`fx.N.*`).
+- The importer applies mapped parameters, modulation routes, and internal
+  rack effects (`fx.N.*`).
 - Parameters that the previous patch declared and the file does not are removed,
-  so they fall back to defaults. The project preset's `effects:` chain and
-  source label are replaced in the same undo entry.
+  so they fall back to defaults. The source label changes in the same undo
+  entry. The project preset's host `effects:` chain keeps its existing effects.
 - `wavetable.file` and `open_synth_state_file` are cleared, because the imported
   wavetable comes from the source file.
 - The imported file is not auditioned. Only a successful load changes the
@@ -447,14 +468,39 @@ named wavetable cannot be loaded.
 
 How the mapping behaves:
 
-- Every unmapped module, parameter and route class produces one deduplicated
-  warning; nothing is dropped silently. Unmapped classes include granular and
-  spectral oscillator details, some warp modes, individual parameters, and
-  presets that need more than the 16 modules of the rack.
+- When conversion has findings, review them before choosing **Replace preset**.
+  The review shows unsupported features, approximations, and missing assets,
+  with their scope and whether the relevant controls are enabled, disabled, or
+  of unknown activity. It groups repeated findings and counts any beyond the
+  display limit. Canceling keeps the current preset.
+- The importer can route pitch, fine tuning, and pan to oscillator A, B, or C
+  independently for native wavetable, granular, and spectral sources. Pitch
+  uses semitones, fine tuning uses cents, and pan uses balance. The imported
+  modulation depth uses the reported OpenSynth scale. These routes omit
+  sample-layer pitch and pan, the wide coarse-tuning control, and octave
+  modulation.
+- Wavetable oscillators can import their own unison detune route. The importer
+  converts depth around the stored spread to approximate the source curve in
+  cents. OpenSynth limits the resulting half-span to 100 cents. Sample,
+  multisample, granular, spectral, noise, and sub sources and unverified legacy
+  depth encodings remain outside this mapping.
+- Successfully imported sample and multisample oscillators keep their A, B,
+  or C slot. Their level route can modulate that layer, including one that
+  starts at zero. Level changes reach the layer before the owning voice's
+  envelope and filter. Ordinary sampler regions keep their stored gain.
+  Sample-layer pitch, fine tuning, pan, and unison detune routes remain
+  unsupported, and missing media is reported in the import review.
+- Envelope time routes follow the OpenSynth time curve. Sustain modulation
+  uses a linear gain offset for the amplitude and filter envelopes. LFO-rate
+  modulation remains unsupported. The LFO's stored rate and sync settings
+  still transfer.
 - Some controls are deliberately not mapped: the Bode **Blur** and
   **Delay Balance** controls, **Retrig** (a rack after the voices receives no note
   events), **Beat Sync** (the rack does not receive the transport tempo) and some
   multiband compressor controls.
+- The internal Delay uses the converted left time for both channels.
+  Independent right time, mode, and bandwidth are unsupported. Reverb uses
+  the OpenSynth algorithm, with the mapped pre-delay where available.
 - Per-source bus sends collapse to the loudest send, because the rack after the
   voices has a single stereo sum. A bus effect therefore processes the whole voice
   sum.

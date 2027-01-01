@@ -876,7 +876,7 @@ fn normalized_discrete_controls_reach_full_domain() {
     );
     assert_eq!(
         patch.mod_routes[0].destination,
-        super::ModDestination::Filter2Wet
+        super::ModDestination::SubFineTune
     );
     // B/C detune and unison gained normalized arms.
     patch.set_normalized_param("osc.b.detune", 0.5);
@@ -6666,6 +6666,7 @@ fn sampler_tone_patch(path: &std::path::Path, frames: usize) -> super::SynthPatc
             velocity_curve: crate::sampler::VelocityCurve::Linear,
             regions: vec![crate::sampler::SampleRegion {
                 sample: path.to_path_buf(),
+                oscillator_slot: None,
                 lokey: 0,
                 hikey: 127,
                 lovel: 0,
@@ -6706,6 +6707,69 @@ fn sampler_tone_patch(path: &std::path::Path, frames: usize) -> super::SynthPatc
     }
 }
 
+#[test]
+fn prepared_sampler_layers_survive_removed_media_with_independent_voices() {
+    use crate::sampler::OscillatorSlot;
+
+    let root = oc_test_support::temp_dir("opencompose-sampler-preparation", "shared-bank");
+    for (name, slot) in [("untagged", None), ("tagged", Some(OscillatorSlot::A))] {
+        let path = root.join(format!("{name}.wav"));
+        let frames = write_sampler_tone(&path, 440.0);
+        let mut patch = sampler_tone_patch(&path, frames);
+        patch.mod_routes.clear();
+        patch.filter_wet = 0.0;
+        patch.oscillator_a_level = if slot.is_some() { 0.5 } else { 0.0 };
+        patch.sampler.as_mut().unwrap().regions[0].oscillator_slot = slot;
+
+        let mut pool = SamplePool::default();
+        let prepared = PreparedSynthPatch::try_new_in(patch.clone(), &mut pool).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let pooled = PreparedSynthPatch::try_new_in(patch, &mut pool).unwrap();
+        drop(pool);
+
+        let mut first = prepared.clone().into_instrument(120.0);
+        let mut clone = prepared.into_instrument(120.0);
+        let mut pooled = pooled.into_instrument(120.0);
+        first.note_on(0, 60, 127);
+        assert!(first.sample_player.as_ref().unwrap().is_active());
+        assert!(!clone.sample_player.as_ref().unwrap().is_active());
+        assert!(!pooled.sample_player.as_ref().unwrap().is_active());
+        let expected: Vec<_> = (0..1024).map(|_| first.next_stereo(48_000)).collect();
+        assert!(expected.iter().flatten().any(|sample| sample.abs() > 0.1));
+        for instrument in [&mut clone, &mut pooled] {
+            instrument.note_on(0, 60, 127);
+            for frame in &expected {
+                assert_eq!(instrument.next_stereo(48_000), *frame);
+            }
+        }
+    }
+}
+
+#[test]
+fn strict_sampler_preparation_reports_unplayable_bank() {
+    use crate::sampler::OscillatorSlot;
+
+    let root = oc_test_support::temp_dir("opencompose-sampler-preparation", "missing-bank");
+    let path = root.join("missing.wav");
+    let mut patch = sampler_tone_patch(&path, 4096);
+    patch.oscillator_a_level = 0.5;
+    patch.sampler.as_mut().unwrap().regions[0].oscillator_slot = Some(OscillatorSlot::A);
+    let error = match OpenSynth::try_new_with_tempo(patch.clone(), 120.0) {
+        Err(error) => error,
+        Ok(_) => panic!("strict preparation accepted an unplayable sample bank"),
+    };
+    assert!(
+        matches!(&error, SynthSourcePreparationError::Sampler(reason)
+        if reason.contains("decode") && reason.contains(&*path.to_string_lossy())),
+        "{error}"
+    );
+    assert!(error.to_string().contains("OpenSynth sample layer"));
+
+    let mut permissive = OpenSynth::new(patch);
+    permissive.note_on(0, 60, 127);
+    assert_eq!(render_stereo_rms(&mut permissive, 1024), 0.0);
+}
+
 fn render_stereo_rms(synth: &mut super::OpenSynth, frames: usize) -> f64 {
     let mut sum = 0.0;
     for _ in 0..frames {
@@ -6726,6 +6790,172 @@ fn render_tone_amplitude(synth: &mut super::OpenSynth, frames: usize, hz: f64) -
         im += f64::from(left) * angle.sin();
     }
     2.0 * re.hypot(im) / frames as f64
+}
+
+#[test]
+fn tagged_sampler_oscillators_use_the_live_level_once_and_stay_silent_without_a_sample() {
+    use crate::sampler::OscillatorSlot;
+
+    let temp = oc_test_support::temp_dir("opencompose-tagged-sampler", "oscillator-level");
+    let path = temp.join("tone.wav");
+    let frames = write_sampler_tone(&path, 1000.0);
+    let mut legacy = sampler_tone_patch(&path, frames);
+    legacy.filter_wet = 0.0;
+    legacy.mod_routes.clear();
+    legacy.velocity_to_amp = 0.0;
+    let render = |patch: SynthPatch| {
+        let mut synth = OpenSynth::new(patch);
+        let mut block = [[0.0; 2]; 2048];
+        assert_eq!(
+            crate::test_alloc::operations(|| {
+                synth.note_on(0, 60, 127);
+                for frame in &mut block {
+                    *frame = synth.voice_frame::<false>(48_000);
+                }
+            }),
+            0
+        );
+        block
+    };
+    let direct = render(legacy.clone());
+    assert!(direct.iter().flatten().any(|sample| sample.abs() > 0.1));
+
+    for (slot, level, pan, destination) in [
+        (
+            OscillatorSlot::A,
+            "osc.a.level",
+            "osc.a.pan",
+            ModDestination::OscillatorALevel,
+        ),
+        (
+            OscillatorSlot::B,
+            "osc.b.level",
+            "osc.b.pan",
+            ModDestination::OscillatorMix,
+        ),
+        (
+            OscillatorSlot::C,
+            "osc.c.level",
+            "osc.c.pan",
+            ModDestination::OscillatorCLevel,
+        ),
+    ] {
+        let mut tagged = legacy.clone();
+        tagged.sampler.as_mut().unwrap().regions[0].oscillator_slot = Some(slot);
+        // The region already holds the pan. A second pan would attenuate one channel.
+        assert!(tagged.set_param(pan, 1.0));
+        assert!(tagged.set_param(level, 0.25));
+        let static_level = render(tagged.clone());
+        assert!(
+            static_level
+                .iter()
+                .flatten()
+                .zip(direct.iter().flatten())
+                .all(|(tagged, direct)| (tagged - direct * 0.25).abs() < 1e-12)
+        );
+
+        let mut live = tagged.clone();
+        assert!(live.set_param(level, 0.0));
+        assert!(
+            render(live.clone())
+                .iter()
+                .flatten()
+                .all(|sample| *sample == 0.0)
+        );
+        live.macros[0] = 1.0;
+        live.mod_routes = vec![ModRoute {
+            source: ModSource::Macro1,
+            destination,
+            amount: 0.5,
+            ..Default::default()
+        }];
+        assert_eq!(render(live), static_level);
+
+        let mut unmapped = tagged.clone();
+        unmapped.sampler.as_mut().unwrap().regions[0].lokey = 61;
+        assert!(
+            render(unmapped)
+                .iter()
+                .flatten()
+                .all(|sample| *sample == 0.0)
+        );
+
+        tagged.sampler.as_mut().unwrap().regions[0].sample = temp.join("missing.wav");
+        assert!(render(tagged).iter().flatten().all(|sample| *sample == 0.0));
+    }
+}
+
+#[test]
+fn tagged_sampler_oscillator_routes_keep_two_owners_independent() {
+    let temp = oc_test_support::temp_dir("opencompose-tagged-sampler", "voice-owner");
+    let path = temp.join("tone.wav");
+    let frames = write_sampler_tone(&path, 440.0);
+    let mut patch = sampler_tone_patch(&path, frames);
+    patch.sampler.as_mut().unwrap().regions[0].oscillator_slot =
+        Some(crate::sampler::OscillatorSlot::A);
+    patch.mod_routes = vec![ModRoute {
+        source: ModSource::ModWheel,
+        destination: ModDestination::OscillatorALevel,
+        amount: 1.0,
+        ..Default::default()
+    }];
+    let mut pair = OpenSynth::new(patch.clone());
+    let mut single = OpenSynth::new(patch);
+    for synth in [&mut pair, &mut single] {
+        synth
+            .send_midi(&MidiMessage::ControlChange {
+                channel: 0,
+                controller: 1,
+                value: 127,
+            })
+            .unwrap();
+        synth.note_on(0, 60, 127);
+        synth.note_on(1, 67, 127);
+    }
+    single.all_sound_off(1);
+    let mut audible = false;
+    for _ in 0..2048 {
+        let frame = pair.next_stereo(48_000);
+        assert_eq!(frame, single.next_stereo(48_000));
+        audible |= frame[0].abs() > 0.05;
+    }
+    assert!(audible);
+}
+
+#[test]
+fn tagged_sampler_oscillators_use_their_own_source_filter() {
+    use crate::sampler::OscillatorSlot;
+
+    let temp = oc_test_support::temp_dir("opencompose-tagged-sampler", "oscillator-filter");
+    let path = temp.join("tone.wav");
+    let frames = write_sampler_tone(&path, 8000.0);
+    for (slot, level) in [
+        (OscillatorSlot::A, "osc.a.level"),
+        (OscillatorSlot::B, "osc.b.level"),
+        (OscillatorSlot::C, "osc.c.level"),
+    ] {
+        let mut patch = sampler_tone_patch(&path, frames);
+        patch.sampler.as_mut().unwrap().regions[0].oscillator_slot = Some(slot);
+        patch.filter_routing = FilterRouting::Parallel;
+        patch.filter_cutoff = 200.0;
+        patch.filter2_enabled = true;
+        patch.filter2_cutoff = 18_000.0;
+        assert!(patch.set_param(level, 0.5));
+        let render = |target| {
+            let mut patch = patch.clone();
+            let mut filters = [SourceFilterRoute::default(); 5];
+            filters[slot as usize].target = target;
+            patch.source_filter_routes = Some(filters);
+            let mut synth = OpenSynth::new(patch);
+            synth.note_on(0, 60, 127);
+            let _ = render_stereo_rms(&mut synth, 2400);
+            render_tone_amplitude(&mut synth, 4800, 8000.0)
+        };
+        let open = render(SourceFilterTarget::Filter2);
+        let closed = render(SourceFilterTarget::Filter1);
+        assert!(open > 0.05, "{slot:?}: {open}");
+        assert!(closed < open * 0.01, "{slot:?}: {closed} vs {open}");
+    }
 }
 
 #[test]
@@ -10403,4 +10633,206 @@ fn authored_asymmetric_lfo_contour_round_trips_and_modulates_across_one_cycle() 
         peak_window > tail_window * 2.5,
         "asymmetric LFO contour must peak early: peak_rms={peak_window} tail_rms={tail_window}"
     );
+}
+
+#[test]
+fn matrix_pitch_changes_sample_read_rate_for_its_own_slot_and_key() {
+    use crate::sampler::OscillatorSlot;
+
+    let root = oc_test_support::temp_dir("opencompose-sample-pitch", "slot-and-key");
+    let path = root.join("tone.wav");
+    let frames = write_sampler_tone(&path, 440.0);
+    let mut patch = sampler_tone_patch(&path, frames);
+    patch.filter_wet = 0.0;
+    patch.oscillator_a_level = 0.25;
+    patch.oscillator_b_level = 0.25;
+    let mut a = patch.sampler.as_ref().unwrap().regions[0].clone();
+    a.oscillator_slot = Some(OscillatorSlot::A);
+    a.pan = -1.0;
+    a.loop_end = Some(4410);
+    let mut b = a.clone();
+    b.oscillator_slot = Some(OscillatorSlot::B);
+    b.pan = 1.0;
+    let notes = [54, 60, 72];
+    let regions: Vec<_> = notes
+        .into_iter()
+        .flat_map(|note| {
+            [a.clone(), b.clone()].map(|mut region| {
+                region.lokey = note;
+                region.hikey = note;
+                region
+            })
+        })
+        .collect();
+    patch.sampler.as_mut().unwrap().regions = regions;
+    patch.mod_routes.clear();
+    let mut pool = SamplePool::default();
+    for rate in [44_100, 48_000, 96_000] {
+        let render = |patch, pool: &mut SamplePool| {
+            let mut synth = PreparedSynthPatch::try_new_in(patch, pool)
+                .unwrap()
+                .into_instrument(120.0);
+            let mut audio = vec![[0.0; 2]; 16_384];
+            assert_eq!(
+                crate::test_alloc::operations(|| {
+                    for note in notes {
+                        synth.note_on(0, note, 127);
+                    }
+                    for frame in &mut audio {
+                        *frame = synth.next_stereo(rate);
+                    }
+                }),
+                0
+            );
+            audio
+        };
+        let flat = render(patch.clone(), &mut pool);
+        assert!(flat.iter().any(|frame| frame[0].abs() > 0.01));
+        for (pitch, fine) in [(0.0, 0.0), (0.75, 0.5), (-1.0, -0.25)] {
+            let mut tuned = patch.clone();
+            tuned.macros[0] = 1.0;
+            tuned.mod_routes = vec![
+                ModRoute {
+                    source: ModSource::Keytrack,
+                    destination: ModDestination::OscillatorAPitch,
+                    amount: pitch,
+                    pitch_range: 24.0,
+                    ..Default::default()
+                },
+                ModRoute {
+                    source: ModSource::Macro1,
+                    destination: ModDestination::OscillatorAFineTune,
+                    amount: fine,
+                    ..Default::default()
+                },
+            ];
+            let serialized = serde_json::to_string(&tuned).unwrap();
+            let tuned = render(serde_json::from_str(&serialized).unwrap(), &mut pool);
+            let mut expected = patch.clone();
+            for region in &mut expected.sampler.as_mut().unwrap().regions {
+                if region.oscillator_slot == Some(OscillatorSlot::A) {
+                    let keytrack = (f64::from(region.lokey) - 60.0) / 60.0;
+                    region.tune_cents = keytrack * pitch * 2400.0 + fine * 100.0;
+                }
+            }
+            let expected = render(expected, &mut pool);
+            for ((actual, expected), original) in tuned.iter().zip(&expected).zip(&flat) {
+                assert!((actual[0] - expected[0]).abs() < 1e-6);
+                assert_eq!(actual[1].to_bits(), original[1].to_bits());
+            }
+            if pitch == 0.0 && fine == 0.0 {
+                assert_eq!(tuned, flat);
+            } else {
+                assert!(
+                    tuned
+                        .iter()
+                        .zip(&flat)
+                        .any(|(a, b)| (a[0] - b[0]).abs() > 0.01)
+                );
+            }
+        }
+        let mut zero_source = patch.clone();
+        zero_source.macros[0] = 0.0;
+        zero_source.mod_routes = vec![ModRoute {
+            source: ModSource::Macro1,
+            destination: ModDestination::OscillatorAPitch,
+            amount: 0.5,
+            ..Default::default()
+        }];
+        assert_eq!(render(zero_source, &mut pool), flat);
+    }
+}
+
+#[test]
+fn matrix_pitch_global_route_moves_sample_layers_and_tonal_oscillators_together() {
+    use crate::sampler::OscillatorSlot;
+
+    let root = oc_test_support::temp_dir("opencompose-sample-pitch", "global");
+    let path = root.join("tone.wav");
+    let frames = write_sampler_tone(&path, 440.0);
+    let mut patch = sampler_tone_patch(&path, frames);
+    patch.filter_wet = 0.0;
+    patch.oscillator_a_level = 0.25;
+    patch.oscillator_b_level = 0.25;
+    patch.oscillator_b_waveform = Waveform::Sine;
+    patch.oscillator_b_pan = 1.0;
+    patch.mod_routes.clear();
+    let region = &mut patch.sampler.as_mut().unwrap().regions[0];
+    region.oscillator_slot = Some(OscillatorSlot::A);
+    region.pan = -1.0;
+    let render = |patch| {
+        let mut synth = OpenSynth::new(patch);
+        synth.note_on(0, 67, 127);
+        (0..4096)
+            .map(|_| synth.next_stereo(48_000))
+            .collect::<Vec<_>>()
+    };
+    let dry = render(patch.clone());
+    for transpose in [-12.0, 0.0, 7.5] {
+        let mut dynamic = patch.clone();
+        dynamic.macros[0] = 1.0;
+        dynamic.mod_routes = vec![ModRoute {
+            source: ModSource::Macro1,
+            destination: ModDestination::Pitch,
+            amount: transpose / 24.0,
+            pitch_range: 24.0,
+            ..Default::default()
+        }];
+        let mut expected = patch.clone();
+        expected.tuning_transpose = transpose;
+        let expected = render(expected);
+        assert_eq!(render(dynamic), expected);
+        if transpose != 0.0 {
+            for channel in 0..2 {
+                assert!(
+                    dry.iter()
+                        .zip(&expected)
+                        .any(|(a, b)| (a[channel] - b[channel]).abs() > 0.01)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn matrix_pitch_matches_static_pitch_for_granular_and_spectral_sources() {
+    let root = oc_test_support::temp_dir("opencompose-source-pitch", "granular-and-spectral");
+    let path = root.join("tone.wav");
+    write_sampler_tone(&path, 440.0);
+    for waveform in [Waveform::Granular, Waveform::Spectral] {
+        let mut patch = source_patch(waveform, &path);
+        patch.mod_routes.clear();
+        patch.oscillator_a_semitones = 3.0;
+        patch.oscillator_b_level = 0.0;
+        patch.oscillator_c_level = 0.0;
+        patch.sub_level = 0.0;
+        patch.noise_level = 0.0;
+        patch.macros[0] = 1.0;
+        let render = |patch| {
+            let mut synth = OpenSynth::new(patch);
+            synth.note_on(0, 62, 127);
+            (0..4096)
+                .map(|_| synth.next_stereo(48_000))
+                .collect::<Vec<_>>()
+        };
+        let dry = render(patch.clone());
+        assert!(dry.iter().any(|frame| frame[0].abs() > 0.01));
+        for (destination, amount, offset) in [
+            (ModDestination::OscillatorAPitch, -0.5, -6.0),
+            (ModDestination::OscillatorAFineTune, 0.75, 0.75),
+        ] {
+            let mut dynamic = patch.clone();
+            dynamic.mod_routes = vec![ModRoute {
+                source: ModSource::Macro1,
+                destination,
+                amount,
+                ..Default::default()
+            }];
+            let mut expected = patch.clone();
+            expected.oscillator_a_semitones += offset;
+            let actual = render(dynamic);
+            assert!(actual == render(expected), "{waveform:?} {destination:?}");
+            assert!(actual != dry, "{waveform:?} {destination:?}");
+        }
+    }
 }

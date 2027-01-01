@@ -1276,10 +1276,14 @@ fn declared_release_seconds(
         Some("builtin") if preset.plugin.as_deref() == Some(oc_synth::synth::PLUGIN_ID) => {
             let params =
                 crate::preset::builtin_track_params_untrimmed(project, Some(preset), track);
-            params
-                .iter()
-                .find(|(name, _)| name == "amp.release" || name == "release")
-                .and_then(|(_, value)| value.as_f64())
+            let [native, foreign, _, _] = oc_synth::synth::project_patch_asset_paths(&params);
+            if (native.is_some() || foreign.is_some())
+                && let Ok(patch) = oc_synth::synth::load_project_patch(&params, resource_root)
+                && let Some(release) = patch.modulated_damped_amp_release_seconds()
+            {
+                return Some(release);
+            }
+            oc_synth::synth::SynthPatch::params_amp_release_seconds(&params)
         }
         Some("builtin") if preset.plugin.as_deref() == Some(oc_synth::sampler::PLUGIN_ID) => {
             oc_synth::sampler::params_tail_seconds(&preset.params, resource_root)

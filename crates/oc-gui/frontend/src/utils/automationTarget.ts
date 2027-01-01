@@ -142,7 +142,6 @@ const CURVES: Record<string, AutomationCurveSpec> = {
 
 const MOD_FIELDS: Record<string, AutomationCurveSpec> = {
   source: linear(0, 28, true),
-  destination: linear(0, 39, true),
   bipolar: identity(),
   aux: linear(0, 29, true),
   aux_invert: identity(),

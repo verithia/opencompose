@@ -289,7 +289,12 @@ fn unison_ids_share_only_oscillator_a_controls() {
         let canonical = format!("osc.a.{field}");
         let descriptor = oc_device_schema::synth::find_param(&canonical).unwrap();
         assert_eq!(descriptor.canonical(), canonical);
-        assert_eq!(&descriptor.ids[1..], aliases);
+        assert!(
+            descriptor.ids[1..]
+                .iter()
+                .chain(descriptor.aliases)
+                .eq(aliases.iter())
+        );
         let b = format!("osc.b.{field}");
         let c = format!("osc.c.{field}");
         valid(&writers(SYNTH, &b, &c, "1"));
@@ -387,11 +392,21 @@ fn lfo_custom_contour_arrays_and_new_mod_fields_validate_round_trip_and_lower() 
     assert!(params.iter().any(|(k, v)| k == "lfo.shape.curve"
         && matches!(v, oc_dsl::ast::ParamValue::Array(a) if a == &[0.5, 0.2, 0.8])));
 
-    // Out-of-range array elements and destination IDs past 39 are still rejected.
+    // Out-of-range array elements and destination IDs beyond the catalog are still rejected.
     let bad_array =
         format!("@preset bad | source: {SYNTH}\n  params: {{lfo.shape.y: [0, 1.5, 0.2]}}");
     one(&bad_array, "authored.invalid_value", "bad", "[0, 1.5, 0.2]");
 
-    let bad_dest = format!("@preset bad | source: {SYNTH}\n  params: {{mod.1.destination: 40}}");
-    one(&bad_dest, "authored.invalid_value", "bad", "40");
+    let next = oc_device_schema::synth::synth_catalog()
+        .mod_destinations
+        .options
+        .len();
+    let bad_dest =
+        format!("@preset bad | source: {SYNTH}\n  params: {{mod.1.destination: {next}}}");
+    one(
+        &bad_dest,
+        "authored.invalid_value",
+        "bad",
+        &next.to_string(),
+    );
 }

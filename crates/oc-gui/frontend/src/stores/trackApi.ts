@@ -204,6 +204,15 @@ export interface MacroLearnResponse {
 
 
 /** Response of `import_external_preset`: the file's own provenance and values. */
+export interface PresetImportWarning {
+  class: string;
+  message: string;
+  count: number;
+  kind: "unsupported" | "approximation" | "missing_dependency";
+  activity: "active" | "inactive" | "unknown";
+  scope: "preset" | "oscillator" | "voice_route" | "effect" | "effect_route";
+}
+
 export interface ExternalPresetImport {
   /** File name, used as the preset's provenance label. */
   label: string;
@@ -212,8 +221,7 @@ export interface ExternalPresetImport {
   author: string;
   /** Every value the file declares, plus the `serum_file` import path. */
   params: [string, string | null][];
-  /** Mapping notes for values the engine could not express. */
-  warnings: string[];
+  diagnostics: { warnings: PresetImportWarning[]; omitted: number };
 }
 
 export const importExternalPreset = (path: string) =>

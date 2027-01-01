@@ -346,13 +346,18 @@ The request carries the conversation's current goal and plan. Change them with \
 
 function names(tools: ToolDef[]): string {
   const offered = new Set(tools.map((tool) => tool.name));
-  const preset = offered.has("presets_list") && offered.has("presets_set_params") && offered.has("devices_catalog");
+  const devices = offered.has("devices_catalog");
   const programs = offered.has("plugins_programs") && offered.has("plugins_select_program");
   const content = offered.has("content_libraries") && offered.has("content_library_register");
-  if (!preset && !programs && !content) return "";
+  if (!devices && !programs && !content) return "";
   const lines: string[] = [];
-  if (preset) {
-    lines.push("Never guess a parameter name: `presets_list` returns each preset with its current parameters and `devices_catalog` every built-in device parameter with its unit and range; set only names you saw, with `presets_set_params`. Call it once.");
+  if (devices) {
+    lines.push("Read the exact parameter before changing it. Use `devices_catalog` with a preset or insert target and intent, then check the returned units and prerequisites. Use key for exact lookup and next_offset for another page.");
+    if (offered.has("edit_subtree")) {
+      lines.push("In a clip project, pass the returned preset path to `project_extract` and `edit_subtree`.");
+    } else if (offered.has("presets_set_params")) {
+      lines.push("Apply the chosen score preset parameters together with `presets_set_params`.");
+    }
   }
   if (programs) {
     lines.push("To use a patch a plugin ships, list its programs and select one (`plugins_programs` → `plugins_select_program`); the capability table says when a format has no list.");

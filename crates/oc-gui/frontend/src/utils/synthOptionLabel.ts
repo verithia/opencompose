@@ -32,8 +32,15 @@ export function synthOptionLabel(label: string): string {
   }
   if (label === "Resonance") return i18n.t("synth.param.resonance");
   if (label === "Ring Mod Level") return i18n.t("synth.param.ring");
-  const osc = /^Oscillator ([ABC]) (Tune|Level)$/.exec(label);
-  if (osc) return `${i18n.t("synth.ui.oscillator", { osc: osc[1] })} · ${i18n.t(osc[2] === "Tune" ? "synth.param.semitones" : "synth.param.level")}`;
+  if (label === "Sub Pitch" || label === "Sub Fine Tune") {
+    const key = label === "Sub Pitch" ? "semitones" : "fine";
+    return `${i18n.t("synth.group.sub")} · ${i18n.t(`synth.param.${key}`)}`;
+  }
+  const osc = /^Oscillator ([ABC]) (Tune|Level|Detune)$/.exec(label);
+  if (osc) {
+    const key = osc[2] === "Tune" ? "semitones" : osc[2] === "Detune" ? "detune" : "level";
+    return `${i18n.t("synth.ui.oscillator", { osc: osc[1] })} · ${i18n.t(`synth.param.${key}`)}`;
+  }
   const oscillatorLabels = {
     "Pulse Width": "synth.param.pulse_width",
     "Wavetable Position": "synth.param.wavetable_position",

@@ -27,16 +27,22 @@
 
 use std::path::{Path, PathBuf};
 
+#[path = "foreign_preset_diagnostics.rs"]
+mod diagnostics;
 #[path = "foreign_preset_limits.rs"]
 mod limits;
+
+pub use diagnostics::{
+    ImportActivity, ImportContext, ImportDiagnostics, ImportScope, ImportWarning, ImportWarningKind,
+};
 
 use md5::{Digest, Md5};
 use oc_dsp::compander::SINE_CREST_DB;
 use serde_json::{Value, json};
 
 use oc_synth_core::sampler::{
-    AmpEnvelope, LoopMode, SampleRegion, SamplerPatch, VelocityCurve, patch_from_sfz_file,
-    patch_from_sfz_text, resolve_sample_path,
+    AmpEnvelope, LoopMode, OscillatorSlot, SampleRegion, SamplerPatch, VelocityCurve,
+    patch_from_sfz_file, patch_from_sfz_text, resolve_sample_path,
 };
 use oc_synth_core::synth::filter_id::{mode as filter_mode, model as filter_model};
 use oc_synth_core::synth::granular::{GrainWindow, GranularPatch};
@@ -44,7 +50,7 @@ use oc_synth_core::synth::spectral::{SpectralPatch, SpectralWarp};
 use oc_synth_core::synth::{
     CustomWavetable, FilterMode, FilterRouting, FxModRoute, FxParam, LfoSettings, LfoShape,
     LfoShapeType, ModDestination, ModRoute, ModSource, SourceFilterRoute, SourceFilterTarget,
-    SubShape, SynthFx, SynthFxType, SynthPatch, WarpMode, Waveform,
+    SubShape, SynthFx, SynthFxType, SynthPatch, WarpMode, Waveform, mod_source_is_bipolar,
 };
 use oc_synth_fx::MAX_SYNTH_FX;
 
@@ -53,73 +59,10 @@ pub const MAGIC: &[u8] = b"XferJson\0";
 const MAX_PRESET_BYTES: usize = limits::MAX_INPUT;
 /// The preset format exposes exactly 64 modulation matrix slots.
 const MOD_SLOT_COUNT: usize = 64;
+const FIXED_MOD_SOURCE: i64 = 38;
 // Module IDs reserve one hundred positions per rack. This also bounds each
 // splitter's scan and the aggregate rack traversal to ten thousand steps.
 const MAX_RACK_ITEMS: usize = 100;
-
-/// One deduplicated import warning. `class` is a stable key (module class,
-/// parameter class or route class) so a preset scan can count residuals and a
-/// preset reports each unmapped class once instead of once per instance.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ImportWarning {
-    pub class: String,
-    pub message: String,
-    /// How many instances of this class the preset contains.
-    pub count: usize,
-}
-
-/// Warnings collected while mapping one preset.
-#[derive(Debug, Clone, Default)]
-pub struct ImportDiagnostics {
-    warnings: Vec<ImportWarning>,
-    index: std::collections::HashMap<String, usize>,
-    asset_failures: [Option<String>; 3],
-    asset_slot: usize,
-    required_assets: [bool; 3],
-    require_playable_assets: bool,
-}
-
-impl ImportDiagnostics {
-    /// Record one instance of `class`; the message is kept from the first hit.
-    pub fn warn(&mut self, class: impl Into<String>, message: impl Into<String>) {
-        let class = class.into();
-        if let Some(&index) = self.index.get(&class) {
-            self.warnings[index].count += 1;
-            return;
-        }
-        self.index.insert(class.clone(), self.warnings.len());
-        self.warnings.push(ImportWarning {
-            class,
-            message: message.into(),
-            count: 1,
-        });
-    }
-
-    fn asset_failure(&mut self, class: impl Into<String>, message: String) {
-        let failure = &mut self.asset_failures[self.asset_slot];
-        if failure.is_none() {
-            *failure = Some(message.clone());
-        }
-        self.warn(class, message);
-    }
-
-    /// The deduplicated warnings recorded so far.
-    pub fn warnings(&self) -> &[ImportWarning] {
-        &self.warnings
-    }
-
-    /// Whether no warning was recorded.
-    pub fn is_empty(&self) -> bool {
-        self.warnings.is_empty()
-    }
-
-    /// Emit every deduplicated warning through `log`, once per class.
-    pub fn log(&self) {
-        for warning in &self.warnings {
-            log::warn!("Preset import: {}", warning.message);
-        }
-    }
-}
 
 /// A decoded foreign preset: its metadata header and CBOR state tree.
 #[derive(Debug, Clone)]
@@ -335,10 +278,7 @@ impl ForeignPreset {
         &self,
         content_root: Option<&Path>,
     ) -> Result<SynthPatch, String> {
-        let mut diagnostics = ImportDiagnostics {
-            require_playable_assets: true,
-            ..ImportDiagnostics::default()
-        };
+        let mut diagnostics = ImportDiagnostics::default();
         let patch = self.to_synth_patch_diagnosed(content_root, &mut diagnostics);
         for (required, error) in diagnostics
             .required_assets
@@ -380,12 +320,21 @@ impl ForeignPreset {
         let mut patch = SynthPatch::default();
         let data = &self.data;
         let source_seed = self.source_seed();
+        let voice_modulations: Vec<_> = (0..MOD_SLOT_COUNT)
+            .filter_map(|index| data.get(format!("ModSlot{index}")))
+            .filter_map(VoiceModulation::from_row)
+            .collect();
 
         // ---- oscillators -------------------------------------------------
-        // A sample/multisample oscillator is not a wavetable. It becomes a
-        // decoded sampler layer, and the wavetable oscillator for that slot is
-        // left at zero level (never substituted with a default table).
         let mut sample_patch: Option<SamplerPatch> = None;
+        let mut mapped_samples = [false; 3];
+        let wants_sample = |index, kind, oscillator, level| {
+            level > 0.0
+                || (enabled(oscillator, index == 0)
+                    && voice_modulations.iter().any(|route| {
+                        route.targets_sample_level(index, kind) && route.can_raise_level()
+                    }))
+        };
         let osc_a = data.get("Oscillator0");
         let mode_a = osc_mode(osc_a, 0);
         let osc_b = data.get("Oscillator1");
@@ -411,16 +360,18 @@ impl ForeignPreset {
                 }
                 "SampleOsc" | "MultiSampleOsc" => {
                     a_sample = true;
-                    add_sample_layer(
-                        &mut sample_patch,
-                        kind,
-                        mode,
-                        osc_a,
-                        a_level,
-                        "oscillator A",
-                        content_root,
-                        diagnostics,
-                    );
+                    if wants_sample(0, kind, osc_a, a_level) {
+                        mapped_samples[0] = add_sample_layer(
+                            &mut sample_patch,
+                            kind,
+                            mode,
+                            osc_a,
+                            OscillatorSlot::A,
+                            "oscillator A",
+                            content_root,
+                            diagnostics,
+                        );
+                    }
                 }
                 "GranularOsc" => {
                     if let Some(settings) = granular_patch(
@@ -458,7 +409,11 @@ impl ForeignPreset {
                 }
             }
         }
-        patch.oscillator_a_level = if a_sample { 0.0 } else { a_level };
+        patch.oscillator_a_level = if a_sample && !mapped_samples[0] {
+            0.0
+        } else {
+            a_level
+        };
         patch.oscillator_a_pan = oscillator_pan(osc_a);
         patch.oscillator_a_pulse_width = 0.5;
         // A's octave/pitch/fine are independent of B/C. The engine keeps a
@@ -484,16 +439,18 @@ impl ForeignPreset {
                 }
                 "SampleOsc" | "MultiSampleOsc" => {
                     b_sample = true;
-                    add_sample_layer(
-                        &mut sample_patch,
-                        kind,
-                        mode,
-                        osc_b,
-                        b_level,
-                        "oscillator B",
-                        content_root,
-                        diagnostics,
-                    );
+                    if wants_sample(1, kind, osc_b, b_level) {
+                        mapped_samples[1] = add_sample_layer(
+                            &mut sample_patch,
+                            kind,
+                            mode,
+                            osc_b,
+                            OscillatorSlot::B,
+                            "oscillator B",
+                            content_root,
+                            diagnostics,
+                        );
+                    }
                 }
                 "GranularOsc" => {
                     if let Some(settings) = granular_patch(
@@ -533,7 +490,11 @@ impl ForeignPreset {
         } else {
             patch.oscillator_b_waveform = Waveform::Square;
         }
-        patch.oscillator_b_level = if b_sample { 0.0 } else { b_level };
+        patch.oscillator_b_level = if b_sample && !mapped_samples[1] {
+            0.0
+        } else {
+            b_level
+        };
         patch.oscillator_b_pan = oscillator_pan(osc_b);
         patch.oscillator_b_semitones = oscillator_tune_cents(osc_b).clamp(-2400.0, 2400.0) / 100.0;
 
@@ -562,16 +523,18 @@ impl ForeignPreset {
                 }
                 "SampleOsc" | "MultiSampleOsc" => {
                     c_sample = true;
-                    add_sample_layer(
-                        &mut sample_patch,
-                        kind,
-                        mode,
-                        osc_c,
-                        c_level,
-                        "oscillator C",
-                        content_root,
-                        diagnostics,
-                    );
+                    if wants_sample(2, kind, osc_c, c_level) {
+                        mapped_samples[2] = add_sample_layer(
+                            &mut sample_patch,
+                            kind,
+                            mode,
+                            osc_c,
+                            OscillatorSlot::C,
+                            "oscillator C",
+                            content_root,
+                            diagnostics,
+                        );
+                    }
                 }
                 "GranularOsc" => {
                     if let Some(settings) = granular_patch(
@@ -609,7 +572,11 @@ impl ForeignPreset {
                 }
             }
         }
-        patch.oscillator_c_level = if c_sample { 0.0 } else { c_level };
+        patch.oscillator_c_level = if c_sample && !mapped_samples[2] {
+            0.0
+        } else {
+            c_level
+        };
         patch.oscillator_c_pan = oscillator_pan(osc_c);
         patch.oscillator_c_pulse_width = 0.5;
         patch.oscillator_c_semitones = oscillator_tune_cents(osc_c).clamp(-2400.0, 2400.0) / 100.0;
@@ -843,102 +810,180 @@ impl ForeignPreset {
         // always divided by 100 here (values such as 0.2 mean 0.2%, not 20%).
         patch.mod_routes.clear();
         patch.mod_routes.reserve(MOD_SLOT_COUNT);
-        for slot in 0..MOD_SLOT_COUNT {
-            if patch.mod_routes.len() >= MOD_SLOT_COUNT {
-                break;
+        let native_oscillators = [!a_sample, !b_sample, !c_sample];
+        let oscillators = [osc_a, osc_b, osc_c];
+        let oscillator_modes = [mode_a, mode_b, mode_c].map(|mode| mode.map(|(kind, _)| kind));
+        let oscillator_levels = [a_level, b_level, c_level];
+        let mut reported_silent_samples = [false; 3];
+        // Resolve demand before testing emitted routes: a failed sample never
+        // acquires a route, even when a macro would have raised it from zero.
+        let layers = [
+            (mode_a, osc_a, a_level),
+            (mode_b, osc_b, b_level),
+            (mode_c, osc_c, c_level),
+        ];
+        diagnostics.required_assets = std::array::from_fn(|index| {
+            let (mode, osc, level) = layers[index];
+            wants_sample(index, mode.map_or("WTOsc", |m| m.0), osc, level)
+        });
+
+        for route in voice_modulations {
+            let VoiceModulation {
+                destination_module,
+                destination_param,
+                source_id,
+                amount,
+                bipolar,
+                inverted_auxiliary,
+                ..
+            } = route;
+            let destination_instance = route.destination_instance.unwrap_or(0);
+            let oscillator_slot = usize::try_from(destination_instance).ok().filter(|&index| {
+                index < oscillator_modes.len() && is_oscillator_route_module(destination_module)
+            });
+            let source_mode = oscillator_slot.and_then(|index| oscillator_modes[index]);
+            let family_matches = source_mode.is_none_or(|kind| {
+                destination_module == "Oscillator" || kind == destination_module
+            });
+            let activity = if family_matches {
+                voice_route_activity(data, destination_module, destination_instance)
+            } else {
+                ImportActivity::Inactive
+            };
+            let mut context = ImportContext {
+                kind: ImportWarningKind::Unsupported,
+                activity,
+                scope: ImportScope::VoiceRoute,
+            };
+            if let Some(index) = oscillator_slot
+                && source_mode.is_some_and(is_sample_mode)
+                && activity == ImportActivity::Active
+                && oscillator_levels[index] == 0.0
+                && !mapped_samples[index]
+                && !reported_silent_samples[index]
+            {
+                reported_silent_samples[index] = true;
+                let label = ["oscillator A", "oscillator B", "oscillator C"][index];
+                diagnostics.record(
+                    format!("sample:{label}:zero-level-modulation"),
+                    format!(
+                        "{label} starts at zero level and has no playable imported sample layer; this oscillator is silent."
+                    ),
+                    ImportContext { scope: ImportScope::Oscillator, ..context },
+                );
             }
-            let Some(module) = data.get(format!("ModSlot{slot}")) else {
-                continue;
-            };
-            let Some(source_values) = module.get("source").and_then(Value::as_array) else {
-                continue;
-            };
-            let Some(source_id) = source_values.first().and_then(number_as_i64) else {
-                continue;
-            };
-            // Rows that are bypassed or have no amount are inert by design;
-            // only a live row that cannot be mapped is a silent-drop risk.
-            let live = !flag(Some(module), "kParamBypass", false)
-                && plain_num(Some(module), "kParamAmount").unwrap_or(0.0) != 0.0;
             // `source[1]` is the preset's auxiliary scaling source (for example
             // LFO 5 x Macro 6). It is kept as a live source rather than folded
             // into the amount, so a macro at 0 gates the route now and a later
             // macro change brings it back without re-importing.
-            let auxiliary_id = source_values.get(1).and_then(number_as_i64);
-            let auxiliary = match auxiliary_id {
-                None | Some(0) => None,
-                // `Fixed` (38) is a constant source; treating it as unity
-                // leaves the primary source unchanged, which is what an aux
-                // constant of 1 would do.
-                Some(38) => None,
-                Some(id) => match mod_source(id) {
-                    Some(source) => Some(source),
-                    // An unresolved auxiliary would silently become unity and
-                    // over-modulate, so drop the row until the source is known.
-                    None => {
-                        if live {
-                            diagnostics.warn(
-                                format!("mod-aux-source:{id}"),
-                                format!("modulation auxiliary source id {id} has no engine source"),
-                            );
-                        }
-                        continue;
-                    }
-                },
+            let auxiliary = match route.auxiliary() {
+                Ok(source) => source,
+                Err(id) => {
+                    diagnostics.record(
+                        format!("mod-aux-source:{id}"),
+                        format!(
+                            "Modulation auxiliary source {id} is unavailable; the route is omitted."
+                        ),
+                        context,
+                    );
+                    continue;
+                }
             };
             let Some(source) = mod_source(source_id) else {
-                if live {
-                    diagnostics.warn(
-                        format!("mod-source:{source_id}"),
-                        format!("modulation source id {source_id} has no engine source"),
-                    );
-                }
+                diagnostics.record(
+                    format!("mod-source:{source_id}"),
+                    format!("Modulation source {source_id} is unavailable; the route is omitted."),
+                    context,
+                );
                 continue;
             };
-            // A bypassed row must not contribute anything.
-            if flag(Some(module), "kParamBypass", false) {
-                continue;
-            }
-            let destination_module = module
-                .get("destModuleTypeString")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let destination_param = module
-                .get("destModuleParamName")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let destination_instance = module
-                .get("destModuleID")
-                .and_then(number_as_i64)
-                .unwrap_or(0);
-            let Some(destination) =
-                mod_destination(destination_module, destination_instance, destination_param)
-            else {
-                // FX destinations are imported by the FX-route path, which has
-                // its own residual reporting; this matrix only holds voices.
-                if live && !destination_module.starts_with("FX") {
-                    diagnostics.warn(
-                        format!("mod-dest:{destination_module}.{destination_param}"),
-                        format!(
-                            "modulation destination '{destination_module}.{destination_param}' has no engine parameter"
-                        ),
-                    );
-                }
+            let oscillator_control =
+                oscillator_route_control(destination_module, destination_param);
+            let wavetable_control = destination_module == "Oscillator"
+                && matches!(
+                    destination_param,
+                    "kParamTablePos" | "kParamWarp" | "kParamWarp2"
+                );
+            let sample_level = oscillator_slot.filter(|&index| {
+                mapped_samples[index]
+                    && source_mode.is_some_and(|kind| route.targets_sample_level(index, kind))
+            });
+            let destination = if let Some(index) = sample_level {
+                oscillator_level_destination(index as i64)
+            } else {
+                mod_destination(destination_module, destination_instance, destination_param).filter(
+                    |_| {
+                        family_matches
+                            && oscillator_slot.is_none_or(|index| {
+                                native_oscillators[index]
+                                    || (mapped_samples[index]
+                                        && oscillator_control
+                                            .is_some_and(OscillatorRouteControl::is_slot_tuning))
+                            })
+                            && (!wavetable_control
+                                || source_mode.is_none_or(|kind| kind == "WTOsc"))
+                            && (!matches!(oscillator_control, Some(OscillatorRouteControl::Detune))
+                                || source_mode == Some("WTOsc"))
+                    },
+                )
+            };
+            let Some(destination) = destination else {
+                diagnostics.record(
+                    format!("mod-dest:{destination_module}.{destination_param}"),
+                    format!(
+                        "Modulation destination '{destination_module}.{destination_param}' has no equivalent control; the route is omitted."
+                    ),
+                    context,
+                );
                 continue;
             };
-            let amount = plain_num(Some(module), "kParamAmount").unwrap_or(0.0);
-            let amount = (amount / 100.0).clamp(-1.0, 1.0);
-            if amount == 0.0 {
-                continue;
+            let auxiliary_inverted = auxiliary.is_some() && inverted_auxiliary;
+            let amount = if matches!(oscillator_control, Some(OscillatorRouteControl::Detune)) {
+                let direction = if auxiliary_inverted { -1.0 } else { 1.0 };
+                let two_sided = bipolar
+                    || mod_source_is_bipolar(source)
+                    || auxiliary.is_some_and(mod_source_is_bipolar);
+                let Some(depth) = oscillator_slot.and_then(|index| {
+                    detune_route_amount(oscillators[index], direction * amount, two_sided)
+                }) else {
+                    diagnostics.record(
+                        format!("mod-depth-unsupported:{destination_module}.{destination_param}"),
+                        "The stored unison detune has no usable modulation range in OpenSynth; the route is omitted.",
+                        context,
+                    );
+                    continue;
+                };
+                direction * depth
+            } else {
+                amount.clamp(-1.0, 1.0)
+            };
+            if let Some(message) = oscillator_control
+                .map(OscillatorRouteControl::approximation)
+                .or_else(|| {
+                    envelope_route_approximation(
+                        destination_module,
+                        destination_instance,
+                        destination_param,
+                    )
+                })
+            {
+                context.kind = ImportWarningKind::Approximation;
+                diagnostics.record(
+                    format!("mod-depth:{destination_module}.{destination_param}"),
+                    message,
+                    context,
+                );
             }
             patch.mod_routes.push(ModRoute {
                 source,
                 destination,
                 amount,
-                bipolar: flag(Some(module), "kParamBipolar", false),
+                bipolar,
                 auxiliary,
-                auxiliary_inverted: auxiliary.is_some()
-                    && flag(Some(module), "kParamAuxInverted", false),
+                auxiliary_inverted,
+                pitch_range: oscillator_control
+                    .and_then(OscillatorRouteControl::semitone_range)
+                    .unwrap_or_else(|| ModRoute::default().pitch_range),
                 ..ModRoute::default()
             });
         }
@@ -966,7 +1011,6 @@ impl ForeignPreset {
         let a_relative = wavetable_relative(mode_a);
         let b_relative = wavetable_relative(mode_b);
         let c_relative = wavetable_relative(mode_c);
-        diagnostics.required_assets = [a_level > 0.0, b_level > 0.0, c_level > 0.0];
         for route in &patch.mod_routes {
             match route.destination {
                 ModDestination::OscillatorALevel => diagnostics.required_assets[0] = true,
@@ -977,24 +1021,35 @@ impl ForeignPreset {
         }
         // B and C use A's table when they have no separate table.
         diagnostics.required_assets[0] |= a_relative.is_some()
-            && ((diagnostics.required_assets[1]
-                && b_relative.is_none_or(|path| Some(path) == a_relative))
-                || (diagnostics.required_assets[2]
-                    && c_relative.is_none_or(|path| Some(path) == a_relative)));
-        if content_root.is_some() || diagnostics.require_playable_assets {
-            diagnostics.asset_slot = 0;
-            patch.custom_wavetable =
-                load_wavetable(content_root, a_relative, "oscillator A", diagnostics);
-            diagnostics.asset_slot = 1;
-            if b_relative != a_relative {
-                patch.oscillator_b_wavetable =
-                    load_wavetable(content_root, b_relative, "oscillator B", diagnostics);
-            }
-            diagnostics.asset_slot = 2;
-            if c_relative != a_relative {
-                patch.oscillator_c_wavetable =
-                    load_wavetable(content_root, c_relative, "oscillator C", diagnostics);
-            }
+            && ((diagnostics.required_assets[1] && b_relative == a_relative)
+                || (diagnostics.required_assets[2] && c_relative == a_relative));
+        diagnostics.asset_slot = 0;
+        patch.custom_wavetable = load_wavetable(
+            content_root,
+            mode_a,
+            "oscillator A",
+            oscillator_activity(osc_a, true),
+            diagnostics,
+        );
+        diagnostics.asset_slot = 1;
+        if b_relative != a_relative {
+            patch.oscillator_b_wavetable = load_wavetable(
+                content_root,
+                mode_b,
+                "oscillator B",
+                oscillator_activity(osc_b, false),
+                diagnostics,
+            );
+        }
+        diagnostics.asset_slot = 2;
+        if c_relative != a_relative {
+            patch.oscillator_c_wavetable = load_wavetable(
+                content_root,
+                mode_c,
+                "oscillator C",
+                oscillator_activity(osc_c, false),
+                diagnostics,
+            );
         }
 
         patch
@@ -1104,6 +1159,7 @@ fn enabled(module: Option<&Value>, fallback: bool) -> bool {
 }
 
 fn osc_mode<'a>(oscillator: Option<&'a Value>, index: usize) -> Option<(&'static str, &'a Value)> {
+    static EMPTY_MODE: Value = Value::Null;
     const KINDS: [&str; 7] = [
         "WTOsc",
         "SampleOsc",
@@ -1133,6 +1189,11 @@ fn osc_mode<'a>(oscillator: Option<&'a Value>, index: usize) -> Option<(&'static
     });
     if let Some(declared) = declared {
         let key = format!("{declared}{index}");
+        // Missing sample state leaves this slot unresolved. A populated but
+        // inactive wavetable module cannot stand in for a declared sample.
+        if is_sample_mode(declared) {
+            return Some((declared, oscillator.get(&key).unwrap_or(&EMPTY_MODE)));
+        }
         if let Some(module) = oscillator.get(&key)
             && mode_score(module) > 0
         {
@@ -1158,6 +1219,10 @@ fn osc_mode<'a>(oscillator: Option<&'a Value>, index: usize) -> Option<(&'static
     // marked default; the caller maps it at zero level anyway.
     let (kind, module, _) = best?;
     Some((kind, module))
+}
+
+fn is_sample_mode(module: &str) -> bool {
+    matches!(module, "SampleOsc" | "MultiSampleOsc")
 }
 
 fn mode_score(mode: &Value) -> u8 {
@@ -1215,14 +1280,11 @@ fn add_sample_layer(
     kind: &str,
     mode: &Value,
     oscillator: Option<&Value>,
-    level: f64,
+    slot: OscillatorSlot,
     label: &str,
     content_root: Option<&Path>,
     diagnostics: &mut ImportDiagnostics,
 ) -> bool {
-    if level <= 0.0 {
-        return true;
-    }
     let Some(mut layer) = sample_layer_patch(kind, mode, content_root, label, diagnostics) else {
         return false;
     };
@@ -1230,20 +1292,32 @@ fn add_sample_layer(
     layer.mono = true;
     // the preset's `amp_veltrack` is an exponent, not linear SFZ tracking.
     layer.velocity_curve = VelocityCurve::Preset;
-    if let Some(sample) = layer.missing_samples.first() {
+    let missing_dependency = ImportContext {
+        kind: ImportWarningKind::MissingDependency,
+        activity: ImportActivity::Active,
+        scope: ImportScope::Oscillator,
+    };
+    for missing in &layer.missing_samples {
         diagnostics.asset_failure(
-            format!("sample:{label}:path"),
+            format!("sample:{label}:missing-media"),
             format!(
-                "{label} {kind}: line {} sample '{}' was not found",
-                sample.line, sample.sample
+                "{label} could not find '{}'; the corresponding zone is silent.",
+                missing.sample
             ),
+            missing_dependency,
         );
     }
     if layer.regions.is_empty() {
-        diagnostics.asset_failure(
-            format!("sample:{label}:regions"),
-            format!("{label} {kind} resolved no playable regions; oscillator level set to 0"),
-        );
+        if layer.missing_samples.is_empty() {
+            diagnostics.asset_failure(
+                format!("sample:{label}:regions"),
+                format!("{label} has no playable sample zones; the oscillator is silent."),
+                ImportContext {
+                    kind: ImportWarningKind::Unsupported,
+                    ..missing_dependency
+                },
+            );
+        }
         return false;
     }
     let pan = oscillator_pan(oscillator);
@@ -1251,10 +1325,10 @@ fn add_sample_layer(
     let unison = osc_unison(oscillator);
     let unison_detune = osc_detune(oscillator);
     let unison_width = osc_width(oscillator);
-    // the preset's sample Level knob is unity at 0.5, i.e. twice the wavetable law.
-    let level = level * SAMPLE_OSCILLATOR_LEVEL_GAIN;
+    // The tagged mixer applies the oscillator level to this fixed sample gain.
     for region in &mut layer.regions {
-        region.gain *= level;
+        region.oscillator_slot = Some(slot);
+        region.gain *= SAMPLE_OSCILLATOR_LEVEL_GAIN;
         region.pan = (region.pan + pan).clamp(-1.0, 1.0);
         region.tune_cents += tune;
         region.unison = unison.max(1) as u32;
@@ -1289,6 +1363,17 @@ fn sample_diagnostic_class(label: &str, diagnostic: &str) -> String {
     format!("sample:{label}:sfz")
 }
 
+/// An empty legacy field must not mask the file reference on newer modules.
+fn sample_reference(mode: &Value) -> Option<&str> {
+    ["samplePath", "samplePathRelative"]
+        .into_iter()
+        .find_map(|key| {
+            mode.get(key)?
+                .as_str()
+                .filter(|path| !path.trim().is_empty())
+        })
+}
+
 /// Resolve the file-backed source shared by the granular and spectral modes.
 /// Returns the sample path, root note and static start position in seconds.
 fn source_asset(
@@ -1298,20 +1383,17 @@ fn source_asset(
     label: &str,
     diagnostics: &mut ImportDiagnostics,
 ) -> Option<(PathBuf, f64, f64)> {
-    let raw = mode
-        .get("samplePath")
-        .or_else(|| mode.get("samplePathRelative"))
-        .and_then(Value::as_str);
+    let raw = sample_reference(mode);
     let Some(raw) = raw else {
         if mode.get("embedded_audio").is_some() {
-            diagnostics.asset_failure(
+            diagnostics.missing_source(
                 format!("oscillator:{kind}"),
                 format!(
                     "{label} {kind} uses embedded_audio; only file-backed sources are supported"
                 ),
             );
         } else {
-            diagnostics.asset_failure(
+            diagnostics.missing_source(
                 format!("oscillator:{kind}"),
                 format!("{label} {kind} has no sample path"),
             );
@@ -1319,10 +1401,15 @@ fn source_asset(
         return None;
     };
     let roots = sample_search_roots(content_root, None);
-    let Some(sample) = resolve_sample_path(raw, &roots) else {
+    let Some(sample) = resolve_sample_path(raw, &roots).filter(|path| path.is_file()) else {
         diagnostics.asset_failure(
             format!("oscillator:{kind}"),
-            format!("{label} {kind} sample '{raw}' was not found under the preset content root"),
+            format!("{label} could not find '{raw}' under the preset content folder; the oscillator is silent."),
+            ImportContext {
+                kind: ImportWarningKind::MissingDependency,
+                activity: ImportActivity::Unknown,
+                scope: ImportScope::Oscillator,
+            },
         );
         return None;
     };
@@ -1598,9 +1685,17 @@ fn sample_layer_patch(
     label: &str,
     diagnostics: &mut ImportDiagnostics,
 ) -> Option<SamplerPatch> {
+    let missing_dependency = ImportContext {
+        kind: ImportWarningKind::MissingDependency,
+        activity: ImportActivity::Active,
+        scope: ImportScope::Oscillator,
+    };
     match kind {
         "MultiSampleOsc" => {
-            let relative = mode.get("sfzPathRelative").and_then(Value::as_str);
+            let relative = mode
+                .get("sfzPathRelative")
+                .and_then(Value::as_str)
+                .filter(|path| !path.trim().is_empty());
             let roots = sample_search_roots(content_root, relative);
             if let Some(text) = mode.get("embedded_sfz").and_then(Value::as_str) {
                 return Some(patch_from_sfz_text(text, &roots));
@@ -1608,7 +1703,8 @@ fn sample_layer_patch(
             let Some(relative) = relative else {
                 diagnostics.asset_failure(
                     format!("sample:{label}:path"),
-                    format!("{label} MultiSampleOsc has neither embedded_sfz nor sfzPathRelative"),
+                    format!("{label} has no multisample map; the oscillator is silent."),
+                    missing_dependency,
                 );
                 return None;
             };
@@ -1620,8 +1716,12 @@ fn sample_layer_patch(
                         Ok(patch) => Some(patch),
                         Err(error) => {
                             diagnostics.asset_failure(
-                                format!("sample:{label}:path"),
-                                format!("{label} SFZ '{}': {error}", path.display()),
+                                format!("sample:{label}:sfz"),
+                                format!("{label} could not read the multisample map: {error}"),
+                                ImportContext {
+                                    kind: ImportWarningKind::Unsupported,
+                                    ..missing_dependency
+                                },
                             );
                             None
                         }
@@ -1631,8 +1731,9 @@ fn sample_layer_patch(
             diagnostics.asset_failure(
                 format!("sample:{label}:path"),
                 format!(
-                    "{label} multisample SFZ '{relative}' was not found under the preset content root"
+                    "{label} could not find the multisample map '{relative}'; the oscillator is silent."
                 ),
+                missing_dependency,
             );
             None
         }
@@ -1644,33 +1745,30 @@ fn sample_layer_patch(
             // the preset stores file-backed sample slots as `samplePathRelative`
             // (relative to the preset root); the older `samplePath` is still
             // accepted when it appears.
-            let raw = mode
-                .get("samplePath")
-                .or_else(|| mode.get("samplePathRelative"))
-                .and_then(Value::as_str);
+            let raw = sample_reference(mode);
             let Some(raw) = raw else {
                 if mode.get("embedded_audio").is_some() {
                     diagnostics.asset_failure(
                         format!("sample:{label}:embedded-audio"),
-                        format!(
-                            "{label} SampleOsc uses embedded_audio; only file-backed samples are supported"
-                        ),
+                        format!("{label} uses embedded audio; the oscillator requires a separate sample file."),
+                        ImportContext { kind: ImportWarningKind::Unsupported, ..missing_dependency },
                     );
                 } else {
                     diagnostics.asset_failure(
                         format!("sample:{label}:path"),
-                        format!("{label} SampleOsc has no sample path"),
+                        format!("{label} has no sample path; the oscillator is silent."),
+                        missing_dependency,
                     );
                 }
                 return None;
             };
             let roots = sample_search_roots(content_root, None);
-            let Some(sample) = resolve_sample_path(raw, &roots) else {
+            let Some(sample) = resolve_sample_path(raw, &roots).filter(|path| path.is_file())
+            else {
                 diagnostics.asset_failure(
                     format!("sample:{label}:path"),
-                    format!(
-                        "{label} SampleOsc sample '{raw}' was not found under the preset content root"
-                    ),
+                    format!("{label} could not find sample '{raw}'; the oscillator is silent."),
+                    missing_dependency,
                 );
                 return None;
             };
@@ -1678,6 +1776,7 @@ fn sample_layer_patch(
             Some(SamplerPatch {
                 regions: vec![SampleRegion {
                     sample,
+                    oscillator_slot: None,
                     lokey: 0,
                     hikey: 127,
                     lovel: 0,
@@ -1801,6 +1900,25 @@ fn preset_detune_cents(value: f64) -> f64 {
     } else {
         value.clamp(0.0, 100.0)
     }
+}
+
+fn detune_route_amount(oscillator: Option<&Value>, amount: f64, bipolar: bool) -> Option<f64> {
+    let stored = plain_num(oscillator, "kParamDetune").unwrap_or(0.0);
+    let native = oc_device_schema::synth::UNISON_DETUNE_HALF_SPAN;
+    // Legacy values store cents directly. Their modulation coordinate is unknown.
+    if !(0.0..=1.0).contains(&stored) || preset_detune_cents(stored) > native.max {
+        return None;
+    }
+    let amount = amount.clamp(-1.0, 1.0);
+    let span =
+        |value: f64| preset_detune_cents(value.clamp(0.0, 1.0)).clamp(native.min, native.max);
+    let first = span(stored + amount);
+    let delta = if bipolar {
+        (first - span(stored - amount)) * 0.5
+    } else {
+        first - span(stored)
+    };
+    (delta != 0.0).then_some(delta / (native.max - native.min))
 }
 
 /// the preset's per-oscillator unison stereo knob is `kParamUnisonStereo` and
@@ -2306,13 +2424,247 @@ fn mod_source(id: i64) -> Option<ModSource> {
     }
 }
 
-fn mod_destination(module: &str, instance: i64, parameter: &str) -> Option<ModDestination> {
-    let oscillator_level = |instance: i64| match instance {
+fn modulation_amount(module: &Value) -> Option<f64> {
+    let amount = plain_num(Some(module), "kParamAmount")? / 100.0;
+    (amount != 0.0 && !flag(Some(module), "kParamBypass", false)).then_some(amount)
+}
+
+#[derive(Clone, Copy)]
+struct VoiceModulation<'a> {
+    destination_module: &'a str,
+    destination_param: &'a str,
+    destination_instance: Option<i64>,
+    source_id: i64,
+    auxiliary_source: Option<&'a Value>,
+    amount: f64,
+    bipolar: bool,
+    inverted_auxiliary: bool,
+}
+
+impl<'a> VoiceModulation<'a> {
+    fn from_row(row: &'a Value) -> Option<Self> {
+        let destination_module = row
+            .get("destModuleTypeString")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if destination_module.starts_with("FX") {
+            return None;
+        }
+        let amount = modulation_amount(row)?;
+        let sources = row.get("source")?.as_array()?;
+        let source_id = sources.first().and_then(number_as_i64)?;
+        if source_id == 0 {
+            return None;
+        }
+        Some(Self {
+            destination_module,
+            destination_param: row
+                .get("destModuleParamName")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            destination_instance: row.get("destModuleID").and_then(number_as_i64),
+            source_id,
+            auxiliary_source: sources.get(1),
+            amount,
+            bipolar: flag(Some(row), "kParamBipolar", false),
+            inverted_auxiliary: flag(Some(row), "kParamAuxInverted", false),
+        })
+    }
+
+    fn auxiliary(self) -> Result<Option<ModSource>, String> {
+        let Some(value) = self.auxiliary_source.filter(|value| !value.is_null()) else {
+            return Ok(None);
+        };
+        let id = number_as_i64(value).ok_or_else(|| "invalid".to_owned())?;
+        match id {
+            // An absent source or a fixed unity multiplier has no dynamic input.
+            0 | FIXED_MOD_SOURCE => Ok(None),
+            _ => mod_source(id).map(Some).ok_or_else(|| id.to_string()),
+        }
+    }
+
+    fn targets_sample_level(self, index: usize, kind: &str) -> bool {
+        self.destination_instance == Some(index as i64)
+            && self.destination_param == "kParamVolume"
+            && (self.destination_module == "Oscillator" || self.destination_module == kind)
+    }
+
+    fn can_raise_level(self) -> bool {
+        let (Some(source), Ok(auxiliary)) = (mod_source(self.source_id), self.auxiliary()) else {
+            return false;
+        };
+        self.bipolar
+            || mod_source_is_bipolar(source)
+            || auxiliary.is_some_and(mod_source_is_bipolar)
+            || if auxiliary.is_some() && self.inverted_auxiliary {
+                self.amount < 0.0
+            } else {
+                self.amount > 0.0
+            }
+    }
+}
+
+fn oscillator_activity(oscillator: Option<&Value>, enabled_by_default: bool) -> ImportActivity {
+    match oscillator {
+        Some(oscillator) if !enabled(Some(oscillator), enabled_by_default) => {
+            ImportActivity::Inactive
+        }
+        Some(_) => ImportActivity::Active,
+        None => ImportActivity::Unknown,
+    }
+}
+
+fn is_oscillator_route_module(module: &str) -> bool {
+    matches!(
+        module,
+        "WTOsc"
+            | "Oscillator"
+            | "GranularOsc"
+            | "SpectralOsc"
+            | "SampleOsc"
+            | "MultiSampleOsc"
+            | "NoiseOsc"
+            | "SubOsc"
+    )
+}
+
+fn voice_route_activity(data: &Value, module: &str, index: i64) -> ImportActivity {
+    match module {
+        module if is_oscillator_route_module(module) && (0..=4).contains(&index) => {
+            oscillator_activity(data.get(format!("Oscillator{index}")), index == 0)
+        }
+        "VoiceFilter" if (0..=1).contains(&index) => {
+            let filter = data.get(format!("VoiceFilter{index}"));
+            if enabled(filter, false) && !filter_type_bypassed(filter) {
+                ImportActivity::Active
+            } else {
+                ImportActivity::Inactive
+            }
+        }
+        "Global" | "Env" | "Envelope" if index == 0 => ImportActivity::Active,
+        _ => ImportActivity::Unknown,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum OscillatorRouteControl {
+    Pitch,
+    CoarsePitch,
+    Octave,
+    FineTune,
+    MasterTune,
+    Pan,
+    Detune,
+}
+
+impl OscillatorRouteControl {
+    fn destination(self, index: i64) -> Option<ModDestination> {
+        let index = usize::try_from(index).ok()?;
+        match self {
+            Self::MasterTune => (index == 0).then_some(ModDestination::Pitch),
+            Self::Octave if index == 4 => Some(ModDestination::SubPitch),
+            Self::FineTune if index == 4 => Some(ModDestination::SubFineTune),
+            Self::Pitch | Self::CoarsePitch | Self::Octave => {
+                ModDestination::oscillator_pitch(index)
+            }
+            Self::FineTune => ModDestination::oscillator_fine_tune(index),
+            Self::Pan => ModDestination::oscillator_pan(index),
+            Self::Detune => ModDestination::oscillator_detune(index),
+        }
+    }
+
+    fn is_slot_tuning(self) -> bool {
+        matches!(
+            self,
+            Self::Pitch | Self::CoarsePitch | Self::Octave | Self::FineTune
+        )
+    }
+
+    fn semitone_range(self) -> Option<f64> {
+        match self {
+            Self::Pitch => Some(12.0),
+            Self::CoarsePitch | Self::MasterTune => Some(24.0),
+            Self::Octave => Some(48.0),
+            _ => None,
+        }
+    }
+
+    fn approximation(self) -> &'static str {
+        match self {
+            Self::Pitch => {
+                "Oscillator pitch modulation uses one octave at full depth on that oscillator."
+            }
+            Self::CoarsePitch => {
+                "Coarse pitch modulation uses a continuous 24-semitone range at full depth."
+            }
+            Self::Octave => "Octave modulation uses a continuous four-octave range at full depth.",
+            Self::MasterTune => {
+                "Master tuning modulation uses a continuous 24-semitone range at full depth."
+            }
+            Self::FineTune => {
+                "Oscillator fine tuning uses 100 cents at full depth on that oscillator."
+            }
+            Self::Pan => "Oscillator panning uses full-scale balance on that oscillator.",
+            Self::Detune => {
+                "Unison detune modulation uses a linear cents offset based on the stored detune curve."
+            }
+        }
+    }
+}
+
+fn oscillator_route_control(module: &str, parameter: &str) -> Option<OscillatorRouteControl> {
+    use OscillatorRouteControl::*;
+    match (module, parameter) {
+        ("Global", "kParamMasterTuning") => Some(MasterTune),
+        ("SubOsc", "kParamOctave") => Some(Octave),
+        ("SubOsc", "kParamFine") => Some(FineTune),
+        (
+            "WTOsc" | "Oscillator" | "GranularOsc" | "SpectralOsc" | "SampleOsc" | "MultiSampleOsc",
+            parameter,
+        ) => match parameter {
+            "kParamPitch" => Some(Pitch),
+            "kParamCoarsePit" | "kParamCoarse" => Some(CoarsePitch),
+            "kParamOctave" => Some(Octave),
+            "kParamFine" => Some(FineTune),
+            "kParamPan" if !matches!(module, "SampleOsc" | "MultiSampleOsc") => Some(Pan),
+            "kParamDetune" if matches!(module, "WTOsc" | "Oscillator") => Some(Detune),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn envelope_route_approximation(module: &str, index: i64, parameter: &str) -> Option<&'static str> {
+    if !matches!(module, "Env" | "Envelope") {
+        return None;
+    }
+    match parameter {
+        "kParamAttack" | "kParamDecay" | "kParamRelease" => {
+            Some("Envelope time modulation follows the OpenSynth control curve.")
+        }
+        "kParamSustain" if index < 2 => {
+            Some("Envelope sustain modulation uses a linear gain offset in OpenSynth.")
+        }
+        _ => None,
+    }
+}
+
+fn oscillator_level_destination(instance: i64) -> Option<ModDestination> {
+    match instance {
         0 => Some(ModDestination::OscillatorALevel),
         1 => Some(ModDestination::OscillatorMix),
         2 => Some(ModDestination::OscillatorCLevel),
         _ => None,
-    };
+    }
+}
+
+fn mod_destination(module: &str, instance: i64, parameter: &str) -> Option<ModDestination> {
+    if let Some(control) = oscillator_route_control(module, parameter) {
+        if module == "SubOsc" && instance != 4 {
+            return None;
+        }
+        return control.destination(instance);
+    }
     match module {
         "GranularOsc" => match parameter {
             "kParamDensity" => match instance {
@@ -2321,9 +2673,7 @@ fn mod_destination(module: &str, instance: i64, parameter: &str) -> Option<ModDe
                 2 => Some(ModDestination::SourceDensityC),
                 _ => None,
             },
-            "kParamVolume" => oscillator_level(instance),
-            "kParamPitch" | "kParamCoarsePit" | "kParamOctave" => Some(ModDestination::Pitch),
-            "kParamPan" => Some(ModDestination::StereoWidth),
+            "kParamVolume" => oscillator_level_destination(instance),
             _ => None,
         },
         "SpectralOsc" => match parameter {
@@ -2339,12 +2689,13 @@ fn mod_destination(module: &str, instance: i64, parameter: &str) -> Option<ModDe
                 2 => Some(ModDestination::SourceBendC),
                 _ => None,
             },
-            "kParamVolume" => oscillator_level(instance),
-            "kParamPitch" | "kParamCoarsePit" | "kParamOctave" => Some(ModDestination::Pitch),
-            "kParamPan" => Some(ModDestination::StereoWidth),
+            "kParamVolume" => oscillator_level_destination(instance),
             _ => None,
         },
-        "WTOsc" | "Oscillator" | "SampleOsc" | "MultiSampleOsc" | "NoiseOsc" => match parameter {
+        "NoiseOsc" if instance == 3 && parameter == "kParamVolume" => {
+            Some(ModDestination::NoiseLevel)
+        }
+        "WTOsc" | "Oscillator" => match parameter {
             // the preset's destination instance is 0 = A, 1 = B, 2 = C, 3 = noise,
             // 4 = sub. B keeps the legacy `OscillatorMix` destination so old
             // patches stay compatible.
@@ -2355,14 +2706,10 @@ fn mod_destination(module: &str, instance: i64, parameter: &str) -> Option<ModDe
                 _ => None,
             },
             "kParamVolume" => match instance {
-                0 => Some(ModDestination::OscillatorALevel),
-                1 => Some(ModDestination::OscillatorMix),
-                2 => Some(ModDestination::OscillatorCLevel),
                 3 => Some(ModDestination::NoiseLevel),
                 4 => Some(ModDestination::SubLevel),
-                _ => None,
+                _ => oscillator_level_destination(instance),
             },
-            "kParamPitch" | "kParamCoarsePit" | "kParamOctave" => Some(ModDestination::Pitch),
             // Warp amount is a 0..1 control; the engine exposes it for A/B/C.
             "kParamWarp" => Some(match instance {
                 0 => ModDestination::WarpAmountA,
@@ -2376,10 +2723,6 @@ fn mod_destination(module: &str, instance: i64, parameter: &str) -> Option<ModDe
                 2 => ModDestination::Warp2AmountC,
                 _ => return None,
             }),
-            // The patch ABI has no per-oscillator pan destination yet; global
-            // stereo width is a deliberate approximation, not a true pan.
-            "kParamPan" => Some(ModDestination::StereoWidth),
-            // `kParamFine` also has no per-oscillator destination yet.
             _ => None,
         },
         "VoiceFilter" => match (instance, parameter) {
@@ -2397,9 +2740,16 @@ fn mod_destination(module: &str, instance: i64, parameter: &str) -> Option<ModDe
             "kParamVoiceAmp" => Some(ModDestination::VoiceAmp),
             _ => None,
         },
-        // Remaining the preset destinations (Env/LFO parameters, warp, macros,
-        // routing slots, FX, arp/clip, ...) have no engine member and are
-        // skipped rather than approximated.
+        "Env" | "Envelope" => {
+            let index = usize::try_from(instance).ok()?;
+            match parameter {
+                "kParamAttack" => ModDestination::envelope_attack(index),
+                "kParamDecay" => ModDestination::envelope_decay(index),
+                "kParamRelease" => ModDestination::envelope_release(index),
+                "kParamSustain" => ModDestination::envelope_sustain(index),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -2411,28 +2761,47 @@ fn wavetable_relative<'a>(mode: Option<(&'a str, &'a Value)>) -> Option<&'a str>
     }
     // `relativePathToWT` sits beside `plainParams` on the mode object, not
     // inside it (unlike the `kParam*` controls).
-    mode.get("relativePathToWT").and_then(Value::as_str)
+    mode.get("relativePathToWT")
+        .and_then(Value::as_str)
+        .filter(|path| !path.trim().is_empty())
 }
 
 fn load_wavetable(
     root: Option<&Path>,
-    relative: Option<&str>,
+    mode: Option<(&str, &Value)>,
     label: &str,
+    activity: ImportActivity,
     diagnostics: &mut ImportDiagnostics,
 ) -> Option<CustomWavetable> {
-    let relative = relative.filter(|path| !path.trim().is_empty())?;
-    let result = root
-        .ok_or_else(|| "preset content directory was not found".to_owned())
-        .and_then(|root| {
-            let path = resolve_asset(root, relative);
-            CustomWavetable::load_imported(path.to_str().ok_or("resource path is not UTF-8")?)
-        });
-    match result {
+    let relative = wavetable_relative(mode)?;
+    let mut context = ImportContext {
+        kind: ImportWarningKind::MissingDependency,
+        activity,
+        scope: ImportScope::Oscillator,
+    };
+    let Some(path) = root
+        .map(|root| resolve_asset(root, relative))
+        .filter(|path| path.is_file())
+    else {
+        diagnostics.asset_failure(
+            format!("wavetable:{label}"),
+            format!("{label} could not find wavetable '{relative}'."),
+            context,
+        );
+        return None;
+    };
+    match path
+        .to_str()
+        .ok_or_else(|| "resource path is not UTF-8".to_owned())
+        .and_then(CustomWavetable::load_imported)
+    {
         Ok(table) => Some(table),
         Err(error) => {
+            context.kind = ImportWarningKind::Unsupported;
             diagnostics.asset_failure(
                 format!("wavetable:{label}"),
-                format!("wavetable for {label} '{relative}' could not be loaded: {error}"),
+                format!("{label} could not load wavetable '{relative}': {error}"),
+                context,
             );
             None
         }
@@ -2508,23 +2877,27 @@ fn collect_rack_modules(
         {
             fx_type = Some(SynthFxType::Multiband);
         }
+        let enabled = flag(Some(module), "kParamEnable", true)
+            && !(fx_type == Some(SynthFxType::Filter) && filter_type_bypassed(Some(module)));
+        let context = ImportContext {
+            kind: ImportWarningKind::Unsupported,
+            activity: effect_activity(enabled),
+            scope: ImportScope::Effect,
+        };
         let Some(fx_type) = fx_type else {
-            diagnostics.warn(
+            diagnostics.record(
                 format!("fx-module:{module_name}"),
                 format!(
                     "FX module '{module_name}' has no OpenSynth FX equivalent; skipped level-neutrally"
                 ),
+                context,
             );
             continue;
         };
-        let enabled = plain_num(Some(module), "kParamEnable")
-            .map(|value| value >= 0.5)
-            .unwrap_or(true)
-            && !(fx_type == SynthFxType::Filter && filter_type_bypassed(Some(module)));
         let mut fx = SynthFx {
             fx_type,
             enabled,
-            params: preset_fx_params(fx_type, module, diagnostics),
+            params: preset_fx_params(fx_type, module, diagnostics, context),
         };
         // Splitter counts address the preset modules; skipped children shift the
         // branches, so rewrite the counts in imported units.
@@ -2780,46 +3153,113 @@ fn import_fx_mod_routes(
         if !destination_module.starts_with("FX") {
             continue;
         }
-        let Some(destination_param) = module.get("destModuleParamName").and_then(Value::as_str)
-        else {
+        let Some(amount) = modulation_amount(module) else {
             continue;
         };
-        let Some(destination_id) = module.get("destModuleID").and_then(number_as_i64) else {
-            continue;
-        };
-        let Some((fx_type, fx_index)) = imported.get(destination_id) else {
-            continue;
-        };
-        // The ID is authoritative, but require the class string to agree so a
-        // malformed slot cannot silently modulate a different module.
-        if preset_fx_type(destination_module, None) != Some(fx_type) {
+        let source_values = module.get("source").and_then(Value::as_array);
+        let source_id = source_values
+            .and_then(|values| values.first())
+            .and_then(number_as_i64);
+        if source_id == Some(0) {
             continue;
         }
-        let Some(parameter) = fx_mod_param(fx_type, destination_param) else {
-            diagnostics.warn(
-                format!("fx-route:{destination_module}.{destination_param}"),
+        let mut context = ImportContext {
+            kind: ImportWarningKind::Unsupported,
+            activity: ImportActivity::Unknown,
+            scope: ImportScope::EffectRoute,
+        };
+        let destination_param = module.get("destModuleParamName").and_then(Value::as_str);
+        let destination_id = module.get("destModuleID").and_then(number_as_i64);
+        let (Some(destination_param), Some(destination_id)) = (destination_param, destination_id)
+        else {
+            diagnostics.record(
+                format!("fx-route-target-missing:{destination_module}"),
                 format!(
-                    "FX route destination '{destination_module}.{destination_param}' has no engine parameter"
+                    "An FX route to '{destination_module}' is missing its module ID or parameter."
                 ),
+                context,
             );
             continue;
         };
-        let Some(source_values) = module.get("source").and_then(Value::as_array) else {
+        let Some((fx_type, fx_index)) = imported.get(destination_id) else {
+            diagnostics.record(
+                format!("fx-route-target-unavailable:{destination_module}"),
+                format!("The FX route's '{destination_module}' module is unavailable in the imported rack; the route is omitted."),
+                context,
+            );
             continue;
         };
-        let Some(source_id) = source_values.first().and_then(number_as_i64) else {
+        // The preset names both compressor modes FXComp. All other routes must
+        // agree with the identified module's class.
+        let expected_type = preset_fx_type(destination_module, None);
+        if expected_type != Some(fx_type)
+            && !matches!(
+                (expected_type, fx_type),
+                (Some(SynthFxType::Compressor), SynthFxType::Multiband)
+            )
+        {
+            diagnostics.record(
+                format!("fx-route-module-mismatch:{destination_module}"),
+                format!("The FX route's module ID refers to a different effect than '{destination_module}'; the route is omitted."),
+                context,
+            );
+            continue;
+        }
+        context.activity = effect_activity(imported.modules[fx_index].enabled);
+        let Some(parameter) = fx_mod_param(fx_type, destination_param) else {
+            diagnostics.record(
+                format!("fx-route:{destination_module}.{destination_param}"),
+                format!(
+                    "FX route destination '{destination_module}.{destination_param}' has no engine parameter; the route is omitted."
+                ),
+                context,
+            );
             continue;
         };
-        let Some(source) = mod_source(source_id) else {
+        let Some(source) = source_id.and_then(mod_source) else {
+            let id = source_id.map_or_else(|| "missing".to_owned(), |id| id.to_string());
+            diagnostics.record(
+                format!("fx-route-source:{id}"),
+                format!("FX modulation source '{id}' is unavailable; the route is omitted."),
+                context,
+            );
             continue;
         };
-        let auxiliary_scale = match source_values.get(1).and_then(number_as_i64) {
-            Some(0) | None => 1.0,
-            Some(id) => macro_source_value(data, id).unwrap_or(1.0),
+        let auxiliary = source_values.and_then(|values| values.get(1));
+        let auxiliary_id = auxiliary.and_then(number_as_i64);
+        let auxiliary_scale = match auxiliary_id {
+            None if auxiliary.is_none_or(Value::is_null) => 1.0,
+            Some(0) => 1.0,
+            // Fixed is a constant unity depth.
+            Some(FIXED_MOD_SOURCE) => {
+                if flag(Some(module), "kParamAuxInverted", false) {
+                    diagnostics.record(
+                        "fx-route-aux-inversion:fixed",
+                        "Fixed auxiliary depth remains at unity because FX routes do not support auxiliary inversion.",
+                        ImportContext { kind: ImportWarningKind::Approximation, ..context },
+                    );
+                }
+                1.0
+            }
+            id => {
+                let Some(scale) = id.and_then(|id| macro_source_value(data, id)) else {
+                    let id = id.map_or_else(|| "invalid".to_owned(), |id| id.to_string());
+                    diagnostics.record(
+                        format!("fx-route-aux-source:{id}"),
+                        format!("FX auxiliary source '{id}' cannot be represented; the route is omitted."),
+                        context,
+                    );
+                    continue;
+                };
+                diagnostics.record(
+                    "fx-route-aux-macro",
+                    "This FX route uses the macro's saved value as a fixed depth. Live auxiliary changes and auxiliary inversion are unavailable.",
+                    ImportContext { kind: ImportWarningKind::Approximation, ..context },
+                );
+                scale
+            }
         };
-        let amount =
-            plain_num(Some(module), "kParamAmount").unwrap_or(0.0) / 100.0 * auxiliary_scale;
-        let amount = amount.clamp(-1.0, 1.0);
+        let amount = (amount * auxiliary_scale).clamp(-1.0, 1.0);
         if amount == 0.0 {
             continue;
         }
@@ -2906,6 +3346,7 @@ fn preset_fx_params(
     fx_type: SynthFxType,
     module: &Value,
     diagnostics: &mut ImportDiagnostics,
+    context: ImportContext,
 ) -> Vec<(String, f64)> {
     let mut fx = SynthFx::new(fx_type);
     let mut set = |name: &str, value: Option<f64>| {
@@ -3077,9 +3518,13 @@ fn preset_fx_params(
                 .and_then(|params| params.get("kParamType"))
                 .is_some()
             {
-                diagnostics.warn(
+                diagnostics.record(
                     "fx-param:reverb:kParamType",
-                    "Preset reverb type has no engine counterpart; the FDN tank is used",
+                    "The reverb uses the OpenSynth algorithm in place of the selected type.",
+                    ImportContext {
+                        kind: ImportWarningKind::Approximation,
+                        ..context
+                    },
                 );
             }
         }
@@ -3338,18 +3783,27 @@ fn preset_fx_params(
                 continue;
             }
             if !consumed.borrow().contains(key) && !structural_fx_param(key) {
-                diagnostics.warn(
+                diagnostics.record(
                     format!("fx-param:{}:{key}", fx_type.label()),
                     format!(
                         "Preset FX parameter '{key}' on {} has no engine counterpart; kept in the raw parameter list",
                         fx_type.label()
                     ),
+                    context,
                 );
             }
             fx.params.push((key.clone(), value));
         }
     }
     fx.params
+}
+
+fn effect_activity(enabled: bool) -> ImportActivity {
+    if enabled {
+        ImportActivity::Active
+    } else {
+        ImportActivity::Inactive
+    }
 }
 
 /// Rack-structure controls the importer reads outside the parameter palette.
@@ -4000,6 +4454,87 @@ mod tests {
     }
 
     #[test]
+    fn imports_wavetable_unison_detune_as_per_slot_cents_depth() {
+        let oscillator = |slot, stored| {
+            json!({
+                (format!("WTOsc{slot}")): { "plainParams": {} },
+                "plainParams": { "kParamEnable": 1.0, "kParamDetune": stored, "kParamUnison": 4 },
+            })
+        };
+        let route = |module, slot, amount, bipolar| {
+            json!({
+                "source": [25, 0],
+                "destModuleTypeString": module,
+                "destModuleID": slot,
+                "destModuleParamName": "kParamDetune",
+                "plainParams": { "kParamAmount": amount, "kParamBipolar": bipolar },
+            })
+        };
+        let data = json!({
+            "Oscillator0": oscillator(0, 0.16),
+            "Oscillator1": oscillator(1, 0.25),
+            "Oscillator2": oscillator(2, 0.25),
+            "ModSlot0": route("Oscillator", 0, 9.0, 0.0),
+            "ModSlot1": route("WTOsc", 1, -9.0, 1.0),
+            "ModSlot2": route("Oscillator", 2, 75.0, 0.0),
+            "ModSlot3": route("GranularOsc", 0, 40.0, 0.0),
+            "ModSlot4": route("SampleOsc", 2, 40.0, 0.0),
+        });
+        let mut diagnostics = ImportDiagnostics::default();
+        let patch = synthetic_preset(data).to_synth_patch_diagnosed(None, &mut diagnostics);
+        assert_eq!(patch.mod_routes.len(), 3);
+        let expected = [
+            (
+                ModDestination::OscillatorADetune,
+                (preset_detune_cents(0.25) - preset_detune_cents(0.16)) / 100.0,
+                false,
+            ),
+            (
+                ModDestination::OscillatorBDetune,
+                (preset_detune_cents(0.16) - preset_detune_cents(0.34)) / 200.0,
+                true,
+            ),
+            (
+                ModDestination::OscillatorCDetune,
+                (100.0 - preset_detune_cents(0.25)) / 100.0,
+                false,
+            ),
+        ];
+        for (route, (destination, depth, bipolar)) in patch.mod_routes.iter().zip(expected) {
+            assert_eq!(route.destination, destination);
+            assert!((route.amount - depth).abs() < 1e-12);
+            assert_eq!(route.bipolar, bipolar);
+        }
+        assert_eq!(patch.detune_cents, preset_detune_cents(0.16));
+        assert_eq!(patch.oscillator_b_detune_cents, preset_detune_cents(0.25));
+        assert_eq!(patch.oscillator_c_detune_cents, preset_detune_cents(0.25));
+        let approximated = diagnostics
+            .warnings()
+            .iter()
+            .filter(|warning| {
+                warning.context.kind == ImportWarningKind::Approximation
+                    && warning.class.ends_with(".kParamDetune")
+            })
+            .map(|warning| warning.count)
+            .sum::<usize>();
+        assert_eq!(approximated, 3);
+    }
+
+    #[test]
+    fn omits_detune_routes_without_a_calibrated_native_span() {
+        for (stored, amount) in [(18.0, 0.4), (0.9, -0.3), (0.0, -0.4)] {
+            assert_eq!(
+                detune_route_amount(
+                    Some(&json!({ "plainParams": { "kParamDetune": stored } })),
+                    amount,
+                    false,
+                ),
+                None,
+            );
+        }
+    }
+
+    #[test]
     fn fx_macro_routes_are_real_routes_not_folded_parameters() {
         let data = serde_json::json!({
             "Macro1": { "plainParams": { "kParamValue": 20.0 } },
@@ -4034,6 +4569,99 @@ mod tests {
         assert_eq!(route.parameter, FxParam::Wet);
         assert!((route.amount - 1.0).abs() < 1e-9);
         assert!(!route.bipolar);
+    }
+
+    #[test]
+    fn fx_import_reports_dropped_routes_and_preserves_known_auxiliary_depth() {
+        let route = |module, id: Value, sources, amount, bypass| {
+            json!({
+                "source": sources,
+                "destModuleTypeString": module,
+                "destModuleID": id,
+                "destModuleParamName": "kParamWet",
+                "plainParams": { "kParamAmount": amount, "kParamBypass": bypass },
+            })
+        };
+        let data = json!({
+            "Macro0": { "plainParams": { "kParamValue": 25.0 } },
+            "FXRack0": { "FX": [
+                { "FXDelay": { "plainParams": {} } },
+                { "FXComp": { "plainParams": { "kParamMultiband": 1.0 } } },
+            ] },
+            "ModSlot0": route("FXDelay", json!(0), [26, 38], 50.0, 0.0),
+            "ModSlot1": route("FXDelay", json!(0), [26, 25], 40.0, 0.0),
+            "ModSlot2": route("FXDelay", json!(0), [26, 6], 50.0, 0.0),
+            "ModSlot3": route("FXDelay", json!(0), [52, 0], 50.0, 0.0),
+            "ModSlot4": route("FXDelay", json!(0), [52, 0], 50.0, 1.0),
+            "ModSlot5": route("FXDelay", json!(0), [52, 0], 0.0, 0.0),
+            "ModSlot6": route("FXDelay", Value::Null, [26, 0], 50.0, 0.0),
+            "ModSlot7": route("FXDelay", json!(3), [26, 0], 50.0, 0.0),
+            "ModSlot8": route("FXChorus", json!(0), [26, 0], 50.0, 0.0),
+            "ModSlot9": route("FXDelay", json!(0), [38, 0], 50.0, 0.0),
+            "ModSlot10": route("FXComp", json!(1), [26, 38], 25.0, 0.0),
+        });
+        let mut diagnostics = ImportDiagnostics::default();
+        let patch = synthetic_preset(data).to_synth_patch_diagnosed(None, &mut diagnostics);
+        let amounts: Vec<_> = patch
+            .fx_mod_routes
+            .iter()
+            .map(|route| route.amount)
+            .collect();
+        assert_eq!(amounts, [0.5, 0.1, 0.25]);
+        assert_eq!(patch.fx_mod_routes[2].fx_index, 1);
+        assert_eq!(patch.fx[1].fx_type, SynthFxType::Multiband);
+        for (class, kind, activity) in [
+            (
+                "fx-route-aux-macro",
+                ImportWarningKind::Approximation,
+                ImportActivity::Active,
+            ),
+            (
+                "fx-route-aux-source:6",
+                ImportWarningKind::Unsupported,
+                ImportActivity::Active,
+            ),
+            (
+                "fx-route-source:52",
+                ImportWarningKind::Unsupported,
+                ImportActivity::Active,
+            ),
+            (
+                "fx-route-source:38",
+                ImportWarningKind::Unsupported,
+                ImportActivity::Active,
+            ),
+            (
+                "fx-route-target-missing:FXDelay",
+                ImportWarningKind::Unsupported,
+                ImportActivity::Unknown,
+            ),
+            (
+                "fx-route-target-unavailable:FXDelay",
+                ImportWarningKind::Unsupported,
+                ImportActivity::Unknown,
+            ),
+            (
+                "fx-route-module-mismatch:FXChorus",
+                ImportWarningKind::Unsupported,
+                ImportActivity::Unknown,
+            ),
+        ] {
+            let finding = diagnostics
+                .warnings()
+                .iter()
+                .find(|warning| warning.class == class);
+            let finding = finding.unwrap_or_else(|| panic!("missing finding {class}"));
+            assert_eq!(finding.count, 1, "{class}");
+            assert_eq!(
+                finding.context,
+                ImportContext {
+                    kind,
+                    activity,
+                    scope: ImportScope::EffectRoute
+                }
+            );
+        }
     }
 
     #[test]
@@ -5142,8 +5770,14 @@ mod tests {
             mod_destination("Oscillator", 4, "kParamVolume"),
             Some(ModDestination::SubLevel)
         );
-        // Fine and the audio-rate destinations are still unsupported.
-        assert_eq!(mod_destination("Oscillator", 0, "kParamFine"), None);
+        assert_eq!(
+            mod_destination("Oscillator", 0, "kParamFine"),
+            Some(ModDestination::OscillatorAFineTune)
+        );
+        assert_eq!(
+            mod_destination("SampleOsc", 0, "kParamFine"),
+            Some(ModDestination::OscillatorAFineTune)
+        );
         assert_eq!(
             mod_destination("VoiceFilter", 1, "kParamReso"),
             Some(ModDestination::Filter2Resonance)
@@ -5160,6 +5794,138 @@ mod tests {
             mod_destination("Global", 0, "kParamVoiceAmp"),
             Some(ModDestination::VoiceAmp)
         );
+    }
+
+    #[test]
+    fn import_matrix_keeps_local_destinations_and_reports_unsupported_laws() {
+        let route = |module, slot, param, amount| {
+            json!({
+                "source": [25, 0],
+                "destModuleTypeString": module,
+                "destModuleID": slot,
+                "destModuleParamName": param,
+                "plainParams": { "kParamAmount": amount, "kParamBipolar": 1.0 },
+            })
+        };
+        let data = json!({
+            "Oscillator0": { "plainParams": { "kParamEnable": 1.0 } },
+            "Oscillator1": { "plainParams": { "kParamEnable": 0.0 } },
+            "ModSlot0": route("WTOsc", 0, "kParamFine", 25.0),
+            "ModSlot1": route("WTOsc", 1, "kParamPitch", -50.0),
+            "ModSlot2": route("Oscillator", 2, "kParamPan", 50.0),
+            "ModSlot3": route("WTOsc", 0, "kParamCoarsePit", 10.0),
+            "ModSlot4": route("WTOsc", 0, "kParamOctave", 20.0),
+            "ModSlot5": route("SampleOsc", 0, "kParamPan", 90.0),
+            "ModSlot6": route("Env", 0, "kParamAttack", 2.0),
+            "ModSlot7": route("Env", 2, "kParamDecay", 4.0),
+            "ModSlot8": route("Env", 1, "kParamSustain", 8.0),
+            "ModSlot9": route("LFO", 0, "kParamRate", 75.0),
+            "ModSlot10": route("Global", 0, "kParamMasterTuning", -50.0),
+            "ModSlot11": route("Oscillator", 4, "kParamOctave", 25.0),
+            "ModSlot12": route("SubOsc", 4, "kParamFine", -75.0),
+            "ModSlot13": route("NoiseOsc", 3, "kParamFine", 50.0),
+        });
+        let mut diagnostics = ImportDiagnostics::default();
+        let patch = synthetic_preset(data).to_synth_patch_diagnosed(None, &mut diagnostics);
+        let got: Vec<_> = patch
+            .mod_routes
+            .iter()
+            .map(|route| (route.destination, route.amount))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (ModDestination::OscillatorAFineTune, 0.25),
+                (ModDestination::OscillatorBPitch, -0.5),
+                (ModDestination::OscillatorCPan, 0.5),
+                (ModDestination::OscillatorAPitch, 0.1),
+                (ModDestination::OscillatorAPitch, 0.2),
+                (ModDestination::envelope_attack(0).unwrap(), 0.02),
+                (ModDestination::envelope_decay(2).unwrap(), 0.04),
+                (ModDestination::envelope_sustain(1).unwrap(), 0.08),
+                (ModDestination::Pitch, -0.5),
+                (ModDestination::SubPitch, 0.25),
+                (ModDestination::SubFineTune, -0.75),
+            ]
+        );
+        assert_eq!(patch.mod_routes[1].pitch_range, 12.0);
+        assert_eq!(patch.mod_routes[3].pitch_range, 24.0);
+        assert_eq!(patch.mod_routes[4].pitch_range, 48.0);
+        assert_eq!(patch.mod_routes[8].pitch_range, 24.0);
+        assert_eq!(patch.mod_routes[9].pitch_range, 48.0);
+        assert!(patch.mod_routes.iter().all(|route| route.bipolar));
+        for (class, kind, activity) in [
+            (
+                "mod-depth:WTOsc.kParamFine",
+                ImportWarningKind::Approximation,
+                ImportActivity::Active,
+            ),
+            (
+                "mod-depth:WTOsc.kParamPitch",
+                ImportWarningKind::Approximation,
+                ImportActivity::Inactive,
+            ),
+            (
+                "mod-depth:WTOsc.kParamCoarsePit",
+                ImportWarningKind::Approximation,
+                ImportActivity::Active,
+            ),
+            (
+                "mod-dest:SampleOsc.kParamPan",
+                ImportWarningKind::Unsupported,
+                ImportActivity::Active,
+            ),
+            (
+                "mod-depth:Env.kParamSustain",
+                ImportWarningKind::Approximation,
+                ImportActivity::Unknown,
+            ),
+            (
+                "mod-dest:LFO.kParamRate",
+                ImportWarningKind::Unsupported,
+                ImportActivity::Unknown,
+            ),
+        ] {
+            assert!(
+                diagnostics.warnings().iter().any(|warning| {
+                    warning.class == class
+                        && warning.context
+                            == ImportContext {
+                                kind,
+                                activity,
+                                scope: ImportScope::VoiceRoute,
+                            }
+                }),
+                "{class}"
+            );
+        }
+    }
+
+    #[test]
+    fn import_wavetable_dependencies_report_activity_without_a_content_folder() {
+        let mut data = wavetable_preset(["active.wav", "inactive.wav", "other.wav"]);
+        data["Oscillator1"]["plainParams"]["kParamEnable"] = json!(0.0);
+        let mut diagnostics = ImportDiagnostics::default();
+        let patch = synthetic_preset(data).to_synth_patch_diagnosed(None, &mut diagnostics);
+        assert!(patch.custom_wavetable.is_none());
+        assert!(patch.oscillator_b_wavetable.is_none());
+        for (class, activity) in [
+            ("wavetable:oscillator A", ImportActivity::Active),
+            ("wavetable:oscillator B", ImportActivity::Inactive),
+        ] {
+            assert!(
+                diagnostics.warnings().iter().any(|warning| {
+                    warning.class == class
+                        && warning.context
+                            == ImportContext {
+                                kind: ImportWarningKind::MissingDependency,
+                                activity,
+                                scope: ImportScope::Oscillator,
+                            }
+                }),
+                "{class}"
+            );
+        }
     }
 
     #[test]
@@ -5360,7 +6126,7 @@ mod tests {
         let sample = synthetic_preset(serde_json::json!({
             "Oscillator0": {
                 "plainParams": { "kParamType": "kOsc_Sample", "kParamVolume": 0.5 },
-                "SampleOsc0": { "samplePathRelative": "tone.wav" }
+                "SampleOsc0": { "samplePath": "", "samplePathRelative": "tone.wav" }
             }
         }));
         let path = directory.join("tone.wav");
@@ -5461,6 +6227,14 @@ mod tests {
         let sfz = "<group> amp_veltrack=50 ampeg_release=1.5\n\
 <region> lokey=0 hikey=127 pitch_keycenter=60 loop_mode=loop_continuous loop_start=0 loop_end=32 sample=Samples/tone.wav\n";
         let data = serde_json::json!({
+            "Macro0": { "plainParams": { "kParamValue": 1.0 } },
+            "ModSlot0": {
+                "source": [25, 0],
+                "destModuleTypeString": "MultiSampleOsc",
+                "destModuleID": 1,
+                "destModuleParamName": "kParamFine",
+                "plainParams": { "kParamAmount": 50.0 }
+            },
             "Oscillator1": {
                 "plainParams": {
                     "kParamEnable": 1.0,
@@ -5477,32 +6251,141 @@ mod tests {
             }
         });
         let patch = synthetic_preset(data).to_synth_patch(Some(&dir));
-        // The sample slot is not a wavetable: B is silent and A stays at its
-        // default level (the fixture has no Oscillator0 content).
-        assert_eq!(patch.oscillator_b_level, 0.0);
+        // B's level is applied to its tagged sample layer by OpenSynth.
+        assert_eq!(patch.oscillator_b_level, 0.4);
         assert_eq!(patch.oscillator_b_waveform, Waveform::Square);
         let sampler = patch.sampler.as_ref().expect("sampler layer");
         assert!(sampler.mono, "preset sample layers are mono");
         assert_eq!(sampler.regions.len(), 1);
         let region = &sampler.regions[0];
-        // the preset's sample Level is unity at 0.5, so 0.4 maps to 0.8.
-        assert!((region.gain - 0.8).abs() < 1e-9);
+        assert_eq!(region.oscillator_slot, Some(OscillatorSlot::B));
+        assert_eq!(region.gain, SAMPLE_OSCILLATOR_LEVEL_GAIN);
         assert_eq!(sampler.velocity_curve, VelocityCurve::Preset);
         assert!((region.tune_cents - (-1150.0)).abs() < 1e-9);
         assert_eq!(region.loop_mode, LoopMode::LoopContinuous);
         assert!((region.ampeg.release - 1.5).abs() < 1e-9);
         assert!(region.sample.is_file());
 
-        // The mapped layer really renders through OpenSynth.
-        let mut synth = oc_synth_core::synth::OpenSynth::new_with_tempo(patch, 120.0);
-        synth.note_on(0, 60, 100);
-        let mut peak = 0.0f64;
-        for _ in 0..512 {
-            let [left, right] = synth.next_stereo(44_100);
-            peak = peak.max(f64::from(left.abs()).max(f64::from(right.abs())));
-        }
-        assert!(peak > 0.001, "mapped sample layer produced silence");
+        assert_eq!(patch.mod_routes.len(), 1);
+        assert_eq!(
+            patch.mod_routes[0].destination,
+            ModDestination::OscillatorBFineTune
+        );
+        assert_eq!(patch.mod_routes[0].amount, 0.5);
+        let mut patch = patch;
+        patch.macros[0] = 1.0;
+        let mut baked = patch.clone();
+        baked.mod_routes.clear();
+        baked.sampler.as_mut().unwrap().regions[0].tune_cents += 50.0;
+        let render = |patch| {
+            let mut synth = oc_synth_core::synth::OpenSynth::new_with_tempo(patch, 120.0);
+            synth.note_on(0, 60, 100);
+            (0..512)
+                .flat_map(|_| synth.next_stereo(44_100))
+                .collect::<Vec<_>>()
+        };
+        let actual = render(patch);
+        assert!(actual.iter().any(|sample| sample.abs() > 0.001));
+        assert!(
+            actual
+                .iter()
+                .zip(render(baked))
+                .all(|(a, b)| (a - b).abs() < 1e-6)
+        );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sample_volume_route_can_raise_its_own_zero_level_layer() {
+        let directory = oc_test_support::temp_dir("opencompose-synth-import", "sample-level");
+        write_test_wav(&directory.join("sample.wav"), |_| 0.5);
+        let data = json!({
+            "Oscillator0": {
+                "plainParams": {
+                    "kParamType": "kOsc_Sample", "kParamVolume": 0.0, "kParamPan": -50.0,
+                },
+                "SampleOsc0": { "samplePathRelative": "sample.wav" },
+            },
+            "Oscillator1": {
+                "plainParams": {
+                    "kParamType": "kOsc_Sample", "kParamEnable": 1.0,
+                    "kParamVolume": 0.25, "kParamPan": 50.0,
+                },
+                "SampleOsc1": { "samplePathRelative": "sample.wav" },
+            },
+            "Macro0": { "plainParams": { "kParamValue": 100.0 } },
+            "ModSlot0": {
+                "source": [25, 0], "destModuleTypeString": "SampleOsc",
+                "destModuleID": 0, "destModuleParamName": "kParamVolume",
+                "plainParams": { "kParamAmount": 25.0 },
+            },
+        });
+        let mut diagnostics = ImportDiagnostics::default();
+        let mapped = synthetic_preset(data.clone())
+            .to_synth_patch_diagnosed(Some(&directory), &mut diagnostics);
+        let sampler = mapped.sampler.as_ref().unwrap();
+        assert_eq!(sampler.oscillator_slots(), [true, true, false]);
+        assert_eq!(mapped.oscillator_a_level, 0.0);
+        assert_eq!(mapped.oscillator_b_level, 0.25);
+        assert_eq!(mapped.mod_routes.len(), 1);
+        assert_eq!(
+            mapped.mod_routes[0].destination,
+            ModDestination::OscillatorALevel
+        );
+        assert_eq!(mapped.mod_routes[0].amount, 0.25);
+        assert_eq!(sampler.regions[0].pan, -1.0);
+        assert_eq!(sampler.regions[1].pan, 1.0);
+        assert!(
+            !diagnostics
+                .warnings()
+                .iter()
+                .any(|finding| finding.class.ends_with("zero-level-modulation"))
+        );
+
+        let mut missing = data.clone();
+        missing["Oscillator0"]["SampleOsc0"]["samplePathRelative"] = json!("unavailable.wav");
+        let error = synthetic_preset(missing)
+            .to_playable_synth_patch(Some(&directory))
+            .err()
+            .unwrap();
+        assert!(error.contains("unavailable.wav"), "{error}");
+
+        let mut muted_data = data;
+        muted_data["ModSlot0"]["plainParams"]["kParamAmount"] = json!(-25.0);
+        let mut diagnostics = ImportDiagnostics::default();
+        let muted = synthetic_preset(muted_data)
+            .to_synth_patch_diagnosed(Some(&directory), &mut diagnostics);
+        assert_eq!(
+            muted.sampler.as_ref().unwrap().oscillator_slots(),
+            [false, true, false]
+        );
+        assert!(muted.mod_routes.is_empty());
+        assert!(
+            diagnostics
+                .warnings()
+                .iter()
+                .any(|finding| finding.class == "sample:oscillator A:zero-level-modulation")
+        );
+
+        let render = |patch| {
+            let mut synth = oc_synth_core::synth::OpenSynth::new(patch);
+            synth.note_on(0, 60, 127);
+            (0..64)
+                .map(|_| synth.next_stereo(44_100))
+                .collect::<Vec<_>>()
+        };
+        let original = render(muted);
+        let modulated = render(mapped);
+        assert!(modulated.iter().any(|&[left, _]| left.abs() > 1e-4));
+        assert!(original.iter().all(|&[left, _]| left == 0.0));
+        assert!(original.iter().any(|&[_, right]| right.abs() > 1e-4));
+        assert!(
+            original
+                .iter()
+                .zip(&modulated)
+                .all(|(before, after)| before[1] == after[1])
+        );
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -5557,6 +6440,7 @@ mod tests {
                     "kParamVolume": 0.8
                 },
                 "GranularOsc0": {
+                    "samplePath": "  ",
                     "samplePathRelative": "Factory/Granular/tone.wav",
                     "baseNote": 48,
                     "sampleRate": 44_100,
@@ -6256,6 +7140,89 @@ mod tests {
             mod_destination("WTOsc", 2, "kParamWarp"),
             Some(ModDestination::WarpAmountC)
         );
+    }
+
+    #[test]
+    fn sampled_oscillator_routes_do_not_bind_to_wavetable_controls() {
+        let route = |module, index, parameter, amount, bypass| {
+            json!({
+                "source": [25, 0],
+                "destModuleTypeString": module,
+                "destModuleID": index,
+                "destModuleParamName": parameter,
+                "plainParams": { "kParamAmount": amount, "kParamBypass": bypass },
+            })
+        };
+        let data = json!({
+            "Oscillator0": {
+                "plainParams": { "kParamType": "kOsc_MultiSample", "kParamVolume": 0.0 },
+                "WTOsc0": { "plainParams": { "kParamWarp2": 0.3 } },
+            },
+            "Oscillator1": {
+                "plainParams": { "kParamType": "kOsc_Wavetable", "kParamEnable": 1.0, "kParamVolume": 0.5 },
+                "WTOsc1": { "plainParams": { "kParamWarp2": 0.25 } },
+            },
+            "Oscillator2": {
+                "plainParams": { "kParamType": "kOsc_Sample", "kParamEnable": 1.0, "kParamVolume": 0.0 },
+                "SampleOsc2": { "plainParams": "default" },
+            },
+            "ModSlot0": route("MultiSampleOsc", 0, "kParamWarp2", 50.0, 0.0),
+            "ModSlot1": route("Oscillator", 0, "kParamVolume", 50.0, 0.0),
+            "ModSlot2": route("WTOsc", 0, "kParamTablePos", 20.0, 0.0),
+            "ModSlot3": route("WTOsc", 1, "kParamWarp2", 50.0, 0.0),
+            "ModSlot4": route("SampleOsc", 2, "kParamWarp2", 70.0, 1.0),
+            "ModSlot5": route("SampleOsc", 2, "kParamVolume", 0.0, 0.0),
+        });
+        let mut diagnostics = ImportDiagnostics::default();
+        let patch = synthetic_preset(data).to_synth_patch_diagnosed(None, &mut diagnostics);
+        assert!(patch.sampler.is_none());
+        assert_eq!(patch.oscillator_a_level, 0.0);
+        assert_eq!(patch.oscillator_b_level, 0.5);
+        assert_eq!(patch.oscillator_c_level, 0.0);
+        assert_eq!(patch.mod_routes.len(), 1);
+        assert_eq!(
+            patch.mod_routes[0].destination,
+            ModDestination::Warp2AmountB
+        );
+        let warning = |class| {
+            diagnostics
+                .warnings()
+                .iter()
+                .find(|warning| warning.class == class)
+        };
+        assert!(warning("mod-dest:MultiSampleOsc.kParamWarp2").is_some());
+        assert!(warning("mod-dest:Oscillator.kParamVolume").is_some());
+        assert_eq!(
+            warning("mod-dest:WTOsc.kParamTablePos")
+                .unwrap()
+                .context
+                .activity,
+            ImportActivity::Inactive
+        );
+        let silent = warning("sample:oscillator A:zero-level-modulation").unwrap();
+        assert_eq!(silent.count, 1);
+        assert_eq!(silent.context.scope, ImportScope::Oscillator);
+        assert_eq!(silent.context.activity, ImportActivity::Active);
+        assert!(warning("sample:oscillator C:zero-level-modulation").is_none());
+        assert!(warning("mod-dest:SampleOsc.kParamWarp2").is_none());
+    }
+
+    #[test]
+    fn declared_sample_mode_without_payload_does_not_use_inactive_wavetable() {
+        let data = json!({
+            "Oscillator0": {
+                "plainParams": { "kParamType": "kOsc_MultiSample", "kParamVolume": 0.75 },
+                "WTOsc0": { "plainParams": { "kParamWarp": 0.4 } },
+            },
+        });
+        let mut diagnostics = ImportDiagnostics::default();
+        let patch = synthetic_preset(data).to_synth_patch_diagnosed(None, &mut diagnostics);
+        assert_eq!(patch.oscillator_a_level, 0.0);
+        assert!(patch.sampler.is_none());
+        assert!(diagnostics.warnings().iter().any(|warning| {
+            warning.class == "sample:oscillator A:path"
+                && warning.context.kind == ImportWarningKind::MissingDependency
+        }));
     }
 
     #[test]

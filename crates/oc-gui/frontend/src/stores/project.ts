@@ -2508,13 +2508,13 @@ async function loadSynthPatch(
   name: string,
   patchLabel: string | null,
   params: [string, string | null][],
-  effects: import("../types/project").Effect[],
+  effects: import("../types/project").Effect[] | undefined,
   token?: api.UndoGestureToken,
 ): Promise<string | null> {
   const seq = ++patchLoadSeq;
   if (authored()) {
     try {
-      const fxInputs: api.AuthoredEffectInput[] = effects.map(fx => ({
+      const fxInputs: api.AuthoredEffectInput[] | undefined = effects?.map(fx => ({
         effect_type: effectTypeToString(fx.effect_type),
         ...(fx.label ? { label: fx.label } : {}),
         bypass: fx.bypass ?? false,
@@ -2524,7 +2524,7 @@ async function loadSynthPatch(
         kind: "set_params",
         params,
         replace_synth: true,
-        effects: fxInputs,
+        ...(fxInputs ? { effects: fxInputs } : {}),
         patch_label: patchLabel,
       }));
       return null;

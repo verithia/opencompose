@@ -979,6 +979,7 @@ pub(crate) fn vst3_params_for_ui(
         .get_params_with_values()
         .into_iter()
         .map(|(param, current)| oc_host::clap_instance::PluginParam {
+            flags: param.panel_parameter_flags(),
             id: param.id,
             name: param.name,
             module: "VST3".to_string(),
@@ -987,7 +988,6 @@ pub(crate) fn vst3_params_for_ui(
             default: param.default,
             current,
             display: format!("{current:.4}"),
-            flags: 0,
         })
         .collect()
 }

@@ -1306,7 +1306,7 @@ function DevicePresetTable(props: { value: RecordValue }) {
   );
 }
 
-function DeviceCatalogView(props: { value: RecordValue; args?: string }) {
+function DeviceSchemaView(props: { value: RecordValue; args?: string }) {
   const instrument = createMemo(() => {
     try {
       return string(record(JSON.parse(props.args ?? "{}"))?.instrument);
@@ -1334,8 +1334,9 @@ function DeviceCatalogView(props: { value: RecordValue; args?: string }) {
           id: string(device.id),
           name: string(device.name),
           category: string(device.category),
-          params: Array.isArray(device.params) ? device.params.length : 0,
+          params: number(device.parameter_count) ?? (Array.isArray(device.params) ? device.params.length : 0),
         }))} columns={[
+          { key: "id", label: label("id") },
           { key: "name", label: label("name") },
           { key: "category", label: label("category") },
           { key: "params", label: label("params"), numeric: true },
@@ -1359,13 +1360,34 @@ function DeviceCatalogView(props: { value: RecordValue; args?: string }) {
   );
 }
 
+function DeviceCatalogView(props: { value: RecordValue; args?: string }) {
+  return <Show when={Array.isArray(props.value.controls)} fallback={<DeviceSchemaView value={props.value} args={props.args} />}>
+    <ParamTable value={props.value} />
+  </Show>;
+}
+
 function ParamTable(props: { value: RecordValue }) {
   const rows = createMemo(() => {
-    const list = props.value.params ?? props.value.parameters ?? props.value;
-    return Array.isArray(list) ? list.filter((item): item is RecordValue => record(item) !== null) : [];
+    const list = props.value.controls ?? props.value.params ?? props.value.parameters ?? props.value;
+    return Array.isArray(list) ? list.filter((item): item is RecordValue => record(item) !== null).map(item => {
+      const name = string(item.name ?? item.label);
+      return {
+        ...item, id: item.id ?? item.key,
+        name: name.startsWith("synth.param.") && i18n.has("en", name as I18nKey)
+          ? i18n.t(name as I18nKey) : name,
+        current: item.current ?? item.value, display: item.display ?? item.selected_option,
+        status: item.activity ?? (item.writable === false ? label("read only") : undefined),
+      };
+    }) : [];
   });
   return (
     <Show when={rows().length} fallback={<AutoView value={props.value} />}>
+      <Show when={number(props.value.total) !== null}>
+        <Stats items={[
+          { label: label("total"), value: String(props.value.total) },
+          { label: label("offset"), value: String(props.value.offset ?? 0) },
+        ]} />
+      </Show>
       <DataTable rows={rows()} columns={[
         { key: "id", label: label("id") },
         { key: "name", label: label("name") },
@@ -1375,6 +1397,7 @@ function ParamTable(props: { value: RecordValue }) {
         { key: "max", label: label("max"), numeric: true },
         { key: "default", label: label("default"), numeric: true },
         { key: "unit", label: label("unit") },
+        { key: "status", label: label("status") },
       ]} />
     </Show>
   );

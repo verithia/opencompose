@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 use crate::tool_registry::ToolId;
 use crate::tool_registry::arguments::ToolArguments;
 
+pub(crate) mod discovery;
+
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Query {
@@ -13,6 +15,32 @@ pub(crate) struct Query {
         description = "builtin.open_synth, builtin.sampler, or builtin.drumkit; omit for mixer effects"
     )]
     instrument: Option<String>,
+    #[schemars(description = "Mixer device id or DSL keyword, such as delay or de_esser")]
+    device: Option<String>,
+    #[schemars(
+        description = "OpenSynth preset name or authored preset selector, such as preset(lead)"
+    )]
+    preset: Option<String>,
+    #[schemars(
+        description = "Mixer chain owner such as master, bus:echo, preset:lead or score track:0"
+    )]
+    target: Option<String>,
+    #[schemars(description = "Zero-based insert index on target")]
+    effect_index: Option<usize>,
+    #[schemars(description = "Preset output for an insert query, default main")]
+    output: Option<String>,
+    #[schemars(description = "Exact parameter key, including indexed keys such as mod.3.amount")]
+    key: Option<String>,
+    #[schemars(
+        description = "Task: attack, brightness, decay, ducking, macro, sibilance, time or width"
+    )]
+    intent: Option<String>,
+    #[schemars(description = "Include enumeration choices on ranked discovery pages")]
+    options: Option<bool>,
+    #[schemars(description = "Expected revision for further pages of a preset or insert query")]
+    expected_revision: Option<u64>,
+    #[schemars(description = "Expected content epoch for another page of the same project state")]
+    expected_content_epoch: Option<u64>,
     #[schemars(description = "Project parameter key prefix, e.g. osc.a. or filter.")]
     prefix: Option<String>,
     #[schemars(description = "Case-insensitive schema text filter")]
@@ -21,7 +49,7 @@ pub(crate) struct Query {
     group: Option<String>,
     #[schemars(description = "Page offset, default 0")]
     offset: Option<usize>,
-    #[schemars(description = "Entries per page, default 24, maximum 64")]
+    #[schemars(description = "Entries per page, default 8, maximum 64")]
     limit: Option<usize>,
 }
 
@@ -34,12 +62,31 @@ impl ToolArguments for Query {
 #[cfg(test)]
 pub(crate) fn catalog(args: &Value) -> Result<Value, String> {
     let request = Query::decode(args).map_err(|error| error.to_string())?;
-    catalog_request(&request)
+    catalog_request(&request, None)
 }
 
-pub(crate) fn catalog_request(q: &Query) -> Result<Value, String> {
+pub(crate) fn catalog_request(
+    q: &Query,
+    state: Option<&crate::state::AppState>,
+) -> Result<Value, String> {
     use oc_device_schema::sampler::SAMPLER_PLUGIN_ID;
     use oc_engine::dsp::schema::synth;
+    if q.device.is_some()
+        || q.key.is_some()
+        || q.intent.is_some()
+        || q.preset.is_some()
+        || q.target.is_some()
+    {
+        return discovery::query(q, state);
+    }
+    if q.effect_index.is_some()
+        || q.output.is_some()
+        || q.expected_revision.is_some()
+        || q.expected_content_epoch.is_some()
+        || q.options.is_some()
+    {
+        return Err("Use these fields with a ranked device, preset or insert query".into());
+    }
     let Some(instrument) = q.instrument.as_deref() else {
         if q.prefix.is_some()
             || q.query.is_some()
@@ -52,21 +99,7 @@ pub(crate) fn catalog_request(q: &Query) -> Result<Value, String> {
                     .into(),
             );
         }
-        let mut value = oc_engine::dsp::schema::catalog_json();
-        // UI/schema IDs use hyphens; effect entries use canonical underscore keywords.
-        // Keep both so callers never have to guess which namespace a tool accepts.
-        for device in value["devices"]
-            .as_array_mut()
-            .expect("device catalog array")
-        {
-            let id = device["id"].as_str().expect("device schema id").to_owned();
-            let primary = json!(oc_device_schema::primary_params(&id));
-            device["dsl_id"] = json!(id.replace('-', "_"));
-            // The ten to twenty controls that carry the device; a model that
-            // reads every parameter wastes context on names it never sets.
-            device["primary"] = primary;
-        }
-        return Ok(value);
+        return Ok(discovery::mixer_index());
     };
     match instrument {
         synth::SYNTH_PLUGIN_ID => {}
@@ -105,7 +138,7 @@ pub(crate) fn catalog_request(q: &Query) -> Result<Value, String> {
         }
         _ => return Err("Supported instruments: builtin.open_synth, builtin.sampler, builtin.drumkit. Omit instrument for mixer devices.".into()),
     }
-    let limit = q.limit.unwrap_or(24);
+    let limit = q.limit.unwrap_or(8);
     if !(1..=64).contains(&limit) {
         return Err("limit must be between 1 and 64".into());
     }
@@ -253,7 +286,7 @@ pub(crate) fn builtin_parameter_hint(project: &oc_dsl::ast::Project, name: &str)
         return None;
     }
     Some(format!(
-        "Preset '{name}' uses built-in OpenSynth, not a loadable external plugin. Use devices_catalog with instrument: builtin.open_synth and optional prefix (e.g. osc.a.) for parameter ranges, enums and defaults; use project_extract to inspect current preset values."
+        "Preset '{name}' uses built-in OpenSynth. Use devices_catalog with its preset name for the authored controls and with key for exact lookup."
     ))
 }
 
@@ -427,26 +460,18 @@ mod tests {
     }
 
     #[test]
-    fn synth_catalog_preserves_effects_default() {
+    fn mixer_catalog_index_keeps_ids_and_is_small() {
         let value = catalog(&json!({})).unwrap();
-        let mut original_shape = value.clone();
-        for device in original_shape["devices"].as_array_mut().unwrap() {
-            let object = device.as_object_mut().unwrap();
-            object.remove("dsl_id");
-            object.remove("primary");
-        }
-        assert_eq!(original_shape, oc_engine::dsp::schema::catalog_json());
-        // The primary set rides beside the parameters, so a model can start
-        // with the controls that carry the device.
         let devices = value["devices"].as_array().unwrap();
-        let reverb = devices.iter().find(|d| d["id"] == "reverb").unwrap();
-        assert!(
-            reverb["primary"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|p| p == "decay")
-        );
+        let baseline = oc_engine::dsp::schema::catalog_json();
+        assert_eq!(devices.len(), oc_device_schema::catalog().devices.len());
+        for (row, device) in devices.iter().zip(oc_device_schema::catalog().devices) {
+            assert_eq!(row["id"], device.id);
+            assert_eq!(row["parameter_count"], device.params.len());
+            assert!(row.get("params").is_none());
+        }
+        assert!(value.to_string().len() * 10 < baseline.to_string().len());
+        assert_eq!(value["assets"], baseline["assets"]);
         assert!(catalog(&json!({"prefix":"osc."})).is_err());
     }
     #[test]

@@ -292,7 +292,7 @@ fn batch(value: &str) -> PresetParameterBatch {
         name: "Lead".into(),
         params: vec![("output.gain".into(), Some(value.into()))],
         replace_synth: false,
-        effects: Vec::new(),
+        effects: None,
         patch_label: None,
         ticket: None,
     }

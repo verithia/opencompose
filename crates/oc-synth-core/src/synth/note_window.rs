@@ -148,6 +148,7 @@ pub fn try_render_note_window(
     let amplitude = AMPLITUDE_FRACTION.min..=AMPLITUDE_FRACTION.max;
     if (patch.monophonic && !patch.can_shift_fresh_notes())
         || !patch.has_dry_note_sources()
+        || patch.has_dynamic_amp_envelope()
         || patch.sub_contiguous_phase
         || !amplitude.contains(&patch.sustain)
         || !amplitude.contains(&patch.amp_damping)

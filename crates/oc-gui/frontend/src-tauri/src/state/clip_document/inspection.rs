@@ -340,6 +340,10 @@ pub(crate) struct IndexedTarget {
     pub clip_kind: Option<&'static str>,
 }
 
+pub(crate) fn declaration_path(kind: &str, id: u64) -> String {
+    format!("{kind}:{id}")
+}
+
 /// Only the project and its cache are needed for index creation off the lock.
 pub(crate) struct TargetInput {
     project: Option<Project>,

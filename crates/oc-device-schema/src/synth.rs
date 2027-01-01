@@ -313,6 +313,13 @@ pub const UNIT_FRACTION: SynthNumericDomain = SynthNumericDomain {
 /// Levels and envelope amplitudes use the shared unit-fraction domain.
 pub const AMPLITUDE_FRACTION: SynthNumericDomain = UNIT_FRACTION;
 
+/// Distance in cents from an oscillator's centre to either end of its stack.
+pub const UNISON_DETUNE_HALF_SPAN: SynthNumericDomain = SynthNumericDomain {
+    min: 0.0,
+    max: 100.0,
+    default: 0.0,
+};
+
 /// Signed modulation fractions and shaping controls share this physical domain.
 pub const BIPOLAR_MODULATION: SynthNumericDomain = SynthNumericDomain {
     min: -1.0,
@@ -354,6 +361,35 @@ pub const LFO_AUTOMATION_FLOOR_HZ: f64 = 0.01;
 pub const FILTER_RUNTIME_BOUNDS: SynthSampleRateBounds = SynthSampleRateBounds {
     min: 8.0,
     max_sample_rate_ratio: 0.45,
+};
+
+/// Attack and decay time in the native envelope control coordinate.
+pub const ENVELOPE_STAGE_SECONDS: SynthDspNormalization = SynthDspNormalization {
+    domain: SynthNumericDomain {
+        min: 0.0,
+        max: 10.0,
+        default: 0.0,
+    },
+    law: SynthDspLaw::Cubic,
+    floor: None,
+    span: None,
+};
+/// Release time in the native envelope control coordinate.
+pub const ENVELOPE_RELEASE_SECONDS: SynthDspNormalization = SynthDspNormalization {
+    domain: SynthNumericDomain {
+        min: 0.0,
+        max: 20.0,
+        default: 0.0,
+    },
+    law: SynthDspLaw::Cubic,
+    floor: None,
+    span: None,
+};
+/// Full-scale range stored by semitone pitch routes.
+pub const MOD_ROUTE_PITCH_RANGE: SynthNumericDomain = SynthNumericDomain {
+    min: 0.0,
+    max: 96.0,
+    default: 12.0,
 };
 
 /// Physical time range shared by route storage, automation and DSP slew clamps.
@@ -467,6 +503,9 @@ pub struct SynthEnumOption {
     /// A loaded source patch is required to make this oscillator sound.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub requires_source: bool,
+    /// This modulation destination reads the route's semitone range.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub uses_pitch_range: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -612,6 +651,7 @@ const fn opt(id: usize, label: &'static str, status: SupportStatus) -> SynthEnum
         status,
         note: None,
         requires_source: false,
+        uses_pitch_range: false,
     }
 }
 
@@ -627,6 +667,7 @@ const fn opt_note(
         status,
         note: Some(note),
         requires_source: false,
+        uses_pitch_range: false,
     }
 }
 
@@ -634,6 +675,13 @@ const fn source_waveform(id: usize, label: &'static str, note: &'static str) -> 
     SynthEnumOption {
         requires_source: true,
         ..opt_note(id, label, PART, note)
+    }
+}
+
+const fn pitch_destination(id: usize, label: &'static str) -> SynthEnumOption {
+    SynthEnumOption {
+        uses_pitch_range: true,
+        ..opt(id, label, WORK)
     }
 }
 
@@ -1144,12 +1192,12 @@ const PARAMS: &[SynthParam] = &[
         aliases: &[],
     },
     SynthParam {
-        ids: &["osc.a.detune", "unison.detune", "detune"],
+        ids: &["osc.a.detune"],
         label: "synth.param.detune",
         group: "osc",
         unit: SynthUnit::Cents,
-        min: 0.0,
-        max: 100.0,
+        min: UNISON_DETUNE_HALF_SPAN.min,
+        max: UNISON_DETUNE_HALF_SPAN.max,
         step: 0.1,
         default: 7.0,
         curve: LIN,
@@ -1162,15 +1210,15 @@ const PARAMS: &[SynthParam] = &[
         status: WORK,
         enum_id: None,
         note: None,
-        aliases: &[],
+        aliases: &["unison.detune", "detune"],
     },
     SynthParam {
         ids: &["osc.b.detune", "osc.c.detune"],
         label: "synth.param.detune",
         group: "osc",
         unit: SynthUnit::Cents,
-        min: 0.0,
-        max: 100.0,
+        min: UNISON_DETUNE_HALF_SPAN.min,
+        max: UNISON_DETUNE_HALF_SPAN.max,
         step: 0.1,
         default: 0.0,
         curve: LIN,
@@ -1468,12 +1516,12 @@ const PARAMS: &[SynthParam] = &[
         label: "synth.param.attack",
         group: "amp",
         unit: SynthUnit::Seconds,
-        min: 0.0,
-        max: 10.0,
+        min: ENVELOPE_STAGE_SECONDS.domain.min,
+        max: ENVELOPE_STAGE_SECONDS.domain.max,
         step: 0.001,
         default: 0.008,
         curve: TIME,
-        dsp_normalization: Some(SynthDspLaw::Cubic),
+        dsp_normalization: Some(ENVELOPE_STAGE_SECONDS.law),
         dsp_normalization_floor: None,
         dsp_normalization_span: None,
         dsp_runtime_bounds: None,
@@ -1490,12 +1538,12 @@ const PARAMS: &[SynthParam] = &[
         label: "synth.param.decay",
         group: "amp",
         unit: SynthUnit::Seconds,
-        min: 0.0,
-        max: 10.0,
+        min: ENVELOPE_STAGE_SECONDS.domain.min,
+        max: ENVELOPE_STAGE_SECONDS.domain.max,
         step: 0.001,
         default: 0.16,
         curve: TIME,
-        dsp_normalization: Some(SynthDspLaw::Cubic),
+        dsp_normalization: Some(ENVELOPE_STAGE_SECONDS.law),
         dsp_normalization_floor: None,
         dsp_normalization_span: None,
         dsp_runtime_bounds: None,
@@ -1534,12 +1582,12 @@ const PARAMS: &[SynthParam] = &[
         label: "synth.param.release",
         group: "amp",
         unit: SynthUnit::Seconds,
-        min: 0.0,
-        max: 20.0,
+        min: ENVELOPE_RELEASE_SECONDS.domain.min,
+        max: ENVELOPE_RELEASE_SECONDS.domain.max,
         step: 0.001,
         default: 0.28,
         curve: TIME,
-        dsp_normalization: Some(SynthDspLaw::Cubic),
+        dsp_normalization: Some(ENVELOPE_RELEASE_SECONDS.law),
         dsp_normalization_floor: None,
         dsp_normalization_span: None,
         dsp_runtime_bounds: None,
@@ -1598,12 +1646,12 @@ const PARAMS: &[SynthParam] = &[
         label: "synth.param.attack",
         group: "env",
         unit: SynthUnit::Seconds,
-        min: 0.0,
-        max: 10.0,
+        min: ENVELOPE_STAGE_SECONDS.domain.min,
+        max: ENVELOPE_STAGE_SECONDS.domain.max,
         step: 0.001,
         default: 0.01,
         curve: TIME,
-        dsp_normalization: Some(SynthDspLaw::Cubic),
+        dsp_normalization: Some(ENVELOPE_STAGE_SECONDS.law),
         dsp_normalization_floor: None,
         dsp_normalization_span: None,
         dsp_runtime_bounds: None,
@@ -1619,12 +1667,12 @@ const PARAMS: &[SynthParam] = &[
         label: "synth.param.decay",
         group: "env",
         unit: SynthUnit::Seconds,
-        min: 0.0,
-        max: 10.0,
+        min: ENVELOPE_STAGE_SECONDS.domain.min,
+        max: ENVELOPE_STAGE_SECONDS.domain.max,
         step: 0.001,
         default: 0.2,
         curve: TIME,
-        dsp_normalization: Some(SynthDspLaw::Cubic),
+        dsp_normalization: Some(ENVELOPE_STAGE_SECONDS.law),
         dsp_normalization_floor: None,
         dsp_normalization_span: None,
         dsp_runtime_bounds: None,
@@ -1661,12 +1709,12 @@ const PARAMS: &[SynthParam] = &[
         label: "synth.param.release",
         group: "env",
         unit: SynthUnit::Seconds,
-        min: 0.0,
-        max: 20.0,
+        min: ENVELOPE_RELEASE_SECONDS.domain.min,
+        max: ENVELOPE_RELEASE_SECONDS.domain.max,
         step: 0.001,
         default: 0.25,
         curve: TIME,
-        dsp_normalization: Some(SynthDspLaw::Cubic),
+        dsp_normalization: Some(ENVELOPE_RELEASE_SECONDS.law),
         dsp_normalization_floor: None,
         dsp_normalization_span: None,
         dsp_runtime_bounds: None,
@@ -1703,12 +1751,12 @@ const PARAMS: &[SynthParam] = &[
         label: "synth.param.attack",
         group: "env",
         unit: SynthUnit::Seconds,
-        min: 0.0,
-        max: 10.0,
+        min: ENVELOPE_STAGE_SECONDS.domain.min,
+        max: ENVELOPE_STAGE_SECONDS.domain.max,
         step: 0.001,
         default: 0.008,
         curve: TIME,
-        dsp_normalization: Some(SynthDspLaw::Cubic),
+        dsp_normalization: Some(ENVELOPE_STAGE_SECONDS.law),
         dsp_normalization_floor: None,
         dsp_normalization_span: None,
         dsp_runtime_bounds: None,
@@ -1724,12 +1772,12 @@ const PARAMS: &[SynthParam] = &[
         label: "synth.param.decay",
         group: "env",
         unit: SynthUnit::Seconds,
-        min: 0.0,
-        max: 10.0,
+        min: ENVELOPE_STAGE_SECONDS.domain.min,
+        max: ENVELOPE_STAGE_SECONDS.domain.max,
         step: 0.001,
         default: 0.16,
         curve: TIME,
-        dsp_normalization: Some(SynthDspLaw::Cubic),
+        dsp_normalization: Some(ENVELOPE_STAGE_SECONDS.law),
         dsp_normalization_floor: None,
         dsp_normalization_span: None,
         dsp_runtime_bounds: None,
@@ -1766,12 +1814,12 @@ const PARAMS: &[SynthParam] = &[
         label: "synth.param.release",
         group: "env",
         unit: SynthUnit::Seconds,
-        min: 0.0,
-        max: 20.0,
+        min: ENVELOPE_RELEASE_SECONDS.domain.min,
+        max: ENVELOPE_RELEASE_SECONDS.domain.max,
         step: 0.001,
         default: 0.28,
         curve: TIME,
-        dsp_normalization: Some(SynthDspLaw::Cubic),
+        dsp_normalization: Some(ENVELOPE_RELEASE_SECONDS.law),
         dsp_normalization_floor: None,
         dsp_normalization_span: None,
         dsp_runtime_bounds: None,
@@ -3493,11 +3541,11 @@ const MOD_FIELDS: &[FamilyField] = &[
         label: "synth.param.mod_destination",
         unit: SynthUnit::None,
         min: 0.0,
-        max: 39.0,
+        max: (MOD_DESTINATIONS.options.len() - 1) as f64,
         step: 1.0,
         default: 0.0,
         curve: LIN,
-        dsp_normalization: None,
+        dsp_normalization: Some(SynthDspLaw::Linear),
         dsp_normalization_floor: None,
         dsp_normalization_span: None,
         dsp_runtime_bounds: None,
@@ -3636,10 +3684,10 @@ const MOD_FIELDS: &[FamilyField] = &[
         suffix: "pitch_range",
         label: "synth.param.mod_pitch_range",
         unit: SynthUnit::Semitones,
-        min: 0.0,
-        max: 96.0,
+        min: MOD_ROUTE_PITCH_RANGE.min,
+        max: MOD_ROUTE_PITCH_RANGE.max,
         step: 1.0,
-        default: 12.0,
+        default: MOD_ROUTE_PITCH_RANGE.default,
         curve: LIN,
         dsp_normalization: Some(SynthDspLaw::Linear),
         dsp_normalization_floor: None,
@@ -4004,7 +4052,7 @@ const MOD_LEARN_TARGETS: &[ModLearnTarget] = &[
     ModLearnTarget::new("osc.a.warp_amount", 16),
     ModLearnTarget::new("osc.a.warp2_amount", 19),
     ModLearnTarget::new("osc.b.level", 2),
-    ModLearnTarget::new("osc.b.semitones", 8),
+    ModLearnTarget::new("osc.b.semitones", 41),
     ModLearnTarget::new("osc.b.wavetable_position", 22),
     ModLearnTarget::new("osc.b.warp_amount", 17),
     ModLearnTarget::new("osc.b.warp2_amount", 20),
@@ -4014,7 +4062,34 @@ const MOD_LEARN_TARGETS: &[ModLearnTarget] = &[
     ModLearnTarget::new("osc.c.warp2_amount", 21),
     ModLearnTarget::new("noise.level", 36),
     ModLearnTarget::new("sub.level", 37),
+    ModLearnTarget::new("sub.semitones", 68),
+    ModLearnTarget::new("sub.fine", 69),
+    ModLearnTarget::new("tuning.transpose", 1),
     ModLearnTarget::new("ring.level", 6),
+    ModLearnTarget::new("osc.a.semitones", 40),
+    ModLearnTarget::new("osc.c.semitones", 42),
+    ModLearnTarget::new("osc.a.pan", 46),
+    ModLearnTarget::new("osc.b.pan", 47),
+    ModLearnTarget::new("osc.c.pan", 48),
+    ModLearnTarget::new("amp.attack", 49),
+    ModLearnTarget::new("amp.decay", 50),
+    ModLearnTarget::new("amp.sustain", 51),
+    ModLearnTarget::new("amp.release", 52),
+    ModLearnTarget::new("filter_env.attack", 53),
+    ModLearnTarget::new("filter_env.decay", 54),
+    ModLearnTarget::new("filter_env.sustain", 55),
+    ModLearnTarget::new("filter_env.release", 56),
+    ModLearnTarget::new("env3.attack", 57),
+    ModLearnTarget::new("env3.decay", 58),
+    ModLearnTarget::new("env3.sustain", 59),
+    ModLearnTarget::new("env3.release", 60),
+    ModLearnTarget::new("env4.attack", 61),
+    ModLearnTarget::new("env4.decay", 62),
+    ModLearnTarget::new("env4.sustain", 63),
+    ModLearnTarget::new("env4.release", 64),
+    ModLearnTarget::new("osc.a.detune", 65),
+    ModLearnTarget::new("osc.b.detune", 66),
+    ModLearnTarget::new("osc.c.detune", 67),
 ];
 
 /// Numeric ids follow `mod_destination_from_value`; every voice destination has
@@ -4024,7 +4099,7 @@ const MOD_DESTINATIONS: SynthEnum = SynthEnum {
     label: "Modulation destination",
     options: &[
         opt(0, "Filter Cutoff", WORK),
-        opt(1, "Pitch", WORK),
+        pitch_destination(1, "Pitch"),
         opt(2, "Oscillator Mix", WORK),
         opt(3, "Resonance", WORK),
         opt(4, "Stereo Width", WORK),
@@ -4063,6 +4138,36 @@ const MOD_DESTINATIONS: SynthEnum = SynthEnum {
         opt(37, "Sub Level", WORK),
         opt(38, "Filter Wet", WORK),
         opt(39, "Filter 2 Wet", WORK),
+        pitch_destination(40, "Oscillator A Pitch"),
+        pitch_destination(41, "Oscillator B Pitch"),
+        pitch_destination(42, "Oscillator C Pitch"),
+        opt(43, "Oscillator A Fine Tune", WORK),
+        opt(44, "Oscillator B Fine Tune", WORK),
+        opt(45, "Oscillator C Fine Tune", WORK),
+        opt(46, "Oscillator A Pan", WORK),
+        opt(47, "Oscillator B Pan", WORK),
+        opt(48, "Oscillator C Pan", WORK),
+        opt(49, "Env 1 Attack", WORK),
+        opt(50, "Env 1 Decay", WORK),
+        opt(51, "Env 1 Sustain", WORK),
+        opt(52, "Env 1 Release", WORK),
+        opt(53, "Env 2 Attack", WORK),
+        opt(54, "Env 2 Decay", WORK),
+        opt(55, "Env 2 Sustain", WORK),
+        opt(56, "Env 2 Release", WORK),
+        opt(57, "Env 3 Attack", WORK),
+        opt(58, "Env 3 Decay", WORK),
+        opt(59, "Env 3 Sustain", WORK),
+        opt(60, "Env 3 Release", WORK),
+        opt(61, "Env 4 Attack", WORK),
+        opt(62, "Env 4 Decay", WORK),
+        opt(63, "Env 4 Sustain", WORK),
+        opt(64, "Env 4 Release", WORK),
+        opt(65, "Oscillator A Detune", WORK),
+        opt(66, "Oscillator B Detune", WORK),
+        opt(67, "Oscillator C Detune", WORK),
+        pitch_destination(68, "Sub Pitch"),
+        opt(69, "Sub Fine Tune", WORK),
     ],
 };
 
@@ -5364,11 +5469,23 @@ pub fn find_enum(id: &str) -> Option<&'static SynthEnum> {
 
 /// Numeric destination a learn should target for `control`, if it has one.
 pub fn learn_destination(control: &str) -> Option<usize> {
+    let control = find_param(control)
+        .filter(|spec| spec.aliases.contains(&control))
+        .map_or(control, |spec| spec.ids[0]);
     SYNTH_CATALOG
         .mod_learn_targets
         .iter()
         .find(|target| target.control == control)
         .map(|target| target.destination)
+}
+
+/// Whether a known waveform uses the oscillator's tonal unison stack.
+pub fn waveform_supports_unison(id: usize) -> Option<bool> {
+    WAVEFORMS
+        .options
+        .iter()
+        .find(|option| option.id == id)
+        .map(|option| !option.requires_source)
 }
 
 fn family_matches(family: &SynthFamily, key: &str) -> bool {
@@ -5484,6 +5601,7 @@ export interface SynthEnumOption {
   status: SupportStatus;
   note?: string;
   requiresSource?: boolean;
+  usesPitchRange?: boolean;
 }
 
 export interface SynthEnum {
@@ -6058,9 +6176,9 @@ mod tests {
         assert_eq!(catalog.families.len(), 7);
         assert_eq!(catalog.groups.len(), 12);
         assert_eq!(catalog.mod_sources.options.len(), 29);
-        assert_eq!(catalog.mod_destinations.options.len(), 40);
+        assert_eq!(catalog.mod_destinations.options.len(), 70);
         assert_eq!(catalog.mod_aux.options.len(), 30);
-        assert_eq!(catalog.mod_learn_targets.len(), 25);
+        assert_eq!(catalog.mod_learn_targets.len(), 52);
         assert_eq!(catalog.unmapped_mod_destinations.len(), 0);
         assert_eq!(catalog.filter_models.options.len(), 12);
         assert_eq!(catalog.filter_modes.options.len(), 4);
@@ -6217,6 +6335,19 @@ mod tests {
             );
         }
         assert_eq!(learn_destination("filter.cutoff"), Some(0));
+        assert_eq!(learn_destination("osc.a.detune"), Some(65));
+        assert_eq!(learn_destination("unison.detune"), Some(65));
+        assert_eq!(learn_destination("detune"), Some(65));
+        assert_eq!(learn_destination("osc.b.detune"), Some(66));
+        assert_eq!(learn_destination("osc.c.detune"), Some(67));
+        assert_eq!(learn_destination("osc.b.semitones"), Some(41));
+        assert_eq!(learn_destination("sub.semitones"), Some(68));
+        assert_eq!(learn_destination("sub.fine_cents"), Some(69));
+        assert_eq!(learn_destination("tuning.transpose"), Some(1));
+        assert_eq!(waveform_supports_unison(4), Some(true));
+        assert_eq!(waveform_supports_unison(5), Some(false));
+        assert_eq!(waveform_supports_unison(6), Some(false));
+        assert_eq!(waveform_supports_unison(7), None);
         assert_eq!(learn_destination("unison.width"), None);
     }
 

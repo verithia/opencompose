@@ -4443,12 +4443,49 @@
     "name": "plugins_load"
   },
   {
-    "description": "Return parameters for an already-loaded external plugin preset. For built-in OpenSynth use devices_catalog with instrument builtin.open_synth; it needs no plugin loading.",
+    "description": "Rank loaded plugin parameters by intent or query, or look up a native id. For OpenSynth use devices_catalog.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
+        "expected_content_epoch": {
+          "description": "Expected content epoch for a further page",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "expected_revision": {
+          "description": "Expected revision for a further page",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "id": {
+          "description": "Exact native parameter ID from a listing",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "include_read_only": {
+          "description": "Include reported read-only controls in the listing",
+          "type": "boolean"
+        },
+        "intent": {
+          "description": "Task: attack, brightness, decay, ducking, macro, sibilance, time or width",
+          "type": "string"
+        },
+        "limit": {
+          "description": "Entries per page, default 8, maximum 64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "offset": {
+          "description": "Page offset from next_offset",
+          "minimum": 0.0,
+          "type": "integer"
+        },
         "preset": {
           "description": "Preset name",
+          "type": "string"
+        },
+        "query": {
+          "description": "Case-insensitive name or module filter",
           "type": "string"
         }
       },
@@ -6824,10 +6861,29 @@
     "name": "meter_snapshot"
   },
   {
-    "description": "Without arguments, list built-in mixer effects. Query builtin.sampler for sample source keys or builtin.drumkit for pads and synthesized voices. For authoritative OpenSynth parameters use instrument builtin.open_synth, optionally prefix (e.g. osc.a. or mod.1.), query, or group. Returns bounded pages with ranges, units, defaults, enums, aliases, indexed families and implementation status; use next_offset for more. Defaults are not current preset values. Every entry carries primary: the ten to twenty parameters that carry the device — start there instead of reading every page. Prefer prefix or query over paging: pages hold 24 entries and the syntax has hundreds.",
+    "description": "List built-ins or query a device, instrument, OpenSynth preset or target + effect_index. Rank by intent or request a key.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
+        "device": {
+          "description": "Mixer device id or DSL keyword, such as delay or de_esser",
+          "type": "string"
+        },
+        "effect_index": {
+          "description": "Zero-based insert index on target",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "expected_content_epoch": {
+          "description": "Expected content epoch for another page of the same project state",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "expected_revision": {
+          "description": "Expected revision for further pages of a preset or insert query",
+          "minimum": 0.0,
+          "type": "integer"
+        },
         "group": {
           "description": "Exact group id from returned groups",
           "type": "string"
@@ -6836,8 +6892,16 @@
           "description": "builtin.open_synth, builtin.sampler, or builtin.drumkit; omit for mixer effects",
           "type": "string"
         },
+        "intent": {
+          "description": "Task: attack, brightness, decay, ducking, macro, sibilance, time or width",
+          "type": "string"
+        },
+        "key": {
+          "description": "Exact parameter key, including indexed keys such as mod.3.amount",
+          "type": "string"
+        },
         "limit": {
-          "description": "Entries per page, default 24, maximum 64",
+          "description": "Entries per page, default 8, maximum 64",
           "minimum": 0.0,
           "type": "integer"
         },
@@ -6846,12 +6910,28 @@
           "minimum": 0.0,
           "type": "integer"
         },
+        "options": {
+          "description": "Include enumeration choices on ranked discovery pages",
+          "type": "boolean"
+        },
+        "output": {
+          "description": "Preset output for an insert query, default main",
+          "type": "string"
+        },
         "prefix": {
           "description": "Project parameter key prefix, e.g. osc.a. or filter.",
           "type": "string"
         },
+        "preset": {
+          "description": "OpenSynth preset name or authored preset selector, such as preset(lead)",
+          "type": "string"
+        },
         "query": {
           "description": "Case-insensitive schema text filter",
+          "type": "string"
+        },
+        "target": {
+          "description": "Mixer chain owner such as master, bus:echo, preset:lead or score track:0",
           "type": "string"
         }
       },

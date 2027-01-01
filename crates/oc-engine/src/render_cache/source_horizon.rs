@@ -99,19 +99,20 @@ fn synth_tail(
     prove_state: bool,
 ) -> Result<u32, String> {
     let params = crate::preset::builtin_track_params_untrimmed(project, Some(preset), track);
+    let paths = project_patch_asset_paths(&params);
+    let [native, foreign, _, _] = paths;
+    let has_matrix_layer =
+        native.is_some() || foreign.is_some() || SynthPatch::params_target_amp_release(&params);
     let timing_params: Vec<_> = params
         .iter()
         .filter(|(key, _)| {
             matches!(key.as_str(), "amp.release" | "release" | "amp.damping")
                 || key.starts_with("fx.")
+                || (has_matrix_layer && key.starts_with("mod."))
         })
         .cloned()
         .collect();
-    if timing_params.is_empty()
-        && project_patch_asset_paths(&params)
-            .iter()
-            .all(Option::is_none)
-    {
+    if timing_params.is_empty() && paths.iter().all(Option::is_none) {
         // The unmodified amplitude release fits inside the standard source margin.
         return Ok(0);
     }
@@ -124,9 +125,7 @@ fn synth_tail(
             )
         })?;
     let drain = patch.fx_drain_samples(sample_rate) as u64;
-    // Low-key damping can lengthen the released voice to twice its base time.
-    let release_scale = if patch.amp_damping > 0.0 { 2.0 } else { 1.0 };
-    let release = (patch.release * release_scale * f64::from(sample_rate)).ceil() as u64;
+    let release = (patch.max_damped_amp_release_seconds() * f64::from(sample_rate)).ceil() as u64;
     Ok(drain.saturating_add(release).min(u64::from(u32::MAX)) as u32)
 }
 

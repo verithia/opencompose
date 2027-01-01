@@ -319,18 +319,19 @@ describe("automation target encoding", () => {
       expect(waveform.decode(option / 6)).toBe(option);
     }
 
-    // Twenty-nine sources and thirty-five numeric destinations.
+    // Project destination IDs round-trip through the generated control domain.
     const source = target("mod.1.source");
     for (let option = 0; option <= 28; option += 1) {
       expect(source.decode(option / 28)).toBe(option);
     }
     const destination = target("mod.1.destination");
-    for (let option = 0; option <= 39; option += 1) {
-      expect(destination.decode(option / 39)).toBe(option);
+    expect(destination.domain).toEqual([0, 69]);
+    for (const { id } of SYNTH_CATALOG.modDestinations.options) {
+      expect(destination.encode(id)).toBe(id / 69);
+      expect(destination.decode(destination.encode(id))).toBe(id);
     }
 
-    // B/C detune and unison gained normalized arms.
-    for (const key of ["osc.b.detune", "osc.c.detune"]) {
+    for (const key of ["osc.a.detune", "unison.detune", "osc.b.detune", "osc.c.detune"]) {
       const detune = target(key);
       expect(detune.decode(0)).toBe(0);
       expect(detune.decode(1)).toBe(100);

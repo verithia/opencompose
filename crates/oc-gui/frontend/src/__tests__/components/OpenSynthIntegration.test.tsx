@@ -243,7 +243,7 @@ describe("OpenSynth integration", () => {
     // live only in the VOICE view, which made A look like it had no unison.
     const moduleA = soundPage().querySelector(".synth-osc-module[data-osc='a']")!;
     expect(moduleA.querySelector("[data-param='unison.voices']")).toBeTruthy();
-    expect(moduleA.querySelector("[data-param='unison.detune']")).toBeTruthy();
+    expect(moduleA.querySelector("[data-param='osc.a.detune']")).toBeTruthy();
     expect(container.querySelector(".synth-sample-strip")?.textContent).toContain("IMPORT PRESET");
     expect(container.querySelector(".synth-audition .synth-keyboard")?.children).toHaveLength(13);
 

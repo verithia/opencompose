@@ -6,12 +6,16 @@
 //! Threading: [`OpenSynth`] is single-threaded; track parallelism lives in the
 //! renderer, not in the audio callback.
 
+use self::matrix_targets::{
+    EnvelopeModulation, EnvelopeRouteGroup, OscillatorModulation, UnisonDetune,
+};
 use crate::midi_event::{MidiEvent, MidiMessage};
 use crate::sampler::{PreparedSampler, SamplePool};
 use oc_device_schema::midi::DEFAULT_BEND_RANGE_SEMITONES;
 use oc_device_schema::synth::{
     AMPLITUDE_FRACTION, BIPOLAR_MODULATION, FILTER_CUTOFF_HZ, FILTER_RUNTIME_BOUNDS, LFO_RATE_HZ,
-    STEP_RATE_HZ, TUNING_FINE, TUNING_REFERENCE_HZ, TUNING_TRANSPOSE, UNIT_FRACTION,
+    MOD_ROUTE_PITCH_RANGE, NATIVE_PITCH_OFFSET, STEP_RATE_HZ, TUNING_FINE, TUNING_REFERENCE_HZ,
+    TUNING_TRANSPOSE, UNISON_DETUNE_HALF_SPAN, UNIT_FRACTION,
 };
 use oc_dsl::ast::ParamValue;
 use oc_dsl::timing::{PROJECT_TEMPO_BPM, valid_tempo};
@@ -47,6 +51,7 @@ pub use oc_synth_fx::{SynthFx, SynthFxType};
 mod filter_response;
 #[cfg(test)]
 mod levels;
+mod matrix_targets;
 mod note_window;
 mod preview;
 mod sub_osc;
@@ -827,6 +832,36 @@ pub enum ModDestination {
     SourceBendA,
     SourceBendB,
     SourceBendC,
+    OscillatorAPitch,
+    OscillatorBPitch,
+    OscillatorCPitch,
+    OscillatorAFineTune,
+    OscillatorBFineTune,
+    OscillatorCFineTune,
+    OscillatorAPan,
+    OscillatorBPan,
+    OscillatorCPan,
+    Env1Attack,
+    Env1Decay,
+    Env1Sustain,
+    Env1Release,
+    Env2Attack,
+    Env2Decay,
+    Env2Sustain,
+    Env2Release,
+    Env3Attack,
+    Env3Decay,
+    Env3Sustain,
+    Env3Release,
+    Env4Attack,
+    Env4Decay,
+    Env4Sustain,
+    Env4Release,
+    OscillatorADetune,
+    OscillatorBDetune,
+    OscillatorCDetune,
+    SubPitch,
+    SubFineTune,
 }
 
 impl ModDestination {
@@ -849,6 +884,20 @@ impl ModDestination {
                 | Self::SourceBendA
                 | Self::SourceBendB
                 | Self::SourceBendC
+                | Self::OscillatorAPitch
+                | Self::OscillatorBPitch
+                | Self::OscillatorCPitch
+                | Self::OscillatorAFineTune
+                | Self::OscillatorBFineTune
+                | Self::OscillatorCFineTune
+                | Self::OscillatorAPan
+                | Self::OscillatorBPan
+                | Self::OscillatorCPan
+                | Self::OscillatorADetune
+                | Self::OscillatorBDetune
+                | Self::OscillatorCDetune
+                | Self::SubPitch
+                | Self::SubFineTune
         )
     }
 }
@@ -884,7 +933,7 @@ pub struct ModRoute {
     /// One-pole fall time in seconds (0 bypasses the slew).
     #[serde(default, skip_serializing_if = "is_zero_f64")]
     pub slew_down: f64,
-    /// Full-scale range in semitones when `destination == ModDestination::Pitch`.
+    /// Full-scale interval in semitones for global and oscillator pitch routes.
     #[serde(
         default = "default_mod_route_pitch_range",
         skip_serializing_if = "is_default_pitch_range"
@@ -893,11 +942,11 @@ pub struct ModRoute {
 }
 
 fn default_mod_route_pitch_range() -> f64 {
-    12.0
+    MOD_ROUTE_PITCH_RANGE.default
 }
 
 fn is_default_pitch_range(value: &f64) -> bool {
-    (*value - 12.0).abs() <= f64::EPSILON
+    (*value - default_mod_route_pitch_range()).abs() <= f64::EPSILON
 }
 
 fn is_false(value: &bool) -> bool {
@@ -2366,9 +2415,14 @@ impl SynthPatch {
     /// Oscillator lanes per voice and release in seconds, for work estimates.
     pub fn oscillator_work_shape(params: &[(String, ParamValue)]) -> (usize, f64) {
         let mut patch = Self::default();
+        let modulates_release = Self::params_target_amp_release(params);
         for (name, value) in params {
             if let Some(value) = param_as_f64(value).filter(|value| value.is_finite()) {
-                patch.set_oscillator_work_param(name, value);
+                if modulates_release && route_param(name).is_some() {
+                    patch.set_param(name, value);
+                } else {
+                    patch.set_oscillator_work_param(name, value);
+                }
             }
         }
         // The primary oscillator's phase loop runs even at zero level.
@@ -2376,7 +2430,7 @@ impl SynthPatch {
             + usize::from(patch.oscillator_b_level > 0.0 || patch.ring_mod_level > 0.0)
                 * patch.oscillator_b_unison
             + usize::from(patch.oscillator_c_level > 0.0) * patch.oscillator_c_unison;
-        (lanes, patch.release)
+        (lanes, patch.max_amp_release_seconds())
     }
 
     fn set_oscillator_work_param(&mut self, name: &str, value: f64) -> bool {
@@ -3643,9 +3697,9 @@ pub fn is_array_param(name: &str) -> bool {
     lfo_shape_field(name).is_some()
 }
 
-/// Whether a source is already centred. Imported LFOs are unipolar, so the
-/// `bipolar` flag re-centres them; only the step sequencer and keytrack are centred.
-fn mod_source_is_bipolar(source: ModSource) -> bool {
+/// Whether the source's native output can be negative as well as positive.
+/// A route's bipolar switch re-centres only naturally unipolar sources.
+pub fn mod_source_is_bipolar(source: ModSource) -> bool {
     matches!(
         source,
         ModSource::Step | ModSource::Keytrack | ModSource::PitchBend | ModSource::Timbre
@@ -3709,100 +3763,94 @@ fn mod_source_from_value(value: f64) -> ModSource {
     }
 }
 
-/// Project-parameter id of a destination. `None` for the destinations the
-/// numeric ABI has no id for yet (see the unmapped entries in the catalog).
+/// Project-parameter destination order. Append entries to preserve stored ids.
+const MOD_DESTINATION_TABLE: [ModDestination; 70] = [
+    ModDestination::FilterCutoff,
+    ModDestination::Pitch,
+    ModDestination::OscillatorMix,
+    ModDestination::Resonance,
+    ModDestination::StereoWidth,
+    ModDestination::PulseWidthA,
+    ModDestination::RingModLevel,
+    ModDestination::WavetablePositionA,
+    ModDestination::OscillatorBTuning,
+    ModDestination::FilterDrive,
+    ModDestination::OscillatorCLevel,
+    ModDestination::WavetablePositionC,
+    ModDestination::Filter2Cutoff,
+    ModDestination::Filter2Resonance,
+    ModDestination::Filter2Drive,
+    ModDestination::VoiceAmp,
+    ModDestination::WarpAmountA,
+    ModDestination::WarpAmountB,
+    ModDestination::WarpAmountC,
+    ModDestination::Warp2AmountA,
+    ModDestination::Warp2AmountB,
+    ModDestination::Warp2AmountC,
+    ModDestination::WavetablePositionB,
+    ModDestination::SourceDensityA,
+    ModDestination::SourceDensityB,
+    ModDestination::SourceDensityC,
+    ModDestination::SourcePositionA,
+    ModDestination::SourcePositionB,
+    ModDestination::SourcePositionC,
+    ModDestination::SourceMorphA,
+    ModDestination::SourceMorphB,
+    ModDestination::SourceMorphC,
+    ModDestination::SourceBendA,
+    ModDestination::SourceBendB,
+    ModDestination::SourceBendC,
+    ModDestination::OscillatorALevel,
+    ModDestination::NoiseLevel,
+    ModDestination::SubLevel,
+    ModDestination::FilterWet,
+    ModDestination::Filter2Wet,
+    ModDestination::OscillatorAPitch,
+    ModDestination::OscillatorBPitch,
+    ModDestination::OscillatorCPitch,
+    ModDestination::OscillatorAFineTune,
+    ModDestination::OscillatorBFineTune,
+    ModDestination::OscillatorCFineTune,
+    ModDestination::OscillatorAPan,
+    ModDestination::OscillatorBPan,
+    ModDestination::OscillatorCPan,
+    ModDestination::Env1Attack,
+    ModDestination::Env1Decay,
+    ModDestination::Env1Sustain,
+    ModDestination::Env1Release,
+    ModDestination::Env2Attack,
+    ModDestination::Env2Decay,
+    ModDestination::Env2Sustain,
+    ModDestination::Env2Release,
+    ModDestination::Env3Attack,
+    ModDestination::Env3Decay,
+    ModDestination::Env3Sustain,
+    ModDestination::Env3Release,
+    ModDestination::Env4Attack,
+    ModDestination::Env4Decay,
+    ModDestination::Env4Sustain,
+    ModDestination::Env4Release,
+    ModDestination::OscillatorADetune,
+    ModDestination::OscillatorBDetune,
+    ModDestination::OscillatorCDetune,
+    ModDestination::SubPitch,
+    ModDestination::SubFineTune,
+];
+
 fn mod_destination_value(destination: ModDestination) -> Option<u8> {
-    let value = match destination {
-        ModDestination::FilterCutoff => 0,
-        ModDestination::Pitch => 1,
-        ModDestination::OscillatorMix => 2,
-        ModDestination::Resonance => 3,
-        ModDestination::StereoWidth => 4,
-        ModDestination::PulseWidthA => 5,
-        ModDestination::RingModLevel => 6,
-        ModDestination::WavetablePositionA => 7,
-        ModDestination::OscillatorBTuning => 8,
-        ModDestination::FilterDrive => 9,
-        ModDestination::OscillatorCLevel => 10,
-        ModDestination::WavetablePositionC => 11,
-        ModDestination::Filter2Cutoff => 12,
-        ModDestination::Filter2Resonance => 13,
-        ModDestination::Filter2Drive => 14,
-        ModDestination::VoiceAmp => 15,
-        ModDestination::WarpAmountA => 16,
-        ModDestination::WarpAmountB => 17,
-        ModDestination::WarpAmountC => 18,
-        ModDestination::Warp2AmountA => 19,
-        ModDestination::Warp2AmountB => 20,
-        ModDestination::Warp2AmountC => 21,
-        ModDestination::WavetablePositionB => 22,
-        ModDestination::SourceDensityA => 23,
-        ModDestination::SourceDensityB => 24,
-        ModDestination::SourceDensityC => 25,
-        ModDestination::SourcePositionA => 26,
-        ModDestination::SourcePositionB => 27,
-        ModDestination::SourcePositionC => 28,
-        ModDestination::SourceMorphA => 29,
-        ModDestination::SourceMorphB => 30,
-        ModDestination::SourceMorphC => 31,
-        ModDestination::SourceBendA => 32,
-        ModDestination::SourceBendB => 33,
-        ModDestination::SourceBendC => 34,
-        ModDestination::OscillatorALevel => 35,
-        ModDestination::NoiseLevel => 36,
-        ModDestination::SubLevel => 37,
-        ModDestination::FilterWet => 38,
-        ModDestination::Filter2Wet => 39,
-    };
-    Some(value)
+    MOD_DESTINATION_TABLE
+        .iter()
+        .position(|entry| *entry == destination)
+        .map(|index| index as u8)
 }
 
 /// Destination for a numeric `mod.N.destination` id; unknown ids fall back to
 /// the filter cutoff, matching the project ABI's original behaviour.
 pub fn mod_destination_from_value(value: f64) -> ModDestination {
-    match value.round() as i32 {
-        1 => ModDestination::Pitch,
-        2 => ModDestination::OscillatorMix,
-        3 => ModDestination::Resonance,
-        4 => ModDestination::StereoWidth,
-        5 => ModDestination::PulseWidthA,
-        6 => ModDestination::RingModLevel,
-        7 => ModDestination::WavetablePositionA,
-        8 => ModDestination::OscillatorBTuning,
-        9 => ModDestination::FilterDrive,
-        10 => ModDestination::OscillatorCLevel,
-        11 => ModDestination::WavetablePositionC,
-        12 => ModDestination::Filter2Cutoff,
-        13 => ModDestination::Filter2Resonance,
-        14 => ModDestination::Filter2Drive,
-        15 => ModDestination::VoiceAmp,
-        16 => ModDestination::WarpAmountA,
-        22 => ModDestination::WavetablePositionB,
-        17 => ModDestination::WarpAmountB,
-        18 => ModDestination::WarpAmountC,
-        19 => ModDestination::Warp2AmountA,
-        20 => ModDestination::Warp2AmountB,
-        21 => ModDestination::Warp2AmountC,
-        // Source-oscillator controls, appended after the wavetable range.
-        23 => ModDestination::SourceDensityA,
-        24 => ModDestination::SourceDensityB,
-        25 => ModDestination::SourceDensityC,
-        26 => ModDestination::SourcePositionA,
-        27 => ModDestination::SourcePositionB,
-        28 => ModDestination::SourcePositionC,
-        29 => ModDestination::SourceMorphA,
-        30 => ModDestination::SourceMorphB,
-        31 => ModDestination::SourceMorphC,
-        32 => ModDestination::SourceBendA,
-        33 => ModDestination::SourceBendB,
-        34 => ModDestination::SourceBendC,
-        35 => ModDestination::OscillatorALevel,
-        36 => ModDestination::NoiseLevel,
-        37 => ModDestination::SubLevel,
-        38 => ModDestination::FilterWet,
-        39 => ModDestination::Filter2Wet,
-        _ => ModDestination::FilterCutoff,
-    }
+    MOD_DESTINATION_TABLE
+        .get(value.round() as i32 as usize)
+        .copied()
+        .unwrap_or(ModDestination::FilterCutoff)
 }
 
 fn indexed_param(name: &str, prefix: &str, count: usize) -> Option<usize> {
@@ -3846,18 +3894,23 @@ fn is_envelope_duration_param(name: &str) -> bool {
         name,
         "attack"
             | "decay"
+            | "sustain"
             | "release"
             | "amp.attack"
             | "amp.decay"
+            | "amp.sustain"
             | "amp.release"
             | "filter_env.attack"
             | "filter_env.decay"
+            | "filter_env.sustain"
             | "filter_env.release"
             | "env3.attack"
             | "env3.decay"
+            | "env3.sustain"
             | "env3.release"
             | "env4.attack"
             | "env4.decay"
+            | "env4.sustain"
             | "env4.release"
     )
 }
@@ -3959,6 +4012,7 @@ struct Voice {
     frequency_valid: bool,
     /// One-pole state per compiled modulation route, in route order.
     route_slew: [f64; MAX_MOD_ROUTES],
+    unison_detune: [UnisonDetune; 3],
     /// Source engine per oscillator slot. Boxed so wavetable voices stay small;
     /// the engine is built while a voice sits in the idle set and only re-seeded
     /// at note-on.
@@ -4062,6 +4116,7 @@ impl Voice {
             frequency_hz: 0.0,
             frequency_valid: false,
             route_slew: [0.0; MAX_MOD_ROUTES],
+            unison_detune: [UnisonDetune::default(); 3],
             source_voices: [None, None, None],
             age,
         };
@@ -4311,6 +4366,14 @@ struct EnvelopeStageSteps {
 }
 
 impl EnvelopeStageSteps {
+    fn advance(duration: f64, sample_rate: f64) -> f64 {
+        if duration <= 0.0 {
+            1.0
+        } else {
+            1.0 / (duration * sample_rate)
+        }
+    }
+
     /// Zero-length stages complete in one sample and burn no division.
     fn new(attack: f64, decay: f64, sustain: f64, release: f64, sample_rate: f64) -> Self {
         Self::with_min_attack(attack, decay, sustain, release, sample_rate, 0.0)
@@ -4325,18 +4388,11 @@ impl EnvelopeStageSteps {
         sample_rate: f64,
         min_attack: f64,
     ) -> Self {
-        let step = |duration: f64| {
-            if duration <= 0.0 {
-                1.0
-            } else {
-                1.0 / (duration * sample_rate)
-            }
-        };
         Self {
-            attack: step(attack.max(min_attack)),
+            attack: Self::advance(attack.max(min_attack), sample_rate),
             attack_linear: attack < min_attack,
-            decay: step(decay),
-            release: step(release),
+            decay: Self::advance(decay, sample_rate),
+            release: Self::advance(release, sample_rate),
             sustain,
         }
     }
@@ -4668,8 +4724,12 @@ const UNISON_CENTRE_WEIGHT: f64 = 0.754;
 /// Voice counts the level table is measured at.
 const UNISON_LEVEL_COUNTS: [f64; 8] = [1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0];
 
+/// First measured detune where the stack approaches incoherent summation.
+/// Sample layers use the same transition width with their own pan weights.
+pub(crate) const UNISON_POWER_SPREAD_CENTS: f64 = 6.0;
+
 /// Detune spreads, in cents, the level table is measured at.
-const UNISON_LEVEL_DETUNES: [f64; 4] = [0.0, 6.0, 12.0, 22.0];
+const UNISON_LEVEL_DETUNES: [f64; 4] = [0.0, UNISON_POWER_SPREAD_CENTS, 12.0, 22.0];
 
 /// Steady-state level of an N-voice stack, as the per-voice amplitude factor
 /// that puts the stack on one voice's RMS.
@@ -4963,6 +5023,9 @@ pub struct OpenSynth {
     /// added once per member, keeping the accumulation order unchanged.
     route_groups: [RouteGroup; MAX_MOD_ROUTES],
     route_group_count: usize,
+    envelope_route_groups: [EnvelopeRouteGroup; MAX_MOD_ROUTES],
+    envelope_route_group_count: usize,
+    envelope_modulation: EnvelopeModulation,
     dynamic_voice_controls: bool,
     /// Patch-rate warp parameters; the voice loop reuses them unless a route
     /// can move a warp amount.
@@ -4979,6 +5042,8 @@ pub struct OpenSynth {
     fx_mod_countdown: u32,
     /// Bit i is set when any active route uses `MOD_SOURCE_TABLE[i]`.
     active_source_mask: u32,
+    envelope_source_mask: u32,
+    audio_source_mask: u32,
     /// Auxiliary envelope lanes that can contribute to a fixed offline program.
     aux_envelopes: u8,
     /// Amplitude, filter, Env3 and Env4 curves.
@@ -5002,6 +5067,8 @@ pub struct OpenSynth {
     prepare_disabled_filter2: bool,
     fixed_oscillators: bool,
     oscillator_b_tuning_modulated: bool,
+    oscillator_pitch_modulated: bool,
+    unison_detune_slots: u8,
     stereo_width_modulated: bool,
     oscillator_a_ratio: f64,
     oscillator_b_ratio: f64,
@@ -5034,6 +5101,8 @@ pub struct OpenSynth {
     /// Optional sample layer played alongside the synth voices. `None` when
     /// the patch has no sampler regions.
     sample_player: Option<crate::sampler::Sampler>,
+    /// These slots belong to the sampler even when a note has no matching region.
+    sampled_oscillators: [bool; 3],
     /// Per-owner sample output for the current frame. Reserved at construction
     /// so the audio callback never grows it.
     sample_scratch: Vec<crate::sampler::OwnedSample>,
@@ -5524,7 +5593,7 @@ impl std::fmt::Display for WaveformEditError {
     }
 }
 
-/// A patch with validated, shared assets for its selected source oscillators.
+/// A patch with validated, shared assets for its selected sources.
 #[derive(Clone)]
 pub struct PreparedSynthPatch {
     patch: SynthPatch,
@@ -5551,22 +5620,24 @@ impl PreparedSynthPatch {
         &self.patch
     }
 
-    /// Build a fresh instrument, sharing the prepared oscillator sources.
+    /// Build a fresh instrument, sharing prepared assets without reading files.
     pub fn into_instrument(self, tempo: f64) -> OpenSynth {
         OpenSynth::with_prepared_sources(self.patch, tempo, fx::SynthFxChain::new(), self.sources)
     }
 }
 
 impl OpenSynth {
+    /// Build an instrument at 120 BPM, logging and disabling failed sources.
     pub fn new(patch: SynthPatch) -> Self {
         Self::new_with_tempo(patch, 120.0)
     }
 
+    /// Build an instrument, logging and disabling failed sources.
     pub fn new_with_tempo(patch: SynthPatch, tempo: f64) -> Self {
         Self::new_with_fx_chain(patch, tempo, fx::SynthFxChain::new())
     }
 
-    /// Prepare an instrument for playback, reporting unusable source slots.
+    /// Prepare an instrument for playback, reporting unusable sources.
     pub fn try_new_with_tempo(
         patch: SynthPatch,
         tempo: f64,
@@ -5578,7 +5649,7 @@ impl OpenSynth {
     /// the rack's buffers instead of allocating them per render.
     fn new_with_fx_chain(patch: SynthPatch, tempo: f64, fx_chain: fx::SynthFxChain) -> Self {
         let sources = PreparedSources::prepare(&patch, &mut SamplePool::default(), |error| {
-            log::warn!("{error}");
+            log::warn!("{error}. Source disabled.");
             Ok(())
         })
         .expect("permissive preparation logs rejected sources");
@@ -5619,6 +5690,10 @@ impl OpenSynth {
         }
         // The sub shares the readout kernel and builds its mip pyramids up front.
         sub_osc::prepare();
+        let sampled_oscillators = patch
+            .sampler
+            .as_ref()
+            .map_or([false; 3], crate::sampler::SamplerPatch::oscillator_slots);
         let sample_player = sources.sampler.take().map(PreparedSampler::into_sampler);
         let tempo = tempo.clamp(*PROJECT_TEMPO_BPM.start(), *PROJECT_TEMPO_BPM.end());
         let mut synth = Self {
@@ -5681,6 +5756,9 @@ impl OpenSynth {
             compiled_mod_route_count: 0,
             route_groups: [RouteGroup::default(); MAX_MOD_ROUTES],
             route_group_count: 0,
+            envelope_route_groups: [EnvelopeRouteGroup::default(); MAX_MOD_ROUTES],
+            envelope_route_group_count: 0,
+            envelope_modulation: EnvelopeModulation::default(),
             dynamic_voice_controls: false,
             warp_a_base: WarpParams::new(WarpMode::Off, 0.0, 0.0, WarpMode::Off, 0.0, 0.0),
             warp_b_base: WarpParams::new(WarpMode::Off, 0.0, 0.0, WarpMode::Off, 0.0, 0.0),
@@ -5699,6 +5777,8 @@ impl OpenSynth {
             fx_mod_source_mask: 0,
             fx_mod_countdown: 0,
             active_source_mask: 0,
+            envelope_source_mask: 0,
+            audio_source_mask: 0,
             aux_envelopes: 0b111,
             envelope_curves: std::array::from_fn(|_| EnvelopeCurve::default()),
             envelope_steps: EnvelopeSteps::default(),
@@ -5715,6 +5795,8 @@ impl OpenSynth {
             prepare_disabled_filter2: true,
             fixed_oscillators: false,
             oscillator_b_tuning_modulated: false,
+            oscillator_pitch_modulated: false,
+            unison_detune_slots: 0,
             stereo_width_modulated: false,
             oscillator_a_ratio: 1.0,
             oscillator_b_ratio: 1.0,
@@ -5740,6 +5822,7 @@ impl OpenSynth {
             unison_c_weights: [1.0; MAX_UNISON_VOICES],
             fx_chain,
             sample_player,
+            sampled_oscillators,
             sample_scratch: Vec::with_capacity(crate::sampler::MAX_VOICES),
             sources,
             preview_capture: None,
@@ -7006,7 +7089,13 @@ impl OpenSynth {
     fn refresh_active_mod_routes(&mut self) {
         self.active_mod_route_count = 0;
         self.active_source_mask = 0;
+        self.envelope_source_mask = 0;
+        self.audio_source_mask = 0;
+        let previously_modulated_envelopes = self.envelope_route_group_count != 0;
+        self.envelope_route_group_count = 0;
         self.oscillator_b_tuning_modulated = false;
+        self.oscillator_pitch_modulated = false;
+        self.unison_detune_slots = 0;
         self.stereo_width_modulated = false;
         self.dynamic_voice_controls = false;
         self.compiled_mod_route_count = 0;
@@ -7023,7 +7112,20 @@ impl OpenSynth {
             // Pre-scale units so the voice loop is a plain multiply-add.
             let scale = match route.destination {
                 ModDestination::FilterCutoff | ModDestination::Filter2Cutoff => 11.4,
-                ModDestination::Pitch => route.pitch_range.clamp(0.0, 96.0),
+                ModDestination::Pitch
+                | ModDestination::OscillatorAPitch
+                | ModDestination::OscillatorBPitch
+                | ModDestination::OscillatorCPitch
+                | ModDestination::SubPitch => route
+                    .pitch_range
+                    .clamp(MOD_ROUTE_PITCH_RANGE.min, MOD_ROUTE_PITCH_RANGE.max),
+                ModDestination::OscillatorAFineTune
+                | ModDestination::OscillatorBFineTune
+                | ModDestination::OscillatorCFineTune
+                | ModDestination::SubFineTune => TUNING_FINE.max,
+                ModDestination::OscillatorADetune
+                | ModDestination::OscillatorBDetune
+                | ModDestination::OscillatorCDetune => UNISON_DETUNE_HALF_SPAN.max,
                 ModDestination::PulseWidthA => 0.45,
                 ModDestination::OscillatorBTuning => 24.0,
                 ModDestination::SourceDensityA
@@ -7059,14 +7161,24 @@ impl OpenSynth {
                 slew_down: 1.0,
             };
             self.compiled_mod_route_count += 1;
-            self.active_source_mask |= 1 << (route.source as usize);
+            let mut sources = 1 << (route.source as usize);
             if let Some(auxiliary) = route.auxiliary {
-                self.active_source_mask |= 1 << (auxiliary as usize);
+                sources |= 1 << (auxiliary as usize);
             }
+            self.active_source_mask |= sources;
             self.oscillator_b_tuning_modulated |=
                 route.destination == ModDestination::OscillatorBTuning;
+            self.oscillator_pitch_modulated |= route.destination.controls_oscillator_pitch();
+            if let Some(slot) = route.destination.oscillator_detune_slot() {
+                self.unison_detune_slots |= 1 << slot;
+            }
             self.stereo_width_modulated |= route.destination == ModDestination::StereoWidth;
-            self.dynamic_voice_controls |= route.destination.writes_clamped_voice_control();
+            if route.destination.envelope_slot().is_some() {
+                self.envelope_source_mask |= sources;
+            } else {
+                self.audio_source_mask |= sources;
+                self.dynamic_voice_controls |= route.destination.writes_clamped_voice_control();
+            }
         }
         self.route_group_count = 0;
         let mut first = 0;
@@ -7079,12 +7191,27 @@ impl OpenSynth {
                     end += 1;
                 }
             }
-            self.route_groups[self.route_group_count] = RouteGroup {
+            let route = RouteGroup {
                 first: first as u8,
                 len: (end - first) as u8,
             };
-            self.route_group_count += 1;
+            if let Some((envelope, control)) =
+                self.compiled_mod_routes[first].destination.envelope_slot()
+            {
+                self.envelope_route_groups[self.envelope_route_group_count] = EnvelopeRouteGroup {
+                    route,
+                    envelope,
+                    control,
+                };
+                self.envelope_route_group_count += 1;
+            } else {
+                self.route_groups[self.route_group_count] = route;
+                self.route_group_count += 1;
+            }
             first = end;
+        }
+        if !previously_modulated_envelopes && self.envelope_route_group_count != 0 {
+            self.invalidate_envelope_steps();
         }
         self.refresh_warp_cache();
         self.refresh_pitch_modulation_state();
@@ -7253,6 +7380,9 @@ impl OpenSynth {
 
     fn rebuild_envelope_steps(&mut self, sample_rate: u32) {
         let sr = sample_rate as f64;
+        if self.envelope_route_group_count != 0 {
+            self.envelope_modulation = EnvelopeModulation::new(&self.patch);
+        }
         self.envelope_steps = EnvelopeSteps {
             amplitude: EnvelopeStageSteps::with_min_attack(
                 self.patch.attack,
@@ -7666,9 +7796,10 @@ impl OpenSynth {
             | (u8::from(sources & (1 << ModSource::Env4 as u32) != 0) << 2);
         // Only a fixed offline patch can prove that these optional paths
         // stay disconnected for the complete lifetime of its voices.
-        self.fixed_oscillators = self.route_group_count == 0
+        self.fixed_oscillators = self.compiled_mod_route_count == 0
             && self.compiled_fx_mod_route_count == 0
             && self.sample_player.is_none()
+            && self.sampled_oscillators == [false; 3]
             && self.arpeggiators.is_none()
             && self.patch.source_filter_routes.is_none()
             && self
@@ -7847,7 +7978,18 @@ impl OpenSynth {
         // Sample voices are grouped by owning synth voice so each group is
         // filtered and enveloped once, below.
         let mut sample_owner_count = 0;
-        if !FIXED && let Some(player) = &mut self.sample_player {
+        let global_tuning = self.patch.tuning_transpose + self.patch.tuning_fine_cents / 100.0;
+        let reference_ratio = self.patch.tuning_reference_hz / TUNING_REFERENCE_HZ.default;
+        let tuned_samples = !FIXED
+            && self.sample_player.is_some()
+            && (self.pitch_modulated
+                || self.oscillator_pitch_modulated
+                || global_tuning != 0.0
+                || reference_ratio != 1.0);
+        if !FIXED
+            && !tuned_samples
+            && let Some(player) = &mut self.sample_player
+        {
             sample_owner_count = player.next_owned_stereo(sample_rate, &mut self.sample_scratch);
         }
         let prepare_filter2 =
@@ -7857,10 +7999,51 @@ impl OpenSynth {
             && waveforms
                 .iter()
                 .any(|waveform| matches!(waveform, Waveform::Granular | Waveform::Spectral));
+        let unison_detune_slots = if has_source_oscillator && self.unison_detune_slots != 0 {
+            waveforms.iter().enumerate().fold(
+                self.unison_detune_slots,
+                |slots, (index, waveform)| {
+                    if matches!(waveform, Waveform::Granular | Waveform::Spectral) {
+                        slots & !(1 << index)
+                    } else {
+                        slots
+                    }
+                },
+            )
+        } else {
+            self.unison_detune_slots
+        };
         let mut expired = false;
+        let matrix_sources = VoiceModulationSources {
+            lfos: &self.lfo_runtime,
+            macros: &self.patch.macros,
+            extra_macros: &self.patch.extra_macros,
+            mod_wheel: &self.mod_wheel,
+            step,
+        };
         for voice in &mut self.voices {
+            let modulated_steps;
+            let envelope_steps = if !FIXED && self.envelope_route_group_count != 0 {
+                // Envelope-to-envelope routes read the previous frame, so a
+                // feedback cycle has a causal sample of delay.
+                let sources = matrix_sources.values(self.envelope_source_mask, voice);
+                let mut offsets = [[0.0; 4]; 4];
+                for group in &self.envelope_route_groups[..self.envelope_route_group_count] {
+                    let route = &self.compiled_mod_routes[group.route.first as usize];
+                    let value = group.route.value(route, &sources, &mut voice.route_slew);
+                    for _ in 0..group.route.len {
+                        offsets[group.envelope][group.control] += value;
+                    }
+                }
+                modulated_steps =
+                    self.envelope_modulation
+                        .steps(voice, self.envelope_steps, offsets, sr);
+                &modulated_steps
+            } else {
+                &self.envelope_steps
+            };
             if !voice.tick_envelopes::<FIXED>(
-                &self.envelope_steps,
+                envelope_steps,
                 &self.envelope_curves,
                 self.aux_envelopes,
             ) {
@@ -7868,12 +8051,6 @@ impl OpenSynth {
                 continue;
             }
             expired |= voice.amplitude_stage == EnvStage::Release && voice.amplitude_level <= 0.0;
-            let envelopes = [
-                voice.amplitude_level,
-                voice.filter_level,
-                voice.env3_level,
-                voice.env4_level,
-            ];
             let mut bend = voice.pitch_bend * self.mpe_bend_range;
             if let Some(master) = self.mpe_master[usize::from(voice.channel.min(15))] {
                 bend += self.pitch_bend[usize::from(master)] * DEFAULT_BEND_RANGE_SEMITONES;
@@ -7897,6 +8074,9 @@ impl OpenSynth {
                 0.0
             };
             let mut pitch_semitones = bend + lfo_pitch + voice.note_expression.tuning;
+            let mut matrix_pitch = 0.0;
+            let mut sub_pitch = 0.0;
+            let mut sub_fine = 0.0;
             let mut controls = self.voice_controls;
             // Source-oscillator offsets, indexed by oscillator A/B/C.
             let mut source_density = [0.0f64; 3];
@@ -7904,48 +8084,21 @@ impl OpenSynth {
             let mut source_morph = [0.0f64; 3];
             let mut source_bend = [0.0f64; 3];
             let mut voice_amp = 1.0;
+            let mut oscillator_modulation = OscillatorModulation::default();
             if !FIXED && self.route_group_count != 0 {
-                // Evaluate each source used by the active matrix once per voice.
-                // Worst-case 64 routes often share a handful of sources, so this
-                // turns the route loop into an array index instead of 64 matches.
-                let mut source_values = [0.0f64; MOD_SOURCE_TABLE.len()];
-                let mut source_mask = self.active_source_mask;
-                while source_mask != 0 {
-                    let index = source_mask.trailing_zeros() as usize;
-                    source_values[index] = modulation_source(
-                        MOD_SOURCE_TABLE[index],
-                        &self.lfo_runtime,
-                        &envelopes,
-                        voice,
-                        &self.patch.macros,
-                        &self.patch.extra_macros,
-                        expressive_pressure,
-                        self.mod_wheel[voice.channel.min(15) as usize],
-                        step,
-                    );
-                    source_mask &= source_mask - 1;
-                }
+                let source_values = matrix_sources.values(self.audio_source_mask, voice);
                 for group in &self.route_groups[..self.route_group_count] {
                     let route = &self.compiled_mod_routes[group.first as usize];
-                    // `amount` already includes the destination's unit scale.
-                    let value = route.value(&source_values);
-                    let shaped = shape_mod_value(value, route.curve);
-                    let value = if route.immediate_slew() {
-                        // Every member still records the target, exactly like the
-                        // per-route path; a later slew edit must start from it.
-                        for offset in 0..group.len as usize {
-                            voice.route_slew[group.first as usize + offset] = shaped;
-                        }
-                        shaped
-                    } else {
-                        let state = &mut voice.route_slew[group.first as usize];
-                        *state = slew_step(*state, shaped, route.slew_up, route.slew_down);
-                        *state
-                    };
+                    let value = group.value(route, &source_values, &mut voice.route_slew);
                     for _ in 0..group.len {
                         match route.destination {
                             ModDestination::FilterCutoff => cutoff_octaves += value,
-                            ModDestination::Pitch => pitch_semitones += value,
+                            ModDestination::Pitch => {
+                                pitch_semitones += value;
+                                matrix_pitch += value;
+                            }
+                            ModDestination::SubPitch => sub_pitch += value,
+                            ModDestination::SubFineTune => sub_fine += value,
                             ModDestination::OscillatorMix => controls.oscillator_mix += value,
                             ModDestination::Resonance => controls.resonance += value,
                             ModDestination::StereoWidth => controls.stereo_width += value,
@@ -8002,6 +8155,55 @@ impl OpenSynth {
                             ModDestination::SourceBendA => source_bend[0] += value,
                             ModDestination::SourceBendB => source_bend[1] += value,
                             ModDestination::SourceBendC => source_bend[2] += value,
+                            ModDestination::OscillatorAPitch => {
+                                oscillator_modulation.pitch[0] += value
+                            }
+                            ModDestination::OscillatorBPitch => {
+                                oscillator_modulation.pitch[1] += value
+                            }
+                            ModDestination::OscillatorCPitch => {
+                                oscillator_modulation.pitch[2] += value
+                            }
+                            ModDestination::OscillatorAFineTune => {
+                                oscillator_modulation.fine[0] += value
+                            }
+                            ModDestination::OscillatorBFineTune => {
+                                oscillator_modulation.fine[1] += value
+                            }
+                            ModDestination::OscillatorCFineTune => {
+                                oscillator_modulation.fine[2] += value
+                            }
+                            ModDestination::OscillatorAPan => oscillator_modulation.pan[0] += value,
+                            ModDestination::OscillatorBPan => oscillator_modulation.pan[1] += value,
+                            ModDestination::OscillatorCPan => oscillator_modulation.pan[2] += value,
+                            ModDestination::OscillatorADetune => {
+                                oscillator_modulation.detune[0] += value
+                            }
+                            ModDestination::OscillatorBDetune => {
+                                oscillator_modulation.detune[1] += value
+                            }
+                            ModDestination::OscillatorCDetune => {
+                                oscillator_modulation.detune[2] += value
+                            }
+                            // Envelope routes run before their stages advance.
+                            ModDestination::Env1Attack
+                            | ModDestination::Env1Decay
+                            | ModDestination::Env1Sustain
+                            | ModDestination::Env1Release
+                            | ModDestination::Env2Attack
+                            | ModDestination::Env2Decay
+                            | ModDestination::Env2Sustain
+                            | ModDestination::Env2Release
+                            | ModDestination::Env3Attack
+                            | ModDestination::Env3Decay
+                            | ModDestination::Env3Sustain
+                            | ModDestination::Env3Release
+                            | ModDestination::Env4Attack
+                            | ModDestination::Env4Decay
+                            | ModDestination::Env4Sustain
+                            | ModDestination::Env4Release => {
+                                debug_assert!(false, "envelope route in the audio matrix");
+                            }
                         }
                     }
                 }
@@ -8083,7 +8285,6 @@ impl OpenSynth {
             };
             let target_note = voice.note as f64;
             voice.advance_pitch(self.patch.glide_time, self.glide_coefficient);
-            let global_tuning = self.patch.tuning_transpose + self.patch.tuning_fine_cents / 100.0;
             let base = if self.pitch_modulated || voice.pitch_note != target_note {
                 voice.frequency_hz = self.patch.tuning_reference_hz
                     * 2f64.powf((voice.pitch_note - 69.0 + pitch_semitones + global_tuning) / 12.0);
@@ -8107,19 +8308,104 @@ impl OpenSynth {
             } else {
                 self.oscillator_b_ratio
             };
+            let (oscillator_a_ratio, oscillator_b_ratio, oscillator_c_ratio) =
+                if !FIXED && self.oscillator_pitch_modulated {
+                    let b_semitones = if self.oscillator_b_tuning_modulated {
+                        oscillator_b_tuning
+                    } else {
+                        self.patch.oscillator_b_semitones
+                    };
+                    (
+                        oscillator_modulation.pitch_ratio(
+                            0,
+                            self.patch.oscillator_a_semitones,
+                            self.oscillator_a_ratio,
+                        ),
+                        oscillator_modulation.pitch_ratio(1, b_semitones, oscillator_b_ratio),
+                        oscillator_modulation.pitch_ratio(
+                            2,
+                            self.patch.oscillator_c_semitones,
+                            self.oscillator_c_ratio,
+                        ),
+                    )
+                } else {
+                    (
+                        self.oscillator_a_ratio,
+                        oscillator_b_ratio,
+                        self.oscillator_c_ratio,
+                    )
+                };
             let increment_b = base * oscillator_b_ratio * inv_sr;
-            let increment_sub = base * self.sub_ratio * inv_sr;
+            let sub_ratio = if sub_pitch == 0.0 && sub_fine == 0.0 {
+                self.sub_ratio
+            } else {
+                let fine =
+                    (self.patch.sub_fine_cents + sub_fine).clamp(TUNING_FINE.min, TUNING_FINE.max);
+                let offset = self.patch.sub_semitones + sub_pitch + fine / 100.0;
+                2f64.powf(offset.clamp(NATIVE_PITCH_OFFSET.min, NATIVE_PITCH_OFFSET.max) / 12.0)
+            };
+            let increment_sub = base * sub_ratio * inv_sr;
             self.last_sub_increment = increment_sub;
             // Oscillator C follows B's single-phase path (no per-oscillator
             // unison stack), but still uses the quality oversampling factor.
-            let increment_c = base * self.oscillator_c_ratio * inv_sr;
-            // Source oscillators bypass the wavetable path and render through
-            // their own engine. Only audible slots are evaluated.
+            let increment_c = base * oscillator_c_ratio * inv_sr;
+            // The sampler already applies the SFZ velocity response, so divide
+            // it back out here and let the voice amplitude apply it once.
+            let velocity_gain =
+                1.0 - self.patch.velocity_to_amp + self.patch.velocity_to_amp * voice.velocity;
+            let tuned_frame;
+            let sample_frame = if tuned_samples && let Some(player) = &mut self.sample_player {
+                // Channel bend is already stored on the sampler voice.
+                let common = global_tuning + matrix_pitch + lfo_pitch;
+                let ratio = |semitones: f64| {
+                    reference_ratio
+                        * 2f64.powf(
+                            semitones.clamp(NATIVE_PITCH_OFFSET.min, NATIVE_PITCH_OFFSET.max)
+                                / 12.0,
+                        )
+                };
+                let common_ratio = ratio(common);
+                let slot_ratios = std::array::from_fn(|slot| {
+                    let offset = oscillator_modulation.pitch_offset(slot);
+                    if offset == 0.0 {
+                        common_ratio
+                    } else {
+                        ratio(common + offset)
+                    }
+                });
+                tuned_frame =
+                    player.next_owner_stereo(sample_rate, voice.age, common_ratio, slot_ratios);
+                Some(&tuned_frame)
+            } else if sample_owner_count == 0 {
+                None
+            } else {
+                self.sample_scratch
+                    .iter()
+                    .find(|sample| sample.owner == voice.age)
+            };
+            // Tagged sample layers take ownership even when this note produces
+            // no sample. Region tuning and pan supply the sample layer baseline.
+            let sampled = if FIXED {
+                [false; 3]
+            } else {
+                self.sampled_oscillators
+            };
             let mut source_out = [[0.0f64; 2]; 3];
+            if sampled != [false; 3]
+                && let Some(sample) = sample_frame
+            {
+                source_out = sample
+                    .slots
+                    .map(|[left, right]| [left / velocity_gain, right / velocity_gain]);
+            }
+            // The continuous source oscillators render through their own engine.
             let mut source_mono = [0.0f64; 3];
-            let mut source_active = [false; 3];
+            let mut source_active = sampled;
             if has_source_oscillator {
                 for slot in 0..3 {
+                    if sampled[slot] {
+                        continue;
+                    }
                     let audible = match slot {
                         0 => oscillator_a_level > 0.0 || ring_mod_level > 0.0,
                         1 => oscillator_mix > 0.0 || ring_mod_level > 0.0,
@@ -8140,8 +8426,9 @@ impl OpenSynth {
                     let Some(root_note) = root_note else {
                         continue;
                     };
-                    let root =
-                        self.patch.tuning_reference_hz * 2f64.powf((root_note - 69.0) / 12.0);
+                    let root = TUNING_REFERENCE_HZ.default * 2f64.powf((root_note - 69.0) / 12.0);
+                    let slot_pitch =
+                        [oscillator_a_ratio, oscillator_b_ratio, oscillator_c_ratio][slot];
                     match waveforms[slot] {
                         Waveform::Granular => {
                             let Some(source) = self.sources.granular[slot].as_ref() else {
@@ -8153,8 +8440,8 @@ impl OpenSynth {
                             let pitch_ratio = if settings.pitch_track {
                                 base / root.max(1.0e-6)
                             } else {
-                                1.0
-                            };
+                                reference_ratio * 2f64.powf((global_tuning + matrix_pitch) / 12.0)
+                            } * slot_pitch;
                             let Some(SourceVoice::Granular(engine)) =
                                 voice.source_voices[slot].as_deref_mut()
                             else {
@@ -8190,8 +8477,8 @@ impl OpenSynth {
                             let pitch_ratio = if settings.pitch_track {
                                 base / root.max(1.0e-6)
                             } else {
-                                1.0
-                            };
+                                reference_ratio * 2f64.powf((global_tuning + matrix_pitch) / 12.0)
+                            } * slot_pitch;
                             let value = engine.render(
                                 source,
                                 settings,
@@ -8229,79 +8516,102 @@ impl OpenSynth {
                 wavetable_c,
                 self.default_wavetable_reads[2].as_ref(),
             );
-            let pan_a = self.patch.oscillator_a_pan.clamp(-1.0, 1.0);
-            let pan_b = self.patch.oscillator_b_pan.clamp(-1.0, 1.0);
-            let pan_c = self.patch.oscillator_c_pan.clamp(-1.0, 1.0);
-            let unison_voices = self.unison_voice_count;
-            let unison_scale = self.unison_scale;
+            let pan_a = if sampled[0] {
+                0.0
+            } else {
+                oscillator_modulation.pan(0, self.patch.oscillator_a_pan)
+            };
+            let pan_b = if sampled[1] {
+                0.0
+            } else {
+                oscillator_modulation.pan(1, self.patch.oscillator_b_pan)
+            };
+            let pan_c = if sampled[2] {
+                0.0
+            } else {
+                oscillator_modulation.pan(2, self.patch.oscillator_c_pan)
+            };
             let mut unison_left = 0.0;
             let mut unison_right = 0.0;
             let mut unison_mono = 0.0;
-            let oversampling = oscillator_oversampling(
-                self.patch.oscillator_a_waveform,
-                self.patch.oscillator_quality,
-            );
-            let inv_oversampling = 1.0 / oversampling as f64;
-            let spread = if !FIXED && self.stereo_width_modulated {
-                unison_pan_spread(stereo_width)
-            } else {
-                0.0
-            };
-            for oscillator in 0..unison_voices {
-                let detuned =
-                    base * self.oscillator_a_ratio * self.unison_ratios[oscillator] * inv_sr;
-                // Every sync slot scales this shared increment.
-                let increment = (detuned * warp_a_params.sync_factor).min(1.0);
-                let step = increment * inv_oversampling;
-                let (window, restarted) = advance_sync_window(
-                    warp_a_params,
-                    detuned,
-                    &mut voice.warp_window[0][oscillator],
-                    &mut voice.phases[oscillator],
-                );
-                let mut sample = 0.0;
-                for _ in 0..oversampling {
-                    let phase = voice.phases[oscillator];
-                    sample += sample_with_warp(
-                        self.patch.oscillator_a_waveform,
-                        phase,
-                        step,
-                        increment,
-                        pulse_width_a,
-                        read_a,
-                        warp_a_params,
-                        window,
-                        &mut voice.mip_a[oscillator],
-                    );
-                    let mut next = phase + step;
-                    if next >= 1.0 {
-                        next -= 1.0;
-                    }
-                    voice.phases[oscillator] = next;
-                }
-                sample *= inv_oversampling * fundamental_gain(detuned);
-                sample *= self.unison_weights[oscillator];
-                if !FIXED
-                    && let Some(capture) = self.preview_capture.as_mut()
-                    && capture.slot == 0
-                {
-                    capture.record(oscillator, sample * unison_scale);
-                    if restarted {
-                        capture.record_reset();
-                    }
-                }
-                let (left_gain, right_gain) = if !FIXED && self.stereo_width_modulated {
-                    unison_pan_gains(self.unison_pan_sides[oscillator] * spread, stereo_width)
+            if !sampled[0] {
+                let unison_voices = self.unison_voice_count;
+                let a_layout = if !FIXED && unison_detune_slots & 0b001 != 0 {
+                    voice.unison_detune[0].layout(
+                        unison_voices,
+                        self.patch.detune_cents,
+                        oscillator_modulation.detune[0],
+                    )
                 } else {
-                    self.unison_pan_gains[oscillator]
+                    None
                 };
-                unison_left += sample * left_gain;
-                unison_right += sample * right_gain;
-                unison_mono += sample;
+                let (ratios_a, unison_scale) =
+                    a_layout.unwrap_or((&self.unison_ratios, self.unison_scale));
+                let oversampling = oscillator_oversampling(
+                    self.patch.oscillator_a_waveform,
+                    self.patch.oscillator_quality,
+                );
+                let inv_oversampling = 1.0 / oversampling as f64;
+                let spread = if !FIXED && self.stereo_width_modulated {
+                    unison_pan_spread(stereo_width)
+                } else {
+                    0.0
+                };
+                for (oscillator, &ratio) in ratios_a[..unison_voices].iter().enumerate() {
+                    let detuned = base * oscillator_a_ratio * ratio * inv_sr;
+                    // Every sync slot scales this shared increment.
+                    let increment = (detuned * warp_a_params.sync_factor).min(1.0);
+                    let step = increment * inv_oversampling;
+                    let (window, restarted) = advance_sync_window(
+                        warp_a_params,
+                        detuned,
+                        &mut voice.warp_window[0][oscillator],
+                        &mut voice.phases[oscillator],
+                    );
+                    let mut sample = 0.0;
+                    for _ in 0..oversampling {
+                        let phase = voice.phases[oscillator];
+                        sample += sample_with_warp(
+                            self.patch.oscillator_a_waveform,
+                            phase,
+                            step,
+                            increment,
+                            pulse_width_a,
+                            read_a,
+                            warp_a_params,
+                            window,
+                            &mut voice.mip_a[oscillator],
+                        );
+                        let mut next = phase + step;
+                        if next >= 1.0 {
+                            next -= 1.0;
+                        }
+                        voice.phases[oscillator] = next;
+                    }
+                    sample *= inv_oversampling * fundamental_gain(detuned);
+                    sample *= self.unison_weights[oscillator];
+                    if !FIXED
+                        && let Some(capture) = self.preview_capture.as_mut()
+                        && capture.slot == 0
+                    {
+                        capture.record(oscillator, sample * unison_scale);
+                        if restarted {
+                            capture.record_reset();
+                        }
+                    }
+                    let (left_gain, right_gain) = if !FIXED && self.stereo_width_modulated {
+                        unison_pan_gains(self.unison_pan_sides[oscillator] * spread, stereo_width)
+                    } else {
+                        self.unison_pan_gains[oscillator]
+                    };
+                    unison_left += sample * left_gain;
+                    unison_right += sample * right_gain;
+                    unison_mono += sample;
+                }
+                unison_left *= unison_scale;
+                unison_right *= unison_scale;
+                unison_mono *= unison_scale;
             }
-            unison_left *= unison_scale;
-            unison_right *= unison_scale;
-            unison_mono *= unison_scale;
             if source_active[0] {
                 unison_left = source_out[0][0];
                 unison_right = source_out[0][1];
@@ -8315,71 +8625,94 @@ impl OpenSynth {
             let mut sample_sub = 0.0;
             let oscillator_b_active = oscillator_mix > 0.0 || ring_mod_level > 0.0;
             let sub_active = sub_level > 0.0;
-            if oscillator_b_active {
-                let oversampling = oscillator_oversampling(
-                    self.patch.oscillator_b_waveform,
-                    self.patch.oscillator_quality,
-                );
-                let inv_oversampling = 1.0 / oversampling as f64;
-                for unison in 0..b_count {
-                    let detuned = base * oscillator_b_ratio * self.unison_b_ratios[unison] * inv_sr;
-                    let increment = (detuned * warp_b_params.sync_factor).min(1.0);
-                    let step = increment * inv_oversampling;
-                    let oscillator_phase = if unison == 0 {
-                        &mut voice.phases[PHASE_B]
-                    } else {
-                        &mut voice.phases_b[unison - 1]
-                    };
-                    let (window, restarted) = advance_sync_window(
-                        warp_b_params,
-                        detuned,
-                        &mut voice.warp_window[1][unison],
-                        oscillator_phase,
+            if !sampled[1] {
+                let b_layout = if !FIXED && unison_detune_slots & 0b010 != 0 {
+                    voice.unison_detune[1].layout(
+                        b_count,
+                        self.patch.oscillator_b_detune_cents,
+                        oscillator_modulation.detune[1],
+                    )
+                } else {
+                    None
+                };
+                let (ratios_b, scale_b) =
+                    b_layout.unwrap_or((&self.unison_b_ratios, self.unison_b_scale));
+                if oscillator_b_active {
+                    let oversampling = oscillator_oversampling(
+                        self.patch.oscillator_b_waveform,
+                        self.patch.oscillator_quality,
                     );
-                    let mut sample = 0.0;
-                    for _ in 0..oversampling {
-                        let phase = *oscillator_phase;
-                        sample += sample_with_warp(
-                            self.patch.oscillator_b_waveform,
-                            phase,
-                            step,
-                            increment,
-                            self.patch.oscillator_b_pulse_width,
-                            read_b,
+                    let inv_oversampling = 1.0 / oversampling as f64;
+                    for (unison, &ratio) in ratios_b[..b_count].iter().enumerate() {
+                        let detuned = base * oscillator_b_ratio * ratio * inv_sr;
+                        let increment = (detuned * warp_b_params.sync_factor).min(1.0);
+                        let step = increment * inv_oversampling;
+                        let oscillator_phase = if unison == 0 {
+                            &mut voice.phases[PHASE_B]
+                        } else {
+                            &mut voice.phases_b[unison - 1]
+                        };
+                        let (window, restarted) = advance_sync_window(
                             warp_b_params,
-                            window,
-                            &mut voice.mip_b[unison],
+                            detuned,
+                            &mut voice.warp_window[1][unison],
+                            oscillator_phase,
                         );
-                        let mut next = phase + step;
-                        if next >= 1.0 {
-                            next -= 1.0;
+                        let mut sample = 0.0;
+                        for _ in 0..oversampling {
+                            let phase = *oscillator_phase;
+                            sample += sample_with_warp(
+                                self.patch.oscillator_b_waveform,
+                                phase,
+                                step,
+                                increment,
+                                self.patch.oscillator_b_pulse_width,
+                                read_b,
+                                warp_b_params,
+                                window,
+                                &mut voice.mip_b[unison],
+                            );
+                            let mut next = phase + step;
+                            if next >= 1.0 {
+                                next -= 1.0;
+                            }
+                            *oscillator_phase = next;
                         }
-                        *oscillator_phase = next;
+                        sample *= inv_oversampling * fundamental_gain(detuned);
+                        sample *= self.unison_b_weights[unison];
+                        if !FIXED
+                            && let Some(capture) = self.preview_capture.as_mut()
+                            && capture.slot == 1
+                        {
+                            capture.record(unison, sample * scale_b);
+                            if restarted {
+                                capture.record_reset();
+                            }
+                        }
+                        let (left_gain, right_gain) = self.unison_b_pan_gains[unison];
+                        b_left += sample * left_gain;
+                        b_right += sample * right_gain;
+                        sample_b += sample;
                     }
-                    sample *= inv_oversampling * fundamental_gain(detuned);
-                    sample *= self.unison_b_weights[unison];
-                    if !FIXED
-                        && let Some(capture) = self.preview_capture.as_mut()
-                        && capture.slot == 1
+                    b_left *= scale_b;
+                    b_right *= scale_b;
+                    sample_b *= scale_b;
+                } else if !FIXED {
+                    // A detune route keeps the inaudible stack advancing at its
+                    // effective pitch. The fixed layout retains its idle clock.
+                    let increment = if b_layout.is_some() {
+                        base * oscillator_b_ratio * ratios_b[0] * inv_sr
+                    } else {
+                        increment_b
+                    };
+                    voice.phases[PHASE_B] = (voice.phases[PHASE_B] + increment).fract();
+                    for (phase, &ratio) in voice.phases_b[..b_count - 1]
+                        .iter_mut()
+                        .zip(&ratios_b[1..b_count])
                     {
-                        capture.record(unison, sample * self.unison_b_scale);
-                        if restarted {
-                            capture.record_reset();
-                        }
+                        let step = base * oscillator_b_ratio * ratio * inv_sr;
+                        *phase = (*phase + step).fract();
                     }
-                    let (left_gain, right_gain) = self.unison_b_pan_gains[unison];
-                    b_left += sample * left_gain;
-                    b_right += sample * right_gain;
-                    sample_b += sample;
-                }
-                b_left *= self.unison_b_scale;
-                b_right *= self.unison_b_scale;
-                sample_b *= self.unison_b_scale;
-            } else if !FIXED {
-                voice.phases[PHASE_B] = (voice.phases[PHASE_B] + increment_b).fract();
-                for unison in 1..b_count {
-                    let step = base * oscillator_b_ratio * self.unison_b_ratios[unison] * inv_sr;
-                    voice.phases_b[unison - 1] = (voice.phases_b[unison - 1] + step).fract();
                 }
             }
             if source_active[1] {
@@ -8402,71 +8735,90 @@ impl OpenSynth {
             }
             let mut c_left = 0.0;
             let mut c_right = 0.0;
-            if !FIXED && oscillator_c_level > 0.0 {
-                let oversampling = oscillator_oversampling(
-                    self.patch.oscillator_c_waveform,
-                    self.patch.oscillator_quality,
-                );
-                let inv_oversampling = 1.0 / oversampling as f64;
-                for unison in 0..c_count {
-                    let detuned =
-                        base * self.oscillator_c_ratio * self.unison_c_ratios[unison] * inv_sr;
-                    let increment = (detuned * warp_c_params.sync_factor).min(1.0);
-                    let step = increment * inv_oversampling;
-                    let oscillator_phase = if unison == 0 {
-                        &mut voice.phases[PHASE_C]
-                    } else {
-                        &mut voice.phases_c[unison - 1]
-                    };
-                    let (window, restarted) = advance_sync_window(
-                        warp_c_params,
-                        detuned,
-                        &mut voice.warp_window[2][unison],
-                        oscillator_phase,
+            if !sampled[2] {
+                let c_layout = if !FIXED && unison_detune_slots & 0b100 != 0 {
+                    voice.unison_detune[2].layout(
+                        c_count,
+                        self.patch.oscillator_c_detune_cents,
+                        oscillator_modulation.detune[2],
+                    )
+                } else {
+                    None
+                };
+                let (ratios_c, scale_c) =
+                    c_layout.unwrap_or((&self.unison_c_ratios, self.unison_c_scale));
+                if !FIXED && oscillator_c_level > 0.0 {
+                    let oversampling = oscillator_oversampling(
+                        self.patch.oscillator_c_waveform,
+                        self.patch.oscillator_quality,
                     );
-                    let mut sample = 0.0;
-                    for _ in 0..oversampling {
-                        let phase = *oscillator_phase;
-                        sample += sample_with_warp(
-                            self.patch.oscillator_c_waveform,
-                            phase,
-                            step,
-                            increment,
-                            self.patch.oscillator_c_pulse_width,
-                            read_c,
+                    let inv_oversampling = 1.0 / oversampling as f64;
+                    for (unison, &ratio) in ratios_c[..c_count].iter().enumerate() {
+                        let detuned = base * oscillator_c_ratio * ratio * inv_sr;
+                        let increment = (detuned * warp_c_params.sync_factor).min(1.0);
+                        let step = increment * inv_oversampling;
+                        let oscillator_phase = if unison == 0 {
+                            &mut voice.phases[PHASE_C]
+                        } else {
+                            &mut voice.phases_c[unison - 1]
+                        };
+                        let (window, restarted) = advance_sync_window(
                             warp_c_params,
-                            window,
-                            &mut voice.mip_c[unison],
+                            detuned,
+                            &mut voice.warp_window[2][unison],
+                            oscillator_phase,
                         );
-                        let mut next = phase + step;
-                        if next >= 1.0 {
-                            next -= 1.0;
+                        let mut sample = 0.0;
+                        for _ in 0..oversampling {
+                            let phase = *oscillator_phase;
+                            sample += sample_with_warp(
+                                self.patch.oscillator_c_waveform,
+                                phase,
+                                step,
+                                increment,
+                                self.patch.oscillator_c_pulse_width,
+                                read_c,
+                                warp_c_params,
+                                window,
+                                &mut voice.mip_c[unison],
+                            );
+                            let mut next = phase + step;
+                            if next >= 1.0 {
+                                next -= 1.0;
+                            }
+                            *oscillator_phase = next;
                         }
-                        *oscillator_phase = next;
+                        sample *= inv_oversampling * fundamental_gain(detuned);
+                        sample *= self.unison_c_weights[unison];
+                        if !FIXED
+                            && let Some(capture) = self.preview_capture.as_mut()
+                            && capture.slot == 2
+                        {
+                            capture.record(unison, sample * scale_c);
+                            if restarted {
+                                capture.record_reset();
+                            }
+                        }
+                        let (left_gain, right_gain) = self.unison_c_pan_gains[unison];
+                        c_left += sample * left_gain;
+                        c_right += sample * right_gain;
                     }
-                    sample *= inv_oversampling * fundamental_gain(detuned);
-                    sample *= self.unison_c_weights[unison];
-                    if !FIXED
-                        && let Some(capture) = self.preview_capture.as_mut()
-                        && capture.slot == 2
+                    c_left *= scale_c;
+                    c_right *= scale_c;
+                } else if !FIXED {
+                    let increment = if c_layout.is_some() {
+                        base * oscillator_c_ratio * ratios_c[0] * inv_sr
+                    } else {
+                        increment_c
+                    };
+                    voice.phases[PHASE_C] = (voice.phases[PHASE_C] + increment).fract();
+                    for (phase, &ratio) in voice.phases_c[..c_count - 1]
+                        .iter_mut()
+                        .zip(&ratios_c[1..c_count])
                     {
-                        capture.record(unison, sample * self.unison_c_scale);
-                        if restarted {
-                            capture.record_reset();
-                        }
+                        let step = base * oscillator_c_ratio * ratio * inv_sr;
+                        *phase = (*phase + step).fract();
                     }
-                    let (left_gain, right_gain) = self.unison_c_pan_gains[unison];
-                    c_left += sample * left_gain;
-                    c_right += sample * right_gain;
-                }
-                c_left *= self.unison_c_scale;
-                c_right *= self.unison_c_scale;
-            } else if !FIXED {
-                voice.phases[PHASE_C] = (voice.phases[PHASE_C] + increment_c).fract();
-                for unison in 1..c_count {
-                    let step =
-                        base * self.oscillator_c_ratio * self.unison_c_ratios[unison] * inv_sr;
-                    voice.phases_c[unison - 1] = (voice.phases_c[unison - 1] + step).fract();
                 }
             }
             if source_active[2] {
@@ -8482,6 +8834,8 @@ impl OpenSynth {
                 (noise_raw - voice.noise_hp[1]) * NOISE_RMS_SCALE
             };
             let ring = unison_mono * sample_b;
+            // Matrix level offsets are in the square-root domain. This
+            // squared result multiplies a tagged sample once as linear gain.
             // Balance-style pan: panning attenuates the far channel and leaves
             // the centre exactly at unity, so pan=0 is bit-identical to the
             // pre-pan mix. Multipliers are applied before the original sum
@@ -8498,18 +8852,8 @@ impl OpenSynth {
             let signal_c_right = c_right * c_gain * (1.0 + pan_c.min(0.0));
             let signal_noise = noise * (noise_level * noise_level);
             let signal_ring = ring * ring_mod_level;
-            // The sampler already applies the SFZ velocity response, so divide
-            // it back out here and let the voice amplitude apply it once.
-            let velocity_gain =
-                1.0 - self.patch.velocity_to_amp + self.patch.velocity_to_amp * voice.velocity;
-            let sample = if sample_owner_count > 0 {
-                self.sample_scratch
-                    .iter()
-                    .find(|sample| sample.owner == voice.age)
-                    .map(|sample| [sample.left / velocity_gain, sample.right / velocity_gain])
-            } else {
-                None
-            };
+            let sample = sample_frame
+                .map(|sample| [sample.left / velocity_gain, sample.right / velocity_gain]);
             if filter_model_changed {
                 voice.filter = Default::default();
                 voice.filter_ladder = Default::default();
@@ -8565,8 +8909,7 @@ impl OpenSynth {
                 let mut filter2 = [0.0; 2];
                 let mut dry = [0.0; 2];
                 add_routed_source(routes[0], source_a, &mut filter1, &mut filter2, &mut dry);
-                // Osc 1's slot: the sampler layer is that oscillator's sample
-                // source, so it takes the same route as the wavetable content.
+                // Unassigned sample layers retain the original A filter route.
                 if let Some(sample) = sample {
                     add_routed_source(routes[0], sample, &mut filter1, &mut filter2, &mut dry);
                 }
@@ -8790,7 +9133,7 @@ impl OpenSynth {
                 voice.amplitude_stage != EnvStage::Release || voice.amplitude_level > 0.0
             });
         }
-        if sample_owner_count > 0 {
+        if sample_owner_count > 0 || tuned_samples {
             self.prune_sample_owners();
         }
         [left, right]
@@ -9059,8 +9402,48 @@ const fn sync_division_table() -> [f64; 43] {
     table
 }
 
+/// Global sources sampled by each voice along with its current expression.
+struct VoiceModulationSources<'a> {
+    lfos: &'a [LfoRuntime; 10],
+    macros: &'a [f64; 4],
+    extra_macros: &'a [f64; 4],
+    mod_wheel: &'a [f64; 16],
+    step: f64,
+}
+
+impl VoiceModulationSources<'_> {
+    #[inline]
+    fn values(&self, mut mask: u32, voice: &Voice) -> [f64; MOD_SOURCE_TABLE.len()] {
+        let mut values = [0.0; MOD_SOURCE_TABLE.len()];
+        let envelopes = [
+            voice.amplitude_level,
+            voice.filter_level,
+            voice.env3_level,
+            voice.env4_level,
+        ];
+        let pressure = voice.note_expression.pressure.max(voice.channel_pressure);
+        let wheel = self.mod_wheel[voice.channel.min(15) as usize];
+        while mask != 0 {
+            let index = mask.trailing_zeros() as usize;
+            values[index] = modulation_source(
+                MOD_SOURCE_TABLE[index],
+                self.lfos,
+                &envelopes,
+                voice,
+                self.macros,
+                self.extra_macros,
+                pressure,
+                wheel,
+                self.step,
+            );
+            mask &= mask - 1;
+        }
+        values
+    }
+}
+
 /// Pick one modulation source. `lfos` is `[LFO1..LFO10]` and `envelopes` is
-/// `[amp/env1, filter/env2, env3, env4]`, all sampled at the current frame.
+/// `[amp/env1, filter/env2, env3, env4]`, all sampled together by the caller.
 // DSP hot path; a parameter struct would be rebuilt per call.
 #[allow(clippy::too_many_arguments)]
 fn modulation_source(
@@ -9673,6 +10056,29 @@ struct RouteGroup {
     len: u8,
 }
 
+impl RouteGroup {
+    #[inline]
+    fn value(
+        self,
+        route: &CompiledModRoute,
+        sources: &[f64; MOD_SOURCE_TABLE.len()],
+        slew: &mut [f64; MAX_MOD_ROUTES],
+    ) -> f64 {
+        let shaped = shape_mod_value(route.value(sources), route.curve);
+        if route.immediate_slew() {
+            // Preserve each row's target if a live edit enables a slew.
+            for offset in 0..self.len as usize {
+                slew[self.first as usize + offset] = shaped;
+            }
+            shaped
+        } else {
+            let state = &mut slew[self.first as usize];
+            *state = slew_step(*state, shaped, route.slew_up, route.slew_down);
+            *state
+        }
+    }
+}
+
 impl CompiledModRoute {
     /// True when the route reaches its target in one step, so its slew state is
     /// never read back and adjacent identical routes stay identical.
@@ -9703,7 +10109,7 @@ impl CompiledModRoute {
         let mut value = sources[self.source as usize];
         // Bipolar mode centres a unipolar source on zero. Sources that
         // already swing around zero are left as they are.
-        if self.bipolar && !source_is_bipolar(source) {
+        if self.bipolar && !mod_source_is_bipolar(source) {
             value = value * 2.0 - 1.0;
         }
         if let Some(auxiliary) = self.auxiliary {
@@ -9715,16 +10121,6 @@ impl CompiledModRoute {
         }
         value * self.amount
     }
-}
-
-/// Natural polarity of the engine's modulation sources. LFOs, envelopes,
-/// velocity, macros, aftertouch and mod wheel are unipolar; the step sequencer
-/// and the note-relative sources are centred.
-fn source_is_bipolar(source: ModSource) -> bool {
-    matches!(
-        source,
-        ModSource::Step | ModSource::Keytrack | ModSource::PitchBend | ModSource::Timbre
-    )
 }
 
 /// One warp slot with the knob already mapped through its amount curve.

@@ -380,6 +380,40 @@ fn loading_a_then_b_then_a_reproduces_the_same_parameter_set() {
 }
 
 #[test]
+fn replacing_imported_synth_parameters_keeps_host_effects_when_no_override_is_supplied() {
+    let mut project = project();
+    let preset = project
+        .presets
+        .iter_mut()
+        .find(|preset| preset.name == "source")
+        .unwrap();
+    let host_effect = oc_dsl::ast::Effect {
+        label: Some("echo".into()),
+        effect_type: oc_dsl::ast::EffectType::Delay,
+        params: vec![("time".into(), ParamValue::Time(0.33))],
+        bypass: true,
+        sidechain_source: None,
+    };
+    preset.effects.push(host_effect);
+    let original_chain = preset.effects.clone();
+    load_synth_patch_into_project(
+        &mut project,
+        "source",
+        Some("Imported"),
+        vec![("osc.a.level".into(), Some("0.75".into()))],
+        None,
+    )
+    .unwrap();
+    let preset = project
+        .presets
+        .iter()
+        .find(|preset| preset.name == "source")
+        .unwrap();
+    assert_eq!(preset.effects, original_chain);
+    assert_eq!(preset.patch.as_deref(), Some("Imported"));
+}
+
+#[test]
 fn loading_a_full_patch_clears_parameters_it_does_not_declare() {
     let mut project = project();
     let full = vec![

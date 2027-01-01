@@ -11,6 +11,7 @@ import {
 import { store } from "../../stores/project";
 import { PresetEditor } from "../../components/PresetEditor";
 import type { ParamValue, PresetDef } from "../../types/project";
+import type { ExternalPresetImport } from "../../stores/trackApi";
 
 const ownedUndo = createOwnedUndoFixture();
 
@@ -37,10 +38,10 @@ const PRESET: PresetDef = {
   root_note: null,
   extends: null,
   params: [["osc.a.level", { Number: 0.5 }], ["filter.cutoff", { Number: 12000 }]],
-  effects: [],
+  effects: [{ label: "Host delay", effect_type: "Delay", params: [["time", { Number: 0.3 }]] }],
 };
 
-const IMPORT = {
+const IMPORT: ExternalPresetImport = {
   label: "Warm Pad.SerumPreset",
   name: "Warm Pad",
   author: "Test",
@@ -52,7 +53,22 @@ const IMPORT = {
     ["wavetable.file", null],
     ["open_synth_state_file", null],
   ] as [string, string | null][],
-  warnings: [],
+  diagnostics: { warnings: [], omitted: 0 },
+};
+
+const INCOMPLETE: ExternalPresetImport = {
+  ...IMPORT,
+  diagnostics: {
+    warnings: [{
+      class: "mod-dest:test",
+      message: "The destination is unavailable.",
+      kind: "unsupported",
+      activity: "active",
+      scope: "voice_route",
+      count: 2,
+    }],
+    omitted: 1,
+  },
 };
 
 function snapshotWith(presets: PresetDef[] = [PRESET]) {
@@ -205,11 +221,11 @@ describe("LOAD imports external files", () => {
       name: "My Pad",
       params: IMPORT.params,
       replaceSynth: true,
-      effects: [],
       patchLabel: "Warm Pad.SerumPreset",
     });
     await waitFor(() => expect(headerOrigin()).toBe("Warm Pad.SerumPreset"));
     expect(store.project.presets[0].params).toEqual(applyBatch(IMPORT.params));
+    expect(store.project.presets[0].effects).toEqual(PRESET.effects);
     // The workbench renders the imported values, not the previous patch's.
     await waitFor(() => expect(
       view.container.querySelector("[data-param='osc.a.level'] .synth-param-value")?.textContent,
@@ -220,6 +236,55 @@ describe("LOAD imports external files", () => {
     ).toContain("740"));
     // The import is not an audition: nothing is rendered before it loads.
     expect(invokeMock.mock.calls.some(([cmd]) => cmd === "audition_factory_patch")).toBe(false);
+  });
+
+  it("reviews an incomplete conversion before applying the prepared patch", async () => {
+    openDialogMock.mockResolvedValue("/test/Warm Pad.SerumPreset");
+    mockCommands({ import_external_preset: () => INCOMPLETE });
+    const view = await openEditor();
+    fireEvent.click(loadButton(view));
+
+    const review = await screen.findByRole("dialog", { name: "Review preset import" });
+    expect(review.textContent).toContain("The destination is unavailable. (×2)");
+    expect(review.textContent).toContain("Additional findings: 1");
+    expect(writeCalls()).toHaveLength(0);
+    expect(store.project.presets[0].params).toEqual(PRESET.params);
+
+    fireEvent.click(screen.getByRole("button", { name: "Replace preset" }));
+    await waitFor(() => expect(writeCalls()).toHaveLength(1));
+    expect(importCalls()).toHaveLength(1);
+    expect(writeCalls()[0][1]).not.toHaveProperty("effects");
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Review preset import" })).toBeNull());
+  });
+
+  it("cancels a staged import without changing the preset", async () => {
+    openDialogMock.mockResolvedValue("/test/Warm Pad.SerumPreset");
+    mockCommands({ import_external_preset: () => INCOMPLETE });
+    const view = await openEditor();
+    fireEvent.click(loadButton(view));
+    await screen.findByRole("dialog", { name: "Review preset import" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog", { name: "Review preset import" })).toBeNull();
+    expect(writeCalls()).toHaveLength(0);
+    expect(store.project.presets[0]).toEqual(PRESET);
+  });
+
+  it("discards an import review when its preset is no longer selected", async () => {
+    const second = { ...PRESET, name: "Other Pad" };
+    mockCommands({
+      get_project: () => snapshotWith([PRESET, second]),
+      import_external_preset: () => INCOMPLETE,
+    });
+    await store.initProject();
+    openDialogMock.mockResolvedValue("/test/Warm Pad.SerumPreset");
+    const view = await openEditor();
+    fireEvent.click(loadButton(view));
+    await screen.findByRole("dialog", { name: "Review preset import" });
+    selectPreset(view.container, "Other Pad");
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Review preset import" })).toBeNull());
+    expect(writeCalls()).toHaveLength(0);
+    expect(store.project.presets[0].params).toEqual(PRESET.params);
   });
 
   it("reports a corrupt file by name and reason and changes nothing", async () => {

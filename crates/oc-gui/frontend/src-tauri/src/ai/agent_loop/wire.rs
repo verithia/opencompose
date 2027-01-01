@@ -245,35 +245,6 @@ pub fn without_project_ast(result: &Value) -> Value {
     value
 }
 
-/// Device catalog rows as columns: UI labels and ports are not operational.
-pub fn catalog_columns(result: &Value) -> Value {
-    let Some(devices) = result["devices"].as_array() else {
-        return result.clone();
-    };
-    let well_formed = devices.iter().all(|device| {
-        device["id"].is_string()
-            && device["params"]
-                .as_array()
-                .is_some_and(|params| params.iter().all(Value::is_object))
-    });
-    if !well_formed {
-        return result.clone();
-    }
-    json!({
-        "parameter_columns": ["id", "min", "max", "default", "unit", "steps", "curve"],
-        "devices": devices.iter().map(|device| json!({
-            "id": device["id"],
-            "dsl_id": device["dsl_id"],
-            "category": device["category"],
-            "params": device["params"].as_array().into_iter().flatten().map(|param| json!([
-                param["id"], param["min"], param["max"], param["default"],
-                param["unit"], param["steps"], param["curve"],
-            ])).collect::<Vec<_>>(),
-        })).collect::<Vec<_>>(),
-        "ui_metadata_omitted": true,
-    })
-}
-
 /// A result over the send cap becomes a preview with the fields a model needs
 /// to act on it, and the id `read_toolcall` pages. Returns the text to send and
 /// whether the full text has to be kept for paging.
