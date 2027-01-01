@@ -8,7 +8,9 @@
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
-pub use oc_audio::wav::{broadcast_time_reference, open_file_reader, open_reader};
+pub use oc_audio::wav::{
+    broadcast_time_reference, open_file_reader, open_reader, read_stereo_window,
+};
 pub use oc_dsl::ast::SampleFormat;
 
 /// Mono 16-bit WAV bytes. Small inline clips (a listen-only copy for a model)
@@ -185,54 +187,6 @@ impl<R: Read + Seek> PcmWavConversion<R> {
     pub fn into_inner(self) -> R {
         self.source.into_inner()
     }
-}
-
-/// Read interleaved stereo from an already-open WAV, duplicating a mono source.
-pub fn read_stereo_window(
-    source: &mut hound::WavReader<impl Read + Seek>,
-    frames: std::ops::Range<usize>,
-) -> Result<Vec<f32>, String> {
-    let spec = source.spec();
-    let channels = usize::from(spec.channels);
-    if !matches!(channels, 1 | 2)
-        || frames.start > frames.end
-        || frames.end > source.duration() as usize
-    {
-        return Err("The WAV window requires one or two channels and valid frame bounds".into());
-    }
-    source
-        .seek(frames.start as u32)
-        .map_err(|error| error.to_string())?;
-    let samples = frames.len() * channels;
-    let mut output = Vec::with_capacity(frames.len() * 2);
-    let mut push = |value| {
-        output.push(value);
-        if channels == 1 {
-            output.push(value);
-        }
-    };
-    match spec.sample_format {
-        hound::SampleFormat::Float => {
-            for sample in source.samples::<f32>().take(samples) {
-                push(sample.map_err(|error| error.to_string())?);
-            }
-        }
-        hound::SampleFormat::Int => {
-            let magnitude = spec
-                .bits_per_sample
-                .checked_sub(1)
-                .and_then(|shift| 1_u64.checked_shl(u32::from(shift)))
-                .ok_or("invalid WAV sample width")?;
-            let scale = 1.0 / magnitude as f32;
-            for sample in source.samples::<i32>().take(samples) {
-                push(sample.map_err(|error| error.to_string())? as f32 * scale);
-            }
-        }
-    }
-    if output.len() != frames.len() * 2 {
-        return Err("The WAV ended before the requested window".into());
-    }
-    Ok(output)
 }
 
 /// Write interleaved stereo f32 samples to a 16-bit WAV file.

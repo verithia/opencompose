@@ -49,3 +49,9 @@ engine, plugin-host or GUI crates.
 ## API
 
 [`api/oc_audio/`](../api/oc_audio/index.html).
+
+## Stereo WAV windows
+
+`wav::read_stereo_window` reads a half-open range of frames from an open WAV
+reader. It duplicates mono to stereo, preserves the original rate and rejects
+short reads. Region playback and the engine's resampling path share this reader.
