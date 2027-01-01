@@ -3150,7 +3150,7 @@ mod tests {
             output.extend(id);
             output.extend((bytes.len() as u32).to_be_bytes());
             output.extend(bytes);
-            if bytes.len() % 2 != 0 {
+            if !bytes.len().is_multiple_of(2) {
                 output.push(0);
             }
         }
