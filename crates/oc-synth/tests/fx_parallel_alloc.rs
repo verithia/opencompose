@@ -81,11 +81,10 @@ fn independent_voice_sends_render_without_heap_operations() {
     rack.set_param("gain3", 1.0);
     let mut routing = VoiceFxRouting::default();
     routing.sources[0].sends = [0.7, 0.3];
-    let mut synth = OpenSynth::new(SynthPatch {
+    let mut patch = SynthPatch {
         source_filter_routes: Some([SourceFilterRoute::default(); 5]),
         voice_fx_routing: Some(routing),
         fx: vec![rack],
-        macros: [0.5; 8],
         mod_routes: vec![ModRoute {
             source: ModSource::Macro1,
             destination: ModDestination::VoiceSend(VoiceSendTarget::from_indices(0, 0).unwrap()),
@@ -93,7 +92,9 @@ fn independent_voice_sends_render_without_heap_operations() {
             ..ModRoute::default()
         }],
         ..SynthPatch::default()
-    });
+    };
+    patch.macros[0] = 0.5;
+    let mut synth = OpenSynth::new(patch);
     synth.prepare_live_parameters(48_000);
     let mut output = [0.0; 2048];
     let operations = oc_test_support::operations(|| {
