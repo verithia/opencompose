@@ -63,6 +63,8 @@ use self::lfo_point_modulation::{LfoPointModulation, PointOffsets};
 mod macro_modulation;
 pub use macro_modulation::{MacroRouteError, MacroRouteGraph};
 mod matrix_targets;
+mod note_ratio;
+pub use self::note_ratio::NoteRatioPitch;
 mod note_window;
 mod preview;
 mod sub_osc;
@@ -1007,6 +1009,7 @@ pub enum ModDestination {
     Lfo10Rate,
     LfoPointBus(u8),
     VoiceSend(VoiceSendTarget),
+    OscillatorHzOffset(u8),
     FilterOutputLevel,
     Filter2OutputLevel,
     Macro1Value,
@@ -1025,7 +1028,10 @@ pub enum ModDestination {
 
 impl ModDestination {
     fn is_source_backed(self) -> bool {
-        matches!(self, Self::LfoPointBus(_) | Self::VoiceSend(_))
+        matches!(
+            self,
+            Self::LfoPointBus(_) | Self::VoiceSend(_) | Self::OscillatorHzOffset(_)
+        )
     }
 
     fn writes_clamped_voice_control(self) -> bool {
@@ -1064,6 +1070,7 @@ impl ModDestination {
                 | Self::SubPan
                 | Self::NoisePan
                 | Self::VoiceSend(_)
+                | Self::OscillatorHzOffset(_)
         )
     }
 }
@@ -1784,6 +1791,9 @@ pub struct SynthPatch {
     /// A wavetable oscillator can use MIDI note zero as its fixed pitch reference.
     #[serde(default = "default_oscillator_pitch_track")]
     pub oscillator_pitch_track: [bool; 3],
+    /// Retained ratio and frequency offset for each wavetable oscillator.
+    #[serde(default, skip_serializing_if = "note_ratio::no_note_ratio_pitch")]
+    pub note_ratio_pitch: [Option<NoteRatioPitch>; 3],
     pub ring_mod_level: f64,
     pub sub_level: f64,
     /// Sub oscillator transpose in semitones, with a default of -12.
@@ -2064,6 +2074,7 @@ impl Default for SynthPatch {
             oscillator_c_stereo_width: schema_dsp_default("osc.c.width"),
             oscillator_velocity_zones: None,
             oscillator_pitch_track: default_oscillator_pitch_track(),
+            note_ratio_pitch: [None; 3],
             ring_mod_level: schema_dsp_default("ring.level"),
             sub_level: schema_dsp_default("sub.level"),
             sub_semitones: -12.0,
@@ -7895,6 +7906,7 @@ impl OpenSynth {
             // Pre-scale units so the voice loop is a plain multiply-add.
             let scale = match route.destination {
                 ModDestination::FilterCutoff | ModDestination::Filter2Cutoff => 11.4,
+                ModDestination::OscillatorHzOffset(_) => NoteRatioPitch::MAX_HZ_OFFSET,
                 ModDestination::FilterOutputLevel | ModDestination::Filter2OutputLevel => {
                     FILTER_OUTPUT_LEVEL.max - FILTER_OUTPUT_LEVEL.min
                 }
@@ -9193,6 +9205,13 @@ impl OpenSynth {
                             ModDestination::OscillatorCDetune => {
                                 oscillator_modulation.detune[2] += value
                             }
+                            ModDestination::OscillatorHzOffset(slot) => {
+                                if let Some(offset) =
+                                    oscillator_modulation.hz.get_mut(slot as usize)
+                                {
+                                    *offset += value;
+                                }
+                            }
                             // Global routes run before the voice matrix.
                             ModDestination::Macro1Value
                             | ModDestination::Macro2Value
@@ -9410,7 +9429,19 @@ impl OpenSynth {
                         self.oscillator_c_ratio,
                     )
                 };
-            let increment_b = oscillator_b_base * oscillator_b_ratio * inv_sr;
+            let frequency = |slot: usize, note_hz, semitone_ratio| {
+                if let Some(pitch) = self.patch.note_ratio_pitch[slot]
+                    && waveforms[slot] == Waveform::Wavetable
+                {
+                    pitch.frequency(note_hz, oscillator_modulation.hz[slot], sr)
+                } else {
+                    note_hz * semitone_ratio
+                }
+            };
+            let oscillator_a_hz = frequency(0, oscillator_a_base, oscillator_a_ratio);
+            let oscillator_b_hz = frequency(1, oscillator_b_base, oscillator_b_ratio);
+            let oscillator_c_hz = frequency(2, oscillator_c_base, oscillator_c_ratio);
+            let increment_b = oscillator_b_hz * inv_sr;
             let sub_ratio = if sub_pitch == 0.0 && sub_fine == 0.0 {
                 self.sub_ratio
             } else {
@@ -9423,7 +9454,7 @@ impl OpenSynth {
             self.last_sub_increment = increment_sub;
             // Oscillator C follows B's single-phase path (no per-oscillator
             // unison stack), but still uses the quality oversampling factor.
-            let increment_c = oscillator_c_base * oscillator_c_ratio * inv_sr;
+            let increment_c = oscillator_c_hz * inv_sr;
             // The sampler already applies the SFZ velocity response, so divide
             // it back out here and let the voice amplitude apply it once.
             let velocity_gain =
@@ -9621,7 +9652,7 @@ impl OpenSynth {
                     0.0
                 };
                 for (oscillator, &ratio) in ratios_a[..unison_voices].iter().enumerate() {
-                    let detuned = oscillator_a_base * oscillator_a_ratio * ratio * inv_sr;
+                    let detuned = oscillator_a_hz * ratio * inv_sr;
                     // Every sync slot scales this shared increment.
                     let increment = (detuned * warp_a_params.sync_factor).min(1.0);
                     let step = increment * inv_oversampling;
@@ -9708,7 +9739,7 @@ impl OpenSynth {
                     );
                     let inv_oversampling = 1.0 / oversampling as f64;
                     for (unison, &ratio) in ratios_b[..b_count].iter().enumerate() {
-                        let detuned = oscillator_b_base * oscillator_b_ratio * ratio * inv_sr;
+                        let detuned = oscillator_b_hz * ratio * inv_sr;
                         let increment = (detuned * warp_b_params.sync_factor).min(1.0);
                         let step = increment * inv_oversampling;
                         let oscillator_phase = if unison == 0 {
@@ -9765,7 +9796,7 @@ impl OpenSynth {
                     // A detune route keeps the inaudible stack advancing at its
                     // effective pitch. The fixed layout retains its idle clock.
                     let increment = if b_layout.is_some() {
-                        oscillator_b_base * oscillator_b_ratio * ratios_b[0] * inv_sr
+                        oscillator_b_hz * ratios_b[0] * inv_sr
                     } else {
                         increment_b
                     };
@@ -9774,7 +9805,7 @@ impl OpenSynth {
                         .iter_mut()
                         .zip(&ratios_b[1..b_count])
                     {
-                        let step = oscillator_b_base * oscillator_b_ratio * ratio * inv_sr;
+                        let step = oscillator_b_hz * ratio * inv_sr;
                         *phase = (*phase + step).fract();
                     }
                 }
@@ -9818,7 +9849,7 @@ impl OpenSynth {
                     );
                     let inv_oversampling = 1.0 / oversampling as f64;
                     for (unison, &ratio) in ratios_c[..c_count].iter().enumerate() {
-                        let detuned = oscillator_c_base * oscillator_c_ratio * ratio * inv_sr;
+                        let detuned = oscillator_c_hz * ratio * inv_sr;
                         let increment = (detuned * warp_c_params.sync_factor).min(1.0);
                         let step = increment * inv_oversampling;
                         let oscillator_phase = if unison == 0 {
@@ -9871,7 +9902,7 @@ impl OpenSynth {
                     c_right *= scale_c;
                 } else if !FIXED {
                     let increment = if c_layout.is_some() {
-                        oscillator_c_base * oscillator_c_ratio * ratios_c[0] * inv_sr
+                        oscillator_c_hz * ratios_c[0] * inv_sr
                     } else {
                         increment_c
                     };
@@ -9880,7 +9911,7 @@ impl OpenSynth {
                         .iter_mut()
                         .zip(&ratios_c[1..c_count])
                     {
-                        let step = oscillator_c_base * oscillator_c_ratio * ratio * inv_sr;
+                        let step = oscillator_c_hz * ratio * inv_sr;
                         *phase = (*phase + step).fract();
                     }
                 }

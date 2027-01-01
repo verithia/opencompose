@@ -106,6 +106,9 @@ impl SynthPatch {
                     "sample sources require a native state document, not numeric export".into(),
                 );
             }
+            if p.note_ratio_pitch.iter().any(Option::is_some) {
+                return Err("note-source ratio pitch requires a native state document".into());
+            }
             if p.lfo_rate_states.iter().any(Option::is_some) {
                 return Err("LFO rate state requires a native state document".into());
             }
@@ -692,6 +695,22 @@ pub(super) fn validate_signal_patch(p: &SynthPatch) -> Result<(), String> {
             if p.lfo_point_assignment(bus).is_none())
     }) {
         return Err("LFO point route needs an assigned bus".into());
+    }
+    if p.note_ratio_pitch
+        .iter()
+        .flatten()
+        .any(|state| !state.is_valid())
+    {
+        return Err("invalid note-source ratio pitch".into());
+    }
+    if p.mod_routes.iter().any(|route| {
+        matches!(
+            route.destination,
+            super::ModDestination::OscillatorHzOffset(slot)
+                if p.note_ratio_pitch.get(slot as usize).is_none_or(Option::is_none)
+        )
+    }) {
+        return Err("oscillator Hz offset route needs note-source ratio pitch".into());
     }
     if p.voice_fx_routing.is_none()
         && p.mod_routes

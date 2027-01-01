@@ -601,6 +601,11 @@ How the mapping behaves:
 - Rack modulation uses the highest current envelope value across active
   voices. Routes to an effect’s output level add their offsets in the fader
   coordinate before it is squared to obtain linear gain.
+- Imported note-source Ratio mode on wavetable oscillators retains the saved
+  multiplier and adds the saved and modulated frequency offsets in Hz.
+  Oscillator pitch dependencies and live ratio shaping produce import
+  diagnostics. When the resulting frequency is negative, playback approximates
+  it with the corresponding positive frequency and forward phase.
 - Reverb uses the OpenSynth algorithm and applies the mapped pre-delay where
   available. Imported size routes modulate the decay through the rack's
   0–1 size control. The render reserves room for the longest decay whenever

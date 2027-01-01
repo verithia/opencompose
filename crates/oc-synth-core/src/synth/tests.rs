@@ -10702,6 +10702,63 @@ fn voice_level_and_filter_wet_destinations_have_stable_ids_and_modulate_audio() 
 }
 
 #[test]
+fn note_ratio_pitch_applies_the_same_hz_excursion_across_notes() {
+    const RATE: u32 = 48_000;
+    let mut patch = SynthPatch {
+        note_ratio_pitch: [NoteRatioPitch::new(4.0, 0.0), None, None],
+        oscillator_a_waveform: Waveform::Wavetable,
+        oscillator_a_wavetable_position: 0.0,
+        oscillator_a_semitones: 12.0,
+        filter_wet: 0.0,
+        unison_voices: 1,
+        mod_routes: vec![ModRoute {
+            source: ModSource::Macro1,
+            destination: ModDestination::OscillatorHzOffset(0),
+            amount: 0.09,
+            bipolar: true,
+            ..ModRoute::default()
+        }],
+        ..SynthPatch::default()
+    };
+    for note in [48, 60, 72] {
+        for (macro_value, hz_offset) in [(0.0, -90.0), (0.5, 0.0), (1.0, 90.0)] {
+            patch.macros[0] = macro_value;
+            let mut synth = OpenSynth::new(patch.clone());
+            synth.note_on(0, note, 96);
+            for _ in 0..4800 {
+                synth.next_stereo(RATE);
+            }
+            let mut previous = synth.next_stereo(RATE)[0];
+            let mut crossings = 0;
+            for _ in 0..RATE / 2 {
+                let current = synth.next_stereo(RATE)[0];
+                if previous <= 0.0 && current > 0.0 {
+                    crossings += 1;
+                }
+                previous = current;
+            }
+            let measured = 2.0 * f64::from(crossings);
+            let expected = 4.0 * 440.0 * 2f64.powf((f64::from(note) - 69.0) / 12.0) + hz_offset;
+            assert!(
+                (measured - expected).abs() <= 2.0,
+                "{note} {macro_value}: {measured}, expected {expected}"
+            );
+        }
+    }
+
+    let pitch = NoteRatioPitch::new(1.0, -100.0).unwrap();
+    assert_eq!(pitch.frequency(90.0, 0.0, f64::from(RATE)), 10.0);
+    assert_eq!(pitch.frequency(100.0, 0.0, f64::from(RATE)), 0.0);
+    assert_eq!(pitch.frequency(110.0, 0.0, f64::from(RATE)), 10.0);
+    let high = NoteRatioPitch::new(64.0, 1000.0).unwrap();
+    assert_eq!(high.frequency(10_000.0, 0.0, f64::from(RATE)), 24_000.0);
+    assert_eq!(
+        mod_destination_value(ModDestination::OscillatorHzOffset(0)),
+        None
+    );
+}
+
+#[test]
 fn configurable_pitch_mod_range_matches_stacked_routes_and_supports_negative_depths() {
     let measure_freq = |patch: SynthPatch| -> f64 {
         let mut synth = OpenSynth::new(patch);

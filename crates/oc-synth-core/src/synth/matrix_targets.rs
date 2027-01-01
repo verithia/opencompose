@@ -121,6 +121,7 @@ impl ModDestination {
 pub(super) struct OscillatorModulation {
     pub pitch: [f64; 3],
     pub fine: [f64; 3],
+    pub hz: [f64; 3],
     pub pan: [f64; 3],
     pub detune: [f64; 3],
 }

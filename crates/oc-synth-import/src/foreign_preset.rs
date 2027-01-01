@@ -47,8 +47,8 @@ use oc_synth_core::synth::{
     CustomWavetable, FilterMode, FilterRouting, FxModRoute, FxParam, LFO_POINT_BUSES,
     LfoPointAssignment, LfoPointAxis, LfoRateState, LfoSettings, LfoShape, LfoShapeType,
     LfoSyncGrid, MacroRouteError, MacroRouteGraph, ModDestination, ModRoute, ModSource,
-    SourceFilterRoute, SourceFilterTarget, SubShape, SynthFx, SynthFxType, SynthPatch,
-    VoiceFxRoute, VoiceFxRouting, VoiceOutput, VoiceSendTarget, WarpMode, Waveform,
+    NoteRatioPitch, SourceFilterRoute, SourceFilterTarget, SubShape, SynthFx, SynthFxType,
+    SynthPatch, VoiceFxRoute, VoiceFxRouting, VoiceOutput, VoiceSendTarget, WarpMode, Waveform,
     macro_mod_source, mod_source_is_bipolar, modulation_auxiliary_depth,
 };
 use oc_synth_fx::{MAX_SYNTH_FX, RackFilterCutoff};
@@ -867,6 +867,65 @@ impl ForeignPreset {
             patch.legato = true;
         }
 
+        for (slot, oscillator) in [osc_a, osc_b, osc_c].into_iter().enumerate() {
+            if plain_str(oscillator, "kParamPitchMode") != Some("Ratio") {
+                continue;
+            }
+            let context = ImportContext {
+                kind: ImportWarningKind::Unsupported,
+                scope: ImportScope::Oscillator,
+                activity: oscillator_activity(oscillator, slot == 0),
+            };
+            if !osc_mode(oscillator, slot)
+                .is_some_and(|(kind, _)| matches!(kind, "Oscillator" | "WTOsc"))
+            {
+                diagnostics.record(
+                    "oscillator-pitch-ratio:source-engine",
+                    "Note-source ratio pitch is available for wavetable oscillators.",
+                    context,
+                );
+                continue;
+            }
+            // An omitted source selects the played note. Other selections can
+            // take their pitch from another oscillator or a fixed frequency.
+            if plain_num(oscillator, "kParamPitchSource").is_some_and(|source| source != 4.0) {
+                diagnostics.record(
+                    "oscillator-pitch-ratio:source",
+                    "Oscillator ratio pitch requires the note as its pitch source; the selected dependency is unavailable.",
+                    context,
+                );
+                continue;
+            }
+            let bounds = |key: &str, default, min, max| {
+                let raw = oscillator
+                    .and_then(|module| module.get("plainParams"))
+                    .and_then(|params| params.get(key));
+                match raw {
+                    None => Some(default),
+                    Some(raw) => raw.as_f64().filter(|value| (min..=max).contains(value)),
+                }
+            };
+            let depth = NoteRatioPitch::MAX_HZ_OFFSET;
+            let pitch = bounds("kParamPitchRatio", 1.0, -1.0, 64.0)
+                .zip(bounds("kParamHzOffset", 0.0, -depth, depth))
+                .and_then(|(control, offset)| {
+                    let ratio = if control < 1.0 {
+                        (control - 1.0).exp2()
+                    } else {
+                        control
+                    };
+                    NoteRatioPitch::new(ratio, offset)
+                });
+            if pitch.is_none() {
+                diagnostics.record(
+                    "oscillator-pitch-ratio:range",
+                    "The saved ratio or Hz offset is outside the supported range; the oscillator uses its standard pitch controls.",
+                    context,
+                );
+            }
+            patch.note_ratio_pitch[slot] = pitch;
+        }
+
         // ---- modulation matrix (all 64 slots) ----------------------------
         // `SynthPatch::default` pre-fills 64 inert routes so old documents keep
         // their slot count; replace them with only the routes this preset
@@ -1024,8 +1083,26 @@ impl ForeignPreset {
                 mapped_samples[index]
                     && source_mode.is_some_and(|kind| route.targets_sample_level(index, kind))
             });
+            if matches!(destination_module, "Oscillator" | "WTOsc")
+                && destination_param == "kParamPitchRatio"
+            {
+                diagnostics.record(
+                    format!("mod-dest:{destination_module}.kParamPitchRatio"),
+                    "Live ratio shaping requires the source oscillator's ratio control law; the saved note ratio is retained where supported.",
+                    context,
+                );
+                continue;
+            }
+            let hz_slot = oscillator_slot.filter(|&slot| {
+                family_matches
+                    && matches!(destination_module, "Oscillator" | "WTOsc")
+                    && destination_param == "kParamHzOffset"
+                    && patch.note_ratio_pitch[slot].is_some()
+            });
             let destination = if let Some(bus) = lfo_point_bus {
                 Some(ModDestination::LfoPointBus(bus as u8))
+            } else if let Some(slot) = hz_slot {
+                Some(ModDestination::OscillatorHzOffset(slot as u8))
             } else if let Some(index) = sample_level {
                 oscillator_level_destination(index as i64)
             } else {
@@ -6287,6 +6364,116 @@ mod tests {
         assert!((chorus.param("depth").unwrap() - 0.5).abs() < 1e-9);
         assert!((chorus.param("feedback").unwrap() - 0.2).abs() < 1e-9);
         assert!((chorus.param("mix").unwrap() - 0.4).abs() < 1e-9);
+    }
+
+    #[test]
+    fn note_ratio_import_preserves_hz_route_and_reports_unsupported_pitch_controls() {
+        use oc_dsl::ast::ParamValue;
+        let data = json!({
+            "Oscillator0": {"WTOsc0": {"plainParams": {}}, "plainParams": {
+                "kParamPitchMode": "Ratio", "kParamPitchRatio": 4.0, "kParamPitchSource": 4,
+                "kParamHzOffset": 10.0
+            }},
+            "Oscillator1": {"WTOsc1": {"plainParams": {}}, "plainParams": {
+                "kParamEnable": 1, "kParamPitchMode": "Ratio", "kParamPitchSource": 2
+            }},
+            "ModSlot0": {
+                "source": [25, 0], "destModuleID": 0, "destModuleTypeString": "Oscillator",
+                "destModuleParamName": "kParamHzOffset",
+                "plainParams": {"kParamAmount": 9.0, "kParamBipolar": 1}
+            },
+            "ModSlot1": {
+                "source": [25, 0], "destModuleID": 0, "destModuleTypeString": "Oscillator",
+                "destModuleParamName": "kParamPitchRatio", "plainParams": {"kParamAmount": 50.0}
+            }
+        });
+        let mut diagnostics = ImportDiagnostics::default();
+        let patch = synthetic_preset(data.clone()).to_synth_patch_diagnosed(None, &mut diagnostics);
+        assert_eq!(
+            patch.note_ratio_pitch,
+            [NoteRatioPitch::new(4.0, 10.0), None, None]
+        );
+        assert_eq!(patch.mod_routes.len(), 1);
+        assert_eq!(
+            patch.mod_routes[0].destination,
+            ModDestination::OscillatorHzOffset(0)
+        );
+        assert_eq!(patch.mod_routes[0].amount, 0.09);
+        assert!(patch.mod_routes[0].bipolar);
+        for class in [
+            "oscillator-pitch-ratio:source",
+            "mod-dest:Oscillator.kParamPitchRatio",
+        ] {
+            assert!(
+                diagnostics
+                    .warnings()
+                    .iter()
+                    .any(|warning| warning.class == class)
+            );
+        }
+        let restored: SynthPatch =
+            serde_json::from_value(serde_json::to_value(&patch).unwrap()).unwrap();
+        assert_eq!(restored.note_ratio_pitch, patch.note_ratio_pitch);
+        assert_eq!(
+            restored.mod_routes[0].destination,
+            patch.mod_routes[0].destination
+        );
+
+        let source = synthetic_preset(data.clone());
+        let root =
+            oc_test_support::temp_dir("opencompose-synth-import", "source-backed-note-ratio");
+        let file = "fixture.SerumPreset";
+        std::fs::write(root.join(file), source.to_vst3_state().unwrap()).unwrap();
+        let mut edited = patch.clone();
+        edited.mod_routes[0].amount = 0.0;
+        assert!(
+            edited
+                .to_ocp_params()
+                .unwrap_err()
+                .contains("note-source ratio")
+        );
+        let mut project = edited.to_project_params().unwrap();
+        assert!(!project.iter().any(|(key, _)| key == "mod.1.destination"));
+        project.push(("serum_file".into(), ParamValue::String(file.into())));
+        let reopened = crate::load_project_patch(&project, Some(&root)).unwrap();
+        assert_eq!(reopened.note_ratio_pitch, patch.note_ratio_pitch);
+        assert_eq!(
+            reopened.mod_routes[0].destination,
+            patch.mod_routes[0].destination
+        );
+        assert_eq!(reopened.mod_routes[0].amount, 0.0);
+
+        let mut without_source = data.clone();
+        without_source["Oscillator0"]["plainParams"]
+            .as_object_mut()
+            .unwrap()
+            .remove("kParamPitchSource");
+        let default_source = synthetic_preset(without_source).to_synth_patch(None);
+        assert_eq!(default_source.note_ratio_pitch, patch.note_ratio_pitch);
+
+        for (field, value) in [
+            ("kParamPitchRatio", Value::Null),
+            ("kParamPitchRatio", json!(65.0)),
+            ("kParamHzOffset", json!(1000.5)),
+        ] {
+            let mut invalid = data.clone();
+            invalid["Oscillator0"]["plainParams"][field] = value;
+            let mut diagnostics = ImportDiagnostics::default();
+            let patch = synthetic_preset(invalid).to_synth_patch_diagnosed(None, &mut diagnostics);
+            assert_eq!(patch.note_ratio_pitch[0], None);
+            assert!(
+                !patch
+                    .mod_routes
+                    .iter()
+                    .any(|route| { route.destination == ModDestination::OscillatorHzOffset(0) })
+            );
+            assert!(
+                diagnostics
+                    .warnings()
+                    .iter()
+                    .any(|warning| { warning.class == "oscillator-pitch-ratio:range" })
+            );
+        }
     }
 
     #[test]
