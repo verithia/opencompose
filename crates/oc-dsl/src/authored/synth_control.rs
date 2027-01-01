@@ -110,10 +110,7 @@ impl SynthControl {
         if self.options.is_empty() {
             return None;
         }
-        let id = self.native(value).or_else(|| match value {
-            Value::Text(text) | Value::Symbol(text) => text.parse::<f64>().ok(),
-            _ => None,
-        })?;
+        let id = self.native(value)?;
         // The synth rounds discrete values before looking up their mode.
         let option = self
             .options
@@ -155,8 +152,11 @@ impl SynthControl {
                             && (self.domain.min..=self.domain.max).contains(n))
             );
         }
-        // The loader owns textual enum spellings, including imported patches.
-        (self.kind == SynthValueKind::Enum && matches!(value, Value::Text(_) | Value::Symbol(_)))
+        // Rack type names belong to the loader. Enumerated schema options
+        // must resolve here so playback cannot silently ignore a symbol.
+        (self.kind == SynthValueKind::Enum
+            && self.options.is_empty()
+            && matches!(value, Value::Text(_) | Value::Symbol(_)))
             || self.native(value).is_some()
     }
 
@@ -165,6 +165,17 @@ impl SynthControl {
     pub fn native(&self, value: &Value) -> Option<f64> {
         let native = match (self.unit, value) {
             (_, Value::Number(n)) => *n,
+            (_, Value::Text(label) | Value::Symbol(label)) if !self.options.is_empty() => {
+                let label = label.trim();
+                label.parse::<f64>().ok().or_else(|| {
+                    let mut matching = self
+                        .options
+                        .iter()
+                        .filter(|o| o.label.eq_ignore_ascii_case(label));
+                    let first = matching.next()?;
+                    matching.next().is_none().then_some(first.id as f64)
+                })?
+            }
             (_, Value::Level(Level::Percent(n))) if (0.0..=100.0).contains(n) => {
                 self.domain.denormalize_linear(*n / 100.)?
             }

@@ -75,7 +75,8 @@ pub struct PlacementOrigin {
     pub passes: Vec<Pass>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PlacementKind {
     Instrument,
     Sample,

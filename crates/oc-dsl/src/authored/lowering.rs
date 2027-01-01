@@ -7,6 +7,11 @@ use contributions::ContributionMap;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+pub use placement_processing::{
+    PlacementProcessing, PlacementProcessingField, PlacementProcessingReport,
+};
+mod placement_processing;
+
 pub use lanes::{AutomationRead, AutomationReadOwner, AutomationScoreSlot};
 
 /// A disconnected audio output still owns its MIDI performance and can
@@ -45,6 +50,8 @@ pub enum LowerError {
     Limit,
     #[error("cannot play {owner}: {form}")]
     NotYetPlayable { owner: String, form: PlaybackGap },
+    #[error("{0}")]
+    PlacementProcessing(PlacementProcessingReport),
     #[error(transparent)]
     Window(#[from] WindowError),
     #[error(transparent)]
@@ -170,7 +177,7 @@ pub struct Schedule<'a> {
     names: BTreeMap<String, PerformanceId>,
     occurrences: Vec<Occurrence<'a>>,
     horizon: Rational,
-    placement_processing_gap: Option<&'a str>,
+    placement_processing: PlacementProcessingReport,
     budget: Budget,
     /// Performances whose events and score fragments come from a cache.
     reused: BTreeMap<PerformanceId, Arc<cache::Fragment>>,
@@ -546,7 +553,7 @@ impl Project {
             names: BTreeMap::new(),
             occurrences: Vec::new(),
             horizon: Rational::zero(),
-            placement_processing_gap: None,
+            placement_processing: PlacementProcessingReport::default(),
             budget: Budget {
                 work: limits.max_index_entries,
                 payload: limits.document.max_decoded_bytes,
@@ -639,7 +646,7 @@ impl Project {
                 }
                 plan.horizon = plan.horizon.max(end);
                 if processing_gap {
-                    plan.placement_processing_gap.get_or_insert(&clip.name);
+                    plan.placement_processing.record(row, p, clip);
                 }
                 let input = |instrument| PerformanceInput {
                     placement: p,

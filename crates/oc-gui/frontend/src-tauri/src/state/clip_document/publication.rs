@@ -223,10 +223,15 @@ impl AppStateInner {
         let structured = same_gap.is_some();
         if let Some(same_gap) = same_gap
             && let Some(gap) = &next.document.playback_gap
-            && !current
-                .playback_gap
-                .as_ref()
-                .is_some_and(|old| same_gap(old, gap))
+            && !current.playback_gap.as_ref().is_some_and(|old| {
+                // Editing an earlier declaration may shift a diagnostic's byte range.
+                // Placement identity and the unsupported fields govern all structured edits.
+                if old.placements.is_empty() && gap.placements.is_empty() {
+                    same_gap(old, gap)
+                } else {
+                    old.same_cause(gap)
+                }
+            })
         {
             return Err(Issue::refusal("clip.playback", gap.message.clone()));
         }
@@ -242,6 +247,7 @@ impl AppStateInner {
             if let Some(session) = &mut next.document.session {
                 session.rebind(fresh, &next.document.project);
             }
+            next.refresh_placement_fields();
             next.score = None;
         }
         let mut idle_trims = Batch::default();

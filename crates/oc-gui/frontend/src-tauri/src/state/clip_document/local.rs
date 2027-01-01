@@ -640,6 +640,57 @@ impl Candidate {
                 Arc::new(snapshot)
             });
         }
+        self.refresh_placement_fields();
+    }
+
+    /// Local edits and formatting-only rebinds retain identity but replace the byte map.
+    pub(super) fn refresh_placement_fields(&mut self) {
+        if let Some(gap) = &mut self.document.playback_gap
+            && !gap.placements.is_empty()
+        {
+            let Some(snapshot) = self
+                .document
+                .session
+                .as_ref()
+                .and_then(|s| s.snapshot.as_ref())
+            else {
+                gap.placement_fields.clear();
+                return;
+            };
+            let reader = &snapshot.reader;
+            let rows: std::collections::BTreeMap<_, _> = self
+                .document
+                .project
+                .tracks
+                .iter()
+                .enumerate()
+                .map(|(index, row)| (row.id, index))
+                .collect();
+            gap.placement_fields = gap
+                .placements
+                .iter()
+                .flat_map(|item| {
+                    let line = rows.get(&item.row_id).and_then(|&index| {
+                        let row = &self.document.project.tracks[index];
+                        let slot = row
+                            .placements
+                            .iter()
+                            .position(|p| p.id == item.placement_id)?;
+                        let source = reader.project().tracks.get(index)?.placements.get(slot)?;
+                        reader.line_span(source.id.0)
+                    });
+                    item.fields.iter().filter_map(move |&field| {
+                        let span = field.span(reader.text(), line?)?;
+                        Some(super::PlacementFieldLocation {
+                            placement_id: item.placement_id,
+                            field,
+                            start: span.start(),
+                            end: span.end(),
+                        })
+                    })
+                })
+                .collect();
+        }
     }
 
     /// Typed editor and tool actions describe the changed declaration and
@@ -888,6 +939,7 @@ impl Candidate {
             unchanged: retained.is_some(),
             retains_playback: retained.is_some() || retains_playback,
         });
+        next.refresh_placement_fields();
         Some(Ok(next))
     }
 }

@@ -416,7 +416,6 @@ pub enum PlaybackGap {
     LfoClock,
     LfoHold,
     LfoOffset,
-    PlacementProcessing,
     ClipSource,
     VocalSourceWindow,
     ClipExpression,
@@ -459,7 +458,6 @@ impl std::fmt::Display for PlaybackGap {
             Self::VocalSourceWindow => {
                 "vocal processing requires one untrimmed source window per take and at most one harmony"
             }
-            Self::PlacementProcessing => "placement processing",
             Self::LfoSettings => "automation LFO settings",
             Self::LfoPhase => "automation LFO phase",
             Self::LfoRandom => "automation LFO random policy",

@@ -154,17 +154,22 @@ pub fn render(
         .map_err(anyhow::Error::msg)?;
     diagnostics::require_valid(&authored::validation::validate_with(&document, &caps))?;
     let mut bounce_taps = None;
+    let mut bounce_scope = None;
     let has_sampler = authored_routes::has_sfz_samplers(&document.project);
     let (score, stem_groups, contributions) = match purpose {
         RenderPurpose::Bounce(name) => {
             let rows = &document.project.tracks;
             let index = named_row(rows.iter().map(|t| t.name.as_str()), name)?;
-            let export = document
+            let row = rows[index].id;
+            let scope = document
                 .project
-                .lower_with_contributions_and_capabilities(&caps)?;
-            let print = export
-                .into_row_print(rows[index].id)
+                .row_print_scope(row, &caps)
                 .with_context(|| format!("Cannot bounce track '{name}'"))?;
+            let export = scope.lower_with_contributions_and_capabilities(&caps)?;
+            let print = export
+                .into_row_print(row)
+                .with_context(|| format!("Cannot bounce track '{name}'"))?;
+            bounce_scope = Some(scope);
             bounce_taps = Some(print.taps);
             (print.score, None, None)
         }
@@ -208,7 +213,7 @@ pub fn render(
     } else {
         SamplerPreflight {
             missing_sfz_samples: authored_routes::missing_sfz_samples(
-                &document.project,
+                bounce_scope.as_ref().unwrap_or(&document.project),
                 Some(root(input)),
             )
             .map_err(anyhow::Error::msg)?,
@@ -427,19 +432,12 @@ pub(super) fn root(input: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-/// Pair engine media diagnostics with the authored owners. Playback names
-/// identify instances and occurrences, not the user's preset or clip.
-fn declared_media(document: &Project, score: &ast::Project, input: &Path) -> Result<()> {
+fn authored_media_owners(document: &Project) -> std::collections::HashMap<String, String> {
     use authored::{
         ClipContent, PlacedContent,
         lowering::{instance_key, performance_key},
     };
-    use oc_dsl::source_map::SourceOwner;
     use std::collections::HashMap;
-    let missing = oc_dsl::media::missing_diagnostics(score, root(input));
-    if missing.is_empty() {
-        return Ok(());
-    }
     let mut owners = HashMap::new();
     let shared: HashMap<_, _> = document.clips.iter().map(|clip| (clip.id, clip)).collect();
     for row in &document.tracks {
@@ -474,6 +472,18 @@ fn declared_media(document: &Project, score: &ast::Project, input: &Path) -> Res
             );
         }
     }
+    owners
+}
+
+/// Pair engine media diagnostics with the authored owners. Playback names
+/// identify instances and occurrences, not the user's preset or clip.
+fn declared_media(document: &Project, score: &ast::Project, input: &Path) -> Result<()> {
+    use oc_dsl::source_map::SourceOwner;
+    let missing = oc_dsl::media::missing_diagnostics(score, root(input));
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let owners = authored_media_owners(document);
     let clips = score.audio_clips();
     let mut errors = vec![];
     for (message, subject) in missing {
@@ -493,6 +503,14 @@ fn declared_media(document: &Project, score: &ast::Project, input: &Path) -> Res
 fn preflight(document: &Project, project: &ast::Project, input: &Path) -> Result<()> {
     let root = root(input);
     declared_media(document, project, input)?;
+    oc_engine::render_cache::validate_instrument_media(project, Some(root)).map_err(|error| {
+        let owners = authored_media_owners(document);
+        let owner = error.preset.as_ref().and_then(|preset| owners.get(preset));
+        match owner {
+            Some(owner) => anyhow::anyhow!("{owner}: {}", error.cause),
+            None => anyhow::Error::msg(error.cause),
+        }
+    })?;
     oc_engine::audio_clip::validate(project, input.parent()).map_err(anyhow::Error::msg)?;
     let refusals = oc_engine::graph::validate_effect_parameters(project, 48_000, Some(root));
     if !refusals.is_empty() {

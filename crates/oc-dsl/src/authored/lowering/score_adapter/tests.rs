@@ -639,6 +639,32 @@ fn placement_trim_scales_every_instrument_port_once_before_faders() {
 }
 
 #[test]
+fn placement_processing_report_bounds_repeated_placement_details() {
+    let mut source = String::from(
+        r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip held
+  - part | preset: p
+    @0 C4 q
+@track row
+"#,
+    );
+    for i in 0..40 {
+        use std::fmt::Write as _;
+        writeln!(source, "  clip: held [{i} - {}], fade_in: 1s", i + 1).unwrap();
+    }
+    let project = parse(&source).unwrap();
+    let Err(LowerError::PlacementProcessing(report)) = project.lower() else {
+        panic!("expected placement capability report");
+    };
+    assert_eq!(report.placements.len(), 32);
+    assert_eq!(report.omitted, 8);
+    for (item, placement) in report.placements.iter().zip(&project.tracks[0].placements) {
+        assert_eq!(item.placement_id, placement.id);
+        assert_eq!(item.fields, [PlacementProcessingField::FadeIn]);
+    }
+}
+
+#[test]
 fn cached_instruments_keep_schedule_errors_ahead_of_placement_processing_gaps() {
     let mut project = parse(
         r#"@preset p | source: builtin, plugin: "builtin.open_synth"
@@ -667,8 +693,8 @@ fn cached_instruments_keep_schedule_errors_ahead_of_placement_processing_gaps() 
     for result in [checked.playback_reusing(&cache).0, checked.playback()] {
         assert!(matches!(
             result,
-            Err(LowerError::NotYetPlayable { owner, form: PlaybackGap::PlacementProcessing })
-                if owner == "processed"
+            Err(LowerError::PlacementProcessing(gaps))
+                if gaps.placements.len() == 1 && gaps.placements[0].clip == "processed"
         ));
     }
     project.tracks[0].make_mut().placements[2].muted = false;

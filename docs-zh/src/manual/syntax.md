@@ -48,7 +48,7 @@
 | `@control_source`、`@control_link` | 命名的输出取样点，以及所声明的源或 MIDI 控制器的一个或多个目标 |
 | `@bus`、`@master` | 返回通道和最终输出。效果器标签仅在所属链内有效 |
 
-用唯一的 `name:` 命名乐段放置，便于分组或侧链引用。其余属性有 `offset:`、`loop:` 或次数、`fade_in:`、`fade_out:`、`fade_in_curve:`、`fade_out_curve:`、`crossfade:`、`trim:`、`stereo_offset:`、`take_group:`、`take:` 和 `mute`。详见[编排](../arrangement.md)。
+用唯一的 `name:` 命名乐段放置，便于分组或侧链引用。其余属性有 `offset:`、`loop:` 或次数、`fade_in:`、`fade_out:`、`fade_in_curve:`、`fade_out_curve:`、`crossfade:`、`trim:`、`stereo_offset:`、`take_group:`、`take:` 和 `mute`。`check` 接受这些摆放语法。播放支持取决于[乐段类型](../arrangement.md)。
 
 ## 地址 {#addresses}
 

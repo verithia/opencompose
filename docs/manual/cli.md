@@ -228,6 +228,10 @@ If a clip plays several instruments, the file includes all of them. If the
 same clip plays on other tracks, only placements on this track contribute.
 Repeated placements and overlapping parts keep their timing and level.
 
+For an authored project, bounce checks references across the document and
+prepares the chosen row with its upstream sources. Placement processing and
+sampler media checks follow that scope.
+
 `bounce` writes a 32-bit float stereo WAV. Each signal is taken after the
 track inserts and before the fader. The engine processes the preceding
 audio to preserve instrument and effect state. Sends, buses and master

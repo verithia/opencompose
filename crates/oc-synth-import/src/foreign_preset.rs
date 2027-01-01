@@ -73,6 +73,10 @@ pub struct ImportWarning {
 pub struct ImportDiagnostics {
     warnings: Vec<ImportWarning>,
     index: std::collections::HashMap<String, usize>,
+    asset_failures: [Option<String>; 3],
+    asset_slot: usize,
+    required_assets: [bool; 3],
+    require_playable_assets: bool,
 }
 
 impl ImportDiagnostics {
@@ -89,6 +93,14 @@ impl ImportDiagnostics {
             message: message.into(),
             count: 1,
         });
+    }
+
+    fn asset_failure(&mut self, class: impl Into<String>, message: String) {
+        let failure = &mut self.asset_failures[self.asset_slot];
+        if failure.is_none() {
+            *failure = Some(message.clone());
+        }
+        self.warn(class, message);
     }
 
     /// The deduplicated warnings recorded so far.
@@ -318,6 +330,29 @@ impl ForeignPreset {
         patch
     }
 
+    /// Import the source assets required for project playback.
+    pub(crate) fn to_playable_synth_patch(
+        &self,
+        content_root: Option<&Path>,
+    ) -> Result<SynthPatch, String> {
+        let mut diagnostics = ImportDiagnostics {
+            require_playable_assets: true,
+            ..ImportDiagnostics::default()
+        };
+        let patch = self.to_synth_patch_diagnosed(content_root, &mut diagnostics);
+        for (required, error) in diagnostics
+            .required_assets
+            .into_iter()
+            .zip(&diagnostics.asset_failures)
+        {
+            if required && let Some(error) = error {
+                return Err(error.clone());
+            }
+        }
+        diagnostics.log();
+        Ok(patch)
+    }
+
     /// Stable per-preset seed so a granular source renders identically on every
     /// import. FNV-1a keeps it independent of the process hash seed.
     fn source_seed(&self) -> u64 {
@@ -356,6 +391,7 @@ impl ForeignPreset {
         let osc_b = data.get("Oscillator1");
         let mode_b = osc_mode(osc_b, 1);
 
+        diagnostics.asset_slot = 0;
         let a_level = osc_level(osc_a, 0.5625);
         let mut a_sample = false;
         if let Some((kind, mode)) = mode_a {
@@ -430,6 +466,7 @@ impl ForeignPreset {
         // without dragging the other oscillators with it.
         patch.oscillator_a_semitones = oscillator_semitones(osc_a);
 
+        diagnostics.asset_slot = 1;
         let b_level = osc_level(osc_b, 0.0);
         let mut b_sample = false;
         if let Some((kind, mode)) = mode_b {
@@ -507,6 +544,7 @@ impl ForeignPreset {
         // level.
         let osc_c = data.get("Oscillator2");
         let mode_c = osc_mode(osc_c, 2);
+        diagnostics.asset_slot = 2;
         let c_level = osc_level_enabled(osc_c, false, 0.5625);
         let mut c_sample = false;
         if let Some((kind, mode)) = mode_c {
@@ -925,20 +963,37 @@ impl ForeignPreset {
         // engine fall back to A's table without duplicating samples.
         patch.sampler = sample_patch;
 
-        if let Some(root) = content_root {
-            patch.custom_wavetable = load_wavetable(root, mode_a, "oscillator A", diagnostics);
-            let a_relative = if patch.custom_wavetable.is_some() {
-                wavetable_relative(mode_a)
-            } else {
-                None
-            };
-            if wavetable_relative(mode_b) != a_relative {
-                patch.oscillator_b_wavetable =
-                    load_wavetable(root, mode_b, "oscillator B", diagnostics);
+        let a_relative = wavetable_relative(mode_a);
+        let b_relative = wavetable_relative(mode_b);
+        let c_relative = wavetable_relative(mode_c);
+        diagnostics.required_assets = [a_level > 0.0, b_level > 0.0, c_level > 0.0];
+        for route in &patch.mod_routes {
+            match route.destination {
+                ModDestination::OscillatorALevel => diagnostics.required_assets[0] = true,
+                ModDestination::OscillatorMix => diagnostics.required_assets[1] = true,
+                ModDestination::OscillatorCLevel => diagnostics.required_assets[2] = true,
+                _ => {}
             }
-            if wavetable_relative(mode_c) != a_relative {
+        }
+        // B and C use A's table when they have no separate table.
+        diagnostics.required_assets[0] |= a_relative.is_some()
+            && ((diagnostics.required_assets[1]
+                && b_relative.is_none_or(|path| Some(path) == a_relative))
+                || (diagnostics.required_assets[2]
+                    && c_relative.is_none_or(|path| Some(path) == a_relative)));
+        if content_root.is_some() || diagnostics.require_playable_assets {
+            diagnostics.asset_slot = 0;
+            patch.custom_wavetable =
+                load_wavetable(content_root, a_relative, "oscillator A", diagnostics);
+            diagnostics.asset_slot = 1;
+            if b_relative != a_relative {
+                patch.oscillator_b_wavetable =
+                    load_wavetable(content_root, b_relative, "oscillator B", diagnostics);
+            }
+            diagnostics.asset_slot = 2;
+            if c_relative != a_relative {
                 patch.oscillator_c_wavetable =
-                    load_wavetable(root, mode_c, "oscillator C", diagnostics);
+                    load_wavetable(content_root, c_relative, "oscillator C", diagnostics);
             }
         }
 
@@ -1175,8 +1230,17 @@ fn add_sample_layer(
     layer.mono = true;
     // the preset's `amp_veltrack` is an exponent, not linear SFZ tracking.
     layer.velocity_curve = VelocityCurve::Preset;
+    if let Some(sample) = layer.missing_samples.first() {
+        diagnostics.asset_failure(
+            format!("sample:{label}:path"),
+            format!(
+                "{label} {kind}: line {} sample '{}' was not found",
+                sample.line, sample.sample
+            ),
+        );
+    }
     if layer.regions.is_empty() {
-        diagnostics.warn(
+        diagnostics.asset_failure(
             format!("sample:{label}:regions"),
             format!("{label} {kind} resolved no playable regions; oscillator level set to 0"),
         );
@@ -1210,6 +1274,7 @@ fn add_sample_layer(
         target.sfz = layer.sfz.take();
     }
     target.regions.extend(layer.regions);
+    target.missing_samples.extend(layer.missing_samples);
     target.diagnostics.extend(layer.diagnostics);
     true
 }
@@ -1239,14 +1304,14 @@ fn source_asset(
         .and_then(Value::as_str);
     let Some(raw) = raw else {
         if mode.get("embedded_audio").is_some() {
-            diagnostics.warn(
+            diagnostics.asset_failure(
                 format!("oscillator:{kind}"),
                 format!(
                     "{label} {kind} uses embedded_audio; only file-backed sources are supported"
                 ),
             );
         } else {
-            diagnostics.warn(
+            diagnostics.asset_failure(
                 format!("oscillator:{kind}"),
                 format!("{label} {kind} has no sample path"),
             );
@@ -1255,7 +1320,7 @@ fn source_asset(
     };
     let roots = sample_search_roots(content_root, None);
     let Some(sample) = resolve_sample_path(raw, &roots) else {
-        diagnostics.warn(
+        diagnostics.asset_failure(
             format!("oscillator:{kind}"),
             format!("{label} {kind} sample '{raw}' was not found under the preset content root"),
         );
@@ -1541,7 +1606,7 @@ fn sample_layer_patch(
                 return Some(patch_from_sfz_text(text, &roots));
             }
             let Some(relative) = relative else {
-                diagnostics.warn(
+                diagnostics.asset_failure(
                     format!("sample:{label}:path"),
                     format!("{label} MultiSampleOsc has neither embedded_sfz nor sfzPathRelative"),
                 );
@@ -1551,10 +1616,19 @@ fn sample_layer_patch(
             for root in &roots {
                 let path = root.join(&relative);
                 if path.is_file() {
-                    return patch_from_sfz_file(&path, &roots).ok();
+                    return match patch_from_sfz_file(&path, &roots) {
+                        Ok(patch) => Some(patch),
+                        Err(error) => {
+                            diagnostics.asset_failure(
+                                format!("sample:{label}:path"),
+                                format!("{label} SFZ '{}': {error}", path.display()),
+                            );
+                            None
+                        }
+                    };
                 }
             }
-            diagnostics.warn(
+            diagnostics.asset_failure(
                 format!("sample:{label}:path"),
                 format!(
                     "{label} multisample SFZ '{relative}' was not found under the preset content root"
@@ -1576,14 +1650,14 @@ fn sample_layer_patch(
                 .and_then(Value::as_str);
             let Some(raw) = raw else {
                 if mode.get("embedded_audio").is_some() {
-                    diagnostics.warn(
+                    diagnostics.asset_failure(
                         format!("sample:{label}:embedded-audio"),
                         format!(
                             "{label} SampleOsc uses embedded_audio; only file-backed samples are supported"
                         ),
                     );
                 } else {
-                    diagnostics.warn(
+                    diagnostics.asset_failure(
                         format!("sample:{label}:path"),
                         format!("{label} SampleOsc has no sample path"),
                     );
@@ -1592,7 +1666,7 @@ fn sample_layer_patch(
             };
             let roots = sample_search_roots(content_root, None);
             let Some(sample) = resolve_sample_path(raw, &roots) else {
-                diagnostics.warn(
+                diagnostics.asset_failure(
                     format!("sample:{label}:path"),
                     format!(
                         "{label} SampleOsc sample '{raw}' was not found under the preset content root"
@@ -2341,23 +2415,24 @@ fn wavetable_relative<'a>(mode: Option<(&'a str, &'a Value)>) -> Option<&'a str>
 }
 
 fn load_wavetable(
-    root: &Path,
-    mode: Option<(&str, &Value)>,
+    root: Option<&Path>,
+    relative: Option<&str>,
     label: &str,
     diagnostics: &mut ImportDiagnostics,
 ) -> Option<CustomWavetable> {
-    let relative = wavetable_relative(mode)?;
-    let path = resolve_asset(root, relative);
-    let text = path.to_str()?;
-    match CustomWavetable::load_imported(text) {
+    let relative = relative.filter(|path| !path.trim().is_empty())?;
+    let result = root
+        .ok_or_else(|| "preset content directory was not found".to_owned())
+        .and_then(|root| {
+            let path = resolve_asset(root, relative);
+            CustomWavetable::load_imported(path.to_str().ok_or("resource path is not UTF-8")?)
+        });
+    match result {
         Ok(table) => Some(table),
         Err(error) => {
-            diagnostics.warn(
+            diagnostics.asset_failure(
                 format!("wavetable:{label}"),
-                format!(
-                    "wavetable for {label} '{}' could not be loaded: {error}",
-                    path.display()
-                ),
+                format!("wavetable for {label} '{relative}' could not be loaded: {error}"),
             );
             None
         }
@@ -5265,6 +5340,52 @@ mod tests {
             oscillators.insert(format!("Oscillator{index}"), Value::Object(oscillator));
         }
         Value::Object(oscillators)
+    }
+
+    #[test]
+    fn playable_import_refuses_named_asset_failures_and_preserves_modulated_tables() {
+        use oc_synth_core::synth::PreparedSynthPatch;
+
+        let directory = oc_test_support::temp_dir("playable-import", "named-assets");
+        let mut table = wavetable_preset(["tone.wav", "tone.wav", "tone.wav"]);
+        table["Oscillator0"]["plainParams"]["kParamVolume"] = serde_json::json!(0.0);
+        table["Oscillator1"]["plainParams"]["kParamEnable"] = serde_json::json!(0.0);
+        table["Oscillator2"]["plainParams"]["kParamEnable"] = serde_json::json!(0.0);
+        table["ModSlot2"] = serde_json::json!({
+            "source": [6, 0], "destModuleTypeString": "Oscillator",
+            "destModuleID": 0, "destModuleParamName": "kParamVolume",
+            "plainParams": { "kParamAmount": 65.0 }
+        });
+        let table = synthetic_preset(table);
+        let sample = synthetic_preset(serde_json::json!({
+            "Oscillator0": {
+                "plainParams": { "kParamType": "kOsc_Sample", "kParamVolume": 0.5 },
+                "SampleOsc0": { "samplePathRelative": "tone.wav" }
+            }
+        }));
+        let path = directory.join("tone.wav");
+        for preset in [&table, &sample] {
+            let error = preset
+                .to_playable_synth_patch(Some(&directory))
+                .err()
+                .unwrap();
+            assert!(error.contains("tone.wav"), "{error}");
+        }
+        std::fs::write(&path, b"bad audio").unwrap();
+        assert!(table.to_playable_synth_patch(Some(&directory)).is_err());
+        let patch = sample.to_playable_synth_patch(Some(&directory)).unwrap();
+        assert!(matches!(
+            PreparedSynthPatch::try_new(patch).err(),
+            Some(oc_synth_core::synth::SynthSourcePreparationError::Sampler(error))
+                if error.contains("tone.wav")
+        ));
+
+        write_test_wav(&path, |phase| (std::f64::consts::TAU * phase).sin());
+        let patch = table.to_playable_synth_patch(Some(&directory)).unwrap();
+        assert!(patch.custom_wavetable.is_some());
+        let patch = sample.to_playable_synth_patch(Some(&directory)).unwrap();
+        assert!(PreparedSynthPatch::try_new(patch).is_ok());
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

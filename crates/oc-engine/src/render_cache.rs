@@ -77,6 +77,8 @@ mod event_sink;
 #[cfg(target_os = "macos")]
 pub(crate) use event_sink::vst3_performance_event;
 mod helpers;
+mod instrument_media;
+pub use instrument_media::{InstrumentMediaError, validate_instrument_media};
 mod master;
 mod offline_warmup;
 mod patterns;
@@ -125,7 +127,7 @@ use self::source_horizon::{InstrumentTailProbes, instrument_tails_by_lane};
 use self::vst3_group::{Vst3GroupRenderOptions, render_tracks_via_vst3};
 use self::window::*;
 
-pub(crate) use self::builtin::render_builtin_project;
+pub(crate) use self::builtin::{render_builtin_project, validate_builtin_preset};
 pub use self::builtin::{render_track_via_builtin_pub, render_track_via_builtin_with_tempo};
 pub(crate) use self::event_sink::queue_plugin_midi_event;
 pub use self::helpers::bounded_tail_samples;
@@ -477,6 +479,7 @@ struct ScratchRenderPass<'a> {
 }
 
 pub struct RenderCache {
+    allow_missing_sfz_samples: bool,
     worker_options: Option<crate::render_parallel::RenderWorkerOptions>,
     vst3_tail_probe: vst3_tail::Vst3TailProbe,
     vst2_tail_probe: vst2_prepare::Vst2TailProbe,
@@ -622,6 +625,7 @@ impl Default for RenderCache {
 impl RenderCache {
     pub fn new() -> Self {
         Self {
+            allow_missing_sfz_samples: false,
             worker_options: None,
             vst3_tail_probe: vst3_tail::execute_probe,
             vst2_tail_probe: vst2_prepare::execute_probe,
@@ -689,6 +693,13 @@ impl RenderCache {
             progress: None,
             #[cfg(any(test, feature = "test-support"))]
             counters: RenderCounters::default(),
+        }
+    }
+
+    pub(crate) fn set_allow_missing_sfz_samples(&mut self, allow: bool) {
+        if self.allow_missing_sfz_samples != allow {
+            self.mark_all_dirty();
+            self.allow_missing_sfz_samples = allow;
         }
     }
 

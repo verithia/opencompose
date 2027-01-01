@@ -592,7 +592,12 @@ fn replace_preset_keeps_an_unchanged_playback_gap() {
     change(&state, change_request(&state, "linked")).unwrap();
     let inner = state.lock_inner();
     let doc = inner.authored.as_ref().unwrap();
-    assert_eq!(doc.playback_gap, before);
+    let after = doc.playback_gap.as_ref().unwrap();
+    assert!(after.same_cause(before.as_ref().unwrap()));
+    let [field] = after.placement_fields.as_slice() else {
+        panic!("{after:?}");
+    };
+    assert_eq!(&inner.dsl_source[field.start..field.end], "fade_in: 0.1s");
     assert_eq!(inner.undo.applied_level(), 1);
     assert_eq!(performance(&doc.project, 0).instruments[1].preset, "new");
 }

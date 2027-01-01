@@ -134,14 +134,16 @@ fn merge_ranges(ranges: impl Iterator<Item = (u8, u8)>) -> Vec<RangeInclusive<u8
     merged
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 enum SequencePosition {
     Unconditional,
     Invalid,
     Step(NonZeroU32),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct RegionTrigger {
     lokey: u8,
     hikey: u8,

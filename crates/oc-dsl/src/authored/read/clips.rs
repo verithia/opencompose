@@ -42,6 +42,17 @@ impl Line<'_> {
             )
     }
 
+    /// Byte range of a placement field, including its key and value.
+    pub fn placement_option_range(&self, key: &str) -> Option<std::ops::Range<usize>> {
+        placement_header(self)
+            .ok()?
+            .parts
+            .into_iter()
+            .skip(1)
+            .find(|part| part.split_once(':').is_some_and(|(k, _)| k.trim() == key))
+            .map(|part| self.token_range(part))
+    }
+
     /// Edit one placement option without rewriting neighboring fields or clip properties.
     pub fn placement_option_edit(
         &self,

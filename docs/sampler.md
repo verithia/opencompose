@@ -151,7 +151,10 @@ Presets in [The .ocp file](manual/dsl.md). A `sampler.sample_file` that does not
 exist is an error. Missing `sample=` assets referenced inside an active SFZ file
 are reported by `ocp validate`, `ocp render` (unless `--allow-partial` is set)
 and GUI export preflight with the preset name, SFZ path, line number and missing
-sample path. Round-robin (`seq_length` / `seq_position`) evaluates all matching
+sample path. Partial export leaves the missing region silent in its authored
+round-robin position. A sample file that cannot be decoded, contains no audio
+frames or is a directory fails playback validation and render. These failures
+also apply when you pass `--allow-partial`. Round-robin (`seq_length` / `seq_position`) evaluates all matching
 key and velocity regions before starting voices, regardless of bank size. The
 sampler reports its longest release as its tail, at most 30 seconds.
 
@@ -166,7 +169,9 @@ the project valid. Deliberate holes in a map can remain silent.
 The informational `sampler.partial_sequence` diagnostic identifies a key and
 velocity that can be silent in some round-robin positions. A matching region
 that plays on every position covers the note. The coverage check reads the
-mapping and sample references without decoding SFZ samples.
+mapping and sample references without decoding SFZ samples. The CLI's
+playback validation also prepares the active sample banks to catch decoding
+failures. Source-only `ocp check` skips sample preparation.
 Repeated checks in the same host reuse a bounded set of compiled maps and
 key/velocity results. Every audit resolves current file references and checks
 the exact trigger rules before reuse. Playback occurrences and source locations

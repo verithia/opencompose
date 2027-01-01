@@ -31,7 +31,7 @@ impl SynthAssets {
         self.bases.get(&asset_paths(params)?)
     }
 
-    fn timing_patch(
+    pub(super) fn timing_patch(
         &mut self,
         params: &[(String, ParamValue)],
         timing_params: &[(String, ParamValue)],

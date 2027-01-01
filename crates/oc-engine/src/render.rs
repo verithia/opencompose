@@ -45,6 +45,8 @@ pub struct RenderOptions<'a> {
     /// Additional attenuation for full-mix export; stems and track taps keep their authored gain.
     pub output_gain_db: f32,
     pub resource_root: Option<&'a Path>,
+    /// Permit unresolved SFZ sample references in an explicit partial export.
+    pub allow_missing_sfz_samples: bool,
     pub minimum_duration_seconds: f64,
     /// Optional upper bound on the combined release and effect tail after
     /// the last event, audio region or arrangement floor. Never pads a mix.
@@ -65,6 +67,7 @@ impl RenderOptions<'_> {
             resource_root: None,
             minimum_duration_seconds: 0.0,
             tail_seconds: None,
+            allow_missing_sfz_samples: false,
             pre_roll_seconds: 0.0,
             cancel: None,
             progress: None,
@@ -568,6 +571,7 @@ pub fn render_full_for_export_with_cancel(
             resource_root,
             minimum_duration_seconds,
             tail_seconds: None,
+            allow_missing_sfz_samples: false,
             pre_roll_seconds,
             cancel,
             progress,
@@ -616,6 +620,7 @@ pub fn render_full_for_export_with_options_and_cache(
         cancel,
         progress,
         workers,
+        allow_missing_sfz_samples,
     } = options;
     use crate::render_cancel::{CancelToken, RenderError};
 
@@ -625,6 +630,7 @@ pub fn render_full_for_export_with_options_and_cache(
         ));
     }
     cache.set_worker_options(workers);
+    cache.set_allow_missing_sfz_samples(allow_missing_sfz_samples);
     cache.set_pattern_previews(false);
     cache
         .set_minimum_duration(minimum_duration_seconds)
@@ -1019,6 +1025,7 @@ pub fn render_to_buffer_with_plugins_at(
         resource_root,
         minimum_duration_seconds: 0.0,
         tail_seconds: None,
+        allow_missing_sfz_samples: false,
         pre_roll_seconds: 0.0,
         cancel: None,
         progress: None,
@@ -1185,6 +1192,7 @@ fn render_post_fx_taps(
 fn print_cache(options: RenderOptions<'_>) -> Result<crate::render_cache::RenderCache, String> {
     let mut cache = crate::render_cache::RenderCache::new();
     cache.set_worker_options(options.workers);
+    cache.set_allow_missing_sfz_samples(options.allow_missing_sfz_samples);
     cache.set_pattern_previews(false);
     cache.set_resource_root(options.resource_root.map(Path::to_path_buf));
     cache.set_pre_roll_seconds(options.pre_roll_seconds)?;
@@ -1378,6 +1386,7 @@ pub fn render_with_stems_with_cancel(
             resource_root,
             minimum_duration_seconds,
             tail_seconds: None,
+            allow_missing_sfz_samples: false,
             pre_roll_seconds,
             cancel,
             progress,
@@ -1468,11 +1477,13 @@ fn render_stems_core(
         cancel,
         progress,
         workers,
+        allow_missing_sfz_samples,
     } = options;
     use crate::render_cancel::{CancelToken, RenderError};
 
     let mut cache = crate::render_cache::RenderCache::new();
     cache.set_worker_options(workers);
+    cache.set_allow_missing_sfz_samples(allow_missing_sfz_samples);
     cache.set_pattern_previews(false);
     cache
         .set_minimum_duration(minimum_duration_seconds)
@@ -2928,6 +2939,7 @@ mod tests {
                 resource_root: None,
                 minimum_duration_seconds: 0.0,
                 tail_seconds: None,
+                allow_missing_sfz_samples: false,
                 pre_roll_seconds: 0.0,
                 cancel: None,
                 progress: None,

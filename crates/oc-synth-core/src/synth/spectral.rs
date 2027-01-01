@@ -85,7 +85,7 @@ impl PreparedSpectral {
     ) -> Result<Self, SynthSourcePreparationError> {
         let mut prepared = Self::default();
         let report = |slot, cause| {
-            on_error(SynthSourcePreparationError {
+            on_error(SynthSourcePreparationError::Oscillator {
                 slot,
                 cause: SynthSourceError::Spectral(cause),
             })
@@ -1119,7 +1119,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             error,
-            SynthSourcePreparationError {
+            SynthSourcePreparationError::Oscillator {
                 slot: 2,
                 cause: SynthSourceError::Spectral(SpectralSourceError::BudgetExceeded)
             }
@@ -1130,7 +1130,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             error,
-            SynthSourcePreparationError {
+            SynthSourcePreparationError::Oscillator {
                 slot: 2,
                 cause: SynthSourceError::Spectral(SpectralSourceError::MissingSource)
             }

@@ -304,6 +304,12 @@ impl RootTarget {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScopeBoundary {
+    Master,
+    RowPrint,
+}
+
 #[derive(Default)]
 struct Graph {
     roles: BTreeMap<Node, Participation>,
@@ -331,7 +337,8 @@ impl Graph {
         Ok(())
     }
 
-    fn mark(&mut self, roots: &BTreeSet<PlacementId>, target: RootTarget) {
+    fn mark(&mut self, roots: &BTreeSet<PlacementId>, target: RootTarget, boundary: ScopeBoundary) {
+        let pre_fader = boundary == ScopeBoundary::RowPrint;
         let mut incoming = BTreeMap::<Node, Vec<usize>>::new();
         let mut outgoing = BTreeMap::<Node, Vec<usize>>::new();
         for (i, edge) in self.edges.iter().enumerate() {
@@ -343,7 +350,11 @@ impl Graph {
 
         // Only unmuted main paths that can reach master are audible.
         let mut returns = BTreeSet::from([Node::Master]);
-        let mut stack = vec![Node::Master];
+        let mut stack = if pre_fader {
+            Vec::new()
+        } else {
+            vec![Node::Master]
+        };
         while let Some(node) = stack.pop() {
             for &i in incoming.get(&node).into_iter().flatten() {
                 let edge = &self.edges[i];
@@ -353,7 +364,9 @@ impl Graph {
             }
         }
         stack.extend(roots.iter().copied().map(Node::Placement).filter(|node| {
-            if !target.is_filtered() {
+            if pre_fader {
+                true
+            } else if !target.is_filtered() {
                 returns.contains(node)
             } else {
                 outgoing.get(node).into_iter().flatten().any(|&i| {
@@ -375,7 +388,8 @@ impl Graph {
                 target.is_filtered() && matches!(node, Node::Placement(p) if roots.contains(&p));
             for &i in outgoing.get(&node).into_iter().flatten() {
                 let edge = &mut self.edges[i];
-                if edge.route.detector.is_none()
+                if !pre_fader
+                    && edge.route.detector.is_none()
                     && returns.contains(&edge.route.to)
                     && (!filtered_root || target.matches_route(&edge.route))
                 {
@@ -453,6 +467,43 @@ pub fn resolve_targets_with(
     target: RootTarget,
     capabilities: &validation::Capabilities,
 ) -> Result<Option<Plan>> {
+    resolve_scope(
+        project,
+        tracks,
+        placements,
+        target,
+        capabilities,
+        ScopeBoundary::Master,
+    )
+}
+
+/// A pre-fader print starts at the row's physical sources. Its dependencies
+/// can feed receivers on those sources, even when there is no master path.
+pub(super) fn resolve_row_print(
+    project: &Project,
+    row: TrackId,
+    capabilities: &validation::Capabilities,
+) -> Result<Plan> {
+    resolve_scope(
+        project,
+        &[row],
+        &[],
+        RootTarget::default(),
+        capabilities,
+        ScopeBoundary::RowPrint,
+    )?
+    .ok_or(PreviewError::Track(row))
+}
+
+fn resolve_scope(
+    project: &Project,
+    tracks: &[TrackId],
+    placements: &[PlacementId],
+    target: RootTarget,
+    capabilities: &validation::Capabilities,
+    boundary: ScopeBoundary,
+) -> Result<Option<Plan>> {
+    let pre_fader = boundary == ScopeBoundary::RowPrint;
     if tracks.is_empty() && placements.is_empty() {
         return Ok(None);
     }
@@ -469,7 +520,7 @@ pub fn resolve_targets_with(
     {
         return Err(PreviewError::Invalid);
     }
-    if controls.unresolved {
+    if !pre_fader && controls.unresolved {
         return Err(PreviewError::Control);
     }
     let tracks = tracks.iter().copied().collect::<BTreeSet<_>>();
@@ -537,11 +588,13 @@ pub fn resolve_targets_with(
     if let Some(id) = unknown_placements.first() {
         return Err(PreviewError::Placement(*id));
     }
-    graph.mark(&roots, target);
-    if controlled.into_iter().any(|node| {
-        let role = graph.roles[&node].role;
-        role.main || role.key
-    }) {
+    graph.mark(&roots, target, boundary);
+    if !pre_fader
+        && controlled.into_iter().any(|node| {
+            let role = graph.roles[&node].role;
+            role.main || role.key
+        })
+    {
         return Err(PreviewError::Control);
     }
     Ok(Some(Plan {

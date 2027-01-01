@@ -213,13 +213,9 @@ impl ScheduleTiming {
         };
         let quadratic_budget =
             matches!(&clip.content, ClipContent::Automation(c) if c.lfo.is_none());
-        let processing_gap = !matches!(clip.content, ClipContent::Sample(_))
-            && (placement.fades.fade_in.is_some()
-                || placement.fades.fade_out.is_some()
-                || placement.fades.crossfade.is_some()
-                || (placement.trim.is_some()
-                    && matches!(clip.content, ClipContent::Automation(_)))
-                || placement.stereo_offset.is_some());
+        let processing_gap = PlacementProcessing::unsupported_fields(placement, clip)
+            .next()
+            .is_some();
         Ok(Self {
             start,
             period,

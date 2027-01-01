@@ -49,6 +49,89 @@ pub enum PrintError {
     Insert,
 }
 
+impl Project {
+    /// Keep the row's full source history and the upstream inputs of its
+    /// post-FX taps. The print compiler still checks the original route
+    /// topology at each tap before deciding whether it can cut there.
+    pub fn row_print_scope(
+        &self,
+        row: TrackId,
+        caps: &validation::Capabilities,
+    ) -> std::result::Result<Self, preview::PreviewError> {
+        let plan = preview::resolve_row_print(self, row, caps)?;
+        let mut retained = BTreeSet::new();
+        let mut buses = BTreeSet::new();
+        for node in plan.nodes {
+            if node.role.main || node.role.key {
+                match node.node {
+                    preview::Node::Placement(id) => {
+                        retained.insert(id);
+                    }
+                    preview::Node::Bus(id) => {
+                        buses.insert(id);
+                    }
+                    preview::Node::Master => {}
+                }
+            }
+        }
+        let active_buses: BTreeSet<_> = self
+            .buses
+            .iter()
+            .filter(|bus| buses.contains(&bus.id))
+            .map(|bus| bus.name.as_str())
+            .collect();
+        let definitions: BTreeMap<_, _> = self.definitions().map(|clip| (clip.id, clip)).collect();
+        let definition = |placement: &Placement| {
+            let id = match &placement.content {
+                PlacedContent::Inline(clip) => clip.id,
+                PlacedContent::Shared(reference) => reference.id?,
+            };
+            definitions.get(&id).copied()
+        };
+        let mut active_clips = BTreeSet::new();
+        let mut active_presets = BTreeSet::new();
+        for placement in self.tracks.iter().flat_map(|row| &row.placements) {
+            if retained.contains(&placement.id)
+                && let Some(clip) = definition(placement)
+            {
+                active_clips.insert(clip.name.as_str());
+                if let ClipContent::Instrument(content) = &clip.content {
+                    active_presets
+                        .extend(content.instruments.iter().map(|part| part.preset.as_str()));
+                }
+            }
+        }
+        let mut scoped = self.clone();
+        for row in &mut scoped.tracks {
+            for placement in &mut row.make_mut().placements {
+                if retained.contains(&placement.id) {
+                    continue;
+                }
+                let relevant_writer = definition(placement).is_some_and(|clip| {
+                    let ClipContent::Automation(lane) = &clip.content else {
+                        return false;
+                    };
+                    lane.target
+                        .clip_name()
+                        .is_some_and(|name| active_clips.contains(name))
+                        || lane
+                            .target
+                            .preset_name()
+                            .is_some_and(|name| active_presets.contains(name))
+                        || lane
+                            .target
+                            .bus_name()
+                            .is_some_and(|name| active_buses.contains(name))
+                });
+                if !relevant_writer {
+                    placement.muted = true;
+                }
+            }
+        }
+        Ok(scoped)
+    }
+}
+
 impl ExportScore {
     /// Preserve the compiler's placement trim and real insert bus. Cut at
     /// the recorded boundary, before any coalesced pan, fader or send.

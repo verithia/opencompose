@@ -49,6 +49,44 @@ fn edit() -> UndoEdit {
 }
 
 #[test]
+fn placement_playback_gaps_compare_occurrences_and_resolve_spans_in_edited_source() {
+    let source = SONG.replace("name: second", "name: second, fade_in: 1s");
+    let first = Candidate::parse(source.clone()).unwrap();
+    let before = first.document.playback_gap.as_ref().unwrap();
+    let [location] = before.placement_fields.as_slice() else {
+        panic!("{before:?}");
+    };
+    assert_eq!(&source[location.start..location.end], "fade_in: 1s");
+    assert_eq!(
+        location.placement_id,
+        first.document.project.tracks[0].placements[1].id
+    );
+    let shifted = format!("// 🎹 changed byte offsets\n{source}");
+    let next = Candidate::parse_edit(shifted.clone(), &first.document.project).unwrap();
+    let after = next.document.playback_gap.as_ref().unwrap();
+    assert!(after.same_cause(before));
+    let [location] = after.placement_fields.as_slice() else {
+        panic!("{after:?}");
+    };
+    assert_eq!(&shifted[location.start..location.end], "fade_in: 1s");
+    assert_ne!(location.start, before.placement_fields[0].start);
+
+    let mut truncated = after.clone();
+    truncated.omitted_placements = Some(1);
+    assert!(!truncated.same_cause(&truncated));
+
+    for added in [
+        source.replace("name: first", "name: first, fade_in: 1s"),
+        source.replace("fade_in: 1s", "fade_in: 1s, fade_out: 1s"),
+    ] {
+        let added = Candidate::parse_edit(added, &first.document.project).unwrap();
+        let gap = added.document.playback_gap.as_ref().unwrap();
+        assert!(!gap.same_cause(before));
+        assert_eq!(gap.placement_fields.len(), 2);
+    }
+}
+
+#[test]
 fn file_hash_is_lazy_and_bound_to_the_exact_publication() {
     let (_dir, state) = opened();
     let mut inner = state.lock_inner();
@@ -1523,7 +1561,7 @@ fn clip_workspace_retains_unplayable_edits_and_rejects_stale_preparation() {
     let next = Candidate::parse(source.clone()).unwrap();
     assert_eq!(
         next.document.playback_gap.as_ref().unwrap().code,
-        "not_yet_playable"
+        "project.placement_processing"
     );
     state
         .lock_inner()
@@ -1536,6 +1574,29 @@ fn clip_workspace_retains_unplayable_edits_and_rejects_stale_preparation() {
     assert_eq!(commands::play_inner(&state).unwrap_err(), gap);
     assert!(state.lock_inner().audio.render_thread.is_none());
     let mut inner = state.lock_inner();
+    assert_eq!(inner.dsl_source, source);
+    let formatted = format!("// prefixed comment\n{source}");
+    let revision = inner.revision;
+    inner
+        .commit_clip(
+            Candidate::parse(formatted.clone()).unwrap(),
+            edit(),
+            revision,
+            None,
+        )
+        .unwrap();
+    let gap = inner
+        .authored
+        .as_ref()
+        .unwrap()
+        .playback_gap
+        .as_ref()
+        .unwrap();
+    let [field] = gap.placement_fields.as_slice() else {
+        panic!("{gap:?}");
+    };
+    assert_eq!(&formatted[field.start..field.end], "fade_in: 0.1s");
+    inner.undo_step().unwrap();
     assert_eq!(inner.dsl_source, source);
     inner.undo_step().unwrap();
     assert!(inner.require_playback().is_ok());
