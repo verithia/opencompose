@@ -4745,6 +4745,11 @@ fn preset_fx_params(
             let release = number("kParamRelease").map(|value| value.clamp(10.0, 2_000.0));
             let ratio = number("kParamRatio").map(|value| value.clamp(1.0, 20.0));
             let ratio_below = number("kParamRatioBelow").map(preset_multiband_ratio_below);
+            let global_threshold = number("kParamThresh");
+            let threshold_scale = global_threshold
+                .filter(|value| *value >= 0.0)
+                .map_or(1.0, |value| (2.0 * percent_or_normalized(value)).powi(2));
+            let mut upward_enabled = false;
             set(
                 "makeup",
                 number("kParamMakeup").map(preset_compressor_makeup),
@@ -4757,7 +4762,13 @@ fn preset_fx_params(
                 let threshold = number(&format!("kParamThreshUD{index}"))
                     .map(preset_multiband_threshold)
                     .unwrap_or(MULTIBAND_DEFAULT_THRESHOLD_DB);
-                set(&format!("band{band}_threshold"), Some(threshold));
+                // Scale the headroom above each band's down knee. The midpoint
+                // preserves its individual threshold, and the endpoints stay
+                // within the device's supported detector range.
+                let upper = oc_dsp::multiband::MAX_THRESHOLD_DB;
+                let down_threshold = (upper - (upper - threshold) * threshold_scale)
+                    .clamp(oc_dsp::multiband::MIN_THRESHOLD_DB, upper);
+                set(&format!("band{band}_threshold"), Some(down_threshold));
                 set(
                     &format!("band{band}_threshold_below"),
                     Some(threshold - MULTIBAND_DEADBAND_DB),
@@ -4766,19 +4777,35 @@ fn preset_fx_params(
                     &format!("band{band}_ratio"),
                     Some(ratio.unwrap_or(MULTIBAND_DEFAULT_RATIO)),
                 );
-                set(
-                    &format!("band{band}_ratio_below"),
-                    number(&format!("kParamRatioBelow{index}"))
-                        .map(preset_multiband_ratio_below)
-                        .or(ratio_below)
-                        .or(Some(1.0)),
-                );
+                let band_ratio_below = number(&format!("kParamRatioBelow{index}"))
+                    .map(preset_multiband_ratio_below)
+                    .or(ratio_below)
+                    .unwrap_or(1.0);
+                upward_enabled |= band_ratio_below > 1.0;
+                set(&format!("band{band}_ratio_below"), Some(band_ratio_below));
                 set(
                     &format!("band{band}_makeup"),
                     number(&format!("kParamGain{index}")).map(|value| value.clamp(-24.0, 24.0)),
                 );
                 set(&format!("band{band}_attack"), attack);
                 set(&format!("band{band}_release"), release);
+            }
+            if upward_enabled && threshold_scale != 1.0 {
+                diagnostics.record(
+                    "fx-threshold:multiband:upward",
+                    "Global multiband threshold changes the down-compression knees. Upward compression uses the individual band thresholds.",
+                    ImportContext {
+                        kind: ImportWarningKind::Approximation,
+                        ..context
+                    },
+                );
+            }
+            if global_threshold.is_some_and(|value| value < 0.0) {
+                diagnostics.record(
+                    "fx-threshold:multiband:negative",
+                    "Negative global multiband threshold is unsupported. The bands use their individual thresholds.",
+                    context,
+                );
             }
         }
         // A parallel rack is our routing node; it has no preset controls.
@@ -10143,6 +10170,49 @@ mod tests {
                 patch.fx[0].param(parameter.native_name()),
                 Some([-8.0, -6.0, -4.0][index])
             );
+        }
+    }
+
+    #[test]
+    fn multiband_global_threshold_scales_down_knees_without_moving_upward_thresholds() {
+        let import = |global| {
+            let mut diagnostics = ImportDiagnostics::default();
+            let patch = synthetic_preset(json!({
+                "FXRack0": {"FX": [{"FXComp": {"plainParams": {
+                    "kParamMultiband": 1.0,
+                    "kParamThresh": global,
+                    "kParamThreshUD0": 50.0,
+                    "kParamRatioBelow": 0.75
+                }}}]}
+            }))
+            .to_synth_patch_diagnosed(None, &mut diagnostics);
+            let warned = diagnostics
+                .warnings()
+                .iter()
+                .any(|warning| warning.class == "fx-threshold:multiband:upward");
+            (patch, warned)
+        };
+        let (default, default_warning) = import(None);
+        let (neutral, neutral_warning) = import(Some(0.5));
+        let (changed, changed_warning) = import(Some(0.75));
+        let (open, _) = import(Some(0.0));
+        let (closed, _) = import(Some(1.0));
+        let upper = oc_dsp::multiband::MAX_THRESHOLD_DB;
+        let floor = oc_dsp::multiband::MIN_THRESHOLD_DB;
+        assert!(!default_warning);
+        assert!(!neutral_warning);
+        assert!(changed_warning);
+        for (down, up) in [
+            ("band1_threshold", "band1_threshold_below"),
+            ("band2_threshold", "band2_threshold_below"),
+        ] {
+            let start = default.fx[0].param(down).unwrap();
+            assert_eq!(neutral.fx[0].param(down), Some(start));
+            assert_eq!(open.fx[0].param(down), Some(upper));
+            assert_eq!(closed.fx[0].param(down), Some(floor));
+            let expected = (upper - 2.25 * (upper - start)).max(floor);
+            assert!((changed.fx[0].param(down).unwrap() - expected).abs() < 1e-9);
+            assert_eq!(changed.fx[0].param(up), default.fx[0].param(up));
         }
     }
 

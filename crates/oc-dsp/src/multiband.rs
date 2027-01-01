@@ -29,9 +29,10 @@ use oc_audio::AuditionHistory;
 pub const MIN_RANGE_DB: f64 = -60.0;
 /// Highest value a band range control accepts, in dB.
 pub const MAX_RANGE_DB: f64 = 60.0;
-const MIN_THRESHOLD_DB: f64 = -60.0;
-/// Highest band threshold the imported compander law reaches.
-const MAX_THRESHOLD_DB: f64 = 14.2;
+/// Lowest supported band threshold, in dBFS.
+pub const MIN_THRESHOLD_DB: f64 = -60.0;
+/// Highest supported band threshold, in dBFS.
+pub const MAX_THRESHOLD_DB: f64 = 14.2;
 const MIN_RATIO: f64 = 1.0;
 const MAX_RATIO: f64 = 20.0;
 const MIN_ATTACK_MS: f64 = 0.1;

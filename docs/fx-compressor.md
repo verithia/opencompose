@@ -249,6 +249,8 @@ compressors added plus the crossover's group delay.
   its own crossover output. Global makeup applies to the wet signal before
   the mix in both modules. Each multiband makeup route moves one band's
   gain in dB, and offsets to the same band add before clamping.
+  The imported multiband global threshold scales each band's
+  down-compression knee. Upward compression uses the individual band thresholds.
 - No per-band threshold, ratio or timing, and no sidechain filter or external
   key.
 - No true-peak detection, auto release or user ceiling in the output limiter.
