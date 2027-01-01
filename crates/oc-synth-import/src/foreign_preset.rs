@@ -18,12 +18,8 @@
 //! ten LFOs, macros, and the 64-slot modulation matrix) and leaves unsupported
 //! features in the file.
 //!
-//! The modulation source IDs below are the preset format's identifiers:
-//! `1` Mod Wheel, `2..=5` Env 1..4, `6..=15` LFO 1..10, `16` Velocity, `17`
-//! Note, `18/19` channel/poly aftertouch, `20` Noise, `21..=24` note random /
-//! alternating, `25..=32` Macro 1..8, `33` Pitch Bend, `34..=36` MPE, `37`
-//! release velocity, `38` Fixed, `49..=54` oscillator/filter audio, and
-//! `55..=59` voice bookkeeping. `0` means unused. Unknown IDs are skipped.
+//! The importer reports modulation sources and destinations that lack a
+//! supported OpenSynth control.
 
 use std::path::{Path, PathBuf};
 
@@ -914,8 +910,9 @@ impl ForeignPreset {
                 Err(id) => {
                     diagnostics.record(
                         format!("mod-aux-source:{id}"),
-                        format!(
-                            "Modulation auxiliary source {id} is unavailable; the route is omitted."
+                        modulation_source_unavailable(
+                            "Modulation auxiliary source",
+                            route.auxiliary_source.and_then(number_as_i64),
                         ),
                         context,
                     );
@@ -925,7 +922,7 @@ impl ForeignPreset {
             let Some(source) = import_mod_source(source_id, &available_path_outputs) else {
                 diagnostics.record(
                     format!("mod-source:{source_id}"),
-                    format!("Modulation source {source_id} is unavailable; the route is omitted."),
+                    modulation_source_unavailable("Modulation source", Some(source_id)),
                     context,
                 );
                 continue;
@@ -2595,10 +2592,6 @@ fn mod_source(id: i64) -> Option<ModSource> {
         31 => Some(ModSource::Macro7),
         32 => Some(ModSource::Macro8),
         FIXED_MOD_SOURCE => Some(ModSource::Constant),
-        // Skipped because the engine has no counterpart:
-        //   0 unused, 20 noise audio,
-        //   33 pitch bend, 34..36 MPE X/Y/Z, 37 release velocity,
-        //   39..48 handled through path availability, 49..54 oscillator/filter audio, 55..59 bookkeeping.
         _ => None,
     }
 }
@@ -2617,11 +2610,27 @@ fn import_mod_source(id: i64, paths: &[bool; 10]) -> Option<ModSource> {
         ModSource::Lfo9Y,
         ModSource::Lfo10Y,
     ];
-    let lane = usize::try_from(id.checked_sub(39)?).ok();
-    if let Some(lane) = lane.filter(|&lane| lane < paths.len()) {
+    if let Some(lane) = path_source_lane(id) {
         return paths[lane].then_some(PATH_SOURCES[lane]);
     }
     mod_source(id)
+}
+
+fn path_source_lane(id: i64) -> Option<usize> {
+    (39..=48).contains(&id).then(|| (id - 39) as usize)
+}
+
+fn modulation_source_unavailable(label: &str, id: Option<i64>) -> String {
+    if let Some(id) = id
+        && let Some(lane) = path_source_lane(id)
+    {
+        let number = lane + 1;
+        return format!(
+            "{label} {id} requires a geometric path on LFO {number}; the route is omitted."
+        );
+    }
+    let id = id.map_or_else(|| "unknown".to_owned(), |id| id.to_string());
+    format!("{label} {id} is unavailable; the route is omitted.")
 }
 
 fn mod_input_curve(data: &Value) -> Option<oc_synth_core::synth::ModInputCurve> {
@@ -3486,7 +3495,7 @@ fn import_fx_mod_routes(
             let id = source_id.map_or_else(|| "missing".to_owned(), |id| id.to_string());
             diagnostics.record(
                 format!("fx-route-source:{id}"),
-                format!("FX modulation source '{id}' is unavailable; the route is omitted."),
+                modulation_source_unavailable("FX modulation source", source_id),
                 context,
             );
             continue;
@@ -6728,6 +6737,34 @@ mod tests {
                 .all(|(a, b)| (a - b).abs() < 1e-6)
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unavailable_path_source_names_the_lfo_in_the_import_review() {
+        let preset = synthetic_preset(json!({
+            "LFO0": { "plainParams": { "kParamType": "Lorenz" } },
+            "ModSlot0": {
+                "source": [39, 0], "destModuleTypeString": "Oscillator",
+                "destModuleID": 0, "destModuleParamName": "kParamVolume",
+                "plainParams": { "kParamAmount": 100.0 }
+            },
+            "ModSlot1": {
+                "source": [6, 40], "destModuleTypeString": "Oscillator",
+                "destModuleID": 0, "destModuleParamName": "kParamVolume",
+                "plainParams": { "kParamAmount": 100.0 }
+            }
+        }));
+        let mut diagnostics = ImportDiagnostics::default();
+        let patch = preset.to_synth_patch_diagnosed(None, &mut diagnostics);
+        assert!(patch.mod_routes.is_empty());
+        for (class, lane) in [("mod-source:39", 1), ("mod-aux-source:40", 2)] {
+            assert!(diagnostics.warnings().iter().any(|warning| {
+                warning.class == class
+                    && warning
+                        .message
+                        .contains(&format!("geometric path on LFO {lane}"))
+            }));
+        }
     }
 
     #[test]
