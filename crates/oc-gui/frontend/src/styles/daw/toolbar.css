@@ -225,7 +225,11 @@
 }
 
 /* ── Position display (bar:beat:sub) ── */
+.position-display:hover { border-color: var(--accent); }
+.position-display:focus-visible { outline: 2px solid var(--accent); }
 .position-display {
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
   font-family: var(--font-mono);
   font-size: var(--font-size-lg);
   font-weight: 500;

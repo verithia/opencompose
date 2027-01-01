@@ -52,6 +52,14 @@ for (const engine of [chromium, webkit]) {
           editor.style.height = "420px";
           editor.dataset.column = "roll";
           const roll = editor.querySelector<HTMLElement>(".ce-roll")!;
+          const grid = roll.querySelector<HTMLElement>(".ce-grid")!;
+          grid.dataset.tool = "draw";
+          const pen = getComputedStyle(grid).cursor;
+          grid.dataset.tool = "select";
+          if (pen === getComputedStyle(grid).cursor) issues.push("roll tools share a cursor");
+          const edges = grid.querySelectorAll<HTMLElement>(".ce-resize, .ce-resize-start");
+          if (!edges.length || Array.from(edges).some(edge => getComputedStyle(edge).cursor !== "ew-resize"
+            || getComputedStyle(edge).backgroundColor !== "rgba(0, 0, 0, 0)")) issues.push("idle handles");
           const lanes = roll.querySelector<HTMLElement>(".ce-lanes")!;
           const row = (name: string) => lanes.querySelector<HTMLElement>(`[title="${name}"]`)!;
           const face = (name: string) => row(name).querySelector("span")!.getBoundingClientRect();

@@ -139,7 +139,15 @@
   background: color-mix(in srgb, var(--accent) 12%, var(--bg-primary));
 }
 .ce-clips button span, .ce-list button > * { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ce-parts button { flex-direction: column; gap: 2px; }
+.ce-parts .ce-list button {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 2px 4px;
+  line-height: 1.3;
+}
+.ce-parts .ce-list strong { grid-column: 1 / -1; }
+.ce-parts .ce-list small { max-width: 6em; }
+.ce-parts .ce-list button > * { max-width: 100%; }
 .ce-parts button span, .ce-parts small { color: var(--text-secondary); font-size: var(--font-size-xs); }
 .ce-parts button[aria-pressed=true] :is(span, small) { color: var(--text-primary); }
 .ce-parts > .ce-edit-preset {
@@ -280,12 +288,15 @@
 .ce-note-fields select { max-width: 12em; }
 .ce-chord { padding: 2px 8px; color: var(--text-secondary); }
 .clip-editor .ce-key { touch-action: none; cursor: move; }
-.ce-resize {
+.clip-editor .ce-key :is(.ce-resize, .ce-resize-start) {
   position: absolute;
   inset: 0 0 0 auto;
   width: min(25%, 6px);
   cursor: ew-resize;
-  background: color-mix(in srgb, currentColor 28%, transparent);
+}
+.clip-editor .ce-key .ce-resize-start { inset-inline: 0 auto; }
+.clip-editor .ce-key:is(:hover, :focus-visible) :is(.ce-resize, .ce-resize-start) {
+  background: color-mix(in srgb, currentColor 25%, transparent);
 }
 .ce-ghost {
   position: absolute;

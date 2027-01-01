@@ -34,7 +34,47 @@
     linear-gradient(90deg, color-mix(in srgb, var(--grid-line) 45%, transparent) 1px, transparent 1px) 0 0 / var(--ce-snap, 100%) 100%,
     linear-gradient(var(--grid-line) 1px, transparent 1px) 0 0 / 100% var(--ce-height);
 }
-.ce-grid[data-tool=draw] { cursor: crosshair; }
+.ce-grid[data-tool=draw] {
+  cursor: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='20' viewBox='0 0 20 20'%3E%3Cpath d='M2 18l1-5L14 2q1-1 2 0l2 2q1 1 0 2L7 17z' fill='%2321272b' stroke='white' stroke-width='1.5' stroke-linejoin='round'/%3E%3Cpath d='M4 13l3 3m5-12 4 4' stroke='white'/%3E%3C/svg%3E") 2 18, crosshair;
+}
+.ce-grid[data-tool=select] { cursor: crosshair; }
+.ce-roll.ce-drum-roll { --ce-height: 17px; }
+.ce-ruler-corner > button {
+  display: block;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: 500 var(--font-size-xs) var(--font-ui);
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.ce-ruler-corner > button:hover { background: var(--bg-hover); }
+.ce-ruler-corner > button[aria-pressed=true] {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg-secondary));
+}
+.ce-lanes > .ce-pad {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-inline: 6px;
+  background: var(--bg-secondary);
+  border-bottom-color: var(--border);
+  font: 500 min(var(--font-size-sm), calc(var(--ce-height) - 2px))/1 var(--font-ui, system-ui);
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.ce-pad::before {
+  content: "";
+  flex: 0 0 6px;
+  height: min(9px, 70%);
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--note-fill) 65%, var(--bg-secondary));
+}
+.ce-pad > span { overflow: hidden; text-overflow: ellipsis; }
+.ce-lanes > .ce-pad:hover { background: var(--bg-hover); }
 .ce-lanes:has(.ce-pitch) { background: #e9e9e6; overflow: clip; }
 .ce-board .ce-lanes > .ce-pitch {
   position: relative;
@@ -86,8 +126,4 @@
 /* The originals stay visible but recede while their ghosts show the result. */
 .ce-performance .ce-key.ce-dragged { opacity: .35; }
 .ce-ghost.ce-hover { box-shadow: inset 0 0 0 1px var(--text-secondary); background: color-mix(in srgb, var(--note-fill) 25%, transparent); }
-.clip-editor .ce-key .ce-resize-start {
-  position: absolute; inset: 0 auto 0 0; width: min(25%, 6px); cursor: ew-resize;
-  background: color-mix(in srgb, currentColor 28%, transparent);
-}
 .ce-lanes { cursor: default; }

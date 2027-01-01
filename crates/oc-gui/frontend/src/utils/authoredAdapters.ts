@@ -211,10 +211,13 @@ export function authoredPresetToDef(preset: AuthoredPresetRaw): PresetDef {
   };
 }
 
-export function authoredPresetsToDefs(authored: AuthoredLike): PresetDef[] {
+export function authoredPresets(authored: AuthoredLike): readonly AuthoredPresetRaw[] {
   const raw = (authored?.project as { presets?: AuthoredPresetRaw[] } | undefined)?.presets;
-  if (!Array.isArray(raw)) return [];
-  return raw.map(authoredPresetToDef);
+  return Array.isArray(raw) ? raw : [];
+}
+
+export function authoredPresetsToDefs(authored: AuthoredLike): PresetDef[] {
+  return authoredPresets(authored).map(authoredPresetToDef);
 }
 
 export function authoredPresetUsage(authored: AuthoredLike): Record<string, string[]> {

@@ -424,6 +424,101 @@
   }
 }
 
+/* Each page scrolls as a whole. The sections keep their intrinsic height
+   even when wrapped paths and device names occupy more than one line. */
+.preferences-page:is([data-page="storage"], [data-page="audio"], [data-page="help"]) {
+  container-type: inline-size;
+  overflow-wrap: anywhere;
+  gap: 12px;
+}
+.preferences-page:is([data-page="storage"], [data-page="audio"], [data-page="help"]) > * {
+  flex-shrink: 0;
+  min-width: 0;
+}
+.preferences-page:is([data-page="storage"], [data-page="audio"], [data-page="help"]) .toolbar-btn.text-btn {
+  max-width: 100%;
+  height: auto;
+  min-height: 26px;
+  padding-block: 4px;
+  line-height: 1.3;
+  white-space: normal;
+}
+.preferences-bundle-section, .preferences-bundle-actions-row, .preferences-gain-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+.preferences-bundle-section { justify-content: space-between; }
+.preferences-page[data-page="storage"] :is(.preferences-path-row,.preferences-block-head,.preferences-block-meta) {
+  flex-wrap: wrap;
+  max-width: 100%;
+  gap: 6px 10px;
+}
+.preferences-page[data-page="storage"] .preferences-path-row > .preferences-path {
+  flex: 1 1 200px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+.preferences-page[data-page="storage"] .preferences-session-row { min-width: 0; }
+.preferences-page[data-page="storage"] .preferences-history-notice {
+  width: 8em;
+  max-width: 100%;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font: inherit;
+}
+.preferences-page[data-page="storage"] select { min-width: 0; max-width: 100%; }
+.preferences-page[data-page="audio"] .theme-select-label {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 56%);
+  height: auto;
+  min-height: 30px;
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+}
+.preferences-page[data-page="audio"] .theme-select {
+  width: 100%;
+  min-width: 0;
+  height: 28px;
+  text-overflow: ellipsis;
+  font-size: inherit;
+}
+.preferences-page[data-page="audio"] :is(.audio-io-row,.midi-monitor-row,.midi-section-header) { flex-wrap: wrap; }
+.preferences-gain-row .preferences-range { flex: 1 1 120px; }
+.preferences-page[data-page="help"] .preferences-facts { gap: 0; }
+.preferences-page[data-page="help"] .preferences-fact {
+  display: grid;
+  grid-template-columns: minmax(8em, 26%) minmax(0,1fr);
+  align-items: baseline;
+  gap: 6px;
+  padding: 7px 0;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+}
+.preferences-page[data-page="help"] .preferences-fact + .preferences-fact { border-top: 1px solid var(--border-light); }
+.preferences-page[data-page="help"] .preferences-fact-label { font-size: var(--font-size-sm); text-transform: none; }
+.manual-chapter { border-top: 1px solid var(--border-light); margin-inline-start: 10px; }
+.manual-chapter > summary:hover, .manual-chapter[open] > summary { color: var(--accent); }
+@container (max-width: 380px) {
+  .preferences-page[data-page="audio"] .theme-select-label,
+  .preferences-page[data-page="help"] .preferences-fact { grid-template-columns: minmax(0, 1fr); }
+  .preferences-page[data-page="storage"] .preferences-session-row { grid-template-columns: minmax(0,1fr) auto; }
+  .preferences-page[data-page="storage"] .preferences-session-title { grid-column: 1 / -1; }
+}
+@media (max-width: 640px) {
+  .preferences-nav { flex-basis: 28%; width: 28%; min-width: 0; }
+  .preferences-nav-item { padding-inline: 4px; overflow-wrap: anywhere; }
+  .preferences-page { padding-inline: 10px; }
+}
+
 .preferences-help-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
 .preferences-help-manual { min-width: 0; }
 .preferences-help-manual summary { cursor: pointer; padding: 8px 0; color: var(--text-primary); }

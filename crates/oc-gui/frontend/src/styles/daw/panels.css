@@ -12,6 +12,17 @@
   background: var(--bg-primary);
 }
 
+.ai-keychain-notice {
+  flex: 0 1 auto;
+  overflow: auto;
+  padding: 8px 12px;
+  font-size: var(--font-size-sm);
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-primary));
+  border-bottom: 1px solid var(--border);
+}
+.ai-keychain-notice p { margin: 0 0 6px; line-height: 1.5; }
+.ai-keychain-notice button + button { margin-inline-start: 6px; }
+
 .ai-panel-header {
   display: flex;
   flex-wrap: nowrap;

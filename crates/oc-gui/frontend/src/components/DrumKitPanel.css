@@ -10,14 +10,15 @@
   min-width: 0;
   display: flex;
   flex-direction: column;
-  padding: 8px;
-  gap: 8px;
-  overflow: auto;
+  padding: 6px;
+  gap: 5px;
+  overflow: hidden;
 }
 
 .drumkit-header {
   display: flex;
-  align-items: baseline;
+  align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   font-size: var(--font-size-sm);
 }
@@ -27,71 +28,110 @@
   font-size: var(--font-size-xs);
 }
 
-.drumkit-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(92px, 1fr));
-  gap: 6px;
-}
-
-.drum-pad {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 2px;
-  min-height: 68px;
-  padding: 7px 8px;
-  border: 1px solid var(--border, #333);
-  border-radius: 6px;
-  background: var(--bg-secondary, #1a1a1a);
-  color: var(--text-primary, #eee);
-  cursor: pointer;
-  text-align: left;
-  transition: border-color 80ms linear, background 80ms linear;
-}
-
-.drum-pad.empty {
-  opacity: 0.45;
-  border-style: dashed;
-  cursor: default;
-}
-
-.drum-pad.selected {
-  border-color: var(--accent, #7c3aed);
-}
-
-.drum-pad.drag-target {
-  border-color: var(--success, #65b96e);
-  background: rgba(101, 185, 110, 0.12);
-}
-
-.drum-pad.flashing {
-  background: var(--accent, #7c3aed);
-  color: #fff;
-}
-
-.drum-pad-name {
-  font-weight: 600;
-  font-size: var(--font-size-sm);
-}
-
-.drum-pad-sample {
-  font-size: var(--font-size-xs);
-  color: var(--text-muted, #999);
-  max-width: 100%;
+.drumkit-header > strong, .drum-pad-name, .drum-pad-meta, .drum-pad-sample {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-
-.drum-pad.flashing .drum-pad-sample,
-.drum-pad.flashing .drum-pad-meta {
-  color: rgba(255, 255, 255, 0.8);
+.drumkit-header form { display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; }
+.drumkit-add { cursor: pointer; }
+.drumkit-header .drumkit-add:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.drumkit-header :is(select, input, .drumkit-add), .drumkit-views button {
+  height: 24px;
+  padding: 2px 7px;
+  min-width: 0;
+  max-width: 100%;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font: inherit;
 }
-
-.drum-pad-meta {
-  font-family: var(--font-mono, monospace);
-  font-size: 9px;
-  color: var(--text-muted, #777);
+.drumkit-header input { margin-inline-start: auto; width: 14em; }
+.drumkit-header input::placeholder { color: var(--text-muted); opacity: 1; }
+.drumkit-header .drumkit-add { background: var(--bg-secondary); }
+.drumkit-header select { max-width: min(100%, 16em); }
+.drumkit-views { display: flex; }
+.drumkit-views button { cursor: pointer; color: var(--text-secondary); }
+.drumkit-views button:first-child { border-radius: 4px 0 0 4px; }
+.drumkit-views button:last-child { border-radius: 0 4px 4px 0; margin-inline-start: -1px; }
+.drumkit-views button[aria-pressed=true] {
+  background: color-mix(in srgb, var(--accent) 14%, var(--bg-secondary));
+  color: var(--accent);
+  border-color: var(--accent);
+  z-index: 1;
+}
+.drumkit-panel { container-type: inline-size; }
+.drumkit-main { container-type: inline-size; }
+.drumkit-header, .drumkit-status { flex: none; }
+.drumkit-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 90px), 1fr));
+  align-content: start;
+  gap: 2px 4px;
+  min-height: 0;
+  overflow: auto;
+  padding: 1px;
+}
+.drum-pad {
+  display: grid;
+  grid-template-columns: 29px minmax(0, 1fr);
+  align-items: center;
+  min-width: 0;
+  min-height: 21px;
+  padding: 0 4px 0 0;
+  border: 0;
+  border-radius: 3px;
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  cursor: pointer;
+  text-align: start;
+  gap: 6px;
+  font: 500 var(--font-size-sm)/1.2 var(--font-ui);
+}
+.drum-pad-note {
+  display: grid;
+  place-items: center;
+  align-self: stretch;
+  color: var(--text-secondary);
+  font: 500 10px var(--font-mono);
+  background: color-mix(in srgb, var(--text-secondary) 9%, transparent);
+  border-radius: 3px 0 0 3px;
+}
+.drum-pad.empty { color: var(--text-muted); background: transparent; }
+.drum-pad:hover { background: var(--bg-hover); }
+.drum-pad:focus-visible { outline: 1px solid var(--accent); }
+.drum-pad.selected, .drum-pad.drag-target {
+  background: color-mix(in srgb, var(--accent) 15%, var(--bg-secondary));
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.drum-pad.selected .drum-pad-note, .drum-pad.flashing {
+  background: var(--accent);
+  color: var(--accent-contrast);
+}
+.drum-pad-sample, .drum-pad-meta {
+  display: none;
+  font-size: var(--font-size-xs);
+  font-weight: 400;
+  color: var(--text-secondary);
+}
+.drumkit-list { grid-template-columns: minmax(0, 1fr); gap: 1px; }
+.drumkit-list .drum-pad { grid-template-columns: 32px minmax(0, 1fr) minmax(0, 2fr) 13ch; gap: 10px; }
+.drumkit-list .drum-pad-sample, .drumkit-list .drum-pad-meta { display: block; }
+.drum-pad.flashing > * { color: inherit; }
+.drumkit-inspector-title, .drumkit-layer-row { overflow-wrap: anywhere; }
+.drumkit-panel .drumkit-guide { color: var(--text-secondary); line-height: 1.6; }
+@container (max-width: 400px) {
+  .drumkit-list .drum-pad { grid-template-columns: 30px minmax(0, 1fr) minmax(0, 1fr); gap: 4px; }
+  .drumkit-list .drum-pad-meta { display: none; }
+  .drumkit-header { gap: 4px; }
+  .drumkit-header input { flex: 1 1 90px; }
+  .drumkit-main .drumkit-grid { flex-shrink: 0; }
+}
+@container (max-width: 640px) {
+  .drumkit-panel .drumkit-main { overflow: auto; }
+  .drumkit-panel .drumkit-inspector { width: 40%; min-width: 0; }
+  .drumkit-inspector .drum-field { flex-wrap: wrap; }
 }
 
 .drumkit-status {
@@ -100,7 +140,8 @@
 }
 
 .drumkit-inspector {
-  width: 220px;
+  background: var(--bg-secondary);
+  width: 212px;
   flex-shrink: 0;
   border-left: 1px solid var(--border, #333);
   padding: 8px;
@@ -112,6 +153,8 @@
 }
 
 .drumkit-inspector-title {
+  padding-block-end: 5px;
+  border-bottom: 1px solid var(--border-light);
   font-weight: 600;
   margin-bottom: 2px;
 }
@@ -125,7 +168,10 @@
 
 .drum-field input[type="number"] {
   width: 76px;
-  background: var(--bg-secondary, #1a1a1a);
+  font: 11px var(--font-mono);
+  text-align: right;
+  max-width: 100%;
+  background: var(--bg-input);
   color: var(--text-primary, #eee);
   border: 1px solid var(--border, #333);
   border-radius: 4px;
@@ -134,7 +180,8 @@
 
 .drum-field select {
   width: 100px;
-  background: var(--bg-secondary, #1a1a1a);
+  max-width: 100%;
+  background: var(--bg-input);
   color: var(--text-primary, #eee);
   border: 1px solid var(--border, #333);
   border-radius: 4px;

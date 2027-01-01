@@ -10,6 +10,7 @@
 import { createSignal } from "solid-js";
 import { createStore } from "solid-js/store";
 import { invoke } from "@tauri-apps/api/core";
+import { isMac } from "../stores/platform";
 import { log } from "../stores/log";
 
 // ---------------------------------------------------------------------------
@@ -497,10 +498,28 @@ export function clearKeyDrafts(): void {
   setKeyDrafts({});
 }
 
-/** Asks the backend to unlock one provider's key now, so no turn ever opens the
- * OS prompt. Fire and forget: Settings reports the state it produced. */
-export function warmCredential(providerId: string): void {
+// A macOS credential read can present a system dialog. Leave speculative
+// reads to the panel and keep the decision scoped to the current app session.
+const [keychainNotices, setKeychainNotices] = createSignal<ReadonlySet<string>>(new Set());
+export function pendingKeychainNotice() {
+  if (!isMac() || !configLoaded() || !hasProvider()) return;
+  const provider = getActiveProvider();
+  return provider.auth === "api_key" && !keychainNotices().has(provider.id) ? provider : undefined;
+}
+
+export function answerKeychainNotice(read: boolean) {
+  const provider = pendingKeychainNotice();
+  if (!provider) return;
+  setKeychainNotices(previous => new Set(previous).add(provider.id));
+  if (read) requestWarmKey(provider.id);
+}
+
+function requestWarmKey(providerId: string) {
   void invoke("ai_warm_key", { providerId }).catch(() => {});
+}
+
+export function warmCredential(providerId: string): void {
+  if (!isMac()) requestWarmKey(providerId);
 }
 
 // ---------------------------------------------------------------------------
@@ -546,8 +565,6 @@ export async function loadConfig(): Promise<void> {
     );
   }
   setConfigLoaded(true);
-  // Unlock the key before anything is asked of it: macOS asks once per build,
-  // and the question must not arrive in the middle of a turn.
   if (hasProvider()) warmCredential(getActiveProvider().id);
 }
 

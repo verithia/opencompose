@@ -123,6 +123,19 @@
 /* Keep glyph metrics identical across overlay layers: weight/italics otherwise
    shift the visible tokens away from the textarea caret and selection. */
 .dsl-editor-panel [class^="syn-"] { font-weight: inherit; font-style: normal; }
+/* Use integral row heights so the two layers agree even far down a file. */
+.dsl-windowed { background: var(--code-bg); }
+.dsl-windowed :is(.dsl-highlight-layer, .dsl-input-layer) {
+  white-space: pre;
+  overflow-wrap: normal;
+  line-height: round(up, 1.6em, 1px);
+}
+.dsl-windowed .dsl-highlight-layer {
+  width: max-content;
+  height: max-content;
+  overflow: visible;
+  background: transparent;
+}
 .dsl-input-layer::selection {
   /* A translucent selection sits on top of the highlighted glyphs. */
   color: transparent;

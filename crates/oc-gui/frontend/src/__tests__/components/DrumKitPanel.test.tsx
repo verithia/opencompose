@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { fireEvent, render, waitFor } from "@solidjs/testing-library";
-import { createOwnedUndoFixture, invokeMock, makeSnapshot, makeTrack } from "../setup";
+import { createOwnedUndoFixture, invokeMock, openDialogMock, makeSnapshot, makeTrack } from "../setup";
 import { store } from "../../stores/project";
 import { DrumKitPanel } from "../../components/DrumKitPanel";
 import type { ParamValue, PresetDef } from "../../types/project";
@@ -74,7 +74,12 @@ describe("DrumKitPanel", () => {
     expect(container.querySelectorAll(".drum-pad").length).toBe(16);
     expect(getByText("kick")).toBeInTheDocument();
     expect(getByText("snare")).toBeInTheDocument();
-    expect(getByText("kick.wav")).toBeInTheDocument();
+    const sample = getByText("kick.wav");
+    fireEvent.click(getByText("List"));
+    expect(sample.closest(".drumkit-grid")).toHaveClass("drumkit-list");
+    fireEvent.keyDown(getByText("kick"), { key: "ArrowRight" });
+    expect(container.querySelector('[data-pad-slot="1"]')).toHaveFocus();
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === "preview_drum_pad")).toBe(false);
   });
 
   it("auditions a pad through the backend and flashes it", async () => {
@@ -103,12 +108,36 @@ describe("DrumKitPanel", () => {
       expect(call![1].token).toEqual(expect.any(String));
       const params = call![1].params as [string, string | null][];
       expect(call![1].name).toBe(KIT_NAME);
-      expect(params).toContainEqual(["pad.kick.gain", "-6dB"]);
+      expect(params).toEqual([["pad.kick.gain", "-6dB"]]);
+    });
+  });
+
+  it("creates a named kit through the preset owner", async () => {
+    const { getByText, getByRole } = render(() => <DrumKitPanel />);
+    fireEvent.click(getByText("+ New kit"));
+    const input = getByRole("textbox");
+    fireEvent.input(input, { target: { value: "Room" } });
+    fireEvent.click(getByText("New kit"));
+    await waitFor(() => expect(invokeMock.mock.calls.some(([cmd, args]) =>
+      cmd === "add_preset" && args.name === "Room" && args.plugin === "builtin.drumkit")).toBe(true));
+  });
+
+  it("adds a sample on the displayed free note without replacing a matching name", async () => {
+    openDialogMock.mockResolvedValueOnce("/media/kick.wav");
+    const { container } = render(() => <DrumKitPanel />);
+    const slot = container.querySelector<HTMLButtonElement>('[data-pad-slot="3"]')!;
+    fireEvent.click(slot);
+    await waitFor(() => {
+      const args = invokeMock.mock.calls.find(([cmd]) => cmd === "set_preset_params_owned")?.[1];
+      expect(args?.params).toContainEqual(["pad.kick_2.note", "37"]);
+      expect(args?.params).toContainEqual(["layer.kick_2.0.sample", "/media/kick.wav"]);
     });
   });
 
   it("loads a dropped sample onto the pad under the cursor", async () => {
     const { container } = render(() => <DrumKitPanel />);
+    fireEvent.input(container.querySelector("input[type=search]")!, { target: { value: "snAre.wav" } });
+    expect(container.querySelectorAll(".drum-pad")).toHaveLength(1);
     const snareSlot = container.querySelector('[data-pad-slot="1"]')!;
     const file = new File(["x"], "snare_hit.wav", { type: "audio/wav" });
     fireEvent.drop(snareSlot, { dataTransfer: { files: [file] } });

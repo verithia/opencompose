@@ -32,7 +32,7 @@ import { buildSystemPrompt, needsProjectSource, projectExcerpt } from "../ai/sys
 import { attachmentPositions, contextMeter, contextUsed, estimateFromBase, resetContextCalibration, setCompactAt, setRequestOverhead, textTokens } from "../stores/aiContext";
 import { beginUsageHydration, cancelUsageHydration, hydrateSessionUsage, usageHydrationNeedsReconcile, noteSentEstimate, resetSentEstimate, selectStatsSession, startAiStatsSession } from "../stores/aiStats";
 import { readProjectInstructions } from "../ai/projectInstructions";
-import { aiConfig, DEFAULT_THINKING_LEVEL, getActiveProvider, hasProvider, loadConfig, hasAnyKeyDraft, hasUnsavedConfig, wireOf } from "../ai/config";
+import { pendingKeychainNotice, answerKeychainNotice, aiConfig, DEFAULT_THINKING_LEVEL, getActiveProvider, hasProvider, loadConfig, hasAnyKeyDraft, hasUnsavedConfig, wireOf } from "../ai/config";
 import { modelFor } from "../ai/catalog";
 import { activeModelGroup, activeModelKnown, applyModelChoice, listModelChoices, modelIdentity, modelKey, modelLevels } from "../ai/modelPicker";
 import { MEDIA_EXTENSIONS, attachMedia, audioAccepted, acceptedModalities, formatDuration, legacyAuditionText, imageAccepted, type MediaAttachment, type MediaNotice } from "../ai/media";
@@ -3117,6 +3117,14 @@ export function AiPanel(props: { onClose?: () => void }) {
           >{"×"}</button>
         </Show>
       </div>
+
+      <Show when={pendingKeychainNotice()}>
+        {provider => <aside class="ai-keychain-notice">
+          <p role="status">{i18n.t("ai.keychain.notice", { provider: provider().name })}</p>
+          <button class="toolbar-btn text-btn" type="button" onClick={() => answerKeychainNotice(true)}>{i18n.t("ai.keychain.read")}</button>
+          <button class="toolbar-btn text-btn" type="button" onClick={() => answerKeychainNotice(false)}>{i18n.t("ai.keychain.later")}</button>
+        </aside>}
+      </Show>
 
       <SessionSwitcher
         title={openTitle()}

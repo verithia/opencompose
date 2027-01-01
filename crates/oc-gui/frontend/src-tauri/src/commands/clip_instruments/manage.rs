@@ -299,6 +299,45 @@ mod tests {
         .await
         .expect("create kit");
 
+        use crate::commands::clip_presets;
+        let empty_kit = state.lock_inner().dsl_source.clone();
+        let base = Base::capture(&state.lock_inner());
+        clip_presets::apply(
+            &state,
+            clip_presets::Request {
+                base,
+                preset_name: "Drums".into(),
+                action: clip_presets::Action::SetParams {
+                    params: vec![
+                        ("pad.snare.note".into(), Some("38".into())),
+                        ("pad.snare.one_shot".into(), Some("true".into())),
+                        (
+                            "layer.snare.0.sample".into(),
+                            Some("media/Soft Hit.wav".into()),
+                        ),
+                        ("layer.snare.0.low".into(), Some("1".into())),
+                        ("layer.snare.0.high".into(), Some("127".into())),
+                    ],
+                    replace_synth: false,
+                    effects: None,
+                    patch_label: None,
+                },
+            },
+        )
+        .await
+        .expect("add first pad");
+        {
+            let mut inner = state.lock_inner();
+            let edited = inner.dsl_source.clone();
+            assert!(edited.contains("media/Soft Hit.wav"));
+            assert!(edited.contains("pad snare"));
+            Candidate::parse(edited.to_string()).expect("reopen kit with a sample");
+            inner.undo_step().unwrap();
+            assert_eq!(inner.dsl_source, empty_kit);
+            inner.redo_step().unwrap();
+            assert_eq!(inner.dsl_source, edited);
+        }
+
         let base = Base::capture(&state.lock_inner());
         apply(
             &state,

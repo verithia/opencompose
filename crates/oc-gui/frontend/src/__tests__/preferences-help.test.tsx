@@ -74,6 +74,11 @@ describe("the Help & About page", () => {
     expect(preferencesUi.open()).toBe(true);
     render(() => <HelpPage />);
     expect(screen.getByRole("heading", { name: "The window" })).toBeVisible();
+    const topic = screen.getByText("Layout").closest("details")!;
+    expect(topic.querySelector(".ai-markdown")).toBeNull();
+    topic.open = true;
+    fireEvent(topic, new Event("toggle"));
+    expect(topic.querySelector(".ai-markdown")).toBeVisible();
     expect(invokeMock.mock.calls.map(([command]) => command)).not.toContain("open_url");
   });
 
