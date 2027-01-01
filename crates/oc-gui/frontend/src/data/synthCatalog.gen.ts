@@ -5668,7 +5668,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "label": "synth.param.mode",
           "unit": "none",
           "min": 0.0,
-          "max": 3.0,
+          "max": 4.0,
           "step": 1.0,
           "default": 0.0,
           "kind": "enum",
@@ -5692,6 +5692,11 @@ export const SYNTH_CATALOG: SynthCatalog = {
             {
               "id": 3,
               "label": "Notch",
+              "status": "working"
+            },
+            {
+              "id": 4,
+              "label": "Peak",
               "status": "working"
             }
           ]
@@ -5728,6 +5733,18 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "max": 1.0,
           "step": 0.01,
           "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "variation",
+          "label": "synth.param.filter_variation",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01,
+          "default": 0.5,
           "kind": "continuous",
           "control": "slider",
           "options": []

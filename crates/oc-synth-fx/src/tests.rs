@@ -3340,3 +3340,32 @@ fn direct_output_uses_live_rack_latency_and_reset_discards_pending_samples() {
     });
     assert_eq!(operations, 0);
 }
+
+#[test]
+fn peak_filter_shapes_its_center_and_passes_both_outer_bands() {
+    let measure = |frequency: f64, resonance: f64| {
+        let mut filter = SynthFx::new(SynthFxType::Filter);
+        filter.set_param("mode", 4.0);
+        filter.set_param("cutoff", 800.0);
+        filter.set_param("resonance", resonance);
+        let mut chain = SynthFxChain::new();
+        chain.sync_from_patch(&[filter]);
+        let mut energy = 0.0;
+        for index in 0..12_000 {
+            let sample = 0.1 * (TAU * frequency * index as f64 / 48_000.0).sin();
+            let [left, right] = chain.process(sample, -sample, 48_000.0);
+            assert_eq!(left, -right);
+            if index >= 6_000 {
+                energy += left * left;
+            }
+        }
+        (energy / 30.0).sqrt()
+    };
+    let low = measure(80.0, 0.0);
+    let center = measure(800.0, 0.0);
+    let high = measure(8_000.0, 0.0);
+    assert!((low - 1.0).abs() < 0.04, "{low}");
+    assert!((center - 0.5).abs() < 0.01, "{center}");
+    assert!((high - 1.0).abs() < 0.04, "{high}");
+    assert!(measure(800.0, 0.5) > 1.9);
+}

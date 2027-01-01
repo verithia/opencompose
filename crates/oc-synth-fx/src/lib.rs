@@ -321,6 +321,7 @@ impl SynthFxType {
                 ("mix", 1.0),
                 ("level_out", 1.0),
                 ("drive", 0.0),
+                ("variation", 0.5),
             ],
             // HPF is 24 dB/oct (LR4), LPF 12 dB/oct (Butterworth); see
             // docs/fx-utils-split-bode.md. Width is a percentage, 100 = neutral.
@@ -1367,7 +1368,7 @@ impl FilterState {
         self.ic2[channel] = 2.0 * v2 - self.ic2[channel];
         match mode {
             1 => input - k * v1 - v2,
-            2 => v1,
+            2 | 4 => v1,
             3 => input - k * v1,
             _ => v2,
         }
@@ -1398,12 +1399,30 @@ impl FilterState {
             (left, right)
         };
         let g = (PI * cutoff / sr).tan();
-        let k = 2.0 - 1.9 * resonance;
+        let k = if mode == 4 {
+            (2.0 * (1.0 - resonance).powi(2)).max(0.10)
+        } else {
+            2.0 - 1.9 * resonance
+        };
         let a1 = 1.0 / (1.0 + g * (g + k));
         let a2 = g * a1;
         let a3 = g * a2;
         let wet_left = self.process_channel(0, driven_left, a1, a2, a3, k, mode);
         let wet_right = self.process_channel(1, driven_right, a1, a2, a3, k, mode);
+        let (wet_left, wet_right) = if mode == 4 {
+            // Combine the normalized band with the input. Negative band gain
+            // cuts the center; positive band gain raises it while both
+            // outer bands retain the same passband gain.
+            let variation = values[6].clamp(0.0, 1.0);
+            let passband = 1.0 - 0.95 * resonance.sqrt() * (1.0 - variation);
+            let band_gain = 4.0 * resonance - 1.0;
+            (
+                passband * (driven_left + band_gain * wet_left),
+                passband * (driven_right + band_gain * wet_right),
+            )
+        } else {
+            (wet_left, wet_right)
+        };
         mix_stereo(left, right, wet_left, wet_right, mix)
     }
 }

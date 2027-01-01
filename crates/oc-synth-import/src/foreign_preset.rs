@@ -4291,15 +4291,18 @@ fn preset_fx_params(
             if let Some(id) = plain_str(Some(module), "kParamType")
                 .or_else(|| plain_str(Some(module), "kParamMode"))
             {
-                set(
-                    "mode",
-                    Some(match filter_mode(id) {
+                let mode = if matches!(id.to_ascii_uppercase().as_str(), "P12" | "P24") {
+                    set("variation", number("kParamVar").map(normalize_percent));
+                    4.0
+                } else {
+                    match filter_mode(id) {
                         FilterMode::HighPass => 1.0,
                         FilterMode::BandPass => 2.0,
                         FilterMode::Notch => 3.0,
                         FilterMode::LowPass => 0.0,
-                    }),
-                );
+                    }
+                };
+                set("mode", Some(mode));
                 if !matches!(
                     id.to_ascii_uppercase().as_str(),
                     "L12" | "H12" | "B12" | "N12" | "BYPASS"
@@ -6599,6 +6602,24 @@ mod tests {
             }))
             .to_synth_patch(None);
             assert_eq!(patch.fx[0].param("mode"), Some(3.0));
+        }
+    }
+
+    #[test]
+    fn peak_filter_classes_keep_their_outer_passbands_in_the_rack() {
+        for id in ["P12", "P24"] {
+            let patch = synthetic_preset(json!({
+                "FXRack0": {"FX": [{"type": 8, "FXFilter": {"plainParams": {
+                    "kParamType": id,
+                    "kParamReso": 40.0,
+                    "kParamVar": 25.0
+                }}}]}
+            }))
+            .to_synth_patch(None);
+            let filter = &patch.fx[0];
+            assert_eq!(filter.param("mode"), Some(4.0));
+            assert_eq!(filter.param("resonance"), Some(0.4));
+            assert_eq!(filter.param("variation"), Some(0.25));
         }
     }
 

@@ -563,7 +563,9 @@ How the mapping behaves:
   omits the dry branch. Each oscillator send taps its own signal before filtering
   and follows the voice envelope.
   Each filter send taps its wet/dry output.
-- The rack filter applies drive to the wet input. Different filter models
+- The rack filter applies drive to the wet input. Peak mode shapes the region around
+  cutoff and passes both outer bands. Variation sets the peak response's passband trim.
+  Different filter models
   may share an OpenSynth implementation. Review the reported approximations
   before relying on a particular resonance or distortion character.
 - Imported LFO point routes with global sources can move the X and Y

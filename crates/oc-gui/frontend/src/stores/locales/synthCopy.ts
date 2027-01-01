@@ -1,5 +1,6 @@
 /** OpenSynth editor copy. Engine parameter keys and enum values live in the catalog. */
 const rows = [
+  ["synth.option.filterPeak", "Peak", "峰值滤波", "峰值濾波", "ピーク", "Pico"],
   ["synth.param.filter_variation", "Variation", "变化", "變化", "バリエーション", "Variación"],
   ["synth.option.combPositive", "Comb +", "梳状滤波 +", "梳狀濾波 +", "コムフィルター +", "Filtro peine +"],
   ["synth.option.combNegative", "Comb -", "梳状滤波 -", "梳狀濾波 -", "コムフィルター -", "Filtro peine -"],

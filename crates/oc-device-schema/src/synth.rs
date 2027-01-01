@@ -4848,6 +4848,7 @@ const FX_FILTER_MODES: &[SynthEnumOption] = &[
     opt(1, "High-pass", WORK),
     opt(2, "Band-pass", WORK),
     opt(3, "Notch", WORK),
+    opt(4, "Peak", WORK),
 ];
 
 const FX_LEVEL_OUT_PARAM: FxParamSpec = FxParamSpec {
@@ -5486,6 +5487,18 @@ const FILTER_FX_PARAMS: &[FxParamSpec] = &[
         max: 1.0,
         step: 0.01,
         default: 0.0,
+        kind: CONT,
+        control: SLIDER,
+        options: &[],
+    },
+    FxParamSpec {
+        key: "variation",
+        label: "synth.param.filter_variation",
+        unit: SynthUnit::Fraction,
+        min: UNIT_FRACTION.min,
+        max: UNIT_FRACTION.max,
+        step: 0.01,
+        default: 0.5,
         kind: CONT,
         control: SLIDER,
         options: &[],
