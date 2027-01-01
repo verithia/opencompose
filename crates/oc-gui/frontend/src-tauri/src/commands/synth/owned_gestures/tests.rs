@@ -1148,6 +1148,7 @@ fn live_source_and_lfo_edits_keep_callback_allocation_free() {
                 random_gain: 0.0,
                 reverse: false,
                 pitch_track: true,
+                gain: 1.0,
                 seed: 1,
             });
         }

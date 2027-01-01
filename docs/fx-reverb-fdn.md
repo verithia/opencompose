@@ -58,26 +58,29 @@ loops share a common period and the modal set cannot collapse into a comb:
 
 ## 3. Per-band decay
 
-Two series shelves shape the per-line loop gain. Both are 2-pole Butterworth
-sections with a 0.7071 Q:
+Two series Jot first-order bilinear shelves shape the per-line loop gain:
 
-- low shelf corner **250 Hz**, gain `g_low/g_mid`;
-- high shelf corner **4 kHz**, gain `g_high/g_mid`;
+- low shelf corner **250 Hz**, DC gain `g_low/g_mid`, Nyquist gain `1`;
+- high shelf corner **4 kHz**, DC gain `1`, Nyquist gain `g_high/g_mid`;
 - band edges are therefore **< 250 Hz (low), 250 Hz–4 kHz (mid), > 4 kHz
   (high)**, the same breakpoints as the rack EQ's default low/high corners.
+
+Because each first-order bilinear shelf has strictly monotonic magnitude across
+frequency, the combined loop gain `g_mid · |H_LS1| · |H_HS1|` never overshoots
+`max(g_low, g_mid, g_high) < 1`, even at extreme low/high trim combinations.
 
 For a line of `L` samples at rate `sr` and a band target `RT60`, the per-line
 loop gain is
 
 ```
-g(L, RT60) = 10^(−3 · (L/sr) / (0.90 · RT60)), capped at 0.999
+g(L, RT60) = 10^(−3 · (L/sr) / RT60), capped at 0.999
 ```
 
-The `0.90` is the measured gain calibration of the tank: with the shelf pair
-and the 32-line mixing, the decay measures 1.11× the nominal target before the
-factor is applied. Per-line gains make all lines decay at the same time even
-though their lengths differ by 3×; a single gain based on the mean delay made
-the tail multi-slope.
+Per-line gains make all lines decay at the same rate even though their lengths
+differ by 3×. Eight lines (two per tank) apply subtle incommensurate delay
+modulation (`0.17–0.37 Hz`, `±1.5` samples, starting at offset `0` on impulse
+onset and advancing only while tank energy is present) to disperse metallic
+modes without audibly detuning sustained tails.
 
 Band RT60 ratios against the mid band are fixed at **1.10 (low), 1.00 (mid),
 0.55 (high)**. The `low` and `high` controls trim them:
@@ -182,11 +185,12 @@ All buffers are allocated in `ReverbState::new()`. The state is f64.
 | 32 line buffers, 96 kHz capacity + 16 guard each | 114 584 | 916 672 |
 | Two pre-delay rings (0.2 s at 96 kHz) | 38 408 | 307 264 |
 | **Per reverb instance** | **152 992** | **1 223 936 (1.167 MiB)** |
-| **Per rack (two time slots)** | **305 984** | **2 447 872 (2.334 MiB)** |
+| **Empty rack (no reverb)** | **0** | **0** |
 
 The nominal 48 kHz working set is 95 444 samples (763 552 bytes, 745.7 KiB)
-per instance; the rest is headroom for 96 kHz. A rack preallocates both reverb
-slots even when neither is used, exactly like the other time-based modules.
+per instance; the rest is headroom for 96 kHz. Reverb states are allocated
+lazily on the control plane when a patch contains reverb modules, and retained
+across topology edits so live swaps do not allocate.
 
 ## 7. Latency
 
@@ -253,8 +257,10 @@ the raw tap pair.
   bit-exact `mix = 0` first sample.
 - `reverb_long_burst_decays_at_the_extremes` — the 30 s worst-case burst.
 - `reverb_has_no_dc_buildup` — the 30 s DC residue.
-- `reverb_buffer_budget_is_pinned` — 1 223 936 bytes per instance, 2 447 872
-  per rack, prime lengths at 44.1/48/96 kHz, and no resize after processing.
+- `reverb_buffer_budget_is_pinned` — 1 223 936 bytes per instance, 0 bytes on an
+  empty rack, prime lengths at 44.1/48/96 kHz, and no resize after processing.
+- `reverb_extreme_shelf_trims_never_overshoot_unity_loop_gain` — worst-case
+  `size = 1, low = 1, high = 0` shelf trims decay monotonically.
 
 `crates/oc-synth-import/src/foreign_preset.rs`:
 
@@ -273,8 +279,6 @@ the raw tap pair.
 - **The wet gain is fixed at 4.0.** At the maximum size a 0.5-peak input
   reaches 0.86 peak; a hotter input can reach the synth's output clip before
   the master. The reverb has no limiter of its own.
-- **The rack allocates 2.33 MiB even with no reverb module.** Both time slots
-  are built in `SynthFxChain::new`, like the other time-based effects.
 - **A per-sample `size` modulation recomputes the 32-line gain table every
   sample.** It is allocation-free but costs 96 `powf` calls per sample in that
   case; normal control-rate modulation is cheap.

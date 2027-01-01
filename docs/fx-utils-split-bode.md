@@ -4,11 +4,17 @@ OpenSynth's rack supports utility processing, signal splits, and frequency
 shifting. Use the rack's order controls to place these stages before or after
 other effects.
 
-- **Utility** adjusts gain, pan, stereo width, and the passband. Its filters let
-  you limit what reaches the next stage.
-- **Split** separates frequency bands, and **Split MS** separates the mid and
-  side signals. Each audible sibling waits for the longest sibling path
-  before the rack recombines them.
+- **Utility** adjusts gain, pan, stereo width, complementary 24 dB/oct
+  Linkwitz-Riley LF mono summing (keeping mid unity and eliminating side
+  crossover peaking), and the passband. Its filters let you limit what reaches
+  the next stage.
+- **Split** separates two frequency bands with a 24 dB/oct Linkwitz-Riley pair;
+  **Split 3** cascades progressive Linkwitz-Riley splits with an exact
+  complementary second-order all-pass phase-alignment section on the low band
+  so all three bands sum magnitude-flat even when the two crossover frequencies
+  sit close together. **Split MS** separates the mid and side signals. Each
+  audible sibling waits for the longest sibling path before the rack recombines
+  them.
 - **Bode** shifts the spectrum by a fixed number of hertz. Unlike a pitch
   transpose, a fixed shift moves every partial by the same frequency interval.
   Use small shifts to add movement and wider shifts for inharmonic textures.

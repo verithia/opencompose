@@ -1101,8 +1101,8 @@ impl HalfBandDown {
             let base = w + HALF_BAND_HISTORY;
             let kernel = half_band_kernel();
             let mut sum = kernel[HALF_BAND_CENTER] * self.history[base - HALF_BAND_CENTER];
-            for tap in 0..HALF_BAND_CENTER {
-                sum += kernel[tap]
+            for (tap, &coeff) in kernel.iter().enumerate().take(HALF_BAND_CENTER) {
+                sum += coeff
                     * (self.history[base - tap]
                         + self.history[base - (HALF_BAND_HISTORY - 1 - tap)]);
             }
@@ -2208,7 +2208,7 @@ impl FilterState {
                 };
                 let (wet_left, wet_right) =
                     (formant_ch(0, driven_left), formant_ch(1, driven_right));
-                return mix_stereo(left, right, wet_left, wet_right, mix);
+                mix_stereo(left, right, wet_left, wet_right, mix)
             }
             RackFilterCachedKind::DualSvf {
                 a1,
@@ -2235,7 +2235,7 @@ impl FilterState {
                     }
                 };
                 let (wet_left, wet_right) = (dual(0, driven_left), dual(1, driven_right));
-                return mix_stereo(left, right, wet_left, wet_right, mix);
+                mix_stereo(left, right, wet_left, wet_right, mix)
             }
             RackFilterCachedKind::Dj {
                 a1,
@@ -2252,7 +2252,7 @@ impl FilterState {
                     input + wet * (filtered - input)
                 };
                 let (wet_left, wet_right) = (dj(0, driven_left), dj(1, driven_right));
-                return mix_stereo(left, right, wet_left, wet_right, mix);
+                mix_stereo(left, right, wet_left, wet_right, mix)
             }
             RackFilterCachedKind::Phase {
                 reflection,
@@ -2291,7 +2291,7 @@ impl FilterState {
                     }
                 };
                 let (wet_left, wet_right) = (lattice(0, driven_left), lattice(1, driven_right));
-                return mix_stereo(left, right, wet_left, wet_right, mix);
+                mix_stereo(left, right, wet_left, wet_right, mix)
             }
             RackFilterCachedKind::Comb {
                 delay,
@@ -2317,7 +2317,7 @@ impl FilterState {
                 } else {
                     (driven_left, driven_right)
                 };
-                return mix_stereo(left, right, wet_left, wet_right, mix);
+                mix_stereo(left, right, wet_left, wet_right, mix)
             }
             RackFilterCachedKind::Svf {
                 g,

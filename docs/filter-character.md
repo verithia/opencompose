@@ -11,13 +11,17 @@ does, slopes that match their names, and tails that always decay.
 
 | Model | Ids | Response |
 |---|---|---|
-| `Svf` | `L12`/`H12`/`B12`/`N12`/`P12`, morph ids | two-pole state variable, 12 dB/oct |
+| `Svf` | `L12`/`H12`/`B12`/`N12`/`P12`, morph/formant/HP12/DJ/band-reject modes | two-pole state variable, 12 dB/oct |
 | `Svf1` | `L6`/`H6` | first-order tap, 6 dB/oct, no resonance |
 | `Svf3` | `*18` | two-pole core + first-order section, 18 dB/oct |
 | `Svf4` | `*24` | two-pole core + Butterworth two-pole section, 24 dB/oct |
 | `Moog6/12/18/24` | `MgL6/12/18/24` | four-pole ladder, tapped after 1/2/3/4 stages |
 | `Ladder` | `LadderMg`/`LadderAcid`/`LadderEMS` | four-pole TPT ladder, linear feedback |
 | `DirtyLadder` | `DirtyMg` | same ladder with saturating stages |
+| `HighpassCombPositive/Negative` (`23`/`24`) | `CombH6P`/`CombH6N` | fractional delay comb with 6 dB/oct high-pass feedback damping |
+| `LowpassCombPositive/Negative` (`25`/`26`) | `CombL6P`/`CombL6N` | fractional delay comb with 6 dB/oct low-pass feedback damping |
+| `Scream` (`27`) | `Scream` | resonant TPT SVF with asymmetric feedback saturation |
+| `Wasp` (`28`) | `Wasp` | resonant TPT SVF with dual-stage tanh integrator saturation |
 
 ## Peak response
 
@@ -63,17 +67,33 @@ variation interpolates from the full resonance-dependent passband trim to unity
 wet passband gain. It changes neither the response's pole positions nor the
 level of the dry branch.
 
-## Rack formant response
+## Formant, morph, DJ, HP12, band-reject and rack filter families
 
-Rack filter mode `5` (`Formant`) runs three parallel two-pole state-variable
-band-pass resonators (`F1`, `F2`, `F3`) parameterized across the two-dimensional
-vowel space. Normalized logarithmic cutoff sweeps vowel openness (`F1`), while
-`variation` sweeps tongue fronting (`F2`, with mild `F3` scaling). Each
-band-pass tap is scaled by `sqrt(k)` so resonant peak gain tracks `sqrt(Q)` and
-integrated broadband energy stays consistent across resonance. The three taps
-sum with alternating polarity (`+1.0 * F1 - 0.707 * F2 + 0.354 * F3`) to match
-natural vocal spectral tilt without creating phase cancellation notches between
-adjacent formants.
+Both voice filters (`FilterMode` `5..=13`) and the rack filter (`fx.N.mode`
+`5..=19`) share the same DSP helpers in `oc-synth-fx`:
+
+- **Formant (`mode = 5`)** runs three parallel two-pole state-variable
+  band-pass resonators (`F1`, `F2`, `F3`) parameterized across the two-dimensional
+  vowel space. Normalized logarithmic cutoff sweeps vowel openness (`F1`), while
+  `variation` sweeps tongue fronting (`F2`, with mild `F3` scaling). Each
+  band-pass tap is scaled by `sqrt(k)` so resonant peak gain tracks `sqrt(Q)` and
+  integrated broadband energy stays consistent across resonance. The three taps
+  sum with alternating polarity (`+1.0 * F1 - 0.707 * F2 + 0.354 * F3`) to match
+  natural vocal spectral tilt without creating phase cancellation notches between
+  adjacent formants.
+- **Morph modes (`6..=10`)** crossfade SVF outputs continuously across
+  `variation`: `LP↔HP` (`6`), `LP↔BP↔HP` (`7`), `LP↔Notch↔HP` (`8`),
+  `LP↔Peak↔HP` (`9`), and `BP↔Peak↔Notch` (`10`).
+- **HP12 (`11`)** cascades a unity-passband 12 dB/oct resonant high-pass with a
+  `variation`-swept secondary peaking biquad.
+- **DJ Mixer (`12`)** sweeps smoothly from low-pass (lower half of cutoff)
+  through flat unity bypass at geometric center to high-pass (upper half).
+- **Band Reject (`13`)** cascades two notch sections spread symmetrically around
+  the cutoff by `variation`.
+- **Rack phase and comb modes (`14..=19`)** provide 4-stage All-pass (`14`),
+  6-stage Phaser (`15`), Comb +/− (`16`/`17`), and Damped Comb +/− (`18`/`19`),
+  allocating comb delay history lazily on the control plane only when a rack
+  filter uses modes `16..=19`.
 
 ## Damping and the resonance ceiling
 

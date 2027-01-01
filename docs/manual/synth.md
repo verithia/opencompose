@@ -269,9 +269,9 @@ There are two filters, each with its own model and mode, plus a filter envelope.
 | `filter.resonance` | 0–1 |
 | `filter.drive`, `filter.wet` | pre-filter saturation drive, dry/wet |
 | `filter.level_out`, `filter2.level_out` | wet output faders, 0–2 with unity at 1 |
-| `filter.mode` | `0` low-pass, `1` band-pass, `2` high-pass, `3` notch |
+| `filter.mode` | `0` low-pass, `1` band-pass, `2` high-pass, `3` notch, `4` peak, `5` formant, `6`–`10` SVF morphs (`LP/HP`, `LP/BP/HP`, `LP/Notch/HP`, `LP/Peak/HP`, `BP/Peak/Notch`), `11` HP12 dual-peak, `12` DJ mixer, `13` band-reject |
 | `filter.model` | see below |
-| `filter.variation`, `filter2.variation` | feedback damping for damped comb models, 0–1 |
+| `filter.variation`, `filter2.variation` | morph/formant/comb-damping/spread variation, 0–1 |
 | `filter.keytrack`, `filter.keytrack.origin` | cutoff follows pitch; origin in MIDI notes |
 | `filter.env.amount` | filter envelope depth, −8…+8 |
 | `filter.routing` | `0` serial (F1→F2), `1` parallel, `2` reverse serial (F2→F1) |
@@ -296,6 +296,10 @@ Filter models (`filter.model`):
 - `18`/`19` Comb +/−
 - `20`/`21` Damped Comb +/−
 - `22` All-pass
+- `23`/`24` High-pass Damped Comb +/− (`CombH6P`/`CombH6N`)
+- `25`/`26` Low-pass Damped Comb +/− (`CombL6P`/`CombL6N`)
+- `27` Scream (asymmetric feedback-saturated SVF)
+- `28` Wasp (dual-stage saturated SVF)
 
 Select Peak mode (`4`) to change the level around the cutoff while passing
 the frequencies on either side. The two-pole and four-pole state-variable
@@ -497,8 +501,15 @@ yet.
 
 In the synth Chorus, two delay taps can reinforce one another. Above 30%
 feedback the return gain rises more gradually, keeping the combined loop
-gain at or below 0.9 even when both taps coincide. This adjustment leaves
-the wet mix level alone.
+gain at or below 0.9 even when both taps coincide. Wet/dry mixing uses a
+continuous equal-power quarter-sine crossfade (`cos`/`sin`) so moving `mix`
+off zero introduces no level step.
+
+Delay introduces zero dry-path latency; its minimum delay already exceeds the
+interpolation kernel half-width, so dry and wet align without shifting the
+track in PDC. Rack effect pools (reverb, delay, chorus, flanger, bode,
+convolution, distortion and HyperD) are allocated lazily on the control plane
+when a patch uses them and retained across live edits.
 
 ## Preset import
 

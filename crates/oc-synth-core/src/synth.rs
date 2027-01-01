@@ -11029,7 +11029,7 @@ impl OpenSynth {
             if warp_a_params.has_filter_warp || (source_active[0] && warp_a_params.has_dist()) {
                 let [l, r] = apply_post_unison_warp(
                     [unison_left, unison_right],
-                    &warp_a_params,
+                    warp_a_params,
                     source_active[0],
                     &mut voice.warp_filter[0],
                     sr,
@@ -11150,7 +11150,7 @@ impl OpenSynth {
             if warp_b_params.has_filter_warp || (source_active[1] && warp_b_params.has_dist()) {
                 let [l, r] = apply_post_unison_warp(
                     [b_left, b_right],
-                    &warp_b_params,
+                    warp_b_params,
                     source_active[1],
                     &mut voice.warp_filter[1],
                     sr,
@@ -11272,7 +11272,7 @@ impl OpenSynth {
             if warp_c_params.has_filter_warp || (source_active[2] && warp_c_params.has_dist()) {
                 let [l, r] = apply_post_unison_warp(
                     [c_left, c_right],
-                    &warp_c_params,
+                    warp_c_params,
                     source_active[2],
                     &mut voice.warp_filter[2],
                     sr,

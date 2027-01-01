@@ -181,6 +181,7 @@ fn sourced_waveform_can_be_reaffirmed_by_automation_without_changing_its_audio()
         random_gain: 0.0,
         reverse: false,
         pitch_track: true,
+        gain: 1.0,
         seed: 1,
     };
     let spectrum = spectral::SpectralPatch {
@@ -202,6 +203,7 @@ fn sourced_waveform_can_be_reaffirmed_by_automation_without_changing_its_audio()
         low_hz: 0.0,
         high_hz: 0.0,
         band_smooth: false,
+        gain: 1.0,
         seed: 1,
     };
     for waveform in [Waveform::Granular, Waveform::Spectral] {

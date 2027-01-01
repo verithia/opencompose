@@ -602,7 +602,7 @@ mod tests {
             .iter()
             .find(|e| e["id"] == "warpMode")
             .unwrap();
-        assert_eq!(warp_enum["omitted_no_op_count"], 29);
+        assert_eq!(warp_enum["omitted_no_op_count"], 13);
         assert!(
             warp_enum["options"]
                 .as_array()
