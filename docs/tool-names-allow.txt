@@ -114,6 +114,7 @@ tempo_map                                DSL or serialized project field, not an
 time_l                                   Delay parameter identifier, not an agent tool
 time_r                                   Delay parameter identifier, not an agent tool
 time_range                               DSL or serialized project field, not an agent tool
+time_right                               OpenSynth right-channel delay time parameter
 time_s                                   Audio or model result field, not an agent tool
 time_sig_map                             DSL or serialized project field, not an agent tool
 time_signature                           DSL or serialized project field, not an agent tool
