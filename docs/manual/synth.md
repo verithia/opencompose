@@ -226,6 +226,13 @@ the ring modulator have `noise.level` and `ring.level`.
 sets it. A relative path resolves against the project directory, as described
 under Presets in the [DSL manual](dsl.md).
 
+Each pitched voice of oscillators A, B and C fades across the last 4% of the
+output band and falls silent when its fundamental reaches half the sample rate.
+At 48 kHz this fade runs from 23,040 Hz to 24,000 Hz. The oscillator keeps
+advancing its phase. The check uses the pitch of each detuned voice before
+sync and is independent of oversampling. It does not remove all high harmonics
+introduced by waveform shaping. The sub oscillator uses its own band-limited tables.
+
 ## Unison
 
 | Key | Applies to |
