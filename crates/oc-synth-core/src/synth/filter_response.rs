@@ -567,7 +567,7 @@ fn changing_phase_cutoff_preserves_a_bounded_decaying_tail() {
     for frame in 0..48000 {
         let cutoff = if frame % 7 < 3 { 25.0 } else { 16000.0 };
         let c = FilterCoefficients::new(FilterModel::Phase48N, cutoff, 1.0, 48000.0);
-        let level = phase.process(if frame == 0 { 1.0 } else { 0.0 }, c.phase, 8, -1.0);
+        let level = phase.process(if frame == 0 { 1.0 } else { 0.0 }, c.phase(), 8, -1.0);
         assert!(level.abs() <= 1.0);
         if frame > 47000 {
             assert!(level.abs() < 1e-8);

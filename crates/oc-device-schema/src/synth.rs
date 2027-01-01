@@ -2323,7 +2323,7 @@ const PARAMS: &[SynthParam] = &[
         group: "filter",
         unit: SynthUnit::None,
         min: 0.0,
-        max: 4.0,
+        max: (FILTER_MODES.options.len() - 1) as f64,
         step: 1.0,
         default: 0.0,
         curve: LIN,
@@ -2575,7 +2575,7 @@ const PARAMS: &[SynthParam] = &[
         group: "filter",
         unit: SynthUnit::None,
         min: 0.0,
-        max: 4.0,
+        max: (FILTER_MODES.options.len() - 1) as f64,
         step: 1.0,
         default: 0.0,
         curve: LIN,
@@ -4723,6 +4723,12 @@ const FILTER_MODELS: SynthEnum = SynthEnum {
         opt(20, "Damped Comb +", WORK),
         opt(21, "Damped Comb -", WORK),
         opt(22, "All-pass", WORK),
+        opt(23, "HP Comb +", WORK),
+        opt(24, "HP Comb -", WORK),
+        opt(25, "LP Comb +", WORK),
+        opt(26, "LP Comb -", WORK),
+        opt(27, "Scream", WORK),
+        opt(28, "Wasp", WORK),
     ],
 };
 
@@ -4735,6 +4741,15 @@ const FILTER_MODES: SynthEnum = SynthEnum {
         opt(2, "High-pass", WORK),
         opt(3, "Notch", WORK),
         opt(4, "Peak", WORK),
+        opt(5, "Formant", WORK),
+        opt(6, "Morph LP-HP", WORK),
+        opt(7, "Morph LP-BP-HP", WORK),
+        opt(8, "Morph LP-Notch-HP", WORK),
+        opt(9, "Morph LP-Peak-HP", WORK),
+        opt(10, "Morph BP-Peak-Notch", WORK),
+        opt(11, "High-pass + Peak", WORK),
+        opt(12, "DJ Mixer", WORK),
+        opt(13, "Band-reject", WORK),
     ],
 };
 
@@ -5227,6 +5242,20 @@ const FX_FILTER_MODES: &[SynthEnumOption] = &[
     opt(3, "Notch", WORK),
     opt(4, "Peak", WORK),
     opt(5, "Formant", WORK),
+    opt(6, "Morph LP-HP", WORK),
+    opt(7, "Morph LP-BP-HP", WORK),
+    opt(8, "Morph LP-Notch-HP", WORK),
+    opt(9, "Morph LP-Peak-HP", WORK),
+    opt(10, "Morph BP-Peak-Notch", WORK),
+    opt(11, "High-pass + Peak", WORK),
+    opt(12, "DJ Mixer", WORK),
+    opt(13, "Band-reject", WORK),
+    opt(14, "All-pass", WORK),
+    opt(15, "Phaser", WORK),
+    opt(16, "Comb +", WORK),
+    opt(17, "Comb -", WORK),
+    opt(18, "Damped Comb +", WORK),
+    opt(19, "Damped Comb -", WORK),
 ];
 
 const FX_DISTORTION_MODES: &[SynthEnumOption] = &[
@@ -7889,8 +7918,8 @@ mod tests {
         assert_eq!(catalog.mod_aux.options.len(), 46);
         assert_eq!(catalog.mod_learn_targets.len(), 77);
         assert_eq!(catalog.unmapped_mod_destinations.len(), 0);
-        assert_eq!(catalog.filter_models.options.len(), 23);
-        assert_eq!(catalog.filter_modes.options.len(), 5);
+        assert_eq!(catalog.filter_models.options.len(), 29);
+        assert_eq!(catalog.filter_modes.options.len(), 14);
         assert_eq!(catalog.filter_routings.options.len(), 3);
         assert_eq!(catalog.fx_param_kinds.options.len(), 33);
         assert_eq!(catalog.fx_type_enum.options.len(), 19);

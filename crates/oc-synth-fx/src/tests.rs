@@ -3783,3 +3783,118 @@ fn fx_schema_matches_default_params_exactly() {
         }
     }
 }
+
+#[test]
+fn rack_morph_hp12_dj_band_reject_allpass_phaser_and_comb_responses_and_rt_safety() {
+    let sr = 48_000.0;
+    let measure = |mode: f64,
+                   cutoff: f64,
+                   resonance: f64,
+                   variation: f64,
+                   slope: Option<RackFilterSlope>,
+                   freq: f64| {
+        let mut fx = SynthFx::new(SynthFxType::Filter);
+        fx.filter_cutoff = RackFilterCutoff::FullRange;
+        fx.filter_slope = slope;
+        fx.set_param("mode", mode);
+        fx.set_param("cutoff", cutoff);
+        fx.set_param("resonance", resonance);
+        fx.set_param("variation", variation);
+        fx.set_param("mix", 1.0);
+        let mut chain = SynthFxChain::new();
+        chain.sync_from_patch(&[fx]);
+        chain.prepare_live(sr);
+        let settle = 6_000usize;
+        let window = 6_000usize;
+        let mut energy = 0.0;
+        let ops = crate::test_alloc::operations(|| {
+            for n in 0..settle + window {
+                let x = (TAU * freq * n as f64 / sr).sin();
+                let [y, _] = chain.process(x, x, sr);
+                assert!(y.is_finite());
+                if n >= settle {
+                    energy += y * y;
+                }
+            }
+        });
+        assert_eq!(ops, 0, "rack filter mode {mode} allocated on audio thread");
+        (2.0 * energy / window as f64).sqrt()
+    };
+
+    // LNH24 (mode 8, Db24) @ 100 Hz: LP at var=0 attenuates 1 kHz; Notch (0.5) & HP (1.0) pass 1 kHz.
+    let lp_1k = measure(8.0, 100.0, 0.1, 0.0, Some(RackFilterSlope::Db24), 1_000.0);
+    let notch_1k = measure(8.0, 100.0, 0.1, 0.5, Some(RackFilterSlope::Db24), 1_000.0);
+    let hp_1k = measure(8.0, 100.0, 0.1, 1.0, Some(RackFilterSlope::Db24), 1_000.0);
+    let notch_100 = measure(8.0, 100.0, 0.1, 0.5, Some(RackFilterSlope::Db24), 100.0);
+    assert!(lp_1k < 0.05, "LNH24 var=0 must attenuate 1 kHz: {lp_1k}");
+    assert!(
+        (notch_1k - 1.0).abs() < 0.15,
+        "LNH24 var=0.5 passband: {notch_1k}"
+    );
+    assert!(
+        (hp_1k - 1.0).abs() < 0.15,
+        "LNH24 var=1.0 passband: {hp_1k}"
+    );
+    assert!(
+        notch_100 < 0.25,
+        "LNH24 var=0.5 notch at cutoff: {notch_100}"
+    );
+
+    // HP12 (mode 11): unity 10 kHz passband at r=0.65; secondary peak moves upward with variation.
+    let hp12_pass = measure(11.0, 500.0, 0.65, 0.5, None, 10_000.0);
+    assert!(
+        (hp12_pass - 1.0).abs() < 0.1,
+        "HP12 passband must stay unity: {hp12_pass}"
+    );
+    let peak_hi_at_mid = measure(11.0, 500.0, 0.65, 0.5, None, 2_000.0);
+    let peak_hi_at_75 = measure(11.0, 500.0, 0.65, 0.75, None, 2_000.0);
+    assert!(
+        peak_hi_at_75 > peak_hi_at_mid * 1.25,
+        "HP12 variation=0.75 must boost 2 kHz: mid={peak_hi_at_mid} hi={peak_hi_at_75}"
+    );
+
+    // DJ Mixer (mode 12): center u=0.5 (~442 Hz in FullRange 8.2..22k) is flat unity.
+    let center_hz =
+        (RackFilterCutoff::FullRange.bounds().0 * RackFilterCutoff::FullRange.bounds().1).sqrt();
+    let dj_center_lo = measure(12.0, center_hz, 0.4, 0.0, None, 100.0);
+    let dj_center_hi = measure(12.0, center_hz, 0.4, 0.0, None, 4_000.0);
+    assert!((dj_center_lo - 1.0).abs() < 0.05 && (dj_center_hi - 1.0).abs() < 0.05);
+    let dj_lp_hi = measure(12.0, 40.0, 0.2, 0.0, None, 4_000.0);
+    let dj_hp_lo = measure(12.0, 4_000.0, 0.2, 0.0, None, 100.0);
+    assert!(
+        dj_lp_hi < 0.2,
+        "DJ LP side must attenuate 4 kHz: {dj_lp_hi}"
+    );
+    assert!(
+        dj_hp_lo < 0.2,
+        "DJ HP side must attenuate 100 Hz: {dj_hp_lo}"
+    );
+
+    // BandReject (mode 13): unity passband at 50 Hz & 10 kHz, wider stopband with variation.
+    let br_lo = measure(13.0, 1_000.0, 0.4, 0.35, None, 50.0);
+    let br_hi = measure(13.0, 1_000.0, 0.4, 0.35, None, 10_000.0);
+    assert!((br_lo - 1.0).abs() < 0.1 && (br_hi - 1.0).abs() < 0.1);
+    let br_side_narrow = measure(13.0, 1_000.0, 0.5, 0.0, None, 1_414.0);
+    let br_side_wide = measure(13.0, 1_000.0, 0.5, 0.333, None, 1_414.0);
+    assert!(
+        br_side_wide < br_side_narrow * 0.4,
+        "BandReject variation must widen stopband: narrow={br_side_narrow} wide={br_side_wide}"
+    );
+
+    // All-pass (mode 14), Phaser (mode 15), and Comb + (mode 16) at low cutoffs keep broadband energy.
+    let ap_1k = measure(14.0, 20.0, 0.5, 0.0, None, 1_000.0);
+    assert!(
+        (ap_1k - 1.0).abs() < 0.05,
+        "All-pass must stay unity at 20 Hz cutoff: {ap_1k}"
+    );
+    let ph_1k = measure(15.0, 10.0, 0.4, 0.0, None, 1_000.0);
+    assert!(
+        ph_1k > 0.4,
+        "Phaser at 10 Hz cutoff must not collapse 1 kHz: {ph_1k}"
+    );
+    let comb_1k = measure(16.0, 20.0, 0.5, 0.5, None, 1_000.0);
+    assert!(
+        comb_1k > 0.4,
+        "Comb+ at 20 Hz cutoff must not collapse 1 kHz: {comb_1k}"
+    );
+}

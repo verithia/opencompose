@@ -166,6 +166,16 @@ pub enum FilterMode {
     HighPass,
     Notch,
     Peak,
+    // Appended after the original 0..=4 mapping; do not renumber.
+    Formant,
+    MorphLpHp,
+    MorphLpBpHp,
+    MorphLpNotchHp,
+    MorphLpPeakHp,
+    MorphBpPeakNotch,
+    HighPassPeak,
+    DjMixer,
+    BandReject,
 }
 
 /// Voice filter topology. `Svf` is the legacy 2-pole state-variable filter;
@@ -205,6 +215,12 @@ pub enum FilterModel {
     DampedCombPositive = 20,
     DampedCombNegative = 21,
     AllPass = 22,
+    HighpassCombPositive = 23,
+    HighpassCombNegative = 24,
+    LowpassCombPositive = 25,
+    LowpassCombNegative = 26,
+    Scream = 27,
+    Wasp = 28,
 }
 
 /// How the two voice filters are connected.
@@ -750,6 +766,10 @@ impl FilterModel {
                 | Self::CombNegative
                 | Self::DampedCombPositive
                 | Self::DampedCombNegative
+                | Self::HighpassCombPositive
+                | Self::HighpassCombNegative
+                | Self::LowpassCombPositive
+                | Self::LowpassCombNegative
         )
     }
 
@@ -761,10 +781,19 @@ impl FilterModel {
     }
 
     /// Whether the model uses the voice filter Variation control (damped comb
-    /// damping or resonant passband compensation on SVF, Moog and ladder models).
+    /// damping, nonlinear SVF saturation, morph/formant/reject modes, or
+    /// resonant passband compensation on SVF, Moog and ladder models).
     pub fn has_variation(self) -> bool {
-        matches!(self, Self::DampedCombPositive | Self::DampedCombNegative)
-            || self.has_resonance()
+        matches!(
+            self,
+            Self::DampedCombPositive
+                | Self::DampedCombNegative
+                | Self::HighpassCombPositive
+                | Self::HighpassCombNegative
+                | Self::LowpassCombPositive
+                | Self::LowpassCombNegative
+                | Self::Svf1
+        ) || self.has_resonance()
             || self.is_moog()
             || self.is_ladder()
     }
@@ -772,7 +801,9 @@ impl FilterModel {
     /// Numeric ABI: 0 = SVF (legacy), 1 = 4-pole ladder, 2 = dirty ladder,
     /// 3/4 = legacy ladders, 5 = 1-pole SVF tap, 6/7 = 3/4-pole SVF
     /// cascades, 8-11 = ladder taps at 6/12/18/24 dB/oct, 12-17 = phasers
-    /// with 4/6/8 all-pass stages and positive or negative polarity.
+    /// with 4/6/8 all-pass stages and positive or negative polarity,
+    /// 18-21 = comb/damped comb, 22 = all-pass, 23-26 = single-sided HP/LP
+    /// damped comb, 27 = Scream nonlinear SVF, 28 = Wasp CMOS SVF.
     fn from_value(value: f64) -> Self {
         match value.round() as i32 {
             1 => Self::Ladder,
@@ -797,6 +828,12 @@ impl FilterModel {
             20 => Self::DampedCombPositive,
             21 => Self::DampedCombNegative,
             22 => Self::AllPass,
+            23 => Self::HighpassCombPositive,
+            24 => Self::HighpassCombNegative,
+            25 => Self::LowpassCombPositive,
+            26 => Self::LowpassCombNegative,
+            27 => Self::Scream,
+            28 => Self::Wasp,
             _ => Self::Svf,
         }
     }
@@ -812,13 +849,17 @@ impl FilterModel {
             | Self::Moog24
             | Self::Phase24P
             | Self::Phase24N => 4,
-            Self::Svf | Self::Moog12 | Self::AllPass => 2,
+            Self::Svf | Self::Moog12 | Self::AllPass | Self::Scream | Self::Wasp => 2,
             Self::Phase36P | Self::Phase36N => 6,
             Self::Phase48P | Self::Phase48N => 8,
             Self::CombPositive
             | Self::CombNegative
             | Self::DampedCombPositive
-            | Self::DampedCombNegative => 0,
+            | Self::DampedCombNegative
+            | Self::HighpassCombPositive
+            | Self::HighpassCombNegative
+            | Self::LowpassCombPositive
+            | Self::LowpassCombNegative => 0,
         }
     }
 
@@ -842,7 +883,10 @@ impl FilterModel {
     /// Models with a resonant two-pole core, which is what the passband trim
     /// normalises. The first-order tap has no resonance and is left alone.
     fn has_resonance(self) -> bool {
-        matches!(self, Self::Svf | Self::Svf3 | Self::Svf4)
+        matches!(
+            self,
+            Self::Svf | Self::Svf3 | Self::Svf4 | Self::Scream | Self::Wasp
+        )
     }
 
     /// Ladder taps with their own feedback law.
@@ -3231,6 +3275,15 @@ fn filter_mode_from_value(value: f64) -> FilterMode {
         2 => FilterMode::HighPass,
         3 => FilterMode::Notch,
         4 => FilterMode::Peak,
+        5 => FilterMode::Formant,
+        6 => FilterMode::MorphLpHp,
+        7 => FilterMode::MorphLpBpHp,
+        8 => FilterMode::MorphLpNotchHp,
+        9 => FilterMode::MorphLpPeakHp,
+        10 => FilterMode::MorphBpPeakNotch,
+        11 => FilterMode::HighPassPeak,
+        12 => FilterMode::DjMixer,
+        13 => FilterMode::BandReject,
         _ => FilterMode::LowPass,
     }
 }
@@ -6175,9 +6228,11 @@ struct StateVariableFilter {
     integrator_one: f64,
     integrator_two: f64,
     first_order: f64,
-    /// Fixed Butterworth section used by the 24 dB/oct cascade.
+    /// Second biquad pair (24 dB/oct skirt, secondary HP12 peak, BandReject second notch, or F2).
     skirt_one: f64,
     skirt_two: f64,
+    /// Third resonator state for the Klatt three-formant vocal-tract mode.
+    formant3: [f64; 2],
     phase: PhaseCascade,
     comb: comb::CombState,
 }
@@ -6241,6 +6296,30 @@ impl StateVariableFilter {
         self.process_with_coefficients(input, g, damping).0
     }
 
+    #[inline]
+    fn step_tpt_band(ic1: &mut f64, ic2: &mut f64, input: f64, band: fx::FormantBandCoeffs) -> f64 {
+        let v3 = input - *ic2;
+        let v1 = band.a1 * *ic1 + band.a2 * v3;
+        let v2 = *ic2 + band.a2 * *ic1 + band.a3 * v3;
+        *ic1 = 2.0 * v1 - *ic1;
+        *ic2 = 2.0 * v2 - *ic2;
+        band.norm * v1
+    }
+
+    #[inline]
+    fn process_formant(&mut self, input: f64, bands: [fx::FormantBandCoeffs; 3]) -> f64 {
+        let f1 = Self::step_tpt_band(
+            &mut self.integrator_one,
+            &mut self.integrator_two,
+            input,
+            bands[0],
+        );
+        let f2 = Self::step_tpt_band(&mut self.skirt_one, &mut self.skirt_two, input, bands[1]);
+        let [t1, t2] = &mut self.formant3;
+        let f3 = Self::step_tpt_band(t1, t2, input, bands[2]);
+        fx::FORMANT_WEIGHTS[0] * f1 + fx::FORMANT_WEIGHTS[1] * f2 + fx::FORMANT_WEIGHTS[2] * f3
+    }
+
     /// Same transfer function as `process_with_coefficients`, reusing the
     /// cached denominator reciprocal and only forming the requested output.
     #[allow(clippy::too_many_arguments)]
@@ -6252,18 +6331,20 @@ impl StateVariableFilter {
         recip: f64,
         peak_band_gain: f64,
         imported_peak: bool,
+        variation: f64,
         mode: FilterMode,
     ) -> f64 {
-        let high = input - self.integrator_two;
-        let band = (self.integrator_one + g * high) * recip;
+        let high_raw = input - self.integrator_two;
+        let band = (self.integrator_one + g * high_raw) * recip;
         let low = self.integrator_two + g * band;
         self.integrator_one = 2.0 * band - self.integrator_one;
         self.integrator_two = 2.0 * low - self.integrator_two;
+        let hp = high_raw - damping * band - g * band;
         match mode {
             FilterMode::LowPass => low,
             FilterMode::BandPass => band,
-            FilterMode::HighPass => high - damping * band - g * band,
-            FilterMode::Notch => low + high - damping * band - g * band,
+            FilterMode::HighPass => hp,
+            FilterMode::Notch => low + hp,
             FilterMode::Peak => {
                 if imported_peak {
                     // TPT peaking transfer `1 + (1 - k) * H_bp(s)`: yields -6 dB at
@@ -6273,7 +6354,177 @@ impl StateVariableFilter {
                     input + peak_band_gain * damping * band
                 }
             }
+            FilterMode::MorphLpHp => fx::svf_morph_blend(
+                low,
+                band,
+                hp,
+                input,
+                damping,
+                variation,
+                fx::SvfMorphKind::LpHp,
+            ),
+            FilterMode::MorphLpBpHp => fx::svf_morph_blend(
+                low,
+                band,
+                hp,
+                input,
+                damping,
+                variation,
+                fx::SvfMorphKind::LpBpHp,
+            ),
+            FilterMode::MorphLpNotchHp => fx::svf_morph_blend(
+                low,
+                band,
+                hp,
+                input,
+                damping,
+                variation,
+                fx::SvfMorphKind::LpNotchHp,
+            ),
+            FilterMode::MorphLpPeakHp => fx::svf_morph_blend(
+                low,
+                band,
+                hp,
+                input,
+                damping,
+                variation,
+                fx::SvfMorphKind::LpPeakHp,
+            ),
+            FilterMode::MorphBpPeakNotch => fx::svf_morph_blend(
+                low,
+                band,
+                hp,
+                input,
+                damping,
+                variation,
+                fx::SvfMorphKind::BpPeakNotch,
+            ),
+            FilterMode::Formant
+            | FilterMode::HighPassPeak
+            | FilterMode::DjMixer
+            | FilterMode::BandReject => low,
         }
+    }
+
+    /// Nonlinear SVF with saturating bandpass feedback (`Scream`) or CMOS
+    /// integrator soft clipping (`Wasp`). Both preserve unity small-signal gain.
+    #[allow(clippy::too_many_arguments)]
+    fn process_nonlinear_svf(
+        &mut self,
+        input: f64,
+        g: f64,
+        damping: f64,
+        recip: f64,
+        variation: f64,
+        mode: FilterMode,
+        is_scream: bool,
+    ) -> f64 {
+        let high_raw = input - self.integrator_two;
+        let band = (self.integrator_one + g * high_raw) * recip;
+        let low = self.integrator_two + g * band;
+        if is_scream {
+            // Soft-clipping the bandpass integrator bounds self-oscillation and
+            // injects odd harmonics as `variation` increases feedback drive.
+            let drive = 1.0 + 3.0 * variation.clamp(0.0, 1.0);
+            let band_sat = fast_tanh(band * drive) / drive;
+            self.integrator_one = 2.0 * band_sat - self.integrator_one;
+            self.integrator_two = 2.0 * low - self.integrator_two;
+        } else {
+            // Gentle CMOS odd-order saturation on both integrators with exact
+            // unity slope around zero.
+            let next_one = 2.0 * band - self.integrator_one;
+            let next_two = 2.0 * low - self.integrator_two;
+            self.integrator_one = fast_tanh(next_one * 1.5) * (1.0 / 1.5);
+            self.integrator_two = fast_tanh(next_two * 1.5) * (1.0 / 1.5);
+        }
+        let hp = high_raw - damping * band - g * band;
+        match mode {
+            FilterMode::BandPass => band,
+            FilterMode::HighPass => hp,
+            FilterMode::Notch => low + hp,
+            _ => low,
+        }
+    }
+
+    /// Dual-band HP12: 12 dB resonant HP at `cutoff` followed by a variation-swept
+    /// secondary peaking biquad reusing the skirt integrator pair.
+    #[allow(clippy::too_many_arguments)]
+    fn process_high_pass_peak(
+        &mut self,
+        input: f64,
+        g: f64,
+        damping: f64,
+        recip: f64,
+        aux_g: f64,
+        aux_damping: f64,
+        aux_recip: f64,
+        aux_gain: f64,
+    ) -> f64 {
+        let high_raw = input - self.integrator_two;
+        let band = (self.integrator_one + g * high_raw) * recip;
+        let low = self.integrator_two + g * band;
+        self.integrator_one = 2.0 * band - self.integrator_one;
+        self.integrator_two = 2.0 * low - self.integrator_two;
+        let hp = high_raw - damping * band - g * band;
+
+        let p_high = hp - self.skirt_two;
+        let p_band = (self.skirt_one + aux_g * p_high) * aux_recip;
+        let p_low = self.skirt_two + aux_g * p_band;
+        self.skirt_one = 2.0 * p_band - self.skirt_one;
+        self.skirt_two = 2.0 * p_low - self.skirt_two;
+        hp + aux_gain * aux_damping * p_band
+    }
+
+    /// Bipolar DJ crossover filter: 12 dB LP below center, flat deadband at
+    /// center, 12 dB HP above center.
+    fn process_dj_mixer(
+        &mut self,
+        input: f64,
+        g: f64,
+        damping: f64,
+        recip: f64,
+        is_hp: bool,
+        wet: f64,
+    ) -> f64 {
+        let high_raw = input - self.integrator_two;
+        let band = (self.integrator_one + g * high_raw) * recip;
+        let low = self.integrator_two + g * band;
+        self.integrator_one = 2.0 * band - self.integrator_one;
+        self.integrator_two = 2.0 * low - self.integrator_two;
+        let filtered = if is_hp {
+            high_raw - damping * band - g * band
+        } else {
+            low
+        };
+        input + wet * (filtered - input)
+    }
+
+    /// 4-pole spread band-reject: two cascaded 2-pole notches spaced symmetrically
+    /// around `cutoff` by +/-1.5 * variation octaves, keeping unity passband.
+    #[allow(clippy::too_many_arguments)]
+    fn process_band_reject(
+        &mut self,
+        input: f64,
+        g: f64,
+        damping: f64,
+        recip: f64,
+        aux_g: f64,
+        aux_damping: f64,
+        aux_recip: f64,
+    ) -> f64 {
+        let high1 = input - self.integrator_two;
+        let band1 = (self.integrator_one + g * high1) * recip;
+        let low1 = self.integrator_two + g * band1;
+        self.integrator_one = 2.0 * band1 - self.integrator_one;
+        self.integrator_two = 2.0 * low1 - self.integrator_two;
+        let stage1 = low1 + (high1 - damping * band1 - g * band1);
+
+        let high2 = stage1 - self.skirt_two;
+        let band2 = (self.skirt_one + aux_g * high2) * aux_recip;
+        let low2 = self.skirt_two + aux_g * band2;
+        self.skirt_one = 2.0 * band2 - self.skirt_one;
+        self.skirt_two = 2.0 * low2 - self.skirt_two;
+        low2 + (high2 - aux_damping * band2 - aux_g * band2)
     }
 
     /// Resonant core plus one fixed or dynamically damped stage. The extra
@@ -6290,6 +6541,7 @@ impl StateVariableFilter {
         skirt_recip: f64,
         peak_band_gain: f64,
         imported_peak: bool,
+        variation: f64,
         mode: FilterMode,
         extra_poles: usize,
     ) -> f64 {
@@ -6304,6 +6556,7 @@ impl StateVariableFilter {
                     recip,
                     peak_band_gain,
                     true,
+                    variation,
                     FilterMode::Peak,
                 );
                 let high = stage1 - self.skirt_two;
@@ -6322,10 +6575,17 @@ impl StateVariableFilter {
                 recip,
                 0.0,
                 false,
+                variation,
                 FilterMode::BandPass,
             );
-            let skirt =
-                self.process_skirt(band, g, skirt_damping, skirt_recip, FilterMode::BandPass);
+            let skirt = self.process_skirt(
+                band,
+                g,
+                skirt_damping,
+                skirt_recip,
+                variation,
+                FilterMode::BandPass,
+            );
             return input + peak_band_gain * damping * BUTTERWORTH_DAMPING * skirt;
         }
         let core = self.process_mode_cached(
@@ -6335,15 +6595,16 @@ impl StateVariableFilter {
             recip,
             peak_band_gain,
             imported_peak,
+            variation,
             mode,
         );
         if mode == FilterMode::Peak {
             return core;
         }
         if extra_poles == 1 {
-            self.process_first_order(core, g, mode)
+            self.process_first_order(core, g, variation, mode)
         } else {
-            self.process_skirt(core, g, skirt_damping, skirt_recip, mode)
+            self.process_skirt(core, g, skirt_damping, skirt_recip, variation, mode)
         }
     }
 
@@ -6355,30 +6616,85 @@ impl StateVariableFilter {
         g: f64,
         skirt_damping: f64,
         recip: f64,
+        variation: f64,
         mode: FilterMode,
     ) -> f64 {
-        let high = input - self.skirt_two;
-        let band = (self.skirt_one + g * high) * recip;
+        let high_raw = input - self.skirt_two;
+        let band = (self.skirt_one + g * high_raw) * recip;
         let low = self.skirt_two + g * band;
         self.skirt_one = 2.0 * band - self.skirt_one;
         self.skirt_two = 2.0 * low - self.skirt_two;
+        let hp = high_raw - skirt_damping * band - g * band;
         match mode {
             FilterMode::LowPass => low,
             FilterMode::BandPass => band,
-            FilterMode::HighPass => high - skirt_damping * band - g * band,
-            FilterMode::Notch => low + high - skirt_damping * band - g * band,
+            FilterMode::HighPass => hp,
+            FilterMode::Notch => low + hp,
             FilterMode::Peak => input,
+            FilterMode::MorphLpHp => fx::svf_morph_blend(
+                low,
+                band,
+                hp,
+                input,
+                skirt_damping,
+                variation,
+                fx::SvfMorphKind::LpHp,
+            ),
+            FilterMode::MorphLpBpHp => fx::svf_morph_blend(
+                low,
+                band,
+                hp,
+                input,
+                skirt_damping,
+                variation,
+                fx::SvfMorphKind::LpBpHp,
+            ),
+            FilterMode::MorphLpNotchHp => fx::svf_morph_blend(
+                low,
+                band,
+                hp,
+                input,
+                skirt_damping,
+                variation,
+                fx::SvfMorphKind::LpNotchHp,
+            ),
+            FilterMode::MorphLpPeakHp => fx::svf_morph_blend(
+                low,
+                band,
+                hp,
+                input,
+                skirt_damping,
+                variation,
+                fx::SvfMorphKind::LpPeakHp,
+            ),
+            FilterMode::MorphBpPeakNotch => fx::svf_morph_blend(
+                low,
+                band,
+                hp,
+                input,
+                skirt_damping,
+                variation,
+                fx::SvfMorphKind::BpPeakNotch,
+            ),
+            FilterMode::Formant
+            | FilterMode::HighPassPeak
+            | FilterMode::DjMixer
+            | FilterMode::BandReject => input,
         }
     }
 
     /// First-order tap of the same cutoff; the 6 dB modes have no
     /// resonance (measured flat at res 0.7 and 0.98).
-    fn process_first_order(&mut self, input: f64, g: f64, mode: FilterMode) -> f64 {
+    fn process_first_order(&mut self, input: f64, g: f64, variation: f64, mode: FilterMode) -> f64 {
         let v = (input - self.first_order) * g / (1.0 + g);
         let low = v + self.first_order;
         self.first_order = low + v;
         match mode {
             FilterMode::HighPass => input - low,
+            FilterMode::MorphLpHp => {
+                let blend = variation.clamp(0.0, 1.0);
+                low + ((input - low) - low) * blend
+            }
             FilterMode::Peak => input,
             _ => low,
         }
@@ -6395,28 +6711,70 @@ impl StateVariableFilter {
     }
 }
 
+/// Tagged filter coefficient payload so every voice stores only the active
+/// topology's constants instead of the union of all filter families.
+#[derive(Debug, Clone, Copy)]
+enum FilterCoeffKind {
+    Svf {
+        g: f64,
+        damping: f64,
+        recip: f64,
+        skirt_damping: f64,
+        skirt_recip: f64,
+        peak_band_gain: f64,
+        variation: f64,
+        imported_peak: bool,
+    },
+    DualSvf {
+        g: f64,
+        damping: f64,
+        recip: f64,
+        aux_g: f64,
+        aux_damping: f64,
+        aux_recip: f64,
+        aux_gain: f64,
+    },
+    Dj {
+        g: f64,
+        damping: f64,
+        recip: f64,
+        is_hp: bool,
+        wet: f64,
+    },
+    Formant([fx::FormantBandCoeffs; 3]),
+    Ladder {
+        g: f64,
+        k: f64,
+    },
+    Moog {
+        g: f64,
+        k: f64,
+        feedback: f64,
+    },
+    Phase(PhaseCoefficients),
+    Comb(comb::CombCoefficients),
+}
+
+impl Default for FilterCoeffKind {
+    fn default() -> Self {
+        Self::Svf {
+            g: 0.0,
+            damping: 1.0,
+            recip: 1.0,
+            skirt_damping: BUTTERWORTH_DAMPING,
+            skirt_recip: 1.0,
+            peak_band_gain: 0.0,
+            variation: 0.0,
+            imported_peak: false,
+        }
+    }
+}
+
 /// Coefficients shared by one voice's filter, refreshed at control rate.
 #[derive(Debug, Clone, Copy)]
 struct FilterCoefficients {
     model: FilterModel,
-    /// State-variable prewarp; native SVF uses a sine, wide-headroom SVF and ladders a tangent.
-    g: f64,
-    damping: f64,
-    recip: f64,
-    /// Damping and denominator reciprocal of the extra two-pole section (24 dB/oct only).
-    skirt_damping: f64,
-    skirt_recip: f64,
-    peak_band_gain: f64,
-    /// Use the TPT `1 + (1 - k) * bp` peaking response on wide-headroom SVF Peak slots.
-    imported_peak: bool,
-    ladder_g: f64,
-    ladder_k: f64,
-    /// Moog one-pole coefficient `G = f2/(1+f2)` and its fixed zero `0.29G`.
-    moog_g: f64,
-    moog_k: f64,
-    moog_feedback: f64,
-    phase: PhaseCoefficients,
-    comb: comb::CombCoefficients,
+    kind: FilterCoeffKind,
     drive_input: f64,
     loop_output: f64,
     input_gain: f64,
@@ -6426,20 +6784,7 @@ impl Default for FilterCoefficients {
     fn default() -> Self {
         Self {
             model: FilterModel::Svf,
-            g: 0.0,
-            damping: 1.0,
-            recip: 1.0,
-            skirt_damping: BUTTERWORTH_DAMPING,
-            skirt_recip: 1.0,
-            peak_band_gain: 0.0,
-            imported_peak: false,
-            ladder_g: 0.0,
-            ladder_k: 0.0,
-            moog_g: 0.0,
-            moog_k: 0.0,
-            moog_feedback: 0.0,
-            phase: PhaseCoefficients::default(),
-            comb: comb::CombCoefficients::default(),
+            kind: FilterCoeffKind::default(),
             drive_input: 1.0,
             loop_output: 1.0,
             input_gain: 1.0,
@@ -6448,6 +6793,58 @@ impl Default for FilterCoefficients {
 }
 
 impl FilterCoefficients {
+    #[cfg(test)]
+    fn g(&self) -> f64 {
+        match self.kind {
+            FilterCoeffKind::Svf { g, .. }
+            | FilterCoeffKind::DualSvf { g, .. }
+            | FilterCoeffKind::Dj { g, .. } => g,
+            _ => 0.0,
+        }
+    }
+
+    #[cfg(test)]
+    fn damping(&self) -> f64 {
+        match self.kind {
+            FilterCoeffKind::Svf { damping, .. }
+            | FilterCoeffKind::DualSvf { damping, .. }
+            | FilterCoeffKind::Dj { damping, .. } => damping,
+            _ => 0.0,
+        }
+    }
+
+    #[cfg(test)]
+    fn moog_g(&self) -> f64 {
+        match self.kind {
+            FilterCoeffKind::Moog { g, .. } => g,
+            _ => 0.0,
+        }
+    }
+
+    #[cfg(test)]
+    fn moog_k(&self) -> f64 {
+        match self.kind {
+            FilterCoeffKind::Moog { k, .. } => k,
+            _ => 0.0,
+        }
+    }
+
+    #[cfg(test)]
+    fn moog_feedback(&self) -> f64 {
+        match self.kind {
+            FilterCoeffKind::Moog { feedback, .. } => feedback,
+            _ => 0.0,
+        }
+    }
+
+    #[cfg(test)]
+    fn phase(&self) -> PhaseCoefficients {
+        match self.kind {
+            FilterCoeffKind::Phase(phase) => phase,
+            _ => PhaseCoefficients::default(),
+        }
+    }
+
     fn new(model: FilterModel, cutoff: f64, resonance: f64, sample_rate: f64) -> Self {
         let angle = std::f64::consts::PI * cutoff / sample_rate;
         let mut coefficients = Self {
@@ -6455,8 +6852,6 @@ impl FilterCoefficients {
             ..Self::default()
         };
         if model == FilterModel::AllPass || model.phase_parameters().is_some() {
-            // The phaser pivot is half the cutoff. The dedicated all-pass has
-            // no dry sum or feedback and pivots at the cutoff itself.
             let (pivot, resonance) = if model == FilterModel::AllPass {
                 (angle, 0.0)
             } else {
@@ -6464,39 +6859,54 @@ impl FilterCoefficients {
             };
             let g = pivot.tan();
             let reflection = (g - 1.0) / (g + 1.0);
-            coefficients.phase = PhaseCoefficients {
+            coefficients.kind = FilterCoeffKind::Phase(PhaseCoefficients {
                 reflection,
                 transmission: (1.0 - reflection * reflection).max(0.0).sqrt(),
                 resonance,
-            };
+            });
             coefficients.input_gain = (1.0 + resonance).recip();
         } else if model.is_moog() {
             let tan_g = angle.tan();
-            // The Moog stage is `G = f2/(1+f2)` with `f2` the tangent prewarp;
-            // its fixed zero is `0.29G`.
-            coefficients.moog_g = tan_g / (1.0 + tan_g);
-            coefficients.moog_k = MOOG_STAGE_ZERO * coefficients.moog_g;
-            coefficients.moog_feedback = moog_feedback(resonance);
-            // The ladder loses 1/(1+feedback) of its passband to the loop;
-            // scale the input back so resonance changes the peak, not the level.
-            coefficients.input_gain = 1.0 + coefficients.moog_feedback;
+            let moog_g = tan_g / (1.0 + tan_g);
+            let moog_k = MOOG_STAGE_ZERO * moog_g;
+            let moog_feedback = moog_feedback(resonance);
+            coefficients.kind = FilterCoeffKind::Moog {
+                g: moog_g,
+                k: moog_k,
+                feedback: moog_feedback,
+            };
+            coefficients.input_gain = 1.0 + moog_feedback;
         } else if model.has_resonance() {
             let g = angle.sin();
-            // A positive damping floor keeps the linear loop decaying.
             let damping = svf_damping(resonance, g).max(SVF_MIN_DAMPING);
-            coefficients.g = g;
-            coefficients.damping = damping;
-            coefficients.recip = 1.0 / (1.0 + g * (g + damping));
-            coefficients.skirt_recip = 1.0 / (1.0 + g * (g + BUTTERWORTH_DAMPING));
+            coefficients.kind = FilterCoeffKind::Svf {
+                g,
+                damping,
+                recip: 1.0 / (1.0 + g * (g + damping)),
+                skirt_damping: BUTTERWORTH_DAMPING,
+                skirt_recip: 1.0 / (1.0 + g * (g + BUTTERWORTH_DAMPING)),
+                peak_band_gain: fx::peak_band_gain(resonance).min(1.0),
+                variation: 0.0,
+                imported_peak: false,
+            };
             coefficients.input_gain = svf_input_gain(resonance);
-            // A unity band contribution shares the voice filter's +6 dB ceiling.
-            coefficients.peak_band_gain = fx::peak_band_gain(resonance).min(1.0);
         } else if model == FilterModel::Svf1 {
-            coefficients.g = angle.sin();
+            coefficients.kind = FilterCoeffKind::Svf {
+                g: angle.sin(),
+                damping: 1.0,
+                recip: 1.0,
+                skirt_damping: BUTTERWORTH_DAMPING,
+                skirt_recip: 1.0,
+                peak_band_gain: 0.0,
+                variation: 0.0,
+                imported_peak: false,
+            };
         } else {
             let tan_g = angle.tan();
-            coefficients.ladder_g = tan_g / (1.0 + tan_g);
-            coefficients.ladder_k = resonance * model.ladder_max_feedback();
+            coefficients.kind = FilterCoeffKind::Ladder {
+                g: tan_g / (1.0 + tan_g),
+                k: resonance * model.ladder_max_feedback(),
+            };
         }
         coefficients
     }
@@ -6513,58 +6923,188 @@ impl FilterCoefficients {
         if let Some(comb) =
             comb::CombCoefficients::new(model, cutoff, resonance, variation, sample_rate)
         {
-            Self {
+            return Self {
                 model,
-                comb,
+                kind: FilterCoeffKind::Comb(comb),
                 ..Self::default()
+            };
+        }
+        let mut coefficients = Self::new(model, cutoff, resonance, sample_rate);
+        let variation = variation.clamp(0.0, 1.0);
+        let resonance = resonance.clamp(0.0, 1.0);
+        let svf_family = matches!(
+            model,
+            FilterModel::Svf | FilterModel::Svf1 | FilterModel::Svf3 | FilterModel::Svf4
+        );
+        if svf_family {
+            let min_hz = FILTER_CUTOFF_HZ.min;
+            let max_hz = FILTER_CUTOFF_HZ.max;
+            let u = ((cutoff / min_hz).max(1.0).ln() / (max_hz / min_hz).ln()).clamp(0.0, 1.0);
+            match mode {
+                FilterMode::Formant => {
+                    coefficients.kind = FilterCoeffKind::Formant(fx::formant_band_coeffs(
+                        u,
+                        variation,
+                        resonance,
+                        sample_rate,
+                    ));
+                    coefficients.input_gain = 1.0;
+                    return coefficients;
+                }
+                FilterMode::HighPassPeak => {
+                    let g = (std::f64::consts::PI * cutoff / sample_rate).tan();
+                    let damping = (2.0 - 2.0 * resonance.sqrt().sqrt()).max(0.1);
+                    let f_peak = (cutoff * 2f64.powf(8.0 * (variation - 0.5)))
+                        .clamp(20.0, sample_rate * 0.45);
+                    let gp = (std::f64::consts::PI * f_peak / sample_rate).tan();
+                    let kp = (2.0 - 1.5 * resonance.sqrt()).max(0.25);
+                    coefficients.kind = FilterCoeffKind::DualSvf {
+                        g,
+                        damping,
+                        recip: 1.0 / (1.0 + g * (g + damping)),
+                        aux_g: gp,
+                        aux_damping: kp,
+                        aux_recip: 1.0 / (1.0 + gp * (gp + kp)),
+                        aux_gain: 1.1 * resonance,
+                    };
+                    coefficients.input_gain = 1.0;
+                    return coefficients;
+                }
+                FilterMode::DjMixer => {
+                    let (is_hp, f_eff, wet) = fx::dj_mixer_remap(u, min_hz, max_hz);
+                    let f_eff = f_eff.clamp(20.0, sample_rate * 0.45);
+                    let g = (std::f64::consts::PI * f_eff / sample_rate).tan();
+                    let damping = (2.0 - 1.9 * resonance).max(0.15);
+                    coefficients.kind = FilterCoeffKind::Dj {
+                        g,
+                        damping,
+                        recip: 1.0 / (1.0 + g * (g + damping)),
+                        is_hp,
+                        wet,
+                    };
+                    coefficients.input_gain = 1.0;
+                    return coefficients;
+                }
+                FilterMode::BandReject => {
+                    let spread = 2f64.powf(1.5 * variation);
+                    let f1 = (cutoff / spread).clamp(20.0, sample_rate * 0.45);
+                    let f2 = (cutoff * spread).clamp(20.0, sample_rate * 0.45);
+                    let damping = (2.0 - 1.8 * resonance).max(0.15);
+                    let g1 = (std::f64::consts::PI * f1 / sample_rate).tan();
+                    let g2 = (std::f64::consts::PI * f2 / sample_rate).tan();
+                    coefficients.kind = FilterCoeffKind::DualSvf {
+                        g: g1,
+                        damping,
+                        recip: 1.0 / (1.0 + g1 * (g1 + damping)),
+                        aux_g: g2,
+                        aux_damping: damping,
+                        aux_recip: 1.0 / (1.0 + g2 * (g2 + damping)),
+                        aux_gain: 0.0,
+                    };
+                    coefficients.input_gain = 1.0;
+                    return coefficients;
+                }
+                FilterMode::MorphLpHp
+                | FilterMode::MorphLpBpHp
+                | FilterMode::MorphLpNotchHp
+                | FilterMode::MorphLpPeakHp
+                | FilterMode::MorphBpPeakNotch => {
+                    let g = (std::f64::consts::PI * cutoff / sample_rate).tan();
+                    let damping = (2.0 - 2.0 * resonance.sqrt().sqrt()).max(0.1);
+                    let skirt_damping = 1.0 + (0.5 * damping).powi(2);
+                    coefficients.kind = FilterCoeffKind::Svf {
+                        g,
+                        damping,
+                        recip: 1.0 / (1.0 + g * (g + damping)),
+                        skirt_damping,
+                        skirt_recip: 1.0 / (1.0 + g * (g + skirt_damping)),
+                        peak_band_gain: 0.0,
+                        variation,
+                        imported_peak: false,
+                    };
+                    if wide_headroom {
+                        coefficients.drive_input = FILTER_HEADROOM.recip();
+                        coefficients.input_gain = FILTER_HEADROOM;
+                    } else {
+                        coefficients.input_gain = 1.0;
+                    }
+                    return coefficients;
+                }
+                _ => {}
             }
-        } else {
-            let mut coefficients = Self::new(model, cutoff, resonance, sample_rate);
-            if wide_headroom && (model.is_moog() || model.has_resonance() || model.is_ladder()) {
-                // Leave 10 dB before input saturation and restore it post-loop
-                // so drive knees stay aligned without boosting small signals.
-                let variation = variation.clamp(0.0, 1.0);
+        }
+        if matches!(model, FilterModel::Scream | FilterModel::Wasp) {
+            let g = (std::f64::consts::PI * cutoff / sample_rate).tan();
+            let damping = (2.0 - 2.0 * resonance.sqrt().sqrt()).max(0.1);
+            coefficients.kind = FilterCoeffKind::Svf {
+                g,
+                damping,
+                recip: 1.0 / (1.0 + g * (g + damping)),
+                skirt_damping: BUTTERWORTH_DAMPING,
+                skirt_recip: 1.0,
+                peak_band_gain: 0.0,
+                variation,
+                imported_peak: false,
+            };
+            if wide_headroom {
                 coefficients.drive_input = FILTER_HEADROOM.recip();
-                if model.is_moog() {
-                    // The numerator taps share the stage weight so the fixed zero
-                    // does not shift the corner pole.
-                    coefficients.moog_g /= 1.0 + MOOG_STAGE_ZERO;
-                    coefficients.moog_k = MOOG_STAGE_ZERO * coefficients.moog_g;
+                coefficients.loop_output = FILTER_HEADROOM;
+            }
+            coefficients.input_gain = 1.0;
+            return coefficients;
+        }
+        if wide_headroom && (model.is_moog() || model.has_resonance() || model.is_ladder()) {
+            // Leave 10 dB before input saturation and restore it post-loop
+            // so drive knees stay aligned without boosting small signals.
+            coefficients.drive_input = FILTER_HEADROOM.recip();
+            match &mut coefficients.kind {
+                FilterCoeffKind::Moog { g, k, feedback } => {
+                    *g /= 1.0 + MOOG_STAGE_ZERO;
+                    *k = MOOG_STAGE_ZERO * *g;
                     // Closed-loop DC gain is 1/(1 + k_fb); scaling post-loop by
                     // (1 + v * k_fb) linearly restores passband loss at v = 1
                     // without shifting the internal loop saturator knee.
-                    coefficients.loop_output =
-                        FILTER_HEADROOM * (1.0 + variation * coefficients.moog_feedback);
+                    coefficients.loop_output = FILTER_HEADROOM * (1.0 + variation * *feedback);
                     coefficients.input_gain = 1.0;
-                } else if model.is_ladder() {
+                }
+                FilterCoeffKind::Ladder { k, .. } => {
                     // Preserve +10 dB headroom before input drive and apply linear
                     // passband compensation post-loop so internal ladder stage
                     // saturation thresholds remain invariant across resonance.
-                    coefficients.loop_output =
-                        FILTER_HEADROOM * (1.0 + variation * coefficients.ladder_k);
+                    coefficients.loop_output = FILTER_HEADROOM * (1.0 + variation * *k);
                     coefficients.input_gain = 1.0;
-                } else {
+                }
+                FilterCoeffKind::Svf {
+                    g,
+                    damping,
+                    recip,
+                    skirt_damping,
+                    skirt_recip,
+                    imported_peak,
+                    variation: svf_var,
+                    ..
+                } => {
                     // Bilinear tangent prewarp and bounded-Q damping k = max(2 - 2*r^0.25, 0.1)
                     // align the voice SVF corner, resonant peak and 24 dB/oct skirt with the rack TPT SVF.
-                    let g = (std::f64::consts::PI * cutoff / sample_rate).tan();
-                    let damping = (2.0 - 2.0 * resonance.clamp(0.0, 1.0).sqrt().sqrt()).max(0.1);
-                    // Second biquad pair opens smoothly with resonance (k2 = 2 at r = 0,
-                    // approaching 1 at full resonance) while keeping 24 dB/oct rolloff.
-                    let skirt_damping = 1.0 + (0.5 * damping).powi(2);
-                    coefficients.g = g;
-                    coefficients.damping = damping;
-                    coefficients.recip = 1.0 / (1.0 + g * (g + damping));
-                    coefficients.skirt_damping = skirt_damping;
-                    coefficients.skirt_recip = 1.0 / (1.0 + g * (g + skirt_damping));
-                    coefficients.imported_peak = mode == FilterMode::Peak;
+                    let tan_g = (std::f64::consts::PI * cutoff / sample_rate).tan();
+                    let k = (2.0 - 2.0 * resonance.sqrt().sqrt()).max(0.1);
+                    let sk = 1.0 + (0.5 * k).powi(2);
+                    *g = tan_g;
+                    *damping = k;
+                    *recip = 1.0 / (1.0 + tan_g * (tan_g + k));
+                    *skirt_damping = sk;
+                    *skirt_recip = 1.0 / (1.0 + tan_g * (tan_g + sk));
+                    *imported_peak = mode == FilterMode::Peak;
+                    *svf_var = variation;
                     // Linear passband compensation interpolates from 1/(1 + 3.5*r)
                     // at variation = 0 to unity at variation = 1.
                     coefficients.input_gain =
                         FILTER_HEADROOM * resonant_passband_gain(resonance, variation);
                 }
+                _ => {}
             }
-            coefficients
         }
+        coefficients
     }
 }
 
@@ -13023,63 +13563,105 @@ fn process_voice_filter(
     } else {
         drive_signal(input, drive) * coefficients.input_gain
     };
-    match model {
-        FilterModel::CombPositive
-        | FilterModel::CombNegative
-        | FilterModel::DampedCombPositive
-        | FilterModel::DampedCombNegative => svf.comb.process(input, coefficients.comb),
-        FilterModel::AllPass => svf.phase.shift(input, coefficients.phase, model.poles()),
-        FilterModel::Phase24P
-        | FilterModel::Phase24N
-        | FilterModel::Phase36P
-        | FilterModel::Phase36N
-        | FilterModel::Phase48P
-        | FilterModel::Phase48N => {
-            let (stages, sign) = model.phase_parameters().expect("phase filter family");
-            svf.phase.process(input, coefficients.phase, stages, sign)
+    match coefficients.kind {
+        FilterCoeffKind::Comb(comb) => svf.comb.process(input, comb),
+        FilterCoeffKind::Phase(phase) => {
+            if model == FilterModel::AllPass {
+                svf.phase.shift(input, phase, model.poles())
+            } else {
+                let (stages, sign) = model.phase_parameters().expect("phase filter family");
+                svf.phase.process(input, phase, stages, sign)
+            }
         }
-        FilterModel::Svf => svf.process_mode_cached(
-            input,
-            coefficients.g,
-            coefficients.damping,
-            coefficients.recip,
-            coefficients.peak_band_gain,
-            coefficients.imported_peak,
-            mode,
-        ),
-        FilterModel::Svf1 => svf.process_first_order(input, coefficients.g, mode),
-        FilterModel::Svf3 | FilterModel::Svf4 => svf.process_cascade(
-            input,
-            coefficients.g,
-            coefficients.damping,
-            coefficients.recip,
-            coefficients.skirt_damping,
-            coefficients.skirt_recip,
-            coefficients.peak_band_gain,
-            coefficients.imported_peak,
-            mode,
-            model.poles() - 2,
-        ),
-        FilterModel::Ladder
-        | FilterModel::Ladder3
-        | FilterModel::Ladder1
-        | FilterModel::DirtyLadder => {
+        FilterCoeffKind::Formant(bands) => svf.process_formant(input, bands),
+        FilterCoeffKind::DualSvf {
+            g,
+            damping,
+            recip,
+            aux_g,
+            aux_damping,
+            aux_recip,
+            aux_gain,
+        } => {
+            if mode == FilterMode::HighPassPeak {
+                svf.process_high_pass_peak(
+                    input,
+                    g,
+                    damping,
+                    recip,
+                    aux_g,
+                    aux_damping,
+                    aux_recip,
+                    aux_gain,
+                )
+            } else {
+                svf.process_band_reject(input, g, damping, recip, aux_g, aux_damping, aux_recip)
+            }
+        }
+        FilterCoeffKind::Dj {
+            g,
+            damping,
+            recip,
+            is_hp,
+            wet,
+        } => svf.process_dj_mixer(input, g, damping, recip, is_hp, wet),
+        FilterCoeffKind::Svf {
+            g,
+            damping,
+            recip,
+            skirt_damping,
+            skirt_recip,
+            peak_band_gain,
+            variation,
+            imported_peak,
+        } => match model {
+            FilterModel::Scream | FilterModel::Wasp => {
+                svf.process_nonlinear_svf(
+                    input,
+                    g,
+                    damping,
+                    recip,
+                    variation,
+                    mode,
+                    model == FilterModel::Scream,
+                ) * coefficients.loop_output
+            }
+            FilterModel::Svf1 => svf.process_first_order(input, g, variation, mode),
+            FilterModel::Svf3 | FilterModel::Svf4 => svf.process_cascade(
+                input,
+                g,
+                damping,
+                recip,
+                skirt_damping,
+                skirt_recip,
+                peak_band_gain,
+                imported_peak,
+                variation,
+                mode,
+                model.poles() - 2,
+            ),
+            _ => svf.process_mode_cached(
+                input,
+                g,
+                damping,
+                recip,
+                peak_band_gain,
+                imported_peak,
+                variation,
+                mode,
+            ),
+        },
+        FilterCoeffKind::Ladder { g, k } => {
             ladder.process(
                 input,
-                coefficients.ladder_g,
-                coefficients.ladder_k,
+                g,
+                k,
                 model == FilterModel::DirtyLadder,
                 model.poles(),
             ) * coefficients.loop_output
         }
-        FilterModel::Moog6 | FilterModel::Moog12 | FilterModel::Moog18 | FilterModel::Moog24 => {
-            moog.process(
-                input,
-                coefficients.moog_g,
-                coefficients.moog_k,
-                coefficients.moog_feedback,
-                model.poles(),
-            ) * coefficients.loop_output
+        FilterCoeffKind::Moog { g, k, feedback } => {
+            moog.process(input, g, k, feedback, model.poles()) * coefficients.loop_output
         }
     }
 }

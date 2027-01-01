@@ -30,21 +30,35 @@ impl CombCoefficients {
         variation: f64,
         sample_rate: f64,
     ) -> Option<Self> {
-        let (sign, damped) = match model {
-            FilterModel::CombPositive => (1.0, false),
-            FilterModel::CombNegative => (-1.0, false),
-            FilterModel::DampedCombPositive => (1.0, true),
-            FilterModel::DampedCombNegative => (-1.0, true),
+        enum DampingKind {
+            None,
+            Band,
+            Highpass,
+            Lowpass,
+        }
+        let (sign, damping) = match model {
+            FilterModel::CombPositive => (1.0, DampingKind::None),
+            FilterModel::CombNegative => (-1.0, DampingKind::None),
+            FilterModel::DampedCombPositive => (1.0, DampingKind::Band),
+            FilterModel::DampedCombNegative => (-1.0, DampingKind::Band),
+            FilterModel::HighpassCombPositive => (1.0, DampingKind::Highpass),
+            FilterModel::HighpassCombNegative => (-1.0, DampingKind::Highpass),
+            FilterModel::LowpassCombPositive => (1.0, DampingKind::Lowpass),
+            FilterModel::LowpassCombNegative => (-1.0, DampingKind::Lowpass),
             _ => return None,
         };
         let variation = UNIT_FRACTION.clamp(variation).unwrap_or(0.5);
         let one_pole = |hz: f64| -(-TAU * hz / sample_rate).exp_m1();
-        let (highpass, lowpass) = if damped {
-            let high_edge = 180.0 * 2f64.powf(-10.0 * variation);
-            let low_edge = (2400.0 * 2f64.powf(6.0 * variation)).min(sample_rate * 0.45);
-            (one_pole(high_edge), one_pole(low_edge))
-        } else {
-            (0.0, 1.0)
+        // Single-sided comb loop damping removes either low-frequency buildup
+        // (highpass feedback damping) or upper-harmonic ringing (lowpass
+        // feedback damping), while band-damped combs apply both edges.
+        let high_edge = 180.0 * 2f64.powf(-10.0 * variation);
+        let low_edge = (2400.0 * 2f64.powf(6.0 * variation)).min(sample_rate * 0.45);
+        let (highpass, lowpass) = match damping {
+            DampingKind::None => (0.0, 1.0),
+            DampingKind::Band => (one_pole(high_edge), one_pole(low_edge)),
+            DampingKind::Highpass => (one_pole(high_edge), 1.0),
+            DampingKind::Lowpass => (0.0, one_pole(low_edge)),
         };
         let feedback = (resonance * (1.0 + resonance * (0.6 - 0.6 * resonance))).min(MAX_FEEDBACK);
         Some(Self {

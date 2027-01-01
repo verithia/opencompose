@@ -1541,7 +1541,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "group": "filter",
       "unit": "none",
       "min": 0.0,
-      "max": 4.0,
+      "max": 13.0,
       "step": 1.0,
       "default": 0.0,
       "curve": "linear",
@@ -1560,7 +1560,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "group": "filter",
       "unit": "none",
       "min": 0.0,
-      "max": 22.0,
+      "max": 28.0,
       "step": 1.0,
       "default": 0.0,
       "curve": "linear",
@@ -1755,7 +1755,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "group": "filter",
       "unit": "none",
       "min": 0.0,
-      "max": 4.0,
+      "max": 13.0,
       "step": 1.0,
       "default": 0.0,
       "curve": "linear",
@@ -1774,7 +1774,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "group": "filter",
       "unit": "none",
       "min": 0.0,
-      "max": 22.0,
+      "max": 28.0,
       "step": 1.0,
       "default": 0.0,
       "curve": "linear",
@@ -4375,6 +4375,36 @@ export const SYNTH_CATALOG: SynthCatalog = {
         "id": 22,
         "label": "All-pass",
         "status": "working"
+      },
+      {
+        "id": 23,
+        "label": "HP Comb +",
+        "status": "working"
+      },
+      {
+        "id": 24,
+        "label": "HP Comb -",
+        "status": "working"
+      },
+      {
+        "id": 25,
+        "label": "LP Comb +",
+        "status": "working"
+      },
+      {
+        "id": 26,
+        "label": "LP Comb -",
+        "status": "working"
+      },
+      {
+        "id": 27,
+        "label": "Scream",
+        "status": "working"
+      },
+      {
+        "id": 28,
+        "label": "Wasp",
+        "status": "working"
       }
     ]
   },
@@ -4405,6 +4435,51 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 4,
         "label": "Peak",
+        "status": "working"
+      },
+      {
+        "id": 5,
+        "label": "Formant",
+        "status": "working"
+      },
+      {
+        "id": 6,
+        "label": "Morph LP-HP",
+        "status": "working"
+      },
+      {
+        "id": 7,
+        "label": "Morph LP-BP-HP",
+        "status": "working"
+      },
+      {
+        "id": 8,
+        "label": "Morph LP-Notch-HP",
+        "status": "working"
+      },
+      {
+        "id": 9,
+        "label": "Morph LP-Peak-HP",
+        "status": "working"
+      },
+      {
+        "id": 10,
+        "label": "Morph BP-Peak-Notch",
+        "status": "working"
+      },
+      {
+        "id": 11,
+        "label": "High-pass + Peak",
+        "status": "working"
+      },
+      {
+        "id": 12,
+        "label": "DJ Mixer",
+        "status": "working"
+      },
+      {
+        "id": 13,
+        "label": "Band-reject",
         "status": "working"
       }
     ]
@@ -6570,7 +6645,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "label": "synth.param.mode",
           "unit": "none",
           "min": 0.0,
-          "max": 5.0,
+          "max": 19.0,
           "step": 1.0,
           "default": 0.0,
           "kind": "enum",
@@ -6604,6 +6679,76 @@ export const SYNTH_CATALOG: SynthCatalog = {
             {
               "id": 5,
               "label": "Formant",
+              "status": "working"
+            },
+            {
+              "id": 6,
+              "label": "Morph LP-HP",
+              "status": "working"
+            },
+            {
+              "id": 7,
+              "label": "Morph LP-BP-HP",
+              "status": "working"
+            },
+            {
+              "id": 8,
+              "label": "Morph LP-Notch-HP",
+              "status": "working"
+            },
+            {
+              "id": 9,
+              "label": "Morph LP-Peak-HP",
+              "status": "working"
+            },
+            {
+              "id": 10,
+              "label": "Morph BP-Peak-Notch",
+              "status": "working"
+            },
+            {
+              "id": 11,
+              "label": "High-pass + Peak",
+              "status": "working"
+            },
+            {
+              "id": 12,
+              "label": "DJ Mixer",
+              "status": "working"
+            },
+            {
+              "id": 13,
+              "label": "Band-reject",
+              "status": "working"
+            },
+            {
+              "id": 14,
+              "label": "All-pass",
+              "status": "working"
+            },
+            {
+              "id": 15,
+              "label": "Phaser",
+              "status": "working"
+            },
+            {
+              "id": 16,
+              "label": "Comb +",
+              "status": "working"
+            },
+            {
+              "id": 17,
+              "label": "Comb -",
+              "status": "working"
+            },
+            {
+              "id": 18,
+              "label": "Damped Comb +",
+              "status": "working"
+            },
+            {
+              "id": 19,
+              "label": "Damped Comb -",
               "status": "working"
             }
           ]

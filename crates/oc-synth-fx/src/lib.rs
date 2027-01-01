@@ -1456,13 +1456,24 @@ pub fn peak_band_gain(resonance: f64) -> f64 {
     4.0 * resonance.clamp(0.0, 1.0) - 1.0
 }
 
+/// Parallel vocal-tract resonator weights (0 dB, -3 dB, -9 dB) with alternating
+/// polarity (`+F1 - F2 + F3`) to avoid phase-cancellation notches between
+/// adjacent second-order bandpass sections (Klatt 1980 Section II.B).
+pub const FORMANT_WEIGHTS: [f64; 3] = [
+    1.0,
+    -std::f64::consts::FRAC_1_SQRT_2,
+    0.5 * std::f64::consts::FRAC_1_SQRT_2,
+];
+
+/// Precomputed TPT SVF bandpass coefficients and Parseval constant-energy scale
+/// for one vocal-tract formant resonator.
 #[derive(Debug, Clone, Copy, Default)]
-struct FilterState {
-    extra: [[f64; 2]; 2],
-    /// Third resonator state for the three-formant parallel vocal-tract mode.
-    formant3: [[f64; 2]; 2],
-    ic1: [f64; 2],
-    ic2: [f64; 2],
+pub struct FormantBandCoeffs {
+    pub a1: f64,
+    pub a2: f64,
+    pub a3: f64,
+    pub k: f64,
+    pub norm: f64,
 }
 
 /// Three-formant vowel tract frequencies (F1, F2, F3 in Hz) parameterized over
@@ -1470,28 +1481,334 @@ struct FilterState {
 /// Fant 1960; Klatt 1980):
 ///
 /// - `u` in `[0, 1]` (normalized cutoff) sweeps the primary jaw-opening axis
-///   `F1` from close-mid vowels (~380 Hz) through open vowels (~740 Hz) and
-///   back toward close back vowels (~320 Hz), with mild F2/F3 coupling.
+///   `F1` from close-mid vowels (~360 Hz) through open vowels (~740 Hz) and
+///   back toward close vowels, with mild F2 coupling.
 /// - `variation` in `[0, 1]` sweeps the tongue-fronting / tract-brightness axis
 ///   `F2` logarithmically from back vowels (~720 Hz) to front vowels (~2150 Hz)
 ///   and scales `F3` across the natural 2.4..3.1 kHz vocal presence region.
 fn formant_frequencies(u: f64, variation: f64) -> [f64; 3] {
     let u = u.clamp(0.0, 1.0);
     let v = variation.clamp(0.0, 1.0);
-    // Arch-shaped F1 contour across vowel openness: peaks around u = 0.35..0.5
-    // (/ae/-/a/ around 720 Hz) and narrows toward /i/-/u/ endpoints (~360 Hz).
     let openness = (PI * (0.2 + 0.7 * u)).sin().max(0.0);
     let f1 = 360.0 + 380.0 * openness;
-    // Exponential F2 fronting axis from back (/u/ ~ 720 Hz) to front (/i/ ~ 2150 Hz),
-    // coupled slightly down as jaw opens (higher u) to match natural vocal acoustics.
     let f2 = 720.0 * (2_150.0 / 720.0_f64).powf(v) * (1.12 - 0.24 * u);
-    // Third formant carries vocal presence (2.4..3.1 kHz), rising mildly with
-    // tongue fronting (`v`).
     let f3 = 2_400.0 + 680.0 * v;
     [f1, f2.max(f1 * 1.35), f3.max(f2 * 1.2)]
 }
 
+/// Compute Klatt three-formant parallel TPT bandpass coefficients shared by
+/// both voice and rack formant filters.
+pub fn formant_band_coeffs(
+    u: f64,
+    variation: f64,
+    resonance: f64,
+    sample_rate: f64,
+) -> [FormantBandCoeffs; 3] {
+    let freqs = formant_frequencies(u, variation);
+    let r = resonance.clamp(0.0, 0.95);
+    // Human vowel formants span Q ~= 4..18 with progressively narrower relative
+    // bandwidth at F2 and F3 (Klatt 1980 Table I).
+    let base_k = 0.28 - 0.22 * r;
+    let dampings = [
+        base_k.max(0.07),
+        (base_k * 0.78).max(0.06),
+        (base_k * 0.65).max(0.05),
+    ];
+    std::array::from_fn(|band| {
+        let f = freqs[band].clamp(60.0, sample_rate * 0.45);
+        let g = (PI * f / sample_rate).tan();
+        let k = dampings[band];
+        let a1 = 1.0 / (1.0 + g * (g + k));
+        let a2 = g * a1;
+        // TPT SVF bandpass peak gain is 1/k = Q while equivalent noise bandwidth
+        // scales with k; scaling by sqrt(k) preserves constant broadband energy
+        // across resonance sweeps (Parseval normalization).
+        FormantBandCoeffs {
+            a1,
+            a2,
+            a3: g * a2,
+            k,
+            norm: k.sqrt(),
+        }
+    })
+}
+
+/// Continuous SVF response morph families shared by voice and rack filters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SvfMorphKind {
+    LpHp,
+    LpBpHp,
+    LpNotchHp,
+    LpPeakHp,
+    BpPeakNotch,
+}
+
+/// Linearly blend simultaneous TPT SVF outputs along a 2-way or 3-way morph
+/// path parameterized by `variation` in `[0, 1]`.
+#[inline]
+pub fn svf_morph_blend(
+    low: f64,
+    band: f64,
+    high: f64,
+    input: f64,
+    damping: f64,
+    variation: f64,
+    kind: SvfMorphKind,
+) -> f64 {
+    let v = variation.clamp(0.0, 1.0);
+    let notch = low + high;
+    let peak = input + (1.0 - damping) * band;
+    let three_way = |a: f64, b: f64, c: f64| {
+        if v <= 0.5 {
+            let t = 2.0 * v;
+            a + (b - a) * t
+        } else {
+            let t = 2.0 * (v - 0.5);
+            b + (c - b) * t
+        }
+    };
+    match kind {
+        SvfMorphKind::LpHp => low + (high - low) * v,
+        SvfMorphKind::LpBpHp => three_way(low, band, high),
+        SvfMorphKind::LpNotchHp => three_way(low, notch, high),
+        SvfMorphKind::LpPeakHp => three_way(low, peak, high),
+        SvfMorphKind::BpPeakNotch => three_way(band, peak, notch),
+    }
+}
+
+/// Bipolar DJ crossover filter mapping over normalized log cutoff `u` in `[0, 1]`:
+/// below 0.5 sweeps a 12 dB/oct low-pass up to `max_hz`, at 0.5 fades smoothly
+/// through a flat unity deadband, and above 0.5 sweeps a 12 dB/oct high-pass
+/// from `min_hz` up to `max_hz`.
+#[inline]
+pub fn dj_mixer_remap(u: f64, min_hz: f64, max_hz: f64) -> (bool, f64, f64) {
+    let u = u.clamp(0.0, 1.0);
+    let dist = (u - 0.5).abs();
+    // Narrow linear crossfade around center guarantees click-free flat bypass at u = 0.5.
+    let wet_blend = (dist / 0.02).clamp(0.0, 1.0);
+    let ratio = (max_hz / min_hz.max(1.0)).max(1.0);
+    if u < 0.5 {
+        (false, min_hz * ratio.powf(2.0 * u), wet_blend)
+    } else {
+        (true, min_hz * ratio.powf(2.0 * (u - 0.5)), wet_blend)
+    }
+}
+
+const RACK_COMB_HISTORY_LEN: usize = 32_768;
+const RACK_COMB_HISTORY_MASK: usize = RACK_COMB_HISTORY_LEN - 1;
+const RACK_COMB_MAX_FEEDBACK: f64 = 0.96;
+const RACK_COMB_HEADROOM: f64 = 16.0;
+
+#[derive(Debug, Clone)]
+struct RackCombState {
+    history: Box<[[f32; 2]]>,
+    cursor: usize,
+    written: usize,
+    low_edge: [f64; 2],
+    high_edge: [f64; 2],
+    delay: f64,
+}
+
+impl RackCombState {
+    fn new() -> Self {
+        Self {
+            history: vec![[0.0; 2]; RACK_COMB_HISTORY_LEN].into_boxed_slice(),
+            cursor: 0,
+            written: 0,
+            low_edge: [0.0; 2],
+            high_edge: [0.0; 2],
+            delay: 0.0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.written = 0;
+        self.cursor = 0;
+        self.delay = 0.0;
+        self.low_edge = [0.0; 2];
+        self.high_edge = [0.0; 2];
+    }
+
+    #[inline]
+    fn read(&self, offset: usize) -> [f64; 2] {
+        if offset <= self.written {
+            let frame = self.history[(self.cursor.wrapping_sub(offset)) & RACK_COMB_HISTORY_MASK];
+            [f64::from(frame[0]), f64::from(frame[1])]
+        } else {
+            [0.0; 2]
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn process(
+        &mut self,
+        left: f64,
+        right: f64,
+        target_delay: f64,
+        feedback: f64,
+        direct: f64,
+        tap: f64,
+        highpass: f64,
+        lowpass: f64,
+        smooth: f64,
+    ) -> (f64, f64) {
+        if self.delay == 0.0 {
+            self.delay = target_delay;
+        }
+        self.delay += (target_delay - self.delay) * smooth;
+        let offset = self.delay as usize;
+        let frac = self.delay - offset as f64;
+        let a = self.read(offset);
+        let b = self.read(offset + 1);
+        let inputs = [left, right];
+        let mut out = [0.0; 2];
+        let mut write = [0.0_f32; 2];
+        for ch in 0..2 {
+            let delayed = a[ch] + frac * (b[ch] - a[ch]);
+            self.low_edge[ch] += (delayed - self.low_edge[ch]) * highpass;
+            let hp = delayed - self.low_edge[ch];
+            self.high_edge[ch] += (hp - self.high_edge[ch]) * lowpass;
+            let fb = self.high_edge[ch];
+            let loop_sample = inputs[ch] + feedback * fb;
+            write[ch] = loop_sample.clamp(-RACK_COMB_HEADROOM, RACK_COMB_HEADROOM) as f32;
+            out[ch] = direct * loop_sample + tap * fb;
+        }
+        self.history[self.cursor] = write;
+        self.cursor = (self.cursor + 1) & RACK_COMB_HISTORY_MASK;
+        self.written = (self.written + 1).min(RACK_COMB_HISTORY_MASK);
+        (out[0], out[1])
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RackFilterCachedKind {
+    Svf {
+        g: f64,
+        k: f64,
+        a1: f64,
+        a2: f64,
+        a3: f64,
+        skirt: Option<(f64, f64, f64, f64)>,
+        trim: f64,
+    },
+    Formant([FormantBandCoeffs; 3]),
+    DualSvf {
+        a1: f64,
+        a2: f64,
+        a3: f64,
+        k: f64,
+        aux_a1: f64,
+        aux_a2: f64,
+        aux_a3: f64,
+        aux_k: f64,
+        aux_gain: f64,
+    },
+    Dj {
+        a1: f64,
+        a2: f64,
+        a3: f64,
+        k: f64,
+        is_hp: bool,
+        wet: f64,
+    },
+    Phase {
+        reflection: f64,
+        transmission: f64,
+        resonance: f64,
+        sign: f64,
+        trim: f64,
+    },
+    Comb {
+        delay: f64,
+        feedback: f64,
+        direct: f64,
+        tap: f64,
+        hp: f64,
+        lp: f64,
+        smooth: f64,
+    },
+}
+
+impl Default for RackFilterCachedKind {
+    fn default() -> Self {
+        Self::Svf {
+            g: 0.0,
+            k: 2.0,
+            a1: 1.0,
+            a2: 0.0,
+            a3: 0.0,
+            skirt: None,
+            trim: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct FilterCoeffsCache {
+    valid: bool,
+    cutoff: f64,
+    resonance: f64,
+    variation: f64,
+    mode: i32,
+    slope: Option<RackFilterSlope>,
+    sr: f64,
+    min: f64,
+    max: f64,
+    kind: RackFilterCachedKind,
+}
+
+#[derive(Debug, Clone, Default)]
+struct FilterState {
+    extra: [[f64; 2]; 2],
+    /// Third resonator state for formant mode (also stages 4..5 of lattice phaser).
+    formant3: [[f64; 2]; 2],
+    ic1: [f64; 2],
+    ic2: [f64; 2],
+    phase_feedback: [f64; 2],
+    /// Optional stereo comb delay line, prepared on the control plane only for modes 16..=19.
+    comb: Option<Box<RackCombState>>,
+    cache: FilterCoeffsCache,
+}
+
 impl FilterState {
+    fn reset(&mut self) {
+        self.extra = [[0.0; 2]; 2];
+        self.formant3 = [[0.0; 2]; 2];
+        self.ic1 = [0.0; 2];
+        self.ic2 = [0.0; 2];
+        self.phase_feedback = [0.0; 2];
+        if let Some(comb) = self.comb.as_mut() {
+            comb.reset();
+        }
+        self.cache.valid = false;
+    }
+
+    fn prepare_comb(&mut self) {
+        if self.comb.is_none() {
+            self.comb = Some(Box::new(RackCombState::new()));
+        }
+    }
+
+    #[inline]
+    fn step_tpt(
+        ic1: &mut f64,
+        ic2: &mut f64,
+        input: f64,
+        a1: f64,
+        a2: f64,
+        a3: f64,
+        k: f64,
+    ) -> (f64, f64, f64) {
+        let v3 = input - *ic2;
+        let v1 = a1 * *ic1 + a2 * v3;
+        let v2 = *ic2 + a2 * *ic1 + a3 * v3;
+        *ic1 = 2.0 * v1 - *ic1;
+        *ic2 = 2.0 * v2 - *ic2;
+        let hp = input - k * v1 - v2;
+        (v2, v1, hp)
+    }
+
     // DSP hot path; a parameter struct would be rebuilt per call.
     #[allow(clippy::too_many_arguments)]
     fn process_section(
@@ -1503,18 +1820,203 @@ impl FilterState {
         a3: f64,
         k: f64,
         mode: i32,
+        variation: f64,
     ) -> f64 {
-        let v3 = input - *ic2;
-        let v1 = a1 * *ic1 + a2 * v3;
-        let v2 = *ic2 + a2 * *ic1 + a3 * v3;
-        *ic1 = 2.0 * v1 - *ic1;
-        *ic2 = 2.0 * v2 - *ic2;
+        let (lp, bp, hp) = Self::step_tpt(ic1, ic2, input, a1, a2, a3, k);
         match mode {
-            1 => input - k * v1 - v2,
-            2 | 4 => v1,
-            3 => input - k * v1,
-            _ => v2,
+            1 => hp,
+            2 | 4 => bp,
+            3 => lp + hp,
+            6 => svf_morph_blend(lp, bp, hp, input, k, variation, SvfMorphKind::LpHp),
+            7 => svf_morph_blend(lp, bp, hp, input, k, variation, SvfMorphKind::LpBpHp),
+            8 => svf_morph_blend(lp, bp, hp, input, k, variation, SvfMorphKind::LpNotchHp),
+            9 => svf_morph_blend(lp, bp, hp, input, k, variation, SvfMorphKind::LpPeakHp),
+            10 => svf_morph_blend(lp, bp, hp, input, k, variation, SvfMorphKind::BpPeakNotch),
+            _ => lp,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn refresh_cache(
+        &mut self,
+        cutoff: f64,
+        resonance: f64,
+        variation: f64,
+        mode: i32,
+        slope: Option<RackFilterSlope>,
+        sr: f64,
+        min: f64,
+        max: f64,
+    ) {
+        let c = &mut self.cache;
+        if c.valid
+            && c.cutoff == cutoff
+            && c.resonance == resonance
+            && c.variation == variation
+            && c.mode == mode
+            && c.slope == slope
+            && c.sr == sr
+            && c.min == min
+            && c.max == max
+        {
+            return;
+        }
+        c.valid = true;
+        c.cutoff = cutoff;
+        c.resonance = resonance;
+        c.variation = variation;
+        c.mode = mode;
+        c.slope = slope;
+        c.sr = sr;
+        c.min = min;
+        c.max = max;
+
+        let u = ((cutoff / min).max(1.0).ln() / (max / min).ln()).clamp(0.0, 1.0);
+        c.kind = match mode {
+            5 => RackFilterCachedKind::Formant(formant_band_coeffs(u, variation, resonance, sr)),
+            11 => {
+                // Dual-band HP12: 12 dB resonant HP at `cutoff` with unity passband
+                // followed by a variation-swept secondary peaking biquad.
+                let g = (PI * cutoff / sr).tan();
+                let k = (2.0 - 2.0 * resonance.sqrt().sqrt()).max(0.1);
+                let a1 = 1.0 / (1.0 + g * (g + k));
+                let a2 = g * a1;
+                let f_peak = (cutoff * 2f64.powf(8.0 * (variation - 0.5))).clamp(20.0, sr * 0.45);
+                let gp = (PI * f_peak / sr).tan();
+                let kp = (2.0 - 1.5 * resonance.sqrt()).max(0.25);
+                let pa1 = 1.0 / (1.0 + gp * (gp + kp));
+                let pa2 = gp * pa1;
+                RackFilterCachedKind::DualSvf {
+                    a1,
+                    a2,
+                    a3: g * a2,
+                    k,
+                    aux_a1: pa1,
+                    aux_a2: pa2,
+                    aux_a3: gp * pa2,
+                    aux_k: kp,
+                    // Zero boost at r = 0 preserves pure 12 dB HP; +4.7 dB at r = 0.65.
+                    aux_gain: 1.1 * resonance,
+                }
+            }
+            12 => {
+                let (is_hp, f_eff, wet) = dj_mixer_remap(u, min, max);
+                let f_eff = f_eff.clamp(20.0, sr * 0.45);
+                let g = (PI * f_eff / sr).tan();
+                let k = (2.0 - 1.9 * resonance).max(0.15);
+                let a1 = 1.0 / (1.0 + g * (g + k));
+                let a2 = g * a1;
+                RackFilterCachedKind::Dj {
+                    a1,
+                    a2,
+                    a3: g * a2,
+                    k,
+                    is_hp,
+                    wet,
+                }
+            }
+            13 => {
+                // 4-pole spread band-reject: two cascaded 2-pole notches spaced
+                // symmetrically around `cutoff` by +/-1.5 * variation octaves.
+                let spread = 2f64.powf(1.5 * variation);
+                let f1 = (cutoff / spread).clamp(20.0, sr * 0.45);
+                let f2 = (cutoff * spread).clamp(20.0, sr * 0.45);
+                let k = (2.0 - 1.8 * resonance).max(0.15);
+                let g1 = (PI * f1 / sr).tan();
+                let a1 = 1.0 / (1.0 + g1 * (g1 + k));
+                let a2 = g1 * a1;
+                let g2 = (PI * f2 / sr).tan();
+                let b1 = 1.0 / (1.0 + g2 * (g2 + k));
+                let b2 = g2 * b1;
+                RackFilterCachedKind::DualSvf {
+                    a1,
+                    a2,
+                    a3: g1 * a2,
+                    k,
+                    aux_a1: b1,
+                    aux_a2: b2,
+                    aux_a3: g2 * b2,
+                    aux_k: k,
+                    aux_gain: 0.0,
+                }
+            }
+            14 | 15 => {
+                // Normalized Givens-rotation lattice all-pass / phaser: strictly
+                // unity magnitude across all frequencies for mode 14 (all-pass)
+                // and dry+shifted cancellation notches for mode 15 (phaser).
+                let angle = PI * cutoff / sr;
+                let pivot = if mode == 14 { angle } else { angle * 0.5 };
+                let g = pivot.tan();
+                let reflection = (g - 1.0) / (g + 1.0);
+                let res = if mode == 14 { 0.0 } else { resonance };
+                RackFilterCachedKind::Phase {
+                    reflection,
+                    transmission: (1.0 - reflection * reflection).max(0.0).sqrt(),
+                    resonance: res,
+                    sign: if variation >= 0.5 { -1.0 } else { 1.0 },
+                    trim: (1.0 + res).recip(),
+                }
+            }
+            16..=19 => {
+                let sign = if matches!(mode, 16 | 18) { 1.0 } else { -1.0 };
+                let damped = matches!(mode, 18 | 19);
+                let one_pole = |hz: f64| -(-TAU * hz / sr).exp_m1();
+                let (hp, lp) = if damped {
+                    let high_edge = 180.0 * 2f64.powf(-10.0 * variation);
+                    let low_edge = (2400.0 * 2f64.powf(6.0 * variation)).min(sr * 0.45);
+                    (one_pole(high_edge), one_pole(low_edge))
+                } else {
+                    (0.0, 1.0)
+                };
+                let fb = (resonance * (1.0 + resonance * (0.6 - 0.6 * resonance)))
+                    .min(RACK_COMB_MAX_FEEDBACK);
+                RackFilterCachedKind::Comb {
+                    delay: (sr / cutoff).clamp(2.0, (RACK_COMB_HISTORY_LEN - 2) as f64),
+                    feedback: sign * fb,
+                    direct: 0.5 / (1.0 + resonance),
+                    tap: sign * (0.34 * resonance * (1.0 - resonance)),
+                    hp,
+                    lp,
+                    smooth: one_pole(125.0),
+                }
+            }
+            _ => {
+                let g = (PI * cutoff / sr).tan();
+                let k = if slope.is_some() {
+                    (2.0 - 2.0 * resonance.sqrt().sqrt()).max(0.1)
+                } else if mode == 4 {
+                    (2.0 * (1.0 - resonance).powi(2)).max(0.10)
+                } else {
+                    2.0 - 1.9 * resonance
+                };
+                let a1 = 1.0 / (1.0 + g * (g + k));
+                let a2 = g * a1;
+                let a3 = g * a2;
+                let skirt = (slope == Some(RackFilterSlope::Db24)).then(|| {
+                    let skirt_damping = 1.0 + (0.5 * k).powi(2);
+                    let sa1 = 1.0 / (1.0 + g * (g + skirt_damping));
+                    let sa2 = g * sa1;
+                    (sa1, sa2, g * sa2, skirt_damping)
+                });
+                let trim = if slope.is_some()
+                    && slope != Some(RackFilterSlope::Db6)
+                    && matches!(mode, 0 | 1 | 4)
+                {
+                    resonant_passband_gain(resonance, variation)
+                } else {
+                    1.0
+                };
+                RackFilterCachedKind::Svf {
+                    g,
+                    k,
+                    a1,
+                    a2,
+                    a3,
+                    skirt,
+                    trim,
+                }
+            }
+        };
     }
 
     fn process(
@@ -1531,7 +2033,10 @@ impl FilterState {
         let mode = values[2].round() as i32;
         let mix = values[3].clamp(0.0, 1.0);
         let drive = values[5].clamp(0.0, 1.0);
-        let slope = module.filter_slope.filter(|_| matches!(mode, 0 | 1 | 4));
+        let variation = values[6].clamp(0.0, 1.0);
+        let slope = module
+            .filter_slope
+            .filter(|_| matches!(mode, 0 | 1 | 4 | 6..=10));
         let imported_peak = mode == 4 && slope.is_some();
         let headroom = if slope.is_some() && !imported_peak {
             FILTER_HEADROOM
@@ -1550,147 +2055,212 @@ impl FilterState {
         } else {
             (left, right)
         };
-        if mode == 5 {
-            // Parallel three-formant vocal-tract resonator bank (Klatt 1980).
-            // Recover normalized vowel position `u` from the log cutoff axis
-            // so logarithmic cutoff modulation sweeps smoothly through vowels.
-            let u = ((cutoff / min).max(1.0).ln() / (max / min).ln()).clamp(0.0, 1.0);
-            let variation = values[6].clamp(0.0, 1.0);
-            let freqs = formant_frequencies(u, variation);
-            // Map resonance to resonator damping k = 1/Q = B/F. Human vowel
-            // formants sit around Q ~= 4..18 (narrower bandwidth at higher Q).
-            // Higher formants have slightly higher Q (Klatt 1980 Table I).
-            let base_k = 0.28 - 0.22 * resonance;
-            let dampings = [
-                base_k.max(0.07),
-                (base_k * 0.78).max(0.06),
-                (base_k * 0.65).max(0.05),
-            ];
-            // Relative parallel formant amplitudes (0 dB, -3 dB, -9 dB) reflect
-            // natural glottal/radiation spectral tilt; alternating polarity
-            // (+F1 - F2 + F3) avoids phase cancellation notches between adjacent
-            // second-order bandpass resonators (Klatt 1980 Section II.B).
-            const WEIGHTS: [f64; 3] = [
-                1.0,
-                -std::f64::consts::FRAC_1_SQRT_2,
-                0.5 * std::f64::consts::FRAC_1_SQRT_2,
-            ];
-            let coeffs: [(f64, f64, f64, f64, f64); 3] = std::array::from_fn(|band| {
-                let f = freqs[band].clamp(60.0, sr * 0.45);
-                let g = (PI * f / sr).tan();
-                let k = dampings[band];
-                let a1 = 1.0 / (1.0 + g * (g + k));
-                let a2 = g * a1;
-                // TPT SVF bandpass `v1` has peak gain 1/k = Q and equivalent
-                // noise bandwidth proportional to k. Scaling by `k.sqrt()`
-                // sets peak gain to sqrt(Q) so broadband power integrates to
-                // constant energy across Q (Parseval constant-energy scaling)
-                // without losing ~6-10 dB as resonance narrows the formant.
-                let norm = k.sqrt();
-                (a1, a2, g * a2, k, norm)
-            });
-            let mut formant_ch = |ch: usize, input: f64| {
-                let (a1, a2, a3, k1, n1) = coeffs[0];
-                let f1 = n1
-                    * Self::process_section(
-                        &mut self.ic1[ch],
-                        &mut self.ic2[ch],
-                        input,
-                        a1,
-                        a2,
-                        a3,
-                        k1,
-                        2,
-                    );
-                let (a1, a2, a3, k2, n2) = coeffs[1];
-                let [e1, e2] = &mut self.extra[ch];
-                let f2 = n2 * Self::process_section(e1, e2, input, a1, a2, a3, k2, 2);
-                let (a1, a2, a3, k3, n3) = coeffs[2];
-                let [t1, t2] = &mut self.formant3[ch];
-                let f3 = n3 * Self::process_section(t1, t2, input, a1, a2, a3, k3, 2);
-                WEIGHTS[0] * f1 + WEIGHTS[1] * f2 + WEIGHTS[2] * f3
-            };
-            let (wet_left, wet_right) = (formant_ch(0, driven_left), formant_ch(1, driven_right));
-            return mix_stereo(left, right, wet_left, wet_right, mix);
-        }
-        let g = (PI * cutoff / sr).tan();
-        let k = if slope.is_some() {
-            (2.0 - 2.0 * resonance.sqrt().sqrt()).max(0.1)
-        } else if mode == 4 {
-            (2.0 * (1.0 - resonance).powi(2)).max(0.10)
-        } else {
-            2.0 - 1.9 * resonance
-        };
-        let a1 = 1.0 / (1.0 + g * (g + k));
-        let a2 = g * a1;
-        let a3 = g * a2;
-        // The four-pole response uses a second pair with bounded Q. It
-        // starts at two real poles, then lets the corner open with resonance
-        // while keeping the full stopband roll-off.
-        let skirt_coefficients = (slope == Some(RackFilterSlope::Db24)).then(|| {
-            let skirt_damping = 1.0 + (0.5 * k).powi(2);
-            let a1 = 1.0 / (1.0 + g * (g + skirt_damping));
-            let a2 = g * a1;
-            (a1, a2, g * a2, skirt_damping)
-        });
-        let trim = if slope.is_some() && slope != Some(RackFilterSlope::Db6) {
-            resonant_passband_gain(resonance, values[6])
-        } else {
-            1.0
-        };
-        let mut channel = |ch: usize, input: f64| {
-            let mut wet = if slope == Some(RackFilterSlope::Db6) {
-                input
-            } else {
-                let response = Self::process_section(
-                    &mut self.ic1[ch],
-                    &mut self.ic2[ch],
-                    input,
-                    a1,
-                    a2,
-                    a3,
-                    k,
-                    mode,
-                );
-                if imported_peak {
-                    input + (1.0 - k) * response
-                } else {
-                    response
-                }
-            };
-            if let Some((a1, a2, a3, k)) = skirt_coefficients {
-                let [ic1, ic2] = &mut self.extra[ch];
-                let response = Self::process_section(ic1, ic2, wet, a1, a2, a3, k, mode);
-                wet = if imported_peak {
-                    wet + (1.0 - k) * response
-                } else {
-                    response
+        self.refresh_cache(cutoff, resonance, variation, mode, slope, sr, min, max);
+        match self.cache.kind {
+            RackFilterCachedKind::Formant(formant) => {
+                let mut formant_ch = |ch: usize, input: f64| {
+                    let b0 = formant[0];
+                    let f1 = b0.norm
+                        * Self::step_tpt(
+                            &mut self.ic1[ch],
+                            &mut self.ic2[ch],
+                            input,
+                            b0.a1,
+                            b0.a2,
+                            b0.a3,
+                            b0.k,
+                        )
+                        .1;
+                    let b1 = formant[1];
+                    let [e1, e2] = &mut self.extra[ch];
+                    let f2 = b1.norm * Self::step_tpt(e1, e2, input, b1.a1, b1.a2, b1.a3, b1.k).1;
+                    let b2 = formant[2];
+                    let [t1, t2] = &mut self.formant3[ch];
+                    let f3 = b2.norm * Self::step_tpt(t1, t2, input, b2.a1, b2.a2, b2.a3, b2.k).1;
+                    FORMANT_WEIGHTS[0] * f1 + FORMANT_WEIGHTS[1] * f2 + FORMANT_WEIGHTS[2] * f3
                 };
-            } else if matches!(slope, Some(RackFilterSlope::Db6 | RackFilterSlope::Db18)) {
-                let state = &mut self.extra[ch][0];
-                let delta = (wet - *state) * (g / (1.0 + g));
-                let low = *state + delta;
-                *state = low + delta;
-                wet = if mode == 1 { wet - low } else { low };
+                let (wet_left, wet_right) =
+                    (formant_ch(0, driven_left), formant_ch(1, driven_right));
+                return mix_stereo(left, right, wet_left, wet_right, mix);
             }
-            wet * trim
-        };
-        let (wet_left, wet_right) = (channel(0, driven_left), channel(1, driven_right));
-        let (wet_left, wet_right) = if mode == 4 && !imported_peak {
-            // Combine the normalized band with the input. Negative band gain
-            // cuts the center; positive band gain raises it while both
-            // outer bands retain the same passband gain.
-            let variation = values[6].clamp(0.0, 1.0);
-            let passband = 1.0 - 0.95 * resonance.sqrt() * (1.0 - variation);
-            let band_gain = peak_band_gain(resonance);
-            (
-                passband * (driven_left + band_gain * wet_left),
-                passband * (driven_right + band_gain * wet_right),
-            )
-        } else {
-            (wet_left, wet_right)
-        };
-        mix_stereo(left, right, wet_left, wet_right, mix)
+            RackFilterCachedKind::DualSvf {
+                a1,
+                a2,
+                a3,
+                k,
+                aux_a1,
+                aux_a2,
+                aux_a3,
+                aux_k,
+                aux_gain,
+            } => {
+                let mut dual = |ch: usize, input: f64| {
+                    let (lp1, _, hp1) =
+                        Self::step_tpt(&mut self.ic1[ch], &mut self.ic2[ch], input, a1, a2, a3, k);
+                    let [e1, e2] = &mut self.extra[ch];
+                    if mode == 11 {
+                        let bp2 = Self::step_tpt(e1, e2, hp1, aux_a1, aux_a2, aux_a3, aux_k).1;
+                        hp1 + aux_gain * aux_k * bp2
+                    } else {
+                        let (lp2, _, hp2) =
+                            Self::step_tpt(e1, e2, lp1 + hp1, aux_a1, aux_a2, aux_a3, aux_k);
+                        lp2 + hp2
+                    }
+                };
+                let (wet_left, wet_right) = (dual(0, driven_left), dual(1, driven_right));
+                return mix_stereo(left, right, wet_left, wet_right, mix);
+            }
+            RackFilterCachedKind::Dj {
+                a1,
+                a2,
+                a3,
+                k,
+                is_hp,
+                wet,
+            } => {
+                let mut dj = |ch: usize, input: f64| {
+                    let (lp, _, hp) =
+                        Self::step_tpt(&mut self.ic1[ch], &mut self.ic2[ch], input, a1, a2, a3, k);
+                    let filtered = if is_hp { hp } else { lp };
+                    input + wet * (filtered - input)
+                };
+                let (wet_left, wet_right) = (dj(0, driven_left), dj(1, driven_right));
+                return mix_stereo(left, right, wet_left, wet_right, mix);
+            }
+            RackFilterCachedKind::Phase {
+                reflection,
+                transmission,
+                resonance: phase_res,
+                sign,
+                trim,
+            } => {
+                let stages = if mode == 14 { 4 } else { 6 };
+                let mut lattice = |ch: usize, input: f64| {
+                    let scaled = input * trim;
+                    let dry = if mode == 14 {
+                        scaled
+                    } else {
+                        scaled + phase_res * self.phase_feedback[ch]
+                    };
+                    let mut wet = dry;
+                    let mut step = |state: &mut f64| {
+                        let next = reflection * wet + transmission * *state;
+                        *state = transmission * wet - reflection * *state;
+                        wet = next;
+                    };
+                    step(&mut self.ic1[ch]);
+                    step(&mut self.ic2[ch]);
+                    step(&mut self.extra[ch][0]);
+                    step(&mut self.extra[ch][1]);
+                    if stages == 6 {
+                        step(&mut self.formant3[ch][0]);
+                        step(&mut self.formant3[ch][1]);
+                    }
+                    if mode == 14 {
+                        wet
+                    } else {
+                        self.phase_feedback[ch] = sign * wet;
+                        0.5 * (dry + self.phase_feedback[ch])
+                    }
+                };
+                let (wet_left, wet_right) = (lattice(0, driven_left), lattice(1, driven_right));
+                return mix_stereo(left, right, wet_left, wet_right, mix);
+            }
+            RackFilterCachedKind::Comb {
+                delay,
+                feedback,
+                direct,
+                tap,
+                hp,
+                lp,
+                smooth,
+            } => {
+                let (wet_left, wet_right) = if let Some(comb) = self.comb.as_mut() {
+                    comb.process(
+                        driven_left,
+                        driven_right,
+                        delay,
+                        feedback,
+                        direct,
+                        tap,
+                        hp,
+                        lp,
+                        smooth,
+                    )
+                } else {
+                    (driven_left, driven_right)
+                };
+                return mix_stereo(left, right, wet_left, wet_right, mix);
+            }
+            RackFilterCachedKind::Svf {
+                g,
+                k,
+                a1,
+                a2,
+                a3,
+                skirt,
+                trim,
+            } => {
+                let mut channel = |ch: usize, input: f64| {
+                    let mut wet = if slope == Some(RackFilterSlope::Db6) {
+                        input
+                    } else {
+                        let response = Self::process_section(
+                            &mut self.ic1[ch],
+                            &mut self.ic2[ch],
+                            input,
+                            a1,
+                            a2,
+                            a3,
+                            k,
+                            mode,
+                            variation,
+                        );
+                        if imported_peak {
+                            input + (1.0 - k) * response
+                        } else {
+                            response
+                        }
+                    };
+                    if let Some((sa1, sa2, sa3, sk)) = skirt {
+                        let [ic1, ic2] = &mut self.extra[ch];
+                        let response = Self::process_section(
+                            ic1, ic2, wet, sa1, sa2, sa3, sk, mode, variation,
+                        );
+                        wet = if imported_peak {
+                            wet + (1.0 - sk) * response
+                        } else {
+                            response
+                        };
+                    } else if matches!(slope, Some(RackFilterSlope::Db6 | RackFilterSlope::Db18)) {
+                        let state = &mut self.extra[ch][0];
+                        let delta = (wet - *state) * (g / (1.0 + g));
+                        let low = *state + delta;
+                        *state = low + delta;
+                        wet = if mode == 1 {
+                            wet - low
+                        } else if mode == 6 {
+                            low + ((wet - low) - low) * variation
+                        } else {
+                            low
+                        };
+                    }
+                    wet * trim
+                };
+                let (wet_left, wet_right) = (channel(0, driven_left), channel(1, driven_right));
+                let (wet_left, wet_right) = if mode == 4 && !imported_peak {
+                    let passband = 1.0 - 0.95 * resonance.sqrt() * (1.0 - variation);
+                    let band_gain = peak_band_gain(resonance);
+                    (
+                        passband * (driven_left + band_gain * wet_left),
+                        passband * (driven_right + band_gain * wet_right),
+                    )
+                } else {
+                    (wet_left, wet_right)
+                };
+                mix_stereo(left, right, wet_left, wet_right, mix)
+            }
+        }
     }
 }
 
@@ -4277,7 +4847,7 @@ impl SynthFxChain {
             compressors: std::array::from_fn(|_| CompressorState::default()),
             equalizers: [EqState::default(); MAX_SYNTH_FX],
             phasers: [PhaserState::default(); MAX_SYNTH_FX],
-            filters: [FilterState::default(); MAX_SYNTH_FX],
+            filters: std::array::from_fn(|_| FilterState::default()),
             utils: [UtilsState::default(); MAX_SYNTH_FX],
             crossovers: [CrossoverState::default(); MAX_SYNTH_FX],
             bodes: std::array::from_fn(|_| BodeState::default()),
@@ -4354,7 +4924,9 @@ impl SynthFxChain {
         self.reset_modulation();
         self.drives.fill(DriveState::default());
         self.phasers.fill(PhaserState::default());
-        self.filters.fill(FilterState::default());
+        for state in &mut self.filters {
+            state.reset();
+        }
         self.utils.fill(UtilsState::default());
         self.crossovers.fill(CrossoverState::default());
         for state in &mut self.distortions {
@@ -4553,6 +5125,7 @@ impl SynthFxChain {
         let topology_changed = topology_changed || self.layout != layout;
         self.layout = layout;
         self.prepare_branch_delays();
+        self.prepare_filters();
         self.prepare_convolutions();
         self.prepare_multibands();
         self.prepare_compressors();
@@ -4561,6 +5134,19 @@ impl SynthFxChain {
             self.reset();
         } else {
             self.refresh_timing();
+        }
+    }
+
+    /// Allocate comb delay lines on the control plane only for rack filter
+    /// slots configured in a comb mode (modes 16..=19).
+    fn prepare_filters(&mut self) {
+        for index in 0..self.count {
+            let module = self.modules[index];
+            if module.fx_type == SynthFxType::Filter
+                && matches!(module.values[2].round() as i32, 16..=19)
+            {
+                self.filters[index].prepare_comb();
+            }
         }
     }
 
@@ -4691,6 +5277,7 @@ impl SynthFxChain {
     /// Prepare the rack for the output rate before publishing a live instrument.
     pub fn prepare_live(&mut self, sample_rate: f64) {
         self.prepare_sample_rate(sample_rate);
+        self.prepare_filters();
         self.prepare_branch_delays();
         self.prepare_time_effects(false);
     }

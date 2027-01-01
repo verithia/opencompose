@@ -55,7 +55,7 @@ describe("OpenSynth parameter catalog", () => {
     expect(SYNTH_CATALOG.modLearnTargets).toHaveLength(77);
     expect(SYNTH_CATALOG.unmappedModDestinations).toHaveLength(0);
     expect(SYNTH_CATALOG.filterModels.options.map(option => option.id)).toEqual(
-      Array.from({ length: 23 }, (_, id) => id),
+      Array.from({ length: 29 }, (_, id) => id),
     );
     expect(SYNTH_CATALOG.warpModes.options).toHaveLength(70);
     expect(SYNTH_CATALOG.waveforms.options).toHaveLength(7);

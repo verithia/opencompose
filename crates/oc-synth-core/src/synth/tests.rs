@@ -858,10 +858,10 @@ fn normalized_discrete_controls_reach_full_domain() {
     assert_eq!(patch.oscillator_b_warp_mode, super::WarpMode::RmFilt2);
     assert_eq!(patch.oscillator_c_warp_mode, super::WarpMode::RmFilt2);
     assert_eq!(patch.lfo_shape_type, super::LfoShapeType::RandomHold);
-    assert_eq!(patch.filter_mode, super::FilterMode::Peak);
-    assert_eq!(patch.filter2_mode, super::FilterMode::Peak);
-    assert_eq!(patch.filter_model, super::FilterModel::AllPass);
-    assert_eq!(patch.filter2_model, super::FilterModel::AllPass);
+    assert_eq!(patch.filter_mode, super::FilterMode::BandReject);
+    assert_eq!(patch.filter2_mode, super::FilterMode::BandReject);
+    assert_eq!(patch.filter_model, super::FilterModel::Wasp);
+    assert_eq!(patch.filter2_model, super::FilterModel::Wasp);
     assert_eq!(patch.oscillator_quality, 2);
     assert_eq!(patch.unison_voices, MAX_UNISON_VOICES);
     assert_eq!((patch.step_division, patch.lfo_division), (5, 5));
@@ -1171,13 +1171,14 @@ fn svf_prewarp_is_sine_and_the_applied_damping_is_capped() {
     for cutoff in [100.0, 1_000.0, 10_000.0] {
         let coefficients = FilterCoefficients::new(FilterModel::Svf, cutoff, 0.0, rate);
         let g = (std::f64::consts::PI * cutoff / rate).sin();
-        assert!((coefficients.g - g).abs() < 1e-15, "cutoff {cutoff}");
-        assert!((coefficients.damping - svf_damping(0.0, g)).abs() < 1e-15);
+        assert!((coefficients.g() - g).abs() < 1e-15, "cutoff {cutoff}");
+        assert!((coefficients.damping() - svf_damping(0.0, g)).abs() < 1e-15);
     }
     for cutoff in [20.0, 425.0, 4_000.0] {
         let coefficients = FilterCoefficients::new(FilterModel::Svf, cutoff, 1.0, rate);
         assert_eq!(
-            coefficients.damping, SVF_MIN_DAMPING,
+            coefficients.damping(),
+            SVF_MIN_DAMPING,
             "cutoff {cutoff}: full resonance must hit the linear ceiling"
         );
     }
@@ -1246,8 +1247,8 @@ fn moog_stage_has_a_fixed_zero_at_minus_029() {
     let rate = 48_000.0;
     for cutoff in [129.9, 425.0, 4_000.0] {
         let coefficients = FilterCoefficients::new(FilterModel::Moog24, cutoff, 0.0, rate);
-        let g = coefficients.moog_g;
-        let k = coefficients.moog_k;
+        let g = coefficients.moog_g();
+        let k = coefficients.moog_k();
         let decay = 1.0 - g - k;
         let amplitude = 1e-4;
         let mut moog = MoogLadder::default();
@@ -1275,9 +1276,9 @@ fn moog_decimator_has_unity_dc_gain() {
     for _ in 0..48_000 {
         last = moog.process(
             0.25,
-            coefficients.moog_g,
-            coefficients.moog_k,
-            coefficients.moog_feedback,
+            coefficients.moog_g(),
+            coefficients.moog_k(),
+            coefficients.moog_feedback(),
             4,
         );
     }
@@ -5721,20 +5722,20 @@ fn static_filter_coefficients_cache_and_dynamic_controls_refresh() {
     synth.next_stereo(48_000);
     assert!(synth.voices[0].filter_coefficients_valid);
     assert_eq!(synth.voices[0].filter_sample_rate, 48_000);
-    let initial_g = synth.voices[0].filter_coefficients.g;
+    let initial_g = synth.voices[0].filter_coefficients.g();
     for _ in 0..16 {
         synth.next_stereo(48_000);
     }
-    assert_eq!(synth.voices[0].filter_coefficients.g, initial_g);
+    assert_eq!(synth.voices[0].filter_coefficients.g(), initial_g);
 
     synth.set_param("filter.cutoff", 2_000.0);
     assert!(!synth.voices[0].filter_coefficients_valid);
     synth.next_stereo(48_000);
-    assert_ne!(synth.voices[0].filter_coefficients.g, initial_g);
-    let lower_g = synth.voices[0].filter_coefficients.g;
+    assert_ne!(synth.voices[0].filter_coefficients.g(), initial_g);
+    let lower_g = synth.voices[0].filter_coefficients.g();
     synth.next_stereo(44_100);
     assert_eq!(synth.voices[0].filter_sample_rate, 44_100);
-    assert_ne!(synth.voices[0].filter_coefficients.g, lower_g);
+    assert_ne!(synth.voices[0].filter_coefficients.g(), lower_g);
 
     synth.set_channel_pressure(0, 64);
     assert!(!synth.voices[0].filter_coefficients_valid);
@@ -5824,14 +5825,14 @@ fn filter_refresh_uses_current_expression_and_continuous_route_slew() {
             .map(|(model, cutoff, resonance, ratio)| {
                 let cutoff = FILTER_RUNTIME_BOUNDS.clamp(cutoff * ratio, sr);
                 FilterCoefficients::new(model, cutoff, resonance, sr)
-                    .g
+                    .g()
                     .to_bits()
             });
         }
         assert_eq!(
             [
-                voice.filter_coefficients.g.to_bits(),
-                voice.filter2_coefficients.g.to_bits()
+                voice.filter_coefficients.g().to_bits(),
+                voice.filter2_coefficients.g().to_bits()
             ],
             last_cutoff
         );
@@ -8984,7 +8985,7 @@ fn learned_macro_route_moves_the_destination_monotonically() {
         for _ in 0..64 {
             synth.next_stereo(48_000);
         }
-        let coefficient = synth.voices[0].filter_coefficients.g;
+        let coefficient = synth.voices[0].filter_coefficients.g();
         assert!(
             coefficient > previous,
             "macro step {step}: cutoff coefficient did not rise ({coefficient} <= {previous})"
@@ -9002,7 +9003,7 @@ fn route_bipolar_and_aux_params_change_the_rendered_cutoff() {
         for _ in 0..64 {
             synth.next_stereo(48_000);
         }
-        synth.voices[0].filter_coefficients.g
+        synth.voices[0].filter_coefficients.g()
     };
     let base = SynthPatch {
         filter_cutoff: 400.0,
@@ -12024,8 +12025,8 @@ fn voice_filters_apply_independent_keytrack_and_legacy_fallback() {
     synth.next_stereo(48_000);
     // Filter 1 shifts up by (60 - 32)/12 = +2.333 octaves (~1008 Hz), while
     // Filter 2 stays fixed at 200 Hz (much smaller `g`).
-    let g1 = synth.voices[0].filter_coefficients.g;
-    let g2 = synth.voices[0].filter2_coefficients.g;
+    let g1 = synth.voices[0].filter_coefficients.g();
+    let g2 = synth.voices[0].filter2_coefficients.g();
     assert!(g1 > g2 * 4.0, "expected g1 ({g1}) >> g2 ({g2})");
 
     // `filter2_keytrack: None` preserves legacy coupling to `filter_keytrack`.
@@ -12034,7 +12035,8 @@ fn voice_filters_apply_independent_keytrack_and_legacy_fallback() {
     legacy.note_on(0, 60, 100);
     legacy.next_stereo(48_000);
     assert!(
-        (legacy.voices[0].filter_coefficients.g - legacy.voices[0].filter2_coefficients.g).abs()
+        (legacy.voices[0].filter_coefficients.g() - legacy.voices[0].filter2_coefficients.g())
+            .abs()
             < 1e-12
     );
 }
@@ -12364,4 +12366,121 @@ fn wavetable_accepts_frame_aligned_int16_double_size_header_and_rejects_ragged_t
         "ragged truncated WAV must still fail"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn voice_formant_comb_h6n_dj_mixer_scream_and_wasp_process_without_allocating() {
+    let sr = 48_000u32;
+    let measure_voice =
+        |model: FilterModel, mode: FilterMode, cutoff: f64, res: f64, var: f64, freq: f64| {
+            let mut svf = StateVariableFilter::default();
+            if model.is_comb() {
+                svf.comb.prepare();
+            }
+            let mut ladder = LadderFilter::default();
+            let mut moog = MoogLadder::default();
+            let coeff =
+                FilterCoefficients::for_voice(model, mode, cutoff, res, var, sr as f64, true);
+            let settle = 6_000usize;
+            let window = 6_000usize;
+            let mut energy = 0.0;
+            for n in 0..settle + window {
+                let x = 0.5 * (TAU * freq * n as f64 / sr as f64).sin();
+                let y = process_voice_filter(&mut svf, &mut ladder, &mut moog, x, 0.0, coeff, mode);
+                assert!(y.is_finite());
+                if n >= settle {
+                    energy += y * y;
+                }
+            }
+            (2.0 * energy / window as f64).sqrt() / 0.5
+        };
+
+    // Voice Formant shifts F2 resonance upward from back (var=0.1) to front (var=0.9).
+    let back_1950 = measure_voice(
+        FilterModel::Svf,
+        FilterMode::Formant,
+        150.0,
+        0.5,
+        0.1,
+        1_950.0,
+    );
+    let front_1950 = measure_voice(
+        FilterModel::Svf,
+        FilterMode::Formant,
+        150.0,
+        0.5,
+        0.9,
+        1_950.0,
+    );
+    assert!(
+        front_1950 > back_1950 * 2.0,
+        "voice formant must shift F2 with variation: back={back_1950} front={front_1950}"
+    );
+
+    // CombH6N peaks at odd half-harmonics (100/300 Hz for 200 Hz) and passes 4 kHz treble.
+    let h6n_odd = measure_voice(
+        FilterModel::HighpassCombNegative,
+        FilterMode::LowPass,
+        200.0,
+        0.65,
+        0.5,
+        300.0,
+    );
+    let h6n_even = measure_voice(
+        FilterModel::HighpassCombNegative,
+        FilterMode::LowPass,
+        200.0,
+        0.65,
+        0.5,
+        400.0,
+    );
+    let h6n_treble = measure_voice(
+        FilterModel::HighpassCombNegative,
+        FilterMode::LowPass,
+        200.0,
+        0.65,
+        0.5,
+        4_100.0,
+    );
+    assert!(
+        h6n_odd > h6n_even * 2.0,
+        "CombH6N odd peak must beat even null: odd={h6n_odd} even={h6n_even}"
+    );
+    assert!(
+        h6n_treble > 0.25,
+        "CombH6N must pass treble without LP rolloff: {h6n_treble}"
+    );
+
+    // Voice DJ Mixer center (~632 Hz for 20..20k) passes both 100 Hz and 4 kHz flat.
+    let dj_center = (FILTER_CUTOFF_HZ.min * FILTER_CUTOFF_HZ.max).sqrt();
+    let dj_lo = measure_voice(
+        FilterModel::Svf,
+        FilterMode::DjMixer,
+        dj_center,
+        0.3,
+        0.0,
+        100.0,
+    );
+    let dj_hi = measure_voice(
+        FilterModel::Svf,
+        FilterMode::DjMixer,
+        dj_center,
+        0.3,
+        0.0,
+        4_000.0,
+    );
+    assert!(
+        (dj_lo - 1.0).abs() < 0.05 && (dj_hi - 1.0).abs() < 0.05,
+        "DJ center: {dj_lo}, {dj_hi}"
+    );
+
+    // Scream & Wasp nonlinear SVFs stay finite and pass passband cleanly.
+    for model in [FilterModel::Scream, FilterModel::Wasp] {
+        let pass = measure_voice(model, FilterMode::LowPass, 2_000.0, 0.85, 0.7, 200.0);
+        let stop = measure_voice(model, FilterMode::LowPass, 2_000.0, 0.85, 0.7, 10_000.0);
+        assert!(
+            pass > 0.5 && stop < pass * 0.2,
+            "{model:?}: pass={pass} stop={stop}"
+        );
+    }
 }

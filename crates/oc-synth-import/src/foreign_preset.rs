@@ -745,18 +745,11 @@ impl ForeignPreset {
             patch.filter_model = filter_model(filter_type);
             patch.wide_filter_headroom[0] = direct_filter_response(filter_type);
             if patch.filter_model.has_variation() {
-                // Damped comb filters center variation at 50%; resonant passband
-                // compensation on SVF/Moog/ladder defaults to 0% when omitted.
-                let default_var = if matches!(
+                patch.filter_variation = imported_filter_variation(
+                    filter_type,
                     patch.filter_model,
-                    FilterModel::DampedCombPositive | FilterModel::DampedCombNegative
-                ) {
-                    50.0
-                } else {
-                    0.0
-                };
-                patch.filter_variation =
-                    normalize_percent(plain_num(filter, "kParamVar").unwrap_or(default_var));
+                    plain_num(filter, "kParamVar"),
+                );
             }
             report_voice_filter_approximation(filter_type, diagnostics);
             // the preset's keytrack control is a 0/1 flag (every factory preset
@@ -795,16 +788,11 @@ impl ForeignPreset {
             patch.filter2_model = filter_model(filter_type);
             patch.wide_filter_headroom[1] = direct_filter_response(filter_type);
             if patch.filter2_model.has_variation() {
-                let default_var = if matches!(
+                patch.filter2_variation = imported_filter_variation(
+                    filter_type,
                     patch.filter2_model,
-                    FilterModel::DampedCombPositive | FilterModel::DampedCombNegative
-                ) {
-                    50.0
-                } else {
-                    0.0
-                };
-                patch.filter2_variation =
-                    normalize_percent(plain_num(filter2, "kParamVar").unwrap_or(default_var));
+                    plain_num(filter2, "kParamVar"),
+                );
             }
             patch.filter2_keytrack = Some(
                 plain_num(filter2, "kParamKeyTrack")
@@ -5082,52 +5070,37 @@ fn preset_fx_params(
         SynthFxType::Filter => {
             let filter_id = plain_str(Some(module), "kParamType")
                 .or_else(|| plain_str(Some(module), "kParamMode"));
-            let is_formant =
-                filter_id.is_some_and(|id| id.to_ascii_lowercase().starts_with("formant"));
             set("cutoff", number("kParamFreq").map(fx_cutoff));
             set(
                 "resonance",
                 Some(normalize_percent(number("kParamReso").unwrap_or_default())),
             );
             set("drive", number("kParamDrive").map(normalize_percent));
-            if filter_slope.is_some() || is_formant {
-                set(
-                    "variation",
-                    Some(normalize_percent(
-                        number("kParamVar").unwrap_or(if is_formant { 50.0 } else { 0.0 }),
-                    )),
-                );
-            }
             if let Some(id) = filter_id {
-                let mode = if is_formant {
-                    5.0
-                } else {
-                    match filter_mode(id) {
-                        FilterMode::LowPass => 0.0,
-                        FilterMode::HighPass => 1.0,
-                        FilterMode::BandPass => 2.0,
-                        FilterMode::Notch => 3.0,
-                        FilterMode::Peak => 4.0,
-                    }
-                };
+                let (mode, var_default, description) = imported_rack_filter_mode(id);
                 set("mode", Some(mode));
+                if filter_slope.is_some() || mode >= 5.0 {
+                    let var = imported_rack_filter_variation(id, number("kParamVar"), var_default);
+                    set("variation", Some(var));
+                }
                 if !matches!(
                     id.to_ascii_uppercase().as_str(),
                     "L12" | "H12" | "B12" | "N12" | "BYPASS"
                 ) {
                     diagnostics.record(
                         format!("fx-filter-model:{id}"),
-                        if is_formant {
-                            format!("FX Filter type '{id}' uses the OpenSynth three-formant vocal-tract resonator.")
-                        } else {
-                            format!("FX Filter type '{id}' uses the OpenSynth state-variable filter.")
-                        },
+                        format!("FX Filter type '{id}' uses {description}."),
                         ImportContext {
                             kind: ImportWarningKind::Approximation,
                             ..context
                         },
                     );
                 }
+            } else if filter_slope.is_some() {
+                set(
+                    "variation",
+                    Some(normalize_percent(number("kParamVar").unwrap_or(0.0))),
+                );
             }
             set("mix", number("kParamWet").map(|value| value / 100.0));
         }
@@ -5450,16 +5423,117 @@ fn frequency_to_tone(value: f64) -> f64 {
     ((value / 250.0).ln() / (18_000.0_f64 / 250.0).ln()).clamp(0.0, 1.0)
 }
 
+/// Remap static two-way SVF morph variation onto the shared three-way morph
+/// axis (`A -> B -> C` at `0 -> 0.5 -> 1`) so two-way endpoints match exactly.
+fn remap_two_way_morph_variation(id: &str, v: f64) -> f64 {
+    match id.to_ascii_uppercase().as_str() {
+        "LB12" | "LN12" | "LP12" | "BP12" => 0.5 * v,
+        "HB12" | "HN12" => 1.0 - 0.5 * v,
+        "PN12" => 0.5 + 0.5 * v,
+        _ => v,
+    }
+}
+
+fn imported_filter_variation(id: &str, model: FilterModel, raw: Option<f64>) -> f64 {
+    let upper = id.to_ascii_uppercase();
+    let default_pct = if matches!(
+        model,
+        FilterModel::DampedCombPositive
+            | FilterModel::DampedCombNegative
+            | FilterModel::HighpassCombPositive
+            | FilterModel::HighpassCombNegative
+            | FilterModel::LowpassCombPositive
+            | FilterModel::LowpassCombNegative
+    ) || upper.starts_with("FORMANT")
+        || upper == "HP12"
+    {
+        50.0
+    } else {
+        0.0
+    };
+    let normalized = normalize_percent(raw.unwrap_or(default_pct));
+    remap_two_way_morph_variation(id, normalized)
+}
+
+fn imported_rack_filter_variation(id: &str, raw: Option<f64>, default_pct: f64) -> f64 {
+    let upper = id.to_ascii_uppercase();
+    if upper.starts_with("PHASE") {
+        // Negative-polarity phasers select phase inversion via variation >= 0.5.
+        return if upper.ends_with('N') { 1.0 } else { 0.0 };
+    }
+    let normalized = normalize_percent(raw.unwrap_or(default_pct));
+    remap_two_way_morph_variation(id, normalized)
+}
+
+fn imported_rack_filter_mode(id: &str) -> (f64, f64, &'static str) {
+    let upper = id.to_ascii_uppercase();
+    if upper.starts_with("FORMANT") {
+        return (
+            5.0,
+            50.0,
+            "the OpenSynth three-formant vocal-tract resonator",
+        );
+    }
+    if matches!(upper.as_str(), "ALLPASSES" | "REVERB1" | "DIFFUSER" | "RM") {
+        return (14.0, 0.0, "the OpenSynth unity-magnitude all-pass filter");
+    }
+    if upper.starts_with("PHASE") {
+        return (15.0, 0.0, "the OpenSynth normalized lattice phaser");
+    }
+    if matches!(upper.as_str(), "COMBP" | "FLANGEP") {
+        return (16.0, 50.0, "the OpenSynth positive feedback comb filter");
+    }
+    if matches!(upper.as_str(), "COMBN" | "FLANGEN") {
+        return (17.0, 50.0, "the OpenSynth negative feedback comb filter");
+    }
+    if upper.contains("COMB") || upper.starts_with("FLANGE") {
+        return if upper.ends_with('N') {
+            (19.0, 50.0, "the OpenSynth damped negative comb filter")
+        } else {
+            (18.0, 50.0, "the OpenSynth damped positive comb filter")
+        };
+    }
+    match filter_mode(id) {
+        FilterMode::LowPass => (0.0, 0.0, "the OpenSynth state-variable filter"),
+        FilterMode::HighPass => (1.0, 0.0, "the OpenSynth state-variable filter"),
+        FilterMode::BandPass => (2.0, 0.0, "the OpenSynth state-variable filter"),
+        FilterMode::Notch => (3.0, 0.0, "the OpenSynth state-variable filter"),
+        FilterMode::Peak => (4.0, 0.0, "the OpenSynth state-variable filter"),
+        FilterMode::Formant => (
+            5.0,
+            50.0,
+            "the OpenSynth three-formant vocal-tract resonator",
+        ),
+        FilterMode::MorphLpHp => (6.0, 0.0, "the OpenSynth LP-HP morph filter"),
+        FilterMode::MorphLpBpHp => (7.0, 0.0, "the OpenSynth LP-BP-HP morph filter"),
+        FilterMode::MorphLpNotchHp => (8.0, 0.0, "the OpenSynth LP-Notch-HP morph filter"),
+        FilterMode::MorphLpPeakHp => (9.0, 0.0, "the OpenSynth LP-Peak-HP morph filter"),
+        FilterMode::MorphBpPeakNotch => (10.0, 0.0, "the OpenSynth BP-Peak-Notch morph filter"),
+        FilterMode::HighPassPeak => (11.0, 50.0, "the OpenSynth dual-band high-pass peak filter"),
+        FilterMode::DjMixer => (12.0, 0.0, "the OpenSynth bipolar DJ crossover filter"),
+        FilterMode::BandReject => (
+            13.0,
+            0.0,
+            "the OpenSynth four-pole spread band-reject filter",
+        ),
+    }
+}
+
 fn imported_rack_filter_slope(module: &Value) -> Option<RackFilterSlope> {
     let id = plain_str(Some(module), "kParamType")
         .or_else(|| plain_str(Some(module), "kParamMode"))
         // The rack's omitted type is a single pole.
         .unwrap_or("MgL6");
     match id.to_ascii_uppercase().as_str() {
-        "L6" | "H6" | "MGL6" => Some(RackFilterSlope::Db6),
-        "L12" | "H12" | "P12" | "MGL12" => Some(RackFilterSlope::Db12),
+        "L6" | "H6" | "MGL6" | "LH6" => Some(RackFilterSlope::Db6),
+        "L12" | "H12" | "P12" | "MGL12" | "LH12" | "LB12" | "LP12" | "LN12" | "HB12" | "HN12"
+        | "BP12" | "BN12" | "PN12" | "LBH12" | "LPH12" | "LNH12" | "BPN12" => {
+            Some(RackFilterSlope::Db12)
+        }
         "L18" | "H18" | "MGL18" => Some(RackFilterSlope::Db18),
-        "L24" | "H24" | "P24" | "MGL24" => Some(RackFilterSlope::Db24),
+        "L24" | "H24" | "P24" | "MGL24" | "LBH24" | "LPH24" | "LNH24" | "BPN24" => {
+            Some(RackFilterSlope::Db24)
+        }
         _ => None,
     }
 }
@@ -5962,25 +6036,28 @@ mod tests {
         assert_eq!(filter_mode("H24"), FilterMode::HighPass);
         assert_eq!(filter_mode("B12"), FilterMode::BandPass);
         assert_eq!(filter_mode("B24"), FilterMode::BandPass);
-        assert_eq!(filter_mode("BP12"), FilterMode::BandPass);
+        assert_eq!(filter_mode("BP12"), FilterMode::MorphBpPeakNotch);
         assert_eq!(filter_mode("N12"), FilterMode::Notch);
         assert_eq!(filter_mode("N24"), FilterMode::Notch);
         assert_eq!(filter_mode("L12"), FilterMode::LowPass);
-        assert_eq!(filter_mode("LBH12"), FilterMode::LowPass);
-        // `HEQ12` is a high-shelf EQ band, not a highpass. Mapping it to HP cut
-        // PL - Sublime Spark's whole low end and made the preset near-silent.
+        assert_eq!(filter_mode("LBH12"), FilterMode::MorphLpBpHp);
+        assert_eq!(filter_mode("LNH24"), FilterMode::MorphLpNotchHp);
+        assert_eq!(filter_mode("HP12"), FilterMode::HighPassPeak);
+        assert_eq!(filter_mode("DJMixer"), FilterMode::DjMixer);
+        // `HEQ12` is a high-shelf EQ band, not a highpass.
         assert_eq!(filter_mode("HEQ12"), FilterMode::LowPass);
         assert_eq!(filter_mode("BEQ12"), FilterMode::LowPass);
         // Stored `LEQ6` as a ~6 dB/oct low-shelf cut, i.e. high-pass shaped.
         assert_eq!(filter_mode("LEQ6"), FilterMode::HighPass);
         assert_eq!(filter_mode("LEQ12"), FilterMode::HighPass);
-        assert_eq!(filter_mode("BandReject"), FilterMode::Notch);
+        assert_eq!(filter_mode("BandReject"), FilterMode::BandReject);
         // `Bypass` starts with B but is not a band-pass; the importer disables
         // the filter for it.
         assert_eq!(filter_mode("Bypass"), FilterMode::LowPass);
         assert_eq!(filter_mode("Comb+"), FilterMode::LowPass);
         assert_eq!(filter_mode("Phase"), FilterMode::LowPass);
-        assert_eq!(filter_mode("Formant"), FilterMode::LowPass);
+        assert_eq!(filter_mode("Formant"), FilterMode::Formant);
+        assert_eq!(filter_mode("FormantONE"), FilterMode::Formant);
     }
 
     #[test]
@@ -6054,10 +6131,19 @@ mod tests {
             assert_eq!(filter_model(id), model, "{id}");
             assert_eq!(model as u8, abi_id);
         }
+        // Dedicated single-sided combs, flanges, and nonlinear SVFs route to their own models.
+        assert_eq!(filter_model("CombH6P"), FilterModel::HighpassCombPositive);
+        assert_eq!(filter_model("CombH6N"), FilterModel::HighpassCombNegative);
+        assert_eq!(filter_model("CombL6P"), FilterModel::LowpassCombPositive);
+        assert_eq!(filter_model("CombL6N"), FilterModel::LowpassCombNegative);
+        assert_eq!(filter_model("FlangeP"), FilterModel::CombPositive);
+        assert_eq!(filter_model("FlangeHL6N"), FilterModel::DampedCombNegative);
+        assert_eq!(filter_model("Scream"), FilterModel::Scream);
+        assert_eq!(filter_model("Wsp"), FilterModel::Wasp);
+        assert_eq!(filter_model("Reverb1"), FilterModel::AllPass);
         // Families the engine approximates still use the SVF, never a ladder.
         for id in [
             "Comb+",
-            "FlangeP",
             "Phase",
             "Phase12P",
             "Phase24P+L12",
@@ -6065,8 +6151,6 @@ mod tests {
             "FormantONE",
             "HEQ12",
             "BEQ12",
-            "Scream",
-            "Wsp",
             "ZDF_A",
             "Bypass",
         ] {
@@ -7829,12 +7913,12 @@ mod tests {
 
     #[test]
     fn fx_notch_keeps_its_response_instead_of_falling_back_to_lowpass() {
-        for id in ["N12", "N24", "BandReject"] {
+        for (id, expected) in [("N12", 3.0), ("N24", 3.0), ("BandReject", 13.0)] {
             let patch = synthetic_preset(json!({
                 "FXRack0":{"FX":[{"type":8,"FXFilter":{"plainParams":{"kParamType":id}}}]}
             }))
             .to_synth_patch(None);
-            assert_eq!(patch.fx[0].param("mode"), Some(3.0));
+            assert_eq!(patch.fx[0].param("mode"), Some(expected), "{id}");
         }
     }
 
@@ -7915,8 +7999,8 @@ mod tests {
             restored.set_param(key, 0.0);
             restored.set_normalized_param(key, 1.0);
         }
-        assert_eq!(restored.filter_mode, FilterMode::Peak);
-        assert_eq!(restored.filter2_mode, FilterMode::Peak);
+        assert_eq!(restored.filter_mode, FilterMode::BandReject);
+        assert_eq!(restored.filter2_mode, FilterMode::BandReject);
         for id in ["P12", "P24"] {
             assert!(diagnostics.warnings().iter().any(|warning| {
                 warning.class == format!("voice-filter-model:{id}")
