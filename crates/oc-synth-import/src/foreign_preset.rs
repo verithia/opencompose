@@ -2199,32 +2199,64 @@ fn noise_sample_path(raw: &str, content_root: Option<&Path>) -> Option<PathBuf> 
         || relative.contains(':')
         || !path
             .components()
-            .all(|part| matches!(part, Component::Normal(_)))
+            .all(|part| matches!(part, Component::Normal(_) | Component::ParentDir))
     {
         return None;
     }
     let content = content_root?.canonicalize().ok()?;
-    let library = if content.file_name().is_some_and(|name| name == "Tables") {
+    let library = if content
+        .file_name()
+        .is_some_and(|name| matches!(name.to_str(), Some("Tables" | "Samples" | "Multisamples")))
+    {
         content.parent()?
     } else {
         &content
     };
+
+    let media_roots = ["Samples", "Multisamples", "Noises"].map(|name| {
+        let root = library.join(name);
+        // Library directory names are authority boundaries, not aliases for
+        // unrelated content. The member path is checked again after resolution.
+        root.canonicalize()
+            .ok()
+            .filter(|resolved| resolved == &root)
+    });
     for root in [
-        library
-            .join("Samples")
-            .join("Factory Non-Tonal")
-            .join("Noises"),
+        library.join("Samples/Factory Non-Tonal/Noises"),
         library.join("Noises"),
-        content.clone(),
     ] {
-        let Ok(root) = root.canonicalize() else {
+        let Ok(mut candidate) = root.canonicalize() else {
             continue;
         };
-        if !root.starts_with(library) {
+        if !media_roots
+            .iter()
+            .flatten()
+            .any(|media| candidate.starts_with(media))
+        {
             continue;
         }
-        if let Ok(file) = root.join(path).canonicalize()
-            && file.starts_with(&root)
+        for part in path.components() {
+            match part {
+                Component::Normal(name) => candidate.push(name),
+                Component::ParentDir if candidate != library => {
+                    candidate.pop();
+                }
+                Component::ParentDir => return None,
+                _ => return None,
+            }
+        }
+        if !media_roots
+            .iter()
+            .flatten()
+            .any(|media| candidate.starts_with(media))
+        {
+            continue;
+        }
+        if let Ok(file) = candidate.canonicalize()
+            && media_roots
+                .iter()
+                .flatten()
+                .any(|media| file.starts_with(media))
             && file.is_file()
         {
             return Some(file);
@@ -8683,14 +8715,38 @@ mod tests {
         assert_eq!(settings.sample, sample.canonicalize().unwrap());
         assert!(settings.one_shot && settings.track_pitch);
         assert_eq!(settings.tune_cents, 1200.0);
+        for (relative, file) in [
+            ("../Drum/hit.wav", "Samples/Factory Non-Tonal/Drum/hit.wav"),
+            ("../../Factory/hit.wav", "Samples/Factory/hit.wav"),
+            (
+                "../../../Multisamples/Factory/hit.wav",
+                "Multisamples/Factory/hit.wav",
+            ),
+            (r"..\Drum\hit.wav", "Samples/Factory Non-Tonal/Drum/hit.wav"),
+        ] {
+            let sample = folder.join(file);
+            std::fs::create_dir_all(sample.parent().unwrap()).unwrap();
+            write_test_wav(&sample, |_| 0.5);
+            assert_eq!(
+                noise_sample_path(relative, Some(&tables)),
+                Some(sample.canonicalize().unwrap()),
+                "{relative}"
+            );
+        }
+        write_test_wav(&tables.join("outside.wav"), |_| 0.5);
         #[cfg(unix)]
         {
+            std::os::unix::fs::symlink(tables.join("outside.wav"), sample_dir.join("alias.wav"))
+                .unwrap();
             std::os::unix::fs::symlink(&sample, tables.join("alias.wav")).unwrap();
         }
         for path in [
             "../Samples/Factory Non-Tonal/Noises/Attacks/hit.wav",
             "//Attacks/hit.wav",
             "alias.wav",
+            "Attacks/alias.wav",
+            "../../../Tables/outside.wav",
+            "../../../../Samples/Factory/hit.wav",
         ] {
             data["Oscillator3"]["NoiseOsc3"]["relativePathToNoiseSample"] = json!(path);
             let preset = synthetic_preset(data.clone());
