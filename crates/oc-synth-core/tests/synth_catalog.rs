@@ -167,7 +167,7 @@ fn fx_type_labels_match_their_numeric_ids() {
 #[test]
 fn destination_abi_stops_where_the_catalog_says() {
     let ids = synth::synth_catalog().mod_destinations.options.len();
-    assert_eq!(ids, 90);
+    assert_eq!(ids, 92);
     for id in ids..ids + 5 {
         let mut patch = SynthPatch::default();
         patch.set_param("mod.1.destination", id as f64);
