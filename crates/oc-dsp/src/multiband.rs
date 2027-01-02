@@ -1249,6 +1249,18 @@ impl AudioEffect for MultibandCompressor {
         self.process_input(buffer, None);
     }
 
+    fn process_with_context(
+        &mut self,
+        buffer: &mut [f32],
+        context: oc_audio::AudioProcessContext<'_>,
+    ) {
+        let key = match context.input {
+            oc_audio::AudioProcessInput::Sidechain(samples) => Some(samples.as_chunks::<2>().0),
+            _ => None,
+        };
+        self.process_input(buffer, key);
+    }
+
     fn set_param(&mut self, name: &str, value: f64) {
         if !value.is_finite() {
             return;
@@ -2418,8 +2430,8 @@ mod tests {
         for (phase, mix, expected) in [
             (0.0, 1.0, 0x09ce_a6a1_7ea4_e4da_u64),
             (0.0, 0.4, 0x09ce_a6a1_7ea4_e4da),
-            (1.0, 1.0, 0x3cd0_3aa5_1e8c_bf9e),
-            (1.0, 0.6, 0x3cd0_3aa5_1e8c_bf9e),
+            (1.0, 1.0, 0x957b_76d5_0ac5_348f),
+            (1.0, 0.6, 0x957b_76d5_0ac5_348f),
             (
                 2.0,
                 1.0,

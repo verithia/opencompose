@@ -143,7 +143,7 @@ impl BreathSplit {
             last_confidence: 0.0,
         };
         split.rebuild_detector();
-        split.rebuild_taps();
+        split.rebuild_taps(true);
         split.update_smoothing();
         split
     }
@@ -177,11 +177,13 @@ impl BreathSplit {
         self.high_energy = 0.0;
     }
 
-    fn rebuild_taps(&mut self) {
+    fn rebuild_taps(&mut self, clear_state: bool) {
         let mut taps = [0.0f64; TAPS];
         design_lowpass(self.split_hz, self.sample_rate as f64, &mut taps);
         self.taps.copy_from_slice(&taps);
-        self.clear_state();
+        if clear_state {
+            self.clear_state();
+        }
     }
 
     fn update_smoothing(&mut self) {
@@ -331,7 +333,9 @@ impl AudioEffect for BreathSplit {
                 self.split_hz = value
                     .clamp(MIN_SPLIT_HZ, MAX_SPLIT_HZ)
                     .min(self.sample_rate as f64 * 0.45);
-                self.rebuild_taps();
+                // Preserve delay rings so automating the split frequency never
+                // creates a silent dropout across the FIR window.
+                self.rebuild_taps(false);
             }
             _ => {}
         }

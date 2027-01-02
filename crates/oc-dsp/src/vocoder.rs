@@ -196,6 +196,17 @@ impl AudioEffect for Vocoder {
         })
     }
 
+    fn tail_samples(&self) -> u32 {
+        if self.mix <= 0.0 {
+            return 0;
+        }
+        // Account for the slowest bandpass pole ringdown plus envelope release
+        // down to -80 dB (~9.2 time constants).
+        let env_tail = (self.release_ms * 0.001 * 9.2 * self.sample_rate).ceil() as u32;
+        let filter_tail = (0.05 * self.sample_rate).ceil() as u32;
+        env_tail.saturating_add(filter_tail)
+    }
+
     fn reset(&mut self) {
         for band in &mut self.bands[..self.band_count] {
             band.carrier = [BiquadState::default(); 2];

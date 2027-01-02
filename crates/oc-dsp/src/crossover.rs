@@ -453,17 +453,48 @@ impl Split {
     }
 }
 
-/// Fixed first-order allpass used as the dynamic alignment target.
+/// Corner-frequency-modulated first-order allpass for `Dynamic` phase alignment.
+///
+/// Modulating the allpass coefficient directly keeps `|H(e^{jw})| == 1` across
+/// every frequency and every control value in `0..=1`, avoiding the cancellation
+/// notch produced by linearly blending dry and phase-inverted wet paths.
 #[derive(Debug, Clone, Copy, Default)]
 struct DynamicStage {
     section: Section,
+    a_idle: f64,
+    a_active: f64,
+    k_idle: f64,
+    k: f64,
 }
 
 impl DynamicStage {
     fn configure(&mut self, sr: f64) {
         self.section = Section::default();
-        let freq = DYNAMIC_CORNER_HZ.min(sr * MAX_FREQ_RATIO);
-        design_first_order_allpass(&mut self.section, (PI * freq / sr).tan());
+        // Exact dyadic near-Nyquist idle pole (`k = 255` -> `a = 254/256`) keeps
+        // phase rotation negligible on stationary program without per-sample
+        // transcendentals and preserves an invertible bilinear integrator state.
+        self.k_idle = 255.0;
+        self.a_idle = (self.k_idle - 1.0) / (self.k_idle + 1.0);
+        let active_freq = DYNAMIC_CORNER_HZ.min(sr * MAX_FREQ_RATIO);
+        let k_active = (PI * active_freq / sr).tan().min(self.k_idle);
+        self.a_active = (k_active - 1.0) / (k_active + 1.0);
+        self.k = self.k_idle;
+        design_first_order_allpass(&mut self.section, self.k);
+    }
+
+    fn set_control(&mut self, control: f64) {
+        let next_k = if control <= 0.0 {
+            self.k_idle
+        } else {
+            let t = control.clamp(0.0, 1.0);
+            let a = self.a_idle + t * (self.a_active - self.a_idle);
+            (1.0 + a) / (1.0 - a)
+        };
+        if (next_k - self.k).abs() > 1e-12 {
+            self.section
+                .retune(SectionSpec::FirstOrder, Passband::All, self.k, next_k);
+            self.k = next_k;
+        }
     }
 
     fn process(&mut self, channel: usize, input: f64) -> f64 {
@@ -471,6 +502,8 @@ impl DynamicStage {
     }
 
     fn reset(&mut self) {
+        self.k = self.k_idle;
+        design_first_order_allpass(&mut self.section, self.k);
         self.section.reset();
     }
 }
@@ -801,14 +834,9 @@ impl MultibandCrossover {
                     ];
                 }
                 if self.phase == PhaseMode::Dynamic {
-                    let aligned = [
-                        self.dynamic_stages[split][band].process(0, frame[0]),
-                        self.dynamic_stages[split][band].process(1, frame[1]),
-                    ];
-                    frame = [
-                        frame[0] + control * (aligned[0] - frame[0]),
-                        frame[1] + control * (aligned[1] - frame[1]),
-                    ];
+                    let stage = &mut self.dynamic_stages[split][band];
+                    stage.set_control(control);
+                    frame = [stage.process(0, frame[0]), stage.process(1, frame[1])];
                 }
             }
             bands[band] = frame;
@@ -1566,5 +1594,24 @@ mod tests {
             high_energy > low_energy * 4.0,
             "1.5 kHz tone above 1 kHz split at 96 kHz should dominate high band (high={high_energy}, low={low_energy})"
         );
+    }
+
+    #[test]
+    fn dynamic_stage_stays_unity_magnitude_at_mid_transient_control() {
+        let mut stage = DynamicStage::default();
+        stage.configure(SR as f64);
+        for control in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            for freq in [90.0, 250.0, 600.0, 1_000.0, 4_000.0, 12_000.0] {
+                stage.reset();
+                stage.set_control(control);
+                let input = sine(freq, 0.25, 8_000);
+                let output: Vec<f64> = input.iter().map(|&s| stage.process(0, s)).collect();
+                let deviation = level_db(&output, 4_000) - level_db(&input, 4_000);
+                assert!(
+                    deviation.abs() < 0.05,
+                    "DynamicStage at control={control}, freq={freq} Hz deviated by {deviation:.3} dB"
+                );
+            }
+        }
     }
 }

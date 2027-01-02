@@ -9,7 +9,15 @@ use super::oversampler::{LATENCY, Oversampler4x};
 const SOURCE_LOW_HZ: f64 = 4_800.0;
 const SOURCE_HIGH_HZ: f64 = 8_000.0;
 const SOURCE_Q: f64 = 0.707;
-const ODD_GAIN: f64 = 8.0;
+/// Bounded wet ceilings before the output band-pass filter so extreme drive
+/// (+24 dB) on full-scale material stays safely below 0 dBFS while preserving
+/// exact small-signal quadratic (`u^2`) and cubic (`8 * u^3`) laws at low drive.
+const EVEN_CEILING: f64 = 0.5;
+const ODD_CEILING: f64 = 0.5;
+/// `EVEN_CEILING * tanh(u / EVEN_SCALE)^2 = u^2 + O(u^4)` as `u -> 0`.
+const EVEN_INV_SCALE: f64 = std::f64::consts::SQRT_2; // 1 / sqrt(0.5)
+/// `ODD_CEILING * tanh(u / ODD_SCALE)^3 = 8 * u^3 + O(u^5)` as `u -> 0`.
+const ODD_INV_SCALE: f64 = 2.519_842_099_789_746_4; // (8.0 / 0.5)^(1/3) = 16^(1/3)
 
 /// An air exciter that synthesises 10-16 kHz from 5-8 kHz content.
 pub struct Exciter {
@@ -85,9 +93,15 @@ impl Exciter {
 
 fn shape(input: [f64; 2], gain: f64, even: f64, character: f64) -> [f64; 2] {
     let mut output = [0.0; 2];
+    if gain <= 0.0 {
+        return output;
+    }
     for channel in 0..2 {
         let u = gain * input[channel];
-        output[channel] = even * u * u + character * ODD_GAIN * u * u * u;
+        let s_even = (u * EVEN_INV_SCALE).tanh();
+        let s_odd = (u * ODD_INV_SCALE).tanh();
+        output[channel] =
+            even * EVEN_CEILING * s_even * s_even + character * ODD_CEILING * s_odd * s_odd * s_odd;
     }
     output
 }
@@ -474,5 +488,43 @@ mod tests {
             "block size changed the output by {difference}"
         );
         assert_eq!(first.latency_samples(), LATENCY as u32);
+    }
+
+    #[test]
+    fn high_drive_and_impulses_stay_bounded_across_sample_rates() {
+        for rate in [44_100_u32, 48_000, 96_000] {
+            for character in [0.0, 0.5, 1.0] {
+                for drive in [6.0, 12.0, 18.0, 24.0] {
+                    let mut exciter = Exciter::new(rate);
+                    exciter.set_param("amount", 1.0);
+                    exciter.set_param("drive", drive);
+                    exciter.set_param("character", character);
+                    exciter.set_param("output", 0.0);
+
+                    // Full-scale 5.1 kHz + 6.3 kHz multitone plus unit impulse.
+                    let frames = (rate as usize) / 2;
+                    let mut buffer = Vec::with_capacity(frames * 2);
+                    for index in 0..frames {
+                        let t = index as f64 / f64::from(rate);
+                        let mut sample =
+                            0.5 * (TAU * 5_100.0 * t).sin() + 0.5 * (TAU * 6_300.0 * t).sin();
+                        if index == 256 {
+                            sample = 1.0;
+                        }
+                        buffer.push(sample as f32);
+                        buffer.push(sample as f32);
+                    }
+                    exciter.process(&mut buffer, rate);
+                    let peak = buffer.iter().fold(0.0_f32, |max, &sample| {
+                        assert!(sample.is_finite());
+                        max.max(sample.abs())
+                    });
+                    assert!(
+                        peak < 1.0,
+                        "rate={rate} char={character} drive={drive}: wet peak {peak:.4} exceeded 0 dBFS"
+                    );
+                }
+            }
+        }
     }
 }

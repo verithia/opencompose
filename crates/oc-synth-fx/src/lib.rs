@@ -5971,6 +5971,34 @@ fn module_timing(module: &FxModule, sr: f64, mode: TimingMode) -> FxTiming {
         0
     } else {
         match module.fx_type {
+            SynthFxType::Drive if values[3] > 0.0 => oc_dsp::oversampler::TAIL_SAMPLES,
+            SynthFxType::Distortion if values[3] > 0.0 => DISTORTION_LATENCY,
+            SynthFxType::Multiband
+                if prepared_value(module, "phase_mode").round() == 2.0
+                    && prepared_value(module, "mix") > 0.0 =>
+            {
+                oc_dsp::crossover::LINEAR_DELAY
+            }
+            SynthFxType::Phaser if values[3] > 0.0 => {
+                let fb = values[2].abs().clamp(0.0, 0.95);
+                let step = (0.005 * sr).ceil() as usize;
+                step * (1 + decay_repeats(fb))
+            }
+            SynthFxType::Filter if values[3] > 0.0 => {
+                let mode = values[2].round() as i32;
+                if (16..=19).contains(&mode) {
+                    let cutoff = values[0].clamp(20.0, sr * 0.45);
+                    let resonance = values[1].clamp(0.0, 1.0);
+                    let fb = (resonance * (1.0 + resonance * (0.6 - 0.6 * resonance)))
+                        .min(RACK_COMB_MAX_FEEDBACK);
+                    let tap = (sr / cutoff)
+                        .clamp(2.0, (RACK_COMB_HISTORY_LEN - 2) as f64)
+                        .ceil() as usize;
+                    tap * (1 + decay_repeats(fb))
+                } else {
+                    0
+                }
+            }
             SynthFxType::Delay if values[3] > 0.0 => {
                 let [left, right] = module.delay_samples(sr);
                 let period = if module.delay_ping_pong() {

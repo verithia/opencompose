@@ -136,6 +136,18 @@ impl AudioEffect for DuckedSend {
         self.process_frames(buffer, None);
     }
 
+    fn process_with_context(
+        &mut self,
+        buffer: &mut [f32],
+        context: oc_audio::AudioProcessContext<'_>,
+    ) {
+        let sidechain = match context.input {
+            oc_audio::AudioProcessInput::Sidechain(samples) => Some(samples),
+            _ => None,
+        };
+        self.process_frames(buffer, sidechain);
+    }
+
     fn process_with_sidechain(
         &mut self,
         buffer: &mut [f32],

@@ -1001,15 +1001,21 @@ impl AudioEffect for Limiter {
             }
             "link" => {
                 let percent = value.clamp(0.0, 100.0);
+                let was_full = self.link_percent >= 100.0;
                 if percent != self.link_percent {
                     self.link_percent = percent;
-                    for detector in &mut self.channels {
-                        detector.clear();
+                    // Per-channel detectors only pause while link == 100%. Clear
+                    // stale state when leaving full link, but keep active channel
+                    // detectors continuous during partial-link automation sweeps.
+                    if was_full && percent < 100.0 {
+                        for detector in &mut self.channels {
+                            detector.clear();
+                        }
+                        self.output_peak
+                            .channels
+                            .iter_mut()
+                            .for_each(Detector::clear);
                     }
-                    self.output_peak
-                        .channels
-                        .iter_mut()
-                        .for_each(Detector::clear);
                 }
             }
             _ => {}
@@ -2465,5 +2471,28 @@ mod tests {
         );
         assert!(right > 0.01 && right < linked_right - 0.5);
         assert_ceiling_holds(&half);
+    }
+
+    #[test]
+    fn automating_partial_link_preserves_channel_detector_state() {
+        let mut limiter = burst_limiter(60.0);
+        let mut audio = vec![0.0f32; 4_800 * 2];
+        for frame in audio.chunks_exact_mut(2) {
+            frame[0] = 2.0;
+            frame[1] = 0.0;
+        }
+        // Drive the limiter well into gain reduction on L, then step link from
+        // 60% to 40% mid-signal; the ceiling must hold on the very next sample.
+        limiter.process(&mut audio[..2_400 * 2], 48_000);
+        limiter.set_param("link", 40.0);
+        limiter.process(&mut audio[2_400 * 2..], 48_000);
+        let ceiling = db_to_lin(-1.0) + 1e-3;
+        for (idx, frame) in audio[2_400 * 2..].chunks_exact(2).enumerate() {
+            assert!(
+                f64::from(frame[0]).abs() <= ceiling,
+                "link automation overshoot at +{idx}: {}",
+                frame[0]
+            );
+        }
     }
 }
