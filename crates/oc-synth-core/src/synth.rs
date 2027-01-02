@@ -2983,6 +2983,9 @@ impl SynthPatch {
             }
             shape.points = shape.points.max(count).clamp(2, LFO_SHAPE_POINTS);
         }
+        // When both coordinates are authored together without an explicit
+        // `shape.points` key, match the active point count to the pair so
+        // shrinking a shape drops trailing default points.
         for index in 0..10 {
             let has_xy = matches!((x_lens[index], y_lens[index]), (Some(_), Some(_)));
             if let (Some(nx), Some(ny)) = (x_lens[index], y_lens[index]) {

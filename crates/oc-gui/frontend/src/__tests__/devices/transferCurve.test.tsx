@@ -89,3 +89,33 @@ it("shows the external asset path without drawing the default curve", () => {
   expect(view.container.querySelector("svg")).toBeNull();
   expect(store.setEffectParams).not.toHaveBeenCalled();
 });
+
+it("supports direct vertical dragging on the SVG canvas while honoring locked zero and Escape cancel", async () => {
+  owner();
+  const text = JSON.stringify({ version: 1, domain: "odd", samples: [0, 0.5, 1] });
+  const view = render(() => <TransferCurveEditor target="track:0" index={0} effect={effect(text)} />);
+  const svg = view.container.querySelector("svg")!;
+  vi.spyOn(svg, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 320, 120));
+
+  // Dragging locked zero point (index 0 at x=0) makes no mutation.
+  fireEvent.pointerDown(svg, { button: 0, pointerId: 1, clientX: 0, clientY: 60 });
+  fireEvent.pointerMove(window, { pointerId: 1, clientX: 0, clientY: 20 });
+  fireEvent.pointerUp(window, { pointerId: 1, clientX: 0, clientY: 20 });
+  expect(store.setEffectParams).not.toHaveBeenCalled();
+
+  // Dragging middle point (index 1 at x=160) and cancelling with Escape makes no mutation.
+  fireEvent.pointerDown(svg, { button: 0, pointerId: 2, clientX: 160, clientY: 32 });
+  fireEvent.pointerMove(window, { pointerId: 2, clientX: 160, clientY: 16 });
+  fireEvent.keyDown(window, { key: "Escape" });
+  expect(store.setEffectParams).not.toHaveBeenCalled();
+
+  // Dragging middle point and releasing commits updated sample JSON.
+  fireEvent.pointerDown(svg, { button: 0, pointerId: 3, clientX: 160, clientY: 32 });
+  fireEvent.pointerMove(window, { pointerId: 3, clientX: 160, clientY: 18 });
+  fireEvent.pointerUp(window, { pointerId: 3, clientX: 160, clientY: 18 });
+  await waitFor(() => expect(store.setEffectParams).toHaveBeenCalledTimes(1));
+  const updated = decodeCurve(vi.mocked(store.setEffectParams).mock.calls[0][2][0][1]);
+  expect(updated.samples[0]).toBe(0);
+  expect(updated.samples[1]).toBeGreaterThan(0.6);
+  expect(updated.samples[2]).toBe(1);
+});

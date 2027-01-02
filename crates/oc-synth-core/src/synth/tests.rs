@@ -11391,6 +11391,46 @@ fn authored_asymmetric_lfo_contour_round_trips_and_modulates_across_one_cycle() 
 }
 
 #[test]
+fn lfo_shape_point_count_shrinks_when_xy_pair_or_points_reduce_breakpoints() {
+    let mut patch = SynthPatch::default();
+    let two_point = vec![
+        ("lfo.shape.x".into(), ParamValue::Array(vec![0.0, 1.0])),
+        ("lfo.shape.y".into(), ParamValue::Array(vec![0.0, 1.0])),
+        ("lfo.shape.curve".into(), ParamValue::Array(vec![0.5, 0.5])),
+        ("lfo2.shape.x".into(), ParamValue::Array(vec![0.0, 1.0])),
+        ("lfo2.shape.y".into(), ParamValue::Array(vec![1.0, 0.0])),
+        (
+            "lfo2.shape.curve".into(),
+            ParamValue::Array(vec![0.25, 0.5]),
+        ),
+    ];
+    patch.apply_params(Some(&two_point));
+    assert_eq!(patch.lfo_shape.points, 2);
+    assert_eq!(patch.extra_lfos[0].shape.points, 2);
+    assert!((curve_shape_value(&patch.lfo_shape, 0.5) - 0.5).abs() < 1e-5);
+    // At phase=0.5, bend=0.25 gives u = 1 - 4*(0.25)^3 = 0.9375, so descending 1->0 hits 0.0625.
+    assert!((curve_shape_value(&patch.extra_lfos[0].shape, 0.5) - 0.0625).abs() < 1e-4);
+    // Explicit `shape.points` still wins after the array pass.
+    let expanded = vec![
+        (
+            "lfo2.shape.x".into(),
+            ParamValue::Array(vec![0.0, 0.25, 0.75, 1.0]),
+        ),
+        (
+            "lfo2.shape.y".into(),
+            ParamValue::Array(vec![0.0, 1.0, 0.2, 0.0]),
+        ),
+        (
+            "lfo2.shape.curve".into(),
+            ParamValue::Array(vec![0.5, 0.5, 0.5, 0.5]),
+        ),
+        ("lfo2.shape.points".into(), ParamValue::Number(3.0)),
+    ];
+    patch.apply_params(Some(&expanded));
+    assert_eq!(patch.extra_lfos[0].shape.points, 3);
+}
+
+#[test]
 fn matrix_pitch_changes_sample_read_rate_for_its_own_slot_and_key() {
     use crate::sampler::OscillatorSlot;
 

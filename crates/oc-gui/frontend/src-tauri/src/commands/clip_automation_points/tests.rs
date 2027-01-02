@@ -924,3 +924,93 @@ fn prepared_insert_orders_elapsed_positions_at_the_selected_repeat_origin() {
         assert_eq!(points(&staged.project, 0)[index].value, Value::Number(0.4));
     }
 }
+
+#[test]
+fn replace_stamps_automation_shape_atomically_and_undoes_in_one_step() {
+    let (_dir, state) = opened(SOURCE);
+    let edit = request(
+        &state,
+        0,
+        "linked",
+        json!({
+            "action": "replace",
+            "points": [
+                {"position": "0q", "value": {"Number": 0.0}, "shape": {"curve": "half_sine"}},
+                {"position": "2q", "value": {"Number": 1.0}, "shape": {"curve": "exponential", "curvature": -2.5}},
+                {"position": "4q", "value": {"Number": 0.0}, "shape": {"curve": "linear"}}
+            ]
+        }),
+    );
+    let published = submit(&state, edit).unwrap();
+    let authored = published.authored.unwrap();
+    let updated_points = points(&authored.project, 0);
+    assert_eq!(updated_points.len(), 3);
+    assert_eq!(updated_points[0].curve, Some(Curve::HalfSine));
+    assert_eq!(updated_points[1].curve, Some(Curve::Exponential));
+    assert_eq!(updated_points[1].curvature, Some(-2.5));
+    assert_eq!(updated_points[2].value, Value::Number(0.0));
+
+    let mut inner = state.lock_inner();
+    assert_eq!(inner.undo.applied_level(), 1);
+    let stamped_source = inner.dsl_source.clone();
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, SOURCE);
+    inner.redo_step().unwrap();
+    assert_eq!(inner.dsl_source, stamped_source);
+}
+
+#[test]
+fn replace_refuses_empty_oversized_or_invalid_shapes_without_mutating_clip() {
+    let (_dir, state) = opened(SOURCE);
+
+    let empty = request(
+        &state,
+        0,
+        "linked",
+        json!({"action": "replace", "points": []}),
+    );
+    assert_eq!(submit(&state, empty).unwrap_err().code, "clip.limit");
+
+    let oversized: Vec<_> = (0..=MAX_REPLACE_POINTS)
+        .map(|i| json!({"position": format!("{i}/128q"), "value": {"Number": 0.5}}))
+        .collect();
+    let too_many = request(
+        &state,
+        0,
+        "linked",
+        json!({"action": "replace", "points": oversized}),
+    );
+    assert_eq!(submit(&state, too_many).unwrap_err().code, "clip.limit");
+
+    let bad_curve = request(
+        &state,
+        0,
+        "linked",
+        json!({
+            "action": "replace",
+            "points": [
+                {"position": "0q", "value": {"Number": 0.0}, "shape": {"curve": "linear", "curvature": 2.0}},
+                {"position": "4q", "value": {"Number": 1.0}}
+            ]
+        }),
+    );
+    assert_eq!(submit(&state, bad_curve).unwrap_err().code, "clip.curve");
+
+    let unordered = request(
+        &state,
+        0,
+        "linked",
+        json!({
+            "action": "replace",
+            "points": [
+                {"position": "2q", "value": {"Number": 0.0}},
+                {"position": "1q", "value": {"Number": 1.0}}
+            ]
+        }),
+    );
+    assert!(submit(&state, unordered).is_err());
+
+    let inner = state.lock_inner();
+    assert_eq!(inner.dsl_source, SOURCE);
+    assert_eq!(inner.undo.applied_level(), 0);
+}

@@ -657,3 +657,97 @@ it.each([
     action: "insert", position: "2q", value: { Cents: cents },
   }));
 });
+
+it("stamps periodic LFO shapes atomically via the shared Shape / LFO generator", async () => {
+  fireEvent.click(button("Shape / LFO"));
+  fireEvent.click(button("Triangle"));
+  fireEvent.input(input("Cycles"), { target: { value: "2" } });
+  fireEvent.input(input("Min (dB)"), { target: { value: "-12" } });
+  fireEvent.input(input("Max (dB)"), { target: { value: "0" } });
+  fireEvent.click(button("Apply shape"));
+  await waitFor(() => expect(requests()).toHaveLength(1));
+  expect(requests()[0]?.change).toEqual({
+    action: "replace",
+    points: [
+      { position: "0q", value: { Level: { Db: -12 } }, shape: { curve: "linear" } },
+      { position: "1q", value: { Level: { Db: 0 } }, shape: { curve: "linear" } },
+      { position: "2q", value: { Level: { Db: -12 } }, shape: { curve: "linear" } },
+      { position: "3q", value: { Level: { Db: 0 } }, shape: { curve: "linear" } },
+      { position: "4q", value: { Level: { Db: -12 } }, shape: { curve: "linear" } },
+    ],
+  });
+});
+
+it("bends a linear automation segment via the midpoint diamond and resets on double-click", async () => {
+  const snapshot = structuredClone(arrangement(2));
+  Object.assign(snapshot.authored.project.clips[0].content.Automation.points[0], { curve: "linear" });
+  store.applyPreviewSnapshot(snapshot);
+  answer = () => ({ ...snapshot, revision: 3, content_epoch: 3 });
+
+  const graph = screen.getByRole("group", { name: "Automation curve" });
+  vi.spyOn(graph, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 400, 200));
+
+  const bendHandle = button("Segment curvature");
+  // Cancel on Escape produces zero requests.
+  synthPointer(bendHandle, "pointerdown", 9, 100, { clientX: 100 });
+  synthPointer(window, "pointermove", 9, 60, { clientX: 100 });
+  fireEvent.keyDown(window, { key: "Escape" });
+  expect(requests()).toEqual([]);
+
+  // Commit upward bend on release => negative exponential curvature.
+  synthPointer(bendHandle, "pointerdown", 10, 100, { clientX: 100 });
+  synthPointer(window, "pointermove", 10, 50, { clientX: 100 });
+  synthPointer(window, "pointerup", 10, 50, { clientX: 100 });
+  await waitFor(() => expect(requests()).toHaveLength(1));
+  const change = requests()[0]?.change;
+  expect(change).toMatchObject({
+    action: "update",
+    point_id: 10,
+    shape: { curve: "exponential" },
+  });
+  expect((change as { shape?: { curvature?: number } }).shape?.curvature).toBeLessThan(0);
+
+  // Double-click resets the segment back to linear after the prior edit settles.
+  await waitFor(() => expect(button("Segment curvature")).not.toBeDisabled());
+  fireEvent.dblClick(button("Segment curvature"));
+  await waitFor(() => expect(requests()).toHaveLength(2));
+  expect(requests()[1]?.change).toEqual({
+    action: "update",
+    point_id: 10,
+    shape: { curve: "linear" },
+  });
+});
+
+it("defaults Shape / LFO Min and Max to unpadded anchor bounds and shows the lane unit", async () => {
+  const snapshot = structuredClone(arrangement(2));
+  Object.assign(snapshot.authored.project.clips[0].content.Automation, {
+    target: { TrackDevice: { track: "Lead", effect: { Position: 1 }, parameter: { SchemaPath: ["mix"] } } },
+    points: [
+      { id: 10, position: anchorPosition(0), value: { Level: { Percent: 0 } }, curve: "linear" },
+      { id: 11, position: anchorPosition(4), value: { Level: { Percent: 100 } }, curve: "linear" },
+    ],
+  });
+  store.applyPreviewSnapshot(snapshot);
+  answer = () => ({ ...snapshot, revision: 3, content_epoch: 3 });
+
+  fireEvent.click(button("Shape / LFO"));
+  expect(input("Min (%)")).toHaveValue(0);
+  expect(input("Max (%)")).toHaveValue(100);
+  fireEvent.click(button("Apply shape"));
+  await waitFor(() => expect(requests()).toHaveLength(1));
+  const change = requests()[0]?.change;
+  expect(change?.action).toBe("replace");
+  if (change?.action === "replace") {
+    expect(change.points.length).toBeGreaterThanOrEqual(2);
+    expect(
+      change.points.every(
+        (pt) =>
+          "Level" in pt.value
+          && typeof pt.value.Level === "object"
+          && "Percent" in pt.value.Level
+          && pt.value.Level.Percent >= 0
+          && pt.value.Level.Percent <= 100,
+      ),
+    ).toBe(true);
+  }
+});

@@ -325,6 +325,13 @@ const rows = {
   "clipEditor.automationBezierValue": ["Handle {n} value", "手柄 {n} 的值", "控制點 {n} 的值", "ハンドル {n} の値", "Valor del control {n}"],
   "clipEditor.automationPositionError": ["Check the anchor position and the surrounding points.", "请检查锚点位置及相邻锚点。", "請檢查錨點位置及相鄰錨點。", "アンカーの位置と前後の点を確認してください。", "Revisa la posición del punto y de los puntos adyacentes."],
   "clipEditor.automationEditFailed": ["Could not apply the anchor edit.", "无法应用锚点编辑。", "無法套用錨點編輯。", "アンカーの編集を適用できませんでした。", "No se pudo aplicar la edición del punto."],
+  "clipEditor.automationShapeGenerator": ["Shape / LFO", "波形 / LFO", "波形 / LFO", "波形 / LFO", "Forma / LFO"],
+  "clipEditor.automationShapeCycles": ["Cycles", "周期", "週期", "周期", "Ciclos"],
+  "clipEditor.automationShapeMin": ["Min", "最小值", "最小值", "最小", "Mín."],
+  "clipEditor.automationShapeMax": ["Max", "最大值", "最大值", "最大", "Máx."],
+  "clipEditor.automationShapeInvert": ["Invert", "反转", "反轉", "反転", "Invertir"],
+  "clipEditor.automationShapeApply": ["Apply shape", "应用波形", "套用波形", "波形を適用", "Aplicar forma"],
+  "clipEditor.automationSegmentBend": ["Segment curvature", "段落弯曲度", "段落彎曲度", "区間のカーブ", "Curvatura del segmento"],
   "clipEditor.source": ["Clip content", "乐段内容", "樂段內容", "クリップの内容", "Contenido del clip"],
 } as const satisfies Record<string, readonly [string, string, string, string, string]>;
 

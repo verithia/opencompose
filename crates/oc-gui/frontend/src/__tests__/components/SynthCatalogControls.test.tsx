@@ -1,7 +1,7 @@
 import { store } from "../../stores/project";
 import { makeSnapshot } from "../setup";
 import { openSynthRange, synthRangeInput, synthKnobTrigger, synthPointer } from "../helpers/synthRange";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createSignal } from "solid-js";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { OpenSynthEditor } from "../../components/OpenSynthEditor";
@@ -707,5 +707,61 @@ describe("localized OpenSynth controls", () => {
       ["fxmod.1.amount", null],
       ["fxmod.1.bipolar", null],
     ]));
+  });
+
+  it("edits OpenSynth LFO shapes interactively and stamps presets atomically", async () => {
+    const { batchCalls } = setupWithBatch();
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("synth.ui.mod").toUpperCase() }));
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("synth.ui.lfos").toUpperCase() }));
+
+    // Stamp Pluck preset atomically across all four LFO shape keys.
+    const pluckBtn = screen.getByRole("button", { name: "Pluck" });
+    fireEvent.click(pluckBtn);
+    await waitFor(() => expect(batchCalls.length).toBe(1));
+    expect(batchCalls[0]).toEqual([
+      ["lfo.shape.x", "[0, 1]"],
+      ["lfo.shape.y", "[1, 0]"],
+      ["lfo.shape.curve", "[0.24, 0.5]"],
+      ["lfo.shape.points", "2"],
+    ]);
+
+    // Double-click empty LFO canvas inserts a 4th breakpoint into default 3-point triangle.
+    const lfoCanvas = document.querySelector(".synth-lfo-card .curve-canvas") as HTMLDivElement;
+    vi.spyOn(lfoCanvas, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 200, 100));
+    fireEvent.dblClick(lfoCanvas, { clientX: 50, clientY: 25 });
+    await waitFor(() => expect(batchCalls.length).toBe(2));
+    expect(batchCalls[1]).toContainEqual(["lfo.shape.points", "4"]);
+
+    // Dragging Breakpoint 2 and cancelling with Escape makes no commit.
+    const bp2 = within(lfoCanvas).getByRole("button", { name: "Breakpoint 2" });
+    synthPointer(bp2, "pointerdown", 5, 10, { clientX: 100 });
+    synthPointer(window, "pointermove", 5, 60, { clientX: 120 });
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(batchCalls.length).toBe(2);
+  });
+
+  it("edits OpenSynth ADSR envelopes directly on the curve canvas", async () => {
+    const { batchCalls } = setupWithBatch();
+    const ampTab = Array.from(document.querySelectorAll(".synth-subtabs button"))
+      .find((b) => b.textContent === i18n.t("synth.ui.ampTab").toUpperCase())!;
+    fireEvent.click(ampTab);
+
+    const ampCanvas = document.querySelector(".synth-amp-module .synth-envelope-display") as HTMLDivElement;
+    vi.spyOn(ampCanvas, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 200, 100));
+
+    // Dragging Decay & Sustain handle commits both amp.decay and amp.sustain in one atomic batch.
+    const dsHandle = within(ampCanvas).getByRole("button", { name: "Amplitude decay & sustain" });
+    synthPointer(dsHandle, "pointerdown", 7, 30, { clientX: 70 });
+    synthPointer(window, "pointermove", 7, 70, { clientX: 110 });
+    synthPointer(window, "pointerup", 7, 70, { clientX: 110 });
+    await waitFor(() => expect(batchCalls.length).toBe(1));
+    const keys = batchCalls[0].map(([k]) => k);
+    expect(keys).toContain("amp.decay");
+    expect(keys).toContain("amp.sustain");
+
+    // Double-clicking the curve bend diamond resets amp.curve to 0.
+    const bendHandle = within(ampCanvas).getByRole("button", { name: "Amplitude curve" });
+    fireEvent.dblClick(bendHandle);
+    await waitFor(() => expect(batchCalls.at(-1)).toEqual([["amp.curve", "0"]]));
   });
 });
