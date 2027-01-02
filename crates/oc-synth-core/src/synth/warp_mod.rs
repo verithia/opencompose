@@ -204,11 +204,8 @@ impl PhaseWarp {
                 }
             }
             Self::Remap1(depth) => {
-                let angle = TAU * phase;
-                (
-                    frac(phase + depth * angle.sin() / TAU),
-                    1.0 + depth * angle.cos(),
-                )
+                let (sin, cos) = (TAU * phase).sin_cos();
+                (frac(phase + depth * sin / TAU), 1.0 + depth * cos)
             }
             Self::Remap(amount) => (frac(amount * phase), amount),
             Self::Quantize(steps) => (frac((phase * steps + 0.5).floor() / steps), 1.0),
