@@ -30,6 +30,16 @@ pub(crate) struct AutomationPointsRequest {
     change: Change,
 }
 
+const MAX_REPLACE_POINTS: usize = 512;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplacePoint {
+    position: String,
+    value: Value,
+    shape: Option<Shape>,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Change {
@@ -46,6 +56,9 @@ enum Change {
     },
     Delete {
         point_id: PointId,
+    },
+    Replace {
+        points: Vec<ReplacePoint>,
     },
 }
 
@@ -239,6 +252,7 @@ impl AutomationPointsRequest {
                 .ok_or_else(target)
         };
         let mut inserted = None;
+        let mut replacement = None;
         let at = match &self.change {
             Change::Update { point_id, .. } | Change::Delete { point_id } => existing(*point_id)?,
             Change::Insert { position: text, .. } => {
@@ -260,6 +274,26 @@ impl AutomationPointsRequest {
                 };
                 inserted = Some(position);
                 at
+            }
+            Change::Replace { points } => {
+                if points.is_empty() || points.len() > MAX_REPLACE_POINTS {
+                    return Err(Issue::refusal(
+                        "clip.limit",
+                        format!(
+                            "Automation shape replacement requires between 1 and {MAX_REPLACE_POINTS} anchors."
+                        ),
+                    ));
+                }
+                let mut parsed = Vec::with_capacity(points.len());
+                for point in points {
+                    let pos = position(&point.position)?;
+                    if let Some(shape) = &point.shape {
+                        shape.validate()?;
+                    }
+                    parsed.push((pos, point.value.clone(), point.shape.clone()));
+                }
+                replacement = Some(parsed);
+                0
             }
         };
         if let Change::Insert {
@@ -294,6 +328,24 @@ impl AutomationPointsRequest {
                 .apply(lane, at)?;
             }
             Change::Delete { .. } => delete_point(lane, at)?,
+            Change::Replace { .. } => {
+                let specs = replacement.ok_or_else(target)?;
+                let mut built = Vec::with_capacity(specs.len());
+                for (pos, value, shape) in specs {
+                    let mut point = AutomationPoint {
+                        id: PointId(ids.next()?),
+                        position: Some(pos),
+                        value,
+                        curve: None,
+                        curvature: None,
+                        tension: None,
+                        bezier: None,
+                    };
+                    shape.unwrap_or_default().apply(&mut point);
+                    built.push(point);
+                }
+                lane.points = built;
+            }
         }
         Ok(())
     }
@@ -315,6 +367,7 @@ async fn apply(
         Change::Insert { .. } => "Insert automation anchor",
         Change::Update { .. } => "Edit automation anchor",
         Change::Delete { .. } => "Delete automation anchor",
+        Change::Replace { .. } => "Apply automation shape",
     };
     let selection =
         clip_scoped::Target::request(request.placement_id, Some(request.clip_id), request.scope)?;

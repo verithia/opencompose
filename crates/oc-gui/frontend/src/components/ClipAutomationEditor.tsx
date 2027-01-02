@@ -16,8 +16,16 @@ import { fixedStep, type Level, type Step } from "../utils/clipMusic";
 import { clipPosition, decodeExactDecimal, exactDecimalText, isPitchAutomationTarget } from "../utils/clipRows";
 import { clipAutomationTiming } from "../utils/clipAutomationTiming";
 import { beginPointerDrag } from "../utils/pointerDrag";
+import {
+  MAX_AUTOMATION_SHAPE_CYCLES,
+  curvatureToMidRatio,
+  generateAutomationShape,
+  midRatioToCurvature,
+  type CurvePresetId,
+} from "../utils/curveShapes";
 import { changedSlots, rememberRetainedSlots } from "../utils/retainedSlots";
 import { firstAfter, type ProjectClock } from "../utils/projectClock";
+import { CurvePresetStrip } from "./CurvePresetStrip";
 import "./ClipAutomationEditor.css";
 
 type Props = { data: unknown; target: ClipEditTarget; origin: number; length: number; timingPlacement?: number;
@@ -216,6 +224,12 @@ export function ClipAutomationEditor(props: Props) {
   const [ghost, setGhost] = createSignal<Preview>();
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal<"failed" | "position" | "stale">();
+  const [shapeOpen, setShapeOpen] = createSignal(false);
+  const [shapePreset, setShapePreset] = createSignal<CurvePresetId>("sine");
+  const [shapeCycles, setShapeCycles] = createSignal("2");
+  const [shapeMin, setShapeMin] = createSignal("");
+  const [shapeMax, setShapeMax] = createSignal("");
+  const [shapeInvert, setShapeInvert] = createSignal(false);
   let stopDrag: (() => void) | undefined;
   let graph!: HTMLDivElement;
   let inspector: HTMLFormElement | undefined;
@@ -487,6 +501,130 @@ export function ClipAutomationEditor(props: Props) {
     };
   });
 
+  const segmentBend = createMemo(() => {
+    const point = selected();
+    if (!point) return;
+    const chart = curve(), start = plotted(point);
+    const following = chart.ordered[chart.order[index()]];
+    const next = chart.points[following];
+    if (!next || start.quarter >= next.quarter || start.bezier) return;
+    const activeCurve = start.curve ?? "linear";
+    if (activeCurve !== "linear" && activeCurve !== "exponential") return;
+    const a = chartScalar(start.value)?.value, b = chartScalar(next.value)?.value;
+    if (a === undefined || b === undefined || !Number.isFinite(a) || !Number.isFinite(b) || Math.abs(b - a) < 1e-6) return;
+    const timing = pitchTiming();
+    const startTime = timing?.timeAt(start.quarter) ?? start.quarter;
+    const endTime = timing?.timeAt(next.quarter) ?? next.quarter;
+    const midX = timing ? timing.xAt((startTime + endTime) / 2) / end() : (start.quarter + next.quarter) / 2 / end();
+    const curvature = activeCurve === "exponential" ? (start.curvature ?? 0) : 0;
+    const midValue = a + (b - a) * curvatureToMidRatio(curvature);
+    return {
+      id: start.id,
+      value: start.value,
+      a,
+      b,
+      x: clamp(midX, 0, 1),
+      y: clamp(valueToY(midValue, chart.range, 1), 0, 1),
+      range: chart.range,
+    };
+  });
+
+  const shapeSampleValue = () => selected()?.value ?? anchors()[0]?.value;
+  const canGenerateShape = createMemo(() => {
+    const sample = shapeSampleValue();
+    return !!sample && !!chartScalar(sample) && !("Bool" in sample);
+  });
+
+  function toggleShapeBar() {
+    if (shapeOpen()) {
+      setShapeOpen(false);
+      return;
+    }
+    const sample = shapeSampleValue();
+    const range = domain();
+    const limits = sample ? bounds(sample) : undefined;
+    const low = limits && Number.isFinite(limits.min) ? clampToBounds(range.min, limits) : range.min;
+    const high = limits && Number.isFinite(limits.max) ? clampToBounds(range.max, limits) : range.max;
+    batch(() => {
+      setShapeMin(compact(low));
+      setShapeMax(compact(high));
+      setShapeOpen(true);
+    });
+  }
+
+  function applyGeneratedShape() {
+    if (blocked() || edit()) return;
+    const sample = shapeSampleValue();
+    if (!sample) return;
+    const codec = chartScalar(sample);
+    if (!codec) return;
+    const cycles = Math.max(1, Math.min(MAX_AUTOMATION_SHAPE_CYCLES, Math.round(Number(shapeCycles()) || 1)));
+    const parsedMin = Number(shapeMin());
+    const parsedMax = Number(shapeMax());
+    const fallback = domain();
+    const limits = bounds(sample);
+    const min = clampToBounds(Number.isFinite(parsedMin) ? parsedMin : fallback.min, limits);
+    const max = clampToBounds(Number.isFinite(parsedMax) ? parsedMax : fallback.max, limits);
+    const points = generateAutomationShape({
+      preset: shapePreset(),
+      cycles,
+      lengthQuarters: end(),
+      min,
+      max,
+      invert: shapeInvert(),
+      encode: codec.encode,
+    });
+    void commit({ action: "replace", points });
+  }
+
+  function dragBend(event: PointerEvent & { currentTarget: HTMLButtonElement }) {
+    const segment = segmentBend();
+    const exact = edit();
+    if (!segment || blocked() || (exact && exact.point?.id !== segment.id) || isSecondaryClick(event) || event.button !== 0) return;
+    const box = graph.getBoundingClientRect();
+    if (!box.width || !box.height) return;
+    const { currentTarget: target, pointerId, clientY } = event;
+    const before = context();
+    target.focus({ preventScroll: true });
+    let shape: ClipAutomationShape | undefined;
+    const move = (_x: number, y: number) => {
+      shape = undefined;
+      if (context() === before && Math.abs(y - clientY) >= 3) {
+        const dragValue = yToValue(y - box.top, segment.range, box.height);
+        const ratio = clamp((dragValue - segment.a) / (segment.b - segment.a), 0.002, 0.998);
+        const curvature = Number(midRatioToCurvature(ratio).toFixed(2));
+        shape = Math.abs(curvature) < 0.15
+          ? { curve: "linear" }
+          : { curve: "exponential", curvature };
+      }
+      setGhost(shape && { id: segment.id, shape, value: segment.value });
+    };
+    dragGraphPoint(target, pointerId, box, move, () => {
+      if (!shape || context() !== before || blocked()) return;
+      if (exact && edit() === exact) {
+        batch(() => {
+          update("curve", shape!.curve ?? "linear");
+          if (shape!.curve === "exponential" && shape!.curvature !== undefined) {
+            update("shaping", String(shape!.curvature));
+          }
+        });
+      } else if (!edit()) {
+        void commit({ action: "update", point_id: segment.id, shape }, before);
+      }
+    });
+  }
+
+  function resetBend() {
+    const segment = segmentBend();
+    if (!segment || blocked()) return;
+    const exact = edit();
+    if (exact && exact.point?.id === segment.id) {
+      update("curve", "linear");
+    } else if (!exact) {
+      void commit({ action: "update", point_id: segment.id, shape: { curve: "linear" } });
+    }
+  }
+
   function dragGraphPoint(target: HTMLButtonElement, pointerId: number, box: DOMRect,
     move: (x: number, y: number) => void, release: () => void) {
     stopDrag = beginPointerDrag({ element: target, pointerId, cursor: "grabbing", onMove: move,
@@ -575,6 +713,7 @@ export function ClipAutomationEditor(props: Props) {
           after.timingPlacement !== before.timingPlacement))) return;
       if (applied) {
         const next = request.action === "insert" ? anchors().find(point => point.position?.authored === request.position)
+          : request.action === "replace" ? anchors()[0]
           : anchors()[slot(selectedId()) ?? -1];
         setSelectedId((next ?? anchors()[Math.min(oldIndex, anchors().length - 1)])?.id);
         setEdit(undefined);
@@ -617,7 +756,7 @@ export function ClipAutomationEditor(props: Props) {
 
   function graphNavigate(event: KeyboardEvent) {
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || edit() || ghost() || busy() ||
-      (event.target instanceof HTMLElement && event.target.closest(".ce-envelope-handle"))) return;
+      (event.target instanceof HTMLElement && event.target.closest(".ce-envelope-handle, .ce-envelope-bend"))) return;
     const step = event.key === "ArrowLeft" ? -1 : event.key === "ArrowRight" ? 1 : undefined;
     const next = event.key === "Home" ? 0 : event.key === "End" ? anchors().length - 1
       : step === undefined ? undefined : index() + step;
@@ -753,6 +892,14 @@ export function ClipAutomationEditor(props: Props) {
             <span class="ce-envelope-anchor-dot" aria-hidden="true" />
           </button>;
         }}</For>
+        <Show when={segmentBend()}>{segment => <button type="button" class="ce-envelope-bend"
+          style={{ left: segment().x * 100 + "%", top: segment().y * 100 + "%" }}
+          aria-label={t("clipEditor.automationSegmentBend")}
+          disabled={blocked() || (!!edit() && edit()?.point?.id !== segment().id)}
+          onPointerDown={dragBend}
+          onDblClick={event => { event.preventDefault(); event.stopPropagation(); resetBend(); }}>
+          <span class="ce-envelope-bend-dot" aria-hidden="true" />
+        </button>}</Show>
         <Show when={handles()}>{segment => <For each={handleIndices}>{index => {
           const point = () => segment().points[index];
           return <button type="button" class="ce-envelope-handle"
@@ -773,9 +920,16 @@ export function ClipAutomationEditor(props: Props) {
       <div class="ce-envelope-scale" aria-hidden="true"><span>0q</span><span>{compact(end())}q</span></div>
     </div>
     <div class="ce-envelope-tools">
-      <button type="button" disabled={blocked() || !!edit()} onClick={() => startInsert()}>
-        + {t("clipEditor.automationInsert")}
-      </button>
+      <div class="ce-envelope-tool-group">
+        <button type="button" disabled={blocked() || !!edit()} onClick={() => startInsert()}>
+          + {t("clipEditor.automationInsert")}
+        </button>
+        <Show when={canGenerateShape()}>
+          <button type="button" aria-expanded={shapeOpen()} disabled={blocked() || !!edit()} onClick={toggleShapeBar}>
+            {t("clipEditor.automationShapeGenerator")}
+          </button>
+        </Show>
+      </div>
       <Show when={selected()}>
         <div class="ce-envelope-nav">
           <button type="button" aria-label={t("clipEditor.automationPrevious")}
@@ -786,6 +940,39 @@ export function ClipAutomationEditor(props: Props) {
         </div>
       </Show>
     </div>
+    <Show when={shapeOpen() && canGenerateShape()}>
+      <div class="ce-shape-bar" role="group" aria-label={t("clipEditor.automationShapeGenerator")}>
+        <CurvePresetStrip active={shapePreset()} disabled={blocked() || !!edit()} onSelect={setShapePreset} />
+        <div class="ce-shape-fields">
+          <label>
+            <span>{t("clipEditor.automationShapeCycles")}</span>
+            <input type="number" min={1} max={MAX_AUTOMATION_SHAPE_CYCLES} step={1}
+              value={shapeCycles()} disabled={blocked() || !!edit()}
+              onInput={e => setShapeCycles(e.currentTarget.value)} />
+          </label>
+          <label>
+            <span>{t("clipEditor.automationShapeMin")}</span>
+            <input type="number" step="any"
+              value={shapeMin()} disabled={blocked() || !!edit()}
+              onInput={e => setShapeMin(e.currentTarget.value)} />
+          </label>
+          <label>
+            <span>{t("clipEditor.automationShapeMax")}</span>
+            <input type="number" step="any"
+              value={shapeMax()} disabled={blocked() || !!edit()}
+              onInput={e => setShapeMax(e.currentTarget.value)} />
+          </label>
+          <label class="ce-shape-invert">
+            <input type="checkbox" checked={shapeInvert()} disabled={blocked() || !!edit()}
+              onChange={e => setShapeInvert(e.currentTarget.checked)} />
+            <span>{t("clipEditor.automationShapeInvert")}</span>
+          </label>
+          <button type="button" class="ce-shape-apply" disabled={blocked() || !!edit()} onClick={applyGeneratedShape}>
+            {t("clipEditor.automationShapeApply")}
+          </button>
+        </div>
+      </div>
+    </Show>
     <Show when={draft()}>{current => <form ref={inspector} class="ce-envelope-inspector" onSubmit={event => {
       event.preventDefault();
       const next = change();

@@ -215,15 +215,17 @@ describe("authored OpenSynth parameter edits", () => {
       const segments = key.split(".");
       const authoredVal = typeof val === "object" && val !== null && "String" in val
         ? { Text: (val as { String: string }).String }
-        : typeof val === "object" && val !== null && "Number" in val
-          ? { Number: (val as { Number: number }).Number }
-          : typeof val === "object" && val !== null && "Bool" in val
-            ? { Bool: (val as { Bool: boolean }).Bool }
-            : typeof val === "object" && val !== null && "Time" in val
-              ? { Seconds: (val as { Time: number }).Time }
-              : typeof val === "object" && val !== null && "Percentage" in val
-                ? { Level: { Percent: (val as { Percentage: number }).Percentage } }
-                : { Number: 0 };
+        : typeof val === "object" && val !== null && "Array" in val
+          ? { Array: (val as { Array: number[] }).Array }
+          : typeof val === "object" && val !== null && "Number" in val
+            ? { Number: (val as { Number: number }).Number }
+            : typeof val === "object" && val !== null && "Bool" in val
+              ? { Bool: (val as { Bool: boolean }).Bool }
+              : typeof val === "object" && val !== null && "Time" in val
+                ? { Seconds: (val as { Time: number }).Time }
+                : typeof val === "object" && val !== null && "Percentage" in val
+                  ? { Level: { Percent: (val as { Percentage: number }).Percentage } }
+                  : { Number: 0 };
       return [{ SchemaPath: segments }, authoredVal];
     });
     const base = makeSnapshot({
@@ -270,6 +272,8 @@ describe("authored OpenSynth parameter edits", () => {
     for (const [key, raw] of updates) {
       if (raw === null) {
         currentParams.delete(key);
+      } else if (raw.startsWith("[") && raw.endsWith("]")) {
+        currentParams.set(key, { Array: JSON.parse(raw) });
       } else if (raw.startsWith("\"") && raw.endsWith("\"")) {
         currentParams.set(key, { String: JSON.parse(raw) });
       } else if (raw === "true" || raw === "false") {
@@ -784,5 +788,47 @@ describe("authored OpenSynth parameter edits", () => {
     await vi.waitFor(() => {
       expect(document.querySelectorAll(".synth-fx-module")).toHaveLength(2);
     });
+  });
+
+  it("commits LFO preset stamp batch (Mod -> LFOs -> Triangle) via clip IPC without score gestures", async () => {
+    authoredSnapshot = makeAuthoredPreset([
+      ["lfo.shape", { Number: 1 }],
+      ["lfo.shape.points", { Number: 5 }],
+      ["lfo.shape.x", { Array: [0, 0.25, 0.5, 0.75, 1] }],
+      ["lfo.shape.y", { Array: [0, 0.75, 1, 0.35, 0] }],
+      ["lfo.shape.curve", { Array: [0.5, 0.5, 0.5, 0.5, 0.5] }],
+    ]);
+    await store.initProject();
+    mountAuthored();
+
+    fireEvent.click(screen.getByRole("button", { name: "MOD" }));
+    fireEvent.click(screen.getByRole("button", { name: "LFOS" }));
+    expect(document.querySelectorAll(".synth-lfo-curve-editor .curve-canvas-node")).toHaveLength(5);
+
+    const triangle = document.querySelector<HTMLButtonElement>('[data-curve-preset="triangle"]')!;
+    expect(triangle).toBeTruthy();
+    fireEvent.click(triangle);
+
+    await vi.waitFor(() => expect(calls("clip_edit_preset")).toHaveLength(1));
+    expect(calls("clip_edit_preset")[0][1]).toMatchObject({
+      request: {
+        preset_name: "Tone",
+        action: {
+          kind: "set_params",
+          params: expect.arrayContaining([
+            ["lfo.shape.points", "3"],
+            ["lfo.shape.x", expect.stringContaining("[")],
+            ["lfo.shape.y", expect.stringContaining("[")],
+            ["lfo.shape.curve", expect.stringContaining("[")],
+          ]),
+        },
+      },
+    });
+    await vi.waitFor(() =>
+      expect(document.querySelectorAll(".synth-lfo-curve-editor .curve-canvas-node")).toHaveLength(3),
+    );
+    expect(calls("begin_parameter_gesture")).toHaveLength(0);
+    expect(calls("end_owned_undo_gesture")).toHaveLength(0);
+    expect(store.error()).toBeNull();
   });
 });

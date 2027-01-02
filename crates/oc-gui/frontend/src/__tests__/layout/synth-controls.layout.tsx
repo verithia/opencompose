@@ -18,6 +18,7 @@ const manifest = readFileSync(path.join(styleRoot, "daw.css"), "utf8");
 const stylesheet = [...manifest.matchAll(/@import\s+"([^"]+)";/g)]
   .map(match => readFileSync(path.resolve(styleRoot, match[1]), "utf8")).join("\n")
   + "\n" + readFileSync(path.join(styleRoot, "catppuccin.css"), "utf8")
+  + "\n" + readFileSync(path.join(styleRoot, "curve-canvas.css"), "utf8")
   + "\n" + readFileSync(path.join(styleRoot, "synth.css"), "utf8");
 let browser: Browser;
 

@@ -3,7 +3,9 @@ import type { Effect } from "../types/project";
 import { store } from "../stores/project";
 import { i18n } from "../stores/i18n";
 import { curveAsset, curvePath, decodeCurve, type TransferCurve } from "../devices/transferCurve";
+import { isSecondaryClick } from "../stores/gesture";
 import { createParameterGesture } from "../utils/parameterGesture";
+import { beginPointerDrag } from "../utils/pointerDrag";
 import "../styles/transfer-curve.css";
 
 interface TransferCurveProps { target: string; index: number; effect: Effect }
@@ -30,6 +32,8 @@ function InlineTransferCurveEditor(props: TransferCurveProps) {
   const [error, setError] = createSignal(false);
   let disposed = false;
   let operation = 0;
+  let stopCanvasDrag: (() => void) | undefined;
+  let suppressClick = false;
   const parsed = createMemo(() => decodeCurve(raw()));
   const curve = () => draft() ?? parsed();
   function capture() {
@@ -58,10 +62,66 @@ function InlineTransferCurveEditor(props: TransferCurveProps) {
     },
     surface: () => null, quarter: () => 0,
   });
-  onCleanup(() => { disposed = true; gesture.dispose(); });
-  createEffect(() => { raw(); props.target; props.index; gesture.interrupt(); setPoint(p => Math.min(p, decodeCurve(raw()).samples.length - 1)); });
-  const lockedZero = () => curve().domain === "odd" && point() === 0
-    || curve().domain === "bipolar" && point() === (curve().samples.length - 1) / 2;
+  onCleanup(() => { disposed = true; stopCanvasDrag?.(); gesture.dispose(); });
+  createEffect(() => { raw(); props.target; props.index; stopCanvasDrag?.(); gesture.interrupt(); setPoint(p => Math.min(p, decodeCurve(raw()).samples.length - 1)); });
+  const isLockedIndex = (c: TransferCurve, idx: number) =>
+    (c.domain === "odd" && idx === 0) || (c.domain === "bipolar" && idx === (c.samples.length - 1) / 2);
+  const lockedZero = () => isLockedIndex(curve(), point());
+  const selectedMarker = createMemo(() => {
+    const c = curve();
+    const idx = Math.min(point(), c.samples.length - 1);
+    const level = c.samples.reduce((max, value) => Math.max(max, Math.abs(value)), 1);
+    return {
+      cx: (320 * idx) / Math.max(1, c.samples.length - 1),
+      cy: 60 - (c.samples[idx] / level) * 56,
+    };
+  });
+  function canvasPointerDown(event: PointerEvent & { currentTarget: SVGSVGElement }) {
+    if (isSecondaryClick(event) || event.button !== 0) return;
+    const svg = event.currentTarget;
+    const box = svg.getBoundingClientRect();
+    if (!box.width || !box.height) return;
+    const base = curve();
+    const idx = Math.max(0, Math.min(base.samples.length - 1, Math.round(((event.clientX - box.left) / box.width) * (base.samples.length - 1))));
+    gesture.interrupt();
+    setPoint(idx);
+    suppressClick = true;
+    if (isLockedIndex(base, idx)) return;
+    const captured = capture();
+    const maxLevel = curveAsset().max_level;
+    const dragScale = base.samples.reduce((max, value) => Math.max(max, Math.abs(value)), 1);
+    const startY = event.clientY;
+    let moved = false;
+    let latestValue = base.samples[idx];
+    const valueFromY = (clientY: number) => {
+      const svgY = ((clientY - box.top) / box.height) * 120;
+      const rawValue = ((60 - svgY) / 56) * dragScale;
+      return Math.round(Math.max(-maxLevel, Math.min(maxLevel, rawValue)) * 1000) / 1000;
+    };
+    stopCanvasDrag = beginPointerDrag({
+      element: svg,
+      pointerId: event.pointerId,
+      cursor: "ns-resize",
+      onMove: (_x, clientY) => {
+        if (!moved && Math.abs(clientY - startY) < 2) return;
+        moved = true;
+        latestValue = valueFromY(clientY);
+        const samples = base.samples.slice();
+        samples[idx] = latestValue;
+        setDraft({ ...base, samples });
+      },
+      onEnd: (committed) => {
+        stopCanvasDrag = undefined;
+        if (committed && moved) {
+          const samples = base.samples.slice();
+          samples[idx] = latestValue;
+          void commit(JSON.stringify({ ...base, samples }), captured);
+        } else {
+          setDraft(null);
+        }
+      },
+    });
+  }
   async function importFile(file: File | undefined) {
     if (!file) return;
     const captured = capture();
@@ -82,10 +142,18 @@ function InlineTransferCurveEditor(props: TransferCurveProps) {
       <button onClick={exportFile}>{i18n.t("curve.export")}</button>
       <button onClick={() => void commit(curveAsset().default_json)}>{i18n.t("curve.reset")}</button>
     </div>
-    <svg viewBox="0 0 320 120" role="img" aria-label={i18n.t("curve.title")} onClick={event => {
-      const box = event.currentTarget.getBoundingClientRect();
-      setPoint(Math.max(0, Math.min(curve().samples.length - 1, Math.round((event.clientX - box.left) / box.width * (curve().samples.length - 1)))));
-    }}><path class="transfer-curve-axis" d={curve().domain === "odd" ? "M0 60 H320 M0 0 V120" : "M0 60 H320 M160 0 V120"} /><path class="transfer-curve-line" d={curvePath(curve())} /></svg>
+    <svg viewBox="0 0 320 120" role="img" aria-label={i18n.t("curve.title")}
+      onPointerDown={canvasPointerDown}
+      onClick={event => {
+        if (suppressClick) { suppressClick = false; return; }
+        const box = event.currentTarget.getBoundingClientRect();
+        if (!box.width) return;
+        setPoint(Math.max(0, Math.min(curve().samples.length - 1, Math.round((event.clientX - box.left) / box.width * (curve().samples.length - 1)))));
+      }}>
+      <path class="transfer-curve-axis" d={curve().domain === "odd" ? "M0 60 H320 M0 0 V120" : "M0 60 H320 M160 0 V120"} />
+      <path class="transfer-curve-line" d={curvePath(curve())} />
+      <circle class="transfer-curve-selected" cx={selectedMarker().cx} cy={selectedMarker().cy} r="3.5" />
+    </svg>
     <div class="transfer-curve-controls">
       <span>{i18n.t(curve().domain === "odd" ? "curve.odd" : "curve.bipolar")}</span>
       <label>{i18n.t("curve.samples")}<input type="number" min="2" max={curveAsset().max_samples} value={curve().samples.length} onChange={event => {

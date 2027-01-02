@@ -226,10 +226,16 @@ export type ClipAutomationShape = {
   tension?: number | null;
   bezier?: [number, number, number, number] | null;
 };
+export type ClipAutomationReplacePoint = {
+  position: string;
+  value: AuthoredAutomationValue;
+  shape?: ClipAutomationShape;
+};
 export type ClipAutomationChange =
   | { action: "insert"; position: string; value: AuthoredAutomationValue; shape?: ClipAutomationShape }
   | { action: "update"; point_id: number; position?: string; value?: AuthoredAutomationValue; shape?: ClipAutomationShape }
-  | { action: "delete"; point_id: number };
+  | { action: "delete"; point_id: number }
+  | { action: "replace"; points: ClipAutomationReplacePoint[] };
 export type ClipAutomationEdit = ClipEditTarget & { change: ClipAutomationChange; timing_placement_id?: number };
 
 export const editClipAutomation = (base: ClipBase, request: ClipAutomationEdit) =>

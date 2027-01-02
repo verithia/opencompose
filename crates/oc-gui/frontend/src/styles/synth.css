@@ -1683,9 +1683,26 @@
   gap: 8px;
 }
 
-.synth-lfo-bank > .synth-lfo-card .synth-lfo-display,
+.synth-lfo-curve-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.synth-workbench .curve-canvas > button:is(.curve-canvas-node, .curve-canvas-midpoint):focus-visible {
+  outline: none;
+}
+
+.synth-lfo-bank > .synth-lfo-card .synth-lfo-display {
+  height: 92px;
+  min-height: 92px;
+  border-radius: 3px;
+}
+
 .synth-env-bank > .synth-env-card .synth-envelope-display {
-  height: 54px;
+  height: 76px;
+  min-height: 76px;
   border-radius: 3px;
 }
 
@@ -2695,16 +2712,18 @@
   font-size: 11px;
 }
 
-.synth-filter-module .synth-filter-display,
-.synth-amp-module .synth-envelope-display,
-.synth-amp-module .synth-lfo-display {
-  height: 48px;
-  min-height: 48px;
+.synth-filter-module .synth-filter-display {
+  height: 52px;
+  min-height: 52px;
   border-radius: 3px;
 }
 
-.synth-filter-module .synth-filter-display { height: 52px; min-height: 52px; }
-.synth-amp-module .synth-lfo-display { height: 46px; min-height: 46px; }
+.synth-amp-module .synth-envelope-display,
+.synth-amp-module .synth-lfo-display {
+  height: 62px;
+  min-height: 62px;
+  border-radius: 3px;
+}
 
 .synth-filter-module[data-enabled="off"] > :not(header) {
   opacity: 0.45;
