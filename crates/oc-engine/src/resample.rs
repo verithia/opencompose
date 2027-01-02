@@ -13,8 +13,6 @@
 //!
 //! Runs on the offline and media-loading paths; never in the audio callback.
 
-use std::f64::consts::PI;
-
 use oc_dsl::ast::Project;
 
 /// Rungs in the quality ladder.
@@ -546,14 +544,7 @@ fn bessel_batch(values: [f64; LANES]) -> [f64; LANES] {
     sums
 }
 
-fn sinc(value: f64) -> f64 {
-    if value.abs() < 1e-12 {
-        1.0
-    } else {
-        let angle = PI * value;
-        angle.sin() / angle
-    }
-}
+use oc_dsp::kernel::sinc;
 
 fn bessel_i0(value: f64) -> f64 {
     let half = value / 2.0;

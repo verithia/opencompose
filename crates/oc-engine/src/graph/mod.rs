@@ -4260,64 +4260,11 @@ fn reject_signal_cycles(
             add_key(bus_offset + offset, &bus.chain, false);
         }
     }
-    if let Some(cycle) = find_cycle(&edges) {
+    if let Some(cycle) = oc_dsl::graph_cycles::find_cycle(&edges) {
         let members: Vec<&str> = cycle.iter().map(|index| nodes[*index].1.as_str()).collect();
         return Err(format!("key cycle: {}", members.join(" -> ")));
     }
     Ok(())
-}
-
-/// Nodes that survive peeling every zero-indegree node: each is on a cycle or
-/// downstream of one.
-fn cyclic_nodes(edges: &[Vec<usize>]) -> Vec<bool> {
-    let mut indegree = vec![0_usize; edges.len()];
-    for targets in edges {
-        for &target in targets {
-            indegree[target] += 1;
-        }
-    }
-    let mut ready: Vec<usize> = (0..edges.len())
-        .filter(|index| indegree[*index] == 0)
-        .collect();
-    while let Some(node) = ready.pop() {
-        for &next in &edges[node] {
-            indegree[next] -= 1;
-            if indegree[next] == 0 {
-                ready.push(next);
-            }
-        }
-    }
-    indegree.into_iter().map(|degree| degree > 0).collect()
-}
-
-/// One cycle inside the residual graph, closed on its first node. Every node on
-/// a cycle keeps an edge into the residual, so a walk reaches one in O(n).
-fn cycle_through(start: usize, edges: &[Vec<usize>], cyclic: &[bool]) -> Option<Vec<usize>> {
-    let mut path = vec![start];
-    let mut visited = vec![usize::MAX; edges.len()];
-    visited[start] = 0;
-    let mut node = start;
-    loop {
-        let next = *edges[node].iter().find(|next| cyclic[**next])?;
-        if visited[next] != usize::MAX {
-            let mut cycle = path[visited[next]..].to_vec();
-            cycle.push(next);
-            return Some(cycle);
-        }
-        visited[next] = path.len();
-        path.push(next);
-        node = next;
-    }
-}
-
-fn find_cycle(edges: &[Vec<usize>]) -> Option<Vec<usize>> {
-    let cyclic = cyclic_nodes(edges);
-    for start in (0..cyclic.len()).filter(|index| cyclic[*index]) {
-        if let Some(cycle) = cycle_through(start, edges, &cyclic) {
-            return Some(cycle);
-        }
-    }
-    None
 }
 
 /// Declared sends plus the non-master main output, which is post-fader.

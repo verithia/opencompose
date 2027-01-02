@@ -1823,13 +1823,12 @@ fn interpolated(
             continue;
         }
         let offset = source as f64 - position;
-        let sinc = if offset.abs() < 1e-12 {
-            1.0
-        } else {
-            (2.0 * std::f64::consts::PI * cutoff * offset).sin() / (std::f64::consts::PI * offset)
-        };
+        // Cutoff is `0.5 * min(1, target / source)`, so `scale = 2 * cutoff`
+        // keeps DC unity and prevents integer-phase center-tap overweighting.
+        let scale = 2.0 * cutoff;
+        let sinc = oc_dsp::kernel::sinc(scale * offset);
         let window = 0.5 + 0.5 * (std::f64::consts::PI * offset / half as f64).cos();
-        let coefficient = 2.0 * cutoff * sinc * window;
+        let coefficient = scale * sinc * window;
         sum += sample(source as usize) * coefficient;
         norm += coefficient;
     }
@@ -6581,5 +6580,73 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn analysis_resampler_preserves_dc_and_passband_and_rejects_out_of_band_aliases() {
+        let rms_db = |signal: &[f64]| -> f64 {
+            let mean_sq = signal.iter().map(|v| v * v).sum::<f64>() / signal.len() as f64;
+            10.0 * mean_sq.max(1e-24).log10()
+        };
+        let measure = |source_rate: u32, target_rate: u32, freq_hz: f64, phase: f64| -> f64 {
+            let src_frames = source_rate as usize / 2;
+            let dst_frames = (src_frames as f64 * f64::from(target_rate) / f64::from(source_rate))
+                .round() as usize;
+            let input: Vec<f64> = (0..src_frames)
+                .map(|i| {
+                    (std::f64::consts::TAU * freq_hz * i as f64 / f64::from(source_rate) + phase)
+                        .sin()
+                })
+                .collect();
+            let never = || false;
+            let output = resample(
+                &input,
+                source_rate,
+                target_rate,
+                dst_frames,
+                ComparisonCancellation::new(&never),
+            )
+            .expect("resample succeeds");
+            // Trim filter edges and measure interior 4,800 frames relative to a unit sine (-3.01 dB RMS).
+            let interior = &output[256..256 + 4_800];
+            rms_db(interior) - rms_db(&[1.0_f64 / std::f64::consts::SQRT_2])
+        };
+
+        // DC preservation across rates.
+        let dc_in = vec![0.75_f64; 24_000];
+        let never = || false;
+        let dc_out = resample(
+            &dc_in,
+            96_000,
+            48_000,
+            12_000,
+            ComparisonCancellation::new(&never),
+        )
+        .expect("dc resample");
+        for &sample in &dc_out[64..dc_out.len() - 64] {
+            assert!((sample - 0.75).abs() < 1e-12, "dc drift {sample}");
+        }
+
+        // Passband 1 kHz stays flat across starting phases.
+        for phase in [0.0, 0.73, 1.57] {
+            let pass_96 = measure(96_000, 48_000, 1_000.0, phase);
+            assert!(pass_96.abs() < 0.05, "96->48 passband {pass_96} dB");
+            let pass_88 = measure(88_200, 48_000, 1_000.0, phase);
+            assert!(pass_88.abs() < 0.05, "88.2->48 passband {pass_88} dB");
+        }
+
+        // Out-of-band tones above 24 kHz are strongly rejected (>55 dB) instead of leaking at -9.5/-34 dB.
+        for phase in [0.0, 0.91] {
+            let alias_96 = measure(96_000, 48_000, 30_000.0, phase);
+            assert!(
+                alias_96 < -55.0,
+                "96->48 30 kHz alias leak: {alias_96:.2} dB"
+            );
+            let alias_88 = measure(88_200, 48_000, 30_100.0, phase);
+            assert!(
+                alias_88 < -60.0,
+                "88.2->48 30.1 kHz alias leak: {alias_88:.2} dB"
+            );
+        }
     }
 }

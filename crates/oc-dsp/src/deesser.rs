@@ -19,8 +19,8 @@ const MAX_LOOKAHEAD_MS: f64 = 15.0;
 const LOOKAHEAD_MS: f64 = 15.0;
 const SIDECHAIN_OVERSAMPLE: usize = 4;
 const SPLIT_DELAY: usize = 512;
-/// Lowest split corner the split filter is sized for (`high_frequency` 2 kHz / 4).
-const MIN_SPLIT_HZ: f64 = 500.0;
+/// Fixed mirrored-ring span covering every valid split half-length (`<= SPLIT_DELAY`).
+const MAX_SPLIT_LEN: usize = 2 * SPLIT_DELAY + 1;
 const BALLISTIC_POLES: usize = 4;
 const PEAK_HOLD_MS: f64 = 1.0;
 const BUTTERWORTH_Q_LOW: f64 = 0.541_196_1;
@@ -194,15 +194,14 @@ fn split_half_for(fc: f64, sample_rate: u32) -> usize {
 
 /// Same coefficients as `design_split_fir`, written into preallocated storage.
 fn design_split_fir_into(fc: f64, sample_rate: u32, fir: &mut [f64], kernel: &mut [f64]) -> usize {
-    let sample_rate = sample_rate as f64;
+    let sample_rate_f = sample_rate as f64;
     let fc = fc.max(20.0);
     let bins = 2 * SPLIT_DELAY + 1;
-    let step = std::f64::consts::TAU * fc / sample_rate;
-    let half = ((14.0 / step).ceil() as usize).clamp(8, SPLIT_DELAY);
+    let half = split_half_for(fc, sample_rate);
     for (offset, slot) in kernel[..=half].iter_mut().enumerate() {
         let mut sum = 0.0;
         for bin in 0..=SPLIT_DELAY {
-            let freq = bin as f64 * sample_rate / bins as f64;
+            let freq = bin as f64 * sample_rate_f / bins as f64;
             let x = freq / fc;
             let weight = if bin == 0 { 1.0 } else { 2.0 };
             let angle = std::f64::consts::TAU * bin as f64 * offset as f64 / bins as f64;
@@ -610,6 +609,8 @@ pub struct DeEsser {
     detect_split_l: Vec<f64>,
     detect_split_r: Vec<f64>,
     detect_split_pos: usize,
+    active_sidechain: (f64, f64),
+    active_split_hz: f64,
     band_estimation: bool,
     band_override_hz: f64,
     segment_detection: bool,
@@ -680,6 +681,8 @@ impl DeEsser {
             detect_split_l: Vec::new(),
             detect_split_r: Vec::new(),
             detect_split_pos: 0,
+            active_sidechain: (0.0, 0.0),
+            active_split_hz: 0.0,
             band_estimation: false,
             band_override_hz: 0.0,
             segment_detection: false,
@@ -691,10 +694,9 @@ impl DeEsser {
         };
         de_esser.allocate_split();
         de_esser.update_segment_ballistics();
-        de_esser.update_sidechain();
         de_esser.update_ballistics();
         de_esser.update_program();
-        de_esser.update_split(false);
+        de_esser.refresh_band(false);
         de_esser
     }
 
@@ -707,17 +709,27 @@ impl DeEsser {
     }
 
     fn allocate_split(&mut self) {
-        let max_half = split_half_for(MIN_SPLIT_HZ, self.sample_rate);
-        self.split_fir = vec![0.0; 2 * max_half + 1];
-        self.split_kernel = vec![0.0; max_half + 1];
-        let len = SPLIT_DELAY + max_half + 1;
-        self.split_len = len;
-        self.split_l = vec![0.0; 2 * len];
-        self.split_r = vec![0.0; 2 * len];
-        self.detect_split_l = vec![0.0; 2 * len];
-        self.detect_split_r = vec![0.0; 2 * len];
+        self.split_fir = vec![0.0; 2 * SPLIT_DELAY + 1];
+        self.split_kernel = vec![0.0; SPLIT_DELAY + 1];
+        self.split_len = MAX_SPLIT_LEN;
+        self.split_l = vec![0.0; 2 * MAX_SPLIT_LEN];
+        self.split_r = vec![0.0; 2 * MAX_SPLIT_LEN];
+        self.detect_split_l = vec![0.0; 2 * MAX_SPLIT_LEN];
+        self.detect_split_r = vec![0.0; 2 * MAX_SPLIT_LEN];
         self.split_pos = 0;
         self.detect_split_pos = 0;
+    }
+
+    fn resolved_band(&self) -> (f64, f64, f64) {
+        if let Some((high, low)) = self.band_selection() {
+            return (high, low, high);
+        }
+        let high = self
+            .high_frequency_hz
+            .min(self.low_frequency_hz * 0.99)
+            .max(20.0);
+        let low = self.low_frequency_hz.max(high * 1.01);
+        (high, low, high / 4.0)
     }
 
     fn band_selection(&self) -> Option<(f64, f64)> {
@@ -743,23 +755,13 @@ impl DeEsser {
     }
 
     fn effective_corners(&self) -> (f64, f64) {
-        if let Some((high, low)) = self.band_selection() {
-            return (high, low);
-        }
-        let high = self
-            .high_frequency_hz
-            .min(self.low_frequency_hz * 0.99)
-            .max(20.0);
-        let low = self.low_frequency_hz.max(high * 1.01);
+        let (high, low, _) = self.resolved_band();
         (high, low)
     }
 
+    #[cfg(test)]
     fn split_corner_hz(&self) -> f64 {
-        if let Some((high, _)) = self.band_selection() {
-            high
-        } else {
-            self.effective_corners().0 / 4.0
-        }
+        self.resolved_band().2
     }
 
     /// Effective sidechain corners: high pass first, low pass second.
@@ -785,8 +787,7 @@ impl DeEsser {
         self.analyzer.active()
     }
 
-    fn update_sidechain(&mut self) {
-        let (high, low) = self.effective_corners();
+    fn apply_sidechain(&mut self, high: f64, low: f64, preserve_history: bool) {
         let boost = band_boost_db(low / high);
         let center = (high * low).sqrt();
         self.sidechain[0].set_params(high, BUTTERWORTH_Q_LOW, 0.0);
@@ -794,8 +795,33 @@ impl DeEsser {
         self.sidechain[2].set_params(low, BUTTERWORTH_Q_LOW, 0.0);
         self.sidechain[3].set_params(low, BUTTERWORTH_Q_HIGH, 0.0);
         self.sidechain[4].set_params(center, RESONANCE_Q, boost);
-        for filter in &mut self.sidechain {
-            filter.reset();
+        if !preserve_history {
+            for filter in &mut self.sidechain {
+                filter.reset();
+            }
+        }
+        self.active_sidechain = (high, low);
+    }
+
+    /// Resolve effective sidechain and split corners once and update only the
+    /// filters whose effective corner changed. Running edits keep delay history.
+    fn refresh_band(&mut self, preserve_history: bool) {
+        let (high, low, split_hz) = self.resolved_band();
+        if !preserve_history || (high, low) != self.active_sidechain {
+            self.apply_sidechain(high, low, preserve_history);
+        }
+        if !preserve_history || split_hz != self.active_split_hz {
+            let half = design_split_fir_into(
+                split_hz,
+                self.sample_rate,
+                &mut self.split_fir,
+                &mut self.split_kernel,
+            );
+            self.split_half = half;
+            self.active_split_hz = split_hz;
+            if !preserve_history {
+                self.reset_split();
+            }
         }
     }
 
@@ -826,25 +852,7 @@ impl DeEsser {
     }
 
     fn apply_learned_band(&mut self, _band: SibilanceBand) {
-        self.update_sidechain();
-        self.update_split(true);
-    }
-
-    fn update_split(&mut self, preserve_history: bool) {
-        let half = design_split_fir_into(
-            self.split_corner_hz(),
-            self.sample_rate,
-            &mut self.split_fir,
-            &mut self.split_kernel,
-        );
-        let resized = half != self.split_half;
-        self.split_half = half;
-        self.split_len = SPLIT_DELAY + half + 1;
-        if !preserve_history {
-            self.reset_split();
-        } else if resized {
-            self.reset_split_filter();
-        }
+        self.refresh_band(true);
     }
 
     fn reset_split(&mut self) {
@@ -930,19 +938,19 @@ impl DeEsser {
         };
         buffer[self.split_pos] = audio;
         buffer[self.split_pos + len] = audio;
-        let next = (self.split_pos + 1) % len;
-        // The fixed dry delay survives learned FIR-length changes. Only spectral
-        // history depends on the selected kernel length.
+        // The fixed ring span (`MAX_SPLIT_LEN = 2 * SPLIT_DELAY + 1`) keeps the
+        // centre tap aligned with `t - SPLIT_DELAY` across any kernel length
+        // change without clearing delayed history.
+        let start = (self.split_pos + len - SPLIT_DELAY - self.split_half) % len;
         let low = self.split_dry[channel][self.split_dry_pos];
         self.split_dry[channel][self.split_dry_pos] = audio;
         if gain == 1.0 {
             return low;
         }
         let span = 2 * self.split_half + 1;
-        let high: f64 = self
-            .split_fir
+        let high: f64 = self.split_fir[..span]
             .iter()
-            .zip(&buffer[next..next + span])
+            .zip(&buffer[start..start + span])
             .map(|(coefficient, sample)| coefficient * sample)
             .sum();
         low + (gain - 1.0) * high
@@ -957,11 +965,11 @@ impl DeEsser {
         };
         buffer[self.detect_split_pos] = audio;
         buffer[self.detect_split_pos + len] = audio;
-        let next = (self.detect_split_pos + 1) % len;
+        let start = (self.detect_split_pos + len - SPLIT_DELAY - self.split_half) % len;
         let span = 2 * self.split_half + 1;
-        self.split_fir
+        self.split_fir[..span]
             .iter()
-            .zip(&buffer[next..next + span])
+            .zip(&buffer[start..start + span])
             .map(|(coefficient, sample)| coefficient * sample)
             .sum()
     }
@@ -1119,19 +1127,17 @@ impl AudioEffect for DeEsser {
             }
             "high_frequency" => {
                 self.high_frequency_hz = value.clamp(2_000.0, 20_000.0);
-                self.update_sidechain();
-                self.update_split(false);
+                self.refresh_band(true);
             }
             "low_frequency" => {
                 self.low_frequency_hz = value.clamp(2_000.0, 20_000.0);
-                self.update_sidechain();
+                self.refresh_band(true);
             }
             "sibilance_band" => {
                 let band = value.round().clamp(0.0, 5.0) as usize;
                 if band != self.sibilance_band {
                     self.sibilance_band = band;
-                    self.update_sidechain();
-                    self.update_split(false);
+                    self.refresh_band(true);
                 }
             }
             "band_estimation" => {
@@ -1139,16 +1145,14 @@ impl AudioEffect for DeEsser {
                 if learn != self.band_estimation {
                     self.band_estimation = learn;
                     self.analyzer.reset();
-                    self.update_sidechain();
-                    self.update_split(false);
+                    self.refresh_band(true);
                 }
             }
             "band_override" => {
                 let band = value.clamp(0.0, 20_000.0);
                 if band != self.band_override_hz {
                     self.band_override_hz = band;
-                    self.update_sidechain();
-                    self.update_split(false);
+                    self.refresh_band(true);
                 }
             }
             "segment_detection" => {
@@ -1222,8 +1226,7 @@ impl AudioEffect for DeEsser {
         self.reset_split();
         self.analyzer.reset();
         self.segment_gate = 0.0;
-        self.update_sidechain();
-        self.update_split(false);
+        self.refresh_band(false);
         self.last_gr_db = 0.0;
     }
 
@@ -1449,9 +1452,12 @@ mod tests {
         de_esser.process(&mut output[..retune_at], SR);
         let previous_half = de_esser.split_half;
         de_esser.band_override_hz = 8_000.0;
-        de_esser.update_split(true);
+        de_esser.refresh_band(true);
         assert_ne!(de_esser.split_half, previous_half, "retune resizes the FIR");
-        assert!(de_esser.split_l.iter().all(|sample| *sample == 0.0));
+        assert!(
+            de_esser.split_l.iter().any(|sample| *sample != 0.0),
+            "fixed-capacity split ring keeps history across FIR length changes"
+        );
         de_esser.process(&mut output[retune_at..], SR);
         for (sample, value) in output[..SPLIT_DELAY * 2].iter().enumerate() {
             assert_eq!(value.to_bits(), 0.0f32.to_bits(), "startup sample {sample}");
@@ -2645,6 +2651,100 @@ mod tests {
                 body,
                 sibilance,
                 de_esser.gain_reduction_db()
+            );
+        }
+    }
+
+    #[test]
+    fn split_band_handles_low_override_manual_order_and_running_updates_without_panic_or_drop() {
+        // 1. Exercise low overrides (including 0, tiny positive, 400, 495, 500 Hz)
+        //    and low-pass clamped manual splits across standard & high sample rates.
+        for sr in [44_100, 48_000, 96_000, 192_000] {
+            let mut d = DeEsser::new(sr);
+            d.set_param("band_processing", 1.0);
+            for override_hz in [0.0, 0.001, 400.0, 495.0, 500.0, 0.0] {
+                d.set_param("band_override", override_hz);
+                let mut block = vec![0.0f32; 128];
+                assert_eq!(oc_test_support::operations(|| d.process(&mut block, sr)), 0);
+            }
+            d.set_param("low_frequency", 2_000.0);
+            d.set_param("high_frequency", 7_500.0);
+            let mut block = vec![0.0f32; 128];
+            assert_eq!(oc_test_support::operations(|| d.process(&mut block, sr)), 0);
+        }
+
+        // 2. Reversing manual `high_frequency` and `low_frequency` write order
+        //    yields the exact same effective split corner and settled impulse.
+        let impulse_for = |high_first: bool| {
+            let mut d = DeEsser::new(SR);
+            d.set_param("band_processing", 1.0);
+            d.set_param("threshold", -60.0);
+            d.set_param("range", 12.0);
+            if high_first {
+                d.set_param("high_frequency", 8_000.0);
+                d.set_param("low_frequency", 4_000.0);
+            } else {
+                d.set_param("low_frequency", 4_000.0);
+                d.set_param("high_frequency", 8_000.0);
+            }
+            assert_eq!(d.split_corner_hz(), 990.0);
+            // Warm up with a loud high tone so gain reduction is active, then fire an impulse.
+            let mut buf = vec![0.0f32; (SPLIT_DELAY * 4) * 2];
+            buf[0] = 1.0;
+            buf[1] = 1.0;
+            d.process(&mut buf, SR);
+            (d.split_half, buf)
+        };
+        let (half_a, imp_a) = impulse_for(true);
+        let (half_b, imp_b) = impulse_for(false);
+        assert_eq!(half_a, half_b);
+        assert_eq!(imp_a, imp_b);
+
+        // 3. Repeated or running corner updates preserve unity-delay dry audio when GR == 0.
+        let mut d = DeEsser::new(SR);
+        d.set_param("band_processing", 1.0);
+        d.set_param("threshold", 0.0); // ensures GR == 0 for <= -12 dBFS signal
+        let total = SPLIT_DELAY * 4;
+        let input: Vec<f32> = (0..total)
+            .flat_map(|i| {
+                let s = (std::f64::consts::TAU * 1_000.0 * i as f64 / SR as f64).sin() as f32 * 0.2;
+                [s, s]
+            })
+            .collect();
+        let mut out = input.clone();
+        let chunk = 256 * 2;
+        d.process(&mut out[0..chunk], SR);
+        d.set_param("high_frequency", 7_500.0); // unchanged write
+        d.process(&mut out[chunk..2 * chunk], SR);
+        d.set_param("high_frequency", 4_000.0); // live split-length change
+        d.process(&mut out[2 * chunk..3 * chunk], SR);
+        d.set_param("band_override", 450.0); // live override change
+        d.process(&mut out[3 * chunk..], SR);
+        for frame in SPLIT_DELAY..total {
+            let expected = input[(frame - SPLIT_DELAY) * 2];
+            let actual = out[frame * 2];
+            assert!(
+                (actual - expected).abs() < 1e-6,
+                "dry delay disrupted at frame {frame}: actual={actual} expected={expected}"
+            );
+        }
+
+        // 4. Chebyshev FIR redesign matches the reference direct cosine sum on the 1,025-bin grid.
+        let (fir, half) = design_split_fir(990.0, SR);
+        let bins = 2 * SPLIT_DELAY + 1;
+        for (index, &actual) in fir[..=2 * half].iter().enumerate() {
+            let offset = (index as isize - half as isize).unsigned_abs();
+            let mut reference = 0.0;
+            for bin in 1..=SPLIT_DELAY {
+                let freq = bin as f64 * SR as f64 / bins as f64;
+                let x = freq / 990.0;
+                let angle = std::f64::consts::TAU * bin as f64 * offset as f64 / bins as f64;
+                reference += 2.0 * (x * x / (1.0 + x * x)) * angle.cos();
+            }
+            reference /= bins as f64;
+            assert!(
+                (actual - reference).abs() < 1e-9,
+                "tap {index} mismatch: {actual} vs {reference}"
             );
         }
     }
