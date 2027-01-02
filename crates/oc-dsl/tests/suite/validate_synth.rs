@@ -158,6 +158,85 @@ fn named_synth_choices_lower_to_their_numeric_controls() {
 }
 
 #[test]
+fn concrete_fx_slot_units_validate_and_lower_identically_to_bare_values() {
+    let project = |rack: &str| {
+        format!(
+            r#"@preset p | source: {SYNTH}
+  params: {{{rack}}}
+@clip line
+  - inst | preset: p
+    @0 C4 q
+@track row
+  clip: line [0 - 2]"#
+        )
+    };
+
+    // Delay time in seconds, milliseconds, bare number, and declared before fx.1.type
+    // must all validate cleanly and lower to identical playback parameters.
+    let seconds = valid(&project(
+        "fx.1.type: delay, fx.1.time: 0.375s, fx.1.mix: 20%",
+    ))
+    .lower()
+    .unwrap();
+    let millis = valid(&project(
+        "fx.1.time: 375ms, fx.1.type: delay, fx.1.mix: 0.2",
+    ))
+    .lower()
+    .unwrap();
+    let bare = valid(&project(
+        "fx.1.type: delay, fx.1.time: 0.375, fx.1.mix: 0.2",
+    ))
+    .lower()
+    .unwrap();
+    let param = |score: &oc_dsl::ast::Project, name: &str| {
+        score.presets[0]
+            .params
+            .iter()
+            .find(|(k, _)| k == name)
+            .and_then(|(_, v)| v.as_f64())
+    };
+    for score in [&seconds, &millis, &bare] {
+        assert_eq!(param(score, "fx.1.time"), Some(0.375));
+        assert!((param(score, "fx.1.mix").unwrap() - 0.2).abs() < 1e-12);
+    }
+
+    // Other dimensioned rack units: ms (compressor attack), bare ratio (compressor ratio),
+    // kHz/dB (eq3), percent (bode output_width), and string path (conv ir_file).
+    let mixed = valid(&project(concat!(
+        "fx.1.type: compressor, fx.1.attack: 10ms, fx.1.ratio: 4, ",
+        "fx.2.type: eq3, fx.2.low_freq: 0.25kHz, fx.2.low: -3dB, ",
+        "fx.3.type: bode, fx.3.output_width: 150%, ",
+        "fx.4.type: conv, fx.4.predelay: 20ms, fx.4.ir_file: \"assets/Impulse.wav\"",
+    )))
+    .lower()
+    .unwrap();
+    assert!((param(&mixed, "fx.1.attack").unwrap() - 10.0).abs() < 1e-9);
+    assert!((param(&mixed, "fx.1.ratio").unwrap() - 4.0).abs() < 1e-9);
+    assert!((param(&mixed, "fx.2.low_freq").unwrap() - 250.0).abs() < 1e-9);
+    assert!((param(&mixed, "fx.2.low").unwrap() - (-3.0)).abs() < 1e-9);
+    assert!((param(&mixed, "fx.3.output_width").unwrap() - 150.0).abs() < 1e-9);
+    assert!((param(&mixed, "fx.4.predelay").unwrap() - 0.02).abs() < 1e-9);
+    assert!(mixed.presets[0].params.iter().any(|(k, v)| {
+        k == "fx.4.ir_file"
+            && matches!(v, oc_dsl::ast::ParamValue::String(s) if s == "assets/Impulse.wav")
+    }));
+
+    // Wrong units and out-of-range values fail at validation time as well as lowering.
+    one(
+        &project("fx.1.type: delay, fx.1.time: 440Hz"),
+        "authored.invalid_value",
+        "p",
+        "440Hz",
+    );
+    one(
+        &project("fx.1.type: delay, fx.1.time: 99s"),
+        "authored.invalid_value",
+        "p",
+        "99s",
+    );
+}
+
+#[test]
 fn synth_invalid_values_name_the_owner_key_units_and_range() {
     let preset = format!("@preset p | source: {SYNTH}");
     let patch = format!("{preset}\n  params: {{cutoff: 20s}}");

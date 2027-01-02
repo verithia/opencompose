@@ -12811,3 +12811,67 @@ fn render_interleaved_block_fx_matches_next_stereo_with_fx_modulation() {
         );
     }
 }
+
+#[test]
+fn spectral_warp2_amount_route_opens_second_warp_independently_of_warp1() {
+    let dir = std::env::temp_dir().join(format!("oc-spectral-warp2-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let wav_path = dir.join("tone.wav");
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 48_000,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut writer = hound::WavWriter::create(&wav_path, spec).expect("create wav");
+    for i in 0..12_000 {
+        let sample = 0.5 * (TAU * 2_200.0 * i as f64 / 48_000.0).sin() as f32;
+        writer.write_sample(sample).expect("write sample");
+    }
+    writer.finalize().expect("finalize wav");
+
+    let render_with_macro2 = |macro2: f64| {
+        let mut patch = SynthPatch {
+            oscillator_a_level: 0.0,
+            oscillator_b_waveform: Waveform::Spectral,
+            oscillator_b_level: 0.6,
+            attack: 0.002,
+            sustain: 1.0,
+            release: 0.02,
+            ..Default::default()
+        };
+        patch.macros[1] = macro2;
+        patch.spectral[1] = Some(spectral::SpectralPatch {
+            sample: wav_path.clone(),
+            root_note: 60.0,
+            warp: spectral::SpectralWarp::FilterHpf,
+            morph: 0.6,
+            warp2: spectral::SpectralWarp::FilterLpf,
+            morph2: 0.0,
+            filter_mix: 0.0,
+            ..Default::default()
+        });
+        patch.mod_routes.push(ModRoute {
+            source: ModSource::Macro2,
+            destination: ModDestination::Warp2AmountB,
+            amount: 1.0,
+            ..Default::default()
+        });
+        let mut synth = OpenSynth::try_new_with_tempo(patch, 120.0).expect("prepare synth");
+        synth.note_on(0, 60, 100);
+        let mut peak = 0.0f32;
+        for _ in 0..8_192 {
+            let [l, r] = synth.next_stereo(48_000);
+            peak = peak.max(l.abs()).max(r.abs());
+        }
+        peak
+    };
+
+    let closed = render_with_macro2(0.0);
+    let opened = render_with_macro2(0.8);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        opened > 0.02 && opened > closed * 20.0,
+        "Macro2 -> Warp2AmountB must open spectral FilterLpf without moving warp1 HPF: closed={closed} opened={opened}"
+    );
+}

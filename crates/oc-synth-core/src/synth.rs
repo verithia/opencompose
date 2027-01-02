@@ -11103,6 +11103,7 @@ impl OpenSynth {
             let mut source_density = [0.0f64; 3];
             let mut source_position = [0.0f64; 3];
             let mut source_morph = [0.0f64; 3];
+            let mut source_morph2 = [0.0f64; 3];
             let mut source_bend = [0.0f64; 3];
             let mut voice_amp = self.patch.voice_amp * MAX_VOICE_AMP;
             let mut send_offsets: Option<SendLevels> = None;
@@ -11224,9 +11225,18 @@ impl OpenSynth {
                             ModDestination::WarpAmountA => controls.warp_a += value,
                             ModDestination::WarpAmountB => controls.warp_b += value,
                             ModDestination::WarpAmountC => controls.warp_c += value,
-                            ModDestination::Warp2AmountA => controls.warp2_a += value,
-                            ModDestination::Warp2AmountB => controls.warp2_b += value,
-                            ModDestination::Warp2AmountC => controls.warp2_c += value,
+                            ModDestination::Warp2AmountA => {
+                                controls.warp2_a += value;
+                                source_morph2[0] += value;
+                            }
+                            ModDestination::Warp2AmountB => {
+                                controls.warp2_b += value;
+                                source_morph2[1] += value;
+                            }
+                            ModDestination::Warp2AmountC => {
+                                controls.warp2_c += value;
+                                source_morph2[2] += value;
+                            }
                             ModDestination::SourceDensityA => source_density[0] += value,
                             ModDestination::SourceDensityB => source_density[1] += value,
                             ModDestination::SourceDensityC => source_density[2] += value,
@@ -11713,6 +11723,7 @@ impl OpenSynth {
                                 settings,
                                 pitch_ratio,
                                 source_morph[slot],
+                                source_morph2[slot],
                                 source_bend[slot],
                                 sr,
                                 ifft,

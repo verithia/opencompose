@@ -366,6 +366,7 @@ impl<'a> Context<'a> {
             AssignmentOwner::Preset(p) if p.source.is_open_synth() => Some(p),
             _ => None,
         };
+        let fx_slots = synth_preset.map(|p| synth_control::resolve_fx_slot_types(&p.params));
         let mut seen = HashSet::new();
         let mut spans = None;
         for (i, (parameter, value)) in params.iter().enumerate() {
@@ -374,7 +375,8 @@ impl<'a> Context<'a> {
             let invalid_value = match &mut identity {
                 CanonicalParameter::Schema(key) if let Some(preset) = synth_preset => {
                     synth_control::bind(key);
-                    synth_control::SynthControl::new(key).and_then(|control| {
+                    let slots = fx_slots.as_ref().expect("resolved alongside synth_preset");
+                    synth_control::SynthControl::for_preset_param(key, slots).and_then(|control| {
                         if !control.accepts_assignment(value) {
                             Some((ValueDomain::Synth, control.expectation(), key.clone()))
                         } else {
@@ -440,7 +442,8 @@ impl<'a> Context<'a> {
         if let Some(preset) = synth_preset
             && !preset.declares_synth_patch()
         {
-            self.check_synth_fxmod_targets(preset, device, site, &mut spans, r)?;
+            let slots = fx_slots.as_ref().expect("resolved alongside synth_preset");
+            self.check_synth_fxmod_targets(preset, slots, device, site, &mut spans, r)?;
         }
         Ok(())
     }
@@ -448,6 +451,7 @@ impl<'a> Context<'a> {
     fn check_synth_fxmod_targets(
         &self,
         preset: &PresetDefinition,
+        raw_slots: &[Option<&'static oc_device_schema::synth::FxTypeSpec>; 16],
         device: Device,
         site: Site,
         spans: &mut Option<Vec<(ByteSpan, ByteSpan)>>,
@@ -463,7 +467,6 @@ impl<'a> Context<'a> {
         }
 
         let mut fx_count: Option<usize> = None;
-        let mut raw_slots: [Option<&'static schema::FxTypeSpec>; 16] = [None; 16];
         let mut fxmod_routes: BTreeMap<usize, FxModSlot> = BTreeMap::new();
 
         for (i, (parameter, value)) in preset.params.iter().enumerate() {
@@ -474,19 +477,6 @@ impl<'a> Context<'a> {
                 {
                     fx_count = Some((n.round().max(0.0) as usize).min(16));
                 }
-                continue;
-            }
-            if let Some((slot, field)) = schema::parse_fx_key(&key)
-                && field == "type"
-            {
-                let spec = match value {
-                    Value::Text(label) | Value::Symbol(label) => schema::find_fx_type(label),
-                    Value::Number(n) if n.is_finite() && *n >= 0.0 => {
-                        schema::synth_catalog().fx_types.get(n.round() as usize)
-                    }
-                    _ => None,
-                };
-                raw_slots[slot - 1] = spec;
                 continue;
             }
             if let Some(rest) = key.strip_prefix("fxmod.")

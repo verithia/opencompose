@@ -238,6 +238,15 @@ export async function endPluginParamDrag(owner?: PluginParamDragHandle, canceled
     return;
   }
   const current = panelValue(opened.param).current;
+  if (store.authored()) {
+    try {
+      const error = await store.setPresetParam(opened.preset, opened.param.name, String(current));
+      if (error && opened.owns()) reportError(error);
+    } catch (error) {
+      if (opened.owns()) reportError(error);
+    }
+    return;
+  }
   let token: api.UndoGestureToken | null = null;
   try {
     if (opened.expectedStamp === null) throw new Error(i18n.t("synth.ui.ownerChanged"));

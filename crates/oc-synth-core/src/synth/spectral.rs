@@ -712,6 +712,7 @@ impl SpectralVoice {
         patch: &SpectralPatch,
         pitch_ratio: f64,
         morph_offset: f64,
+        morph2_offset: f64,
         bend_offset: f64,
         sample_rate: f64,
         ifft: &dyn Fft<f64>,
@@ -726,6 +727,7 @@ impl SpectralVoice {
                 patch,
                 pitch_ratio,
                 morph_offset,
+                morph2_offset,
                 bend_offset,
                 sample_rate,
                 ifft,
@@ -754,6 +756,7 @@ impl SpectralVoice {
         patch: &SpectralPatch,
         pitch_ratio: f64,
         morph_offset: f64,
+        morph2_offset: f64,
         bend_offset: f64,
         sample_rate: f64,
         ifft: &dyn Fft<f64>,
@@ -762,8 +765,9 @@ impl SpectralVoice {
         for bin in 0..BINS {
             self.magnitudes[bin] = source.frame_at(position, bin).magnitude;
         }
-        let (morph, bend) = (
+        let (morph, morph2, bend) = (
             (patch.morph + morph_offset).clamp(0.0, 1.0),
+            (patch.morph2 + morph2_offset).clamp(0.0, 1.0),
             (patch.bend + bend_offset).clamp(-48.0, 48.0),
         );
         apply_warp(
@@ -774,7 +778,6 @@ impl SpectralVoice {
             patch.warp_var,
             source.sample_rate,
         );
-        let morph2 = patch.morph2.clamp(0.0, 1.0);
         apply_warp(
             patch.warp2,
             &mut self.magnitudes,
@@ -786,7 +789,9 @@ impl SpectralVoice {
         // Measured advances are radians per source hop. Bin remapping and
         // phase progression use the same source-to-output frequency ratio.
         let dry_ratio = pitch_ratio * source.sample_rate / sample_rate;
-        let ratio = dry_ratio * 2f64.powf(bend / 12.0);
+        let bend_scale = 2f64.powf(bend / 12.0);
+        let inv_bend_scale = 1.0 / bend_scale;
+        let ratio = dry_ratio * bend_scale;
         let warp_ratio = frequency_scale(patch.warp, morph) * frequency_scale(patch.warp2, morph2);
         let filter_mix = patch.filter_mix.clamp(0.0, 1.0);
         let twist = (if patch.warp == SpectralWarp::PhaseTwist {
@@ -848,11 +853,14 @@ impl SpectralVoice {
             }
             // Frequency-axis spectral filter EQ curve (`flex_curve`): 0.5 is exact
             // unity, 0.0 cuts to silence, 1.0 boosts +6 dB; blended by `filter_mix`.
+            // Shift the lookup by `bend` semitones so the filter contour tracks
+            // frequency-axis shifts instead of attenuating shifted passbands.
             let flex_wet_gain = if let Some(curve) = &patch.flex_curve
                 && filter_mix > 0.0
             {
-                let norm_x = if frequency > 20.0 {
-                    ((frequency.ln() - log_min) / log_span).clamp(0.0, 1.0)
+                let shifted_freq = frequency * inv_bend_scale;
+                let norm_x = if shifted_freq > 20.0 {
+                    ((shifted_freq.ln() - log_min) / log_span).clamp(0.0, 1.0)
                 } else {
                     0.0
                 };
@@ -1222,7 +1230,7 @@ mod tests {
         let mut voice = SpectralVoice::new();
         let mut out = Vec::with_capacity(frames);
         for _ in 0..frames {
-            out.push(voice.render(source, patch, pitch_ratio, 0.0, 0.0, rate, &*ifft));
+            out.push(voice.render(source, patch, pitch_ratio, 0.0, 0.0, 0.0, rate, &*ifft));
         }
         out
     }
@@ -1249,15 +1257,15 @@ mod tests {
         let ifft = FftPlanner::<f64>::new().plan_fft_inverse(FFT_SIZE);
         let mut reused = SpectralVoice::new();
         for _ in 0..3_000 {
-            reused.render(&source, &patch, 1.0, 0.0, 0.0, 48_000.0, &*ifft);
+            reused.render(&source, &patch, 1.0, 0.0, 0.0, 0.0, 48_000.0, &*ifft);
         }
         reused.reset();
         let mut fresh = SpectralVoice::new();
         let mut reused_out = Vec::with_capacity(8_192);
         let mut fresh_out = Vec::with_capacity(8_192);
         for _ in 0..8_192 {
-            reused_out.push(reused.render(&source, &patch, 1.0, 0.0, 0.0, 48_000.0, &*ifft));
-            fresh_out.push(fresh.render(&source, &patch, 1.0, 0.0, 0.0, 48_000.0, &*ifft));
+            reused_out.push(reused.render(&source, &patch, 1.0, 0.0, 0.0, 0.0, 48_000.0, &*ifft));
+            fresh_out.push(fresh.render(&source, &patch, 1.0, 0.0, 0.0, 0.0, 48_000.0, &*ifft));
         }
         assert_eq!(reused_out, fresh_out);
     }
@@ -1690,6 +1698,69 @@ mod tests {
                 .zip(&dry_out)
                 .all(|(a, b)| (a - b).abs() < 1e-12),
             "flex_curve at filter_mix=0 must be bypassed"
+        );
+    }
+
+    #[test]
+    fn spectral_morph2_offset_and_flex_curve_bend_shift_preserve_passband_energy() {
+        let sr = 48_000.0;
+        let source = SpectralSource::analyze(
+            8_192,
+            sr,
+            |i| 0.5 * (TAU * 2_200.0 * i as f64 / sr).sin(),
+            MAX_SOURCE_FRAMES,
+        )
+        .expect("analyze mid-band tone");
+        let ifft = FftPlanner::<f64>::new().plan_fft_inverse(FFT_SIZE);
+
+        // 1. morph2_offset opens a closed FilterLpf on warp2 without disturbing FilterHpf on warp1.
+        let mut dual_filter = patch();
+        dual_filter.warp = SpectralWarp::FilterHpf;
+        dual_filter.morph = 0.6; // ~1.28 kHz HPF: passes 2.2 kHz cleanly
+        dual_filter.warp2 = SpectralWarp::FilterLpf;
+        dual_filter.morph2 = 0.0; // closed at 20 Hz unless opened by morph2_offset
+        let render_offset = |m1: f64, m2: f64| {
+            let mut voice = SpectralVoice::new();
+            let mut out = Vec::with_capacity(8_192);
+            for _ in 0..8_192 {
+                out.push(voice.render(&source, &dual_filter, 1.0, m1, m2, 0.0, sr, &*ifft));
+            }
+            rms(&out[2_048..6_144])
+        };
+        let closed = render_offset(0.0, 0.0);
+        let misrouted = render_offset(0.8, 0.0);
+        let opened = render_offset(0.0, 0.8); // ~5.1 kHz LPF: passes 2.2 kHz
+        assert!(
+            opened > closed * 20.0 && opened > 0.1,
+            "morph2_offset must open FilterLpf on warp2: closed={closed} opened={opened}"
+        );
+        assert!(
+            opened > misrouted * 100.0,
+            "morph2_offset must not push FilterHpf on warp1: misrouted={misrouted} opened={opened}"
+        );
+
+        // 2. flex_curve shifts along the log-frequency axis with `bend`:
+        // passband sits above ~1.45 kHz at bend=0, so a -9 st bend brings
+        // the curve down onto the 1.24..1.34 kHz output band.
+        let high_band_curve = super::super::ModInputCurve::from_points(&[
+            [0.0, 0.0],
+            [0.62, 0.0],
+            [0.71, 0.5],
+            [0.95, 0.0],
+            [1.0, 0.0],
+        ])
+        .unwrap();
+        let mut shifted = patch();
+        shifted.low_hz = 1_240.0;
+        shifted.high_hz = 1_345.0;
+        shifted.filter_mix = 1.0;
+        shifted.bend = -9.0; // maps 2.2 kHz source -> ~1.31 kHz output
+        shifted.flex_curve = Some(high_band_curve);
+        let shifted_out = render(&source, &shifted, 8_192, sr, 1.0);
+        let shifted_rms = rms(&shifted_out[2_048..6_144]);
+        assert!(
+            shifted_rms > 0.05,
+            "shifted flex_curve must align with bend-shifted passband, got rms={shifted_rms}"
         );
     }
 }

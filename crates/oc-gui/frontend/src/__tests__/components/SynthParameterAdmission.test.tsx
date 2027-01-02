@@ -196,3 +196,209 @@ describe("synth discrete parameter admission", () => {
     expect(current.project.presets[0].params).toEqual([]);
   });
 });
+
+describe("authored OpenSynth parameter edits", () => {
+  const SCORE_ONLY_ERROR = "This operation edits a score. Use a clip document edit instead.";
+  let authoredSnapshot: ProjectSnapshot;
+  let stampCounter = 0;
+
+  function makeAuthoredPreset(params: [string, unknown][]): ProjectSnapshot {
+    const preset: PresetDef = {
+      ...PRESET,
+      name: "Tone",
+      params: params as PresetDef["params"],
+    };
+    const authoredParams = params.map(([key, val]) => {
+      const segments = key.split(".");
+      const authoredVal = typeof val === "object" && val !== null && "String" in val
+        ? { Text: (val as { String: string }).String }
+        : typeof val === "object" && val !== null && "Number" in val
+          ? { Number: (val as { Number: number }).Number }
+          : { Number: 0 };
+      return [{ SchemaPath: segments }, authoredVal];
+    });
+    const base = makeSnapshot({
+      groups: [],
+      markers: [],
+      presets: [preset],
+      tracks: [{ ...makeTrack("Synth", 0), preset: "Tone" }],
+    });
+    return {
+      ...base,
+      revision: 1,
+      document_start: 1,
+      content_epoch: 1,
+      save_epoch: 0,
+      parameter_target_stamp: `authored-stamp-${++stampCounter}` as ParameterTargetStamp,
+      authored: {
+        project: {
+          presets: [{
+            id: 1,
+            name: "Tone",
+            source: {
+              Device: {
+                kind: "Builtin",
+                plugin: "builtin.open_synth",
+                program: null,
+                file: null,
+                root_note: null,
+              },
+            },
+            params: authoredParams,
+            effects: [],
+          }],
+          clips: [],
+          tracks: [],
+        },
+        playback_gap: null,
+        dormant_hosted_automation: [],
+      } as unknown as ProjectSnapshot["authored"],
+    };
+  }
+
+  function applyAuthoredParams(updates: [string, string | null][]) {
+    const currentParams = new Map<string, unknown>(authoredSnapshot.project.presets[0].params);
+    for (const [key, raw] of updates) {
+      if (raw === null) {
+        currentParams.delete(key);
+      } else if (raw.startsWith("\"") && raw.endsWith("\"")) {
+        currentParams.set(key, { String: JSON.parse(raw) });
+      } else if (!Number.isNaN(Number(raw))) {
+        currentParams.set(key, { Number: Number(raw) });
+      } else {
+        currentParams.set(key, { String: raw });
+      }
+    }
+    const next = makeAuthoredPreset([...currentParams.entries()]);
+    authoredSnapshot = {
+      ...next,
+      revision: authoredSnapshot.revision + 1,
+      content_epoch: (authoredSnapshot.content_epoch ?? 0) + 1,
+    };
+    return authoredSnapshot;
+  }
+
+  function mountAuthored() {
+    return render(() => <OpenSynthEditor
+      preset={store.project.presets[0]}
+      setParam={(name, value, token) => store.setPresetParam("Tone", name, value, token)}
+      setParams={(params, replace, token) => store.setPresetParams("Tone", params, replace, token)}
+      macroLearn={(macro, control, token) => store.macroLearn("Tone", macro, control, token)}
+      loadPatch={(target, label, params, effects, token) => store.loadSynthPatch(target, label, params, effects, token)}
+      noteOn={async () => {}}
+      noteOff={async () => {}}
+      auditionPatch={async () => {}}
+      stopAudition={async () => {}}
+      auditioning={() => null}
+      auditionStatus={() => null}
+      libraryPatches={() => []}
+      libraryWarnings={() => []}
+      refreshLibrary={async () => null}
+      patchActions={{
+        rename: async () => null,
+        duplicate: async () => null,
+        saveAs: async () => null,
+        saveToLibrary: async () => null,
+        randomize: (token) => store.randomizePreset("Tone", token),
+      }}
+    />);
+  }
+
+  beforeEach(async () => {
+    stampCounter = 0;
+    authoredSnapshot = makeAuthoredPreset([
+      ["fx.count", { Number: 2 }],
+      ["fx.1.type", { String: "delay" }],
+      ["fx.1.time", { Number: 0.375 }],
+      ["fx.2.type", { String: "conv" }],
+      ["fx.2.ir_file", { String: "assets/Impulse.wav" }],
+    ]);
+    invokeMock.mockReset();
+    invokeMock.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === "scan_plugins") return [];
+      if (command === "get_project") return authoredSnapshot;
+      if (command === "get_transport_state") return TRANSPORT_STOPPED();
+      if (command === "get_undo_state") return { can_undo: true, can_redo: false };
+      if (command === "begin_parameter_gesture" || command === "end_owned_undo_gesture") {
+        throw new Error(SCORE_ONLY_ERROR);
+      }
+      if (command === "clip_edit_preset") {
+        const request = args?.request as { action: { kind: string; params?: [string, string | null][] } };
+        if (request.action.kind === "set_params" && request.action.params) {
+          applyAuthoredParams(request.action.params);
+        }
+        return authoredSnapshot;
+      }
+      if (command === "clip_macro_learn") {
+        return {
+          reply: authoredSnapshot,
+          result: { status: "bound", slot: 1, destination: 2, source: 1 },
+        };
+      }
+      return authoredSnapshot;
+    });
+    await store.initProject();
+  });
+
+  it("commits filter routing, FX route batch, IR clear, and macro learn via clip IPCs without score gestures", async () => {
+    mountAuthored();
+
+    // 1. Single discrete edit: Sound -> Filter -> Routing -> Reverse serial.
+    fireEvent.click(screen.getByRole("button", { name: "FILTER" }));
+    const routingOptions = await openMenu("filter.routing");
+    const reverseSerial = routingOptions.find((option) => /reverse serial/i.test(option.textContent ?? ""));
+    expect(reverseSerial).toBeTruthy();
+    fireEvent.click(reverseSerial!);
+    await vi.waitFor(() => expect(calls("clip_edit_preset")).toHaveLength(1));
+    expect(calls("clip_edit_preset")[0][1]).toMatchObject({
+      request: {
+        preset_name: "Tone",
+        action: { kind: "set_params", params: [["filter.routing", "2"]] },
+      },
+    });
+    expect(calls("begin_parameter_gesture")).toHaveLength(0);
+
+    // 2. Clear convolution impulse and add an FX modulation route (even as parameter_target_stamp rotates).
+    fireEvent.click(screen.getByRole("button", { name: "FX" }));
+    const clearIr = await screen.findByRole("button", { name: /clear/i });
+    fireEvent.click(clearIr);
+    await vi.waitFor(() => expect(calls("clip_edit_preset")).toHaveLength(2));
+    expect(calls("clip_edit_preset")[1][1]).toMatchObject({
+      request: {
+        preset_name: "Tone",
+        action: { kind: "set_params", params: [["fx.2.ir_file", null]] },
+      },
+    });
+
+    const addFxRoute = screen.getByRole("button", { name: /add fx route/i });
+    fireEvent.click(addFxRoute);
+    await vi.waitFor(() => expect(calls("clip_edit_preset")).toHaveLength(3));
+    expect(calls("clip_edit_preset")[2][1]).toMatchObject({
+      request: {
+        preset_name: "Tone",
+        action: {
+          kind: "set_params",
+          params: expect.arrayContaining([["fxmod.1.source", "0"], ["fxmod.1.fx_index", "0"]]),
+        },
+      },
+    });
+
+    // 3. Macro learn uses clip_macro_learn and never touches score gestures.
+    fireEvent.click(screen.getByRole("button", { name: "SOUND" }));
+    fireEvent.click(screen.getByRole("button", { name: "FILTER" }));
+    const learnButton = document.querySelector<HTMLButtonElement>("[data-learn-ui] button.synth-learn-toggle")
+      ?? document.querySelector<HTMLButtonElement>("[data-learn-ui] button")!;
+    fireEvent.click(learnButton);
+    const cutoff = document.querySelector<HTMLElement>('[data-param="filter.cutoff"]')!;
+    fireEvent.click(cutoff);
+    await vi.waitFor(() => expect(calls("clip_macro_learn")).toHaveLength(1));
+    expect(calls("clip_macro_learn")[0][1]).toMatchObject({
+      presetName: "Tone",
+      macroIndex: 1,
+      control: "filter.cutoff",
+    });
+    expect(calls("begin_parameter_gesture")).toHaveLength(0);
+    expect(calls("end_owned_undo_gesture")).toHaveLength(0);
+    expect(store.error()).toBeNull();
+  });
+});

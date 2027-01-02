@@ -594,6 +594,12 @@ fn device_params(
     plugin: Option<&str>,
 ) -> Result<Vec<(String, ParamValue)>> {
     budget.charge(values.len())?;
+    let is_open_synth = plugin == Some(oc_device_schema::synth::SYNTH_PLUGIN_ID);
+    let fx_slots = if is_open_synth {
+        synth_control::resolve_fx_slot_types(values)
+    } else {
+        [None; 16]
+    };
     values
         .iter()
         .map(|(k, v)| {
@@ -601,7 +607,7 @@ fn device_params(
                 return Err(gap(k.canonical_text(), PlaybackGap::ParameterValue));
             }
             let mut key = k.canonical_text();
-            if plugin == Some(oc_device_schema::synth::SYNTH_PLUGIN_ID) {
+            if is_open_synth {
                 synth_control::bind(&mut key);
             }
             budget.payload(key.len())?;
@@ -610,20 +616,29 @@ fn device_params(
             } else if let Value::Array(items) = v {
                 budget.payload(items.len())?;
             }
-            // Resolve catalogue labels through the same owner as validation.
-            // Textual metadata and loader-specific names (such as rack types)
-            // still travel verbatim.
-            let param = if plugin == Some(oc_device_schema::synth::SYNTH_PLUGIN_ID)
+            let control = if is_open_synth {
+                synth_control::SynthControl::for_preset_param(&key, &fx_slots)
+            } else {
+                None
+            };
+            // Resolve catalogue labels and dimensioned values (including rack
+            // slot parameters resolved against their active `fx.<slot>.type`)
+            // through the same owner as validation. Textual metadata and
+            // loader-specific names still travel verbatim.
+            let param = if is_open_synth
                 && matches!(v, Value::Text(_) | Value::Symbol(_))
-                && let Some(n) = synth_control::SynthControl::new(&key).and_then(|c| c.native(v))
+                && let Some(n) = control.as_ref().and_then(|c| c.native(v))
             {
                 ParamValue::Number(n)
-            } else if plugin == Some(oc_device_schema::synth::SYNTH_PLUGIN_ID)
+            } else if is_open_synth
                 && !matches!(v, Value::Text(_) | Value::Symbol(_) | Value::Array(_))
-                && (oc_device_schema::synth::numeric_domain(&key).is_some()
-                    || !matches!(v, Value::Number(_) | Value::Bool(_)))
+                && (control.is_some() || !matches!(v, Value::Number(_) | Value::Bool(_)))
             {
-                ParamValue::Number(patch::PatchControl::new(&key)?.native(v)?)
+                let native = control
+                    .as_ref()
+                    .and_then(|c| c.native(v))
+                    .ok_or_else(|| gap(&key, PlaybackGap::ParameterValue))?;
+                ParamValue::Number(native)
             } else {
                 value(v)?
             };

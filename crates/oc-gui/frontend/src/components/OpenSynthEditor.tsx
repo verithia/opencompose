@@ -717,7 +717,7 @@ export function OpenSynthEditor(props: {
     return pending;
   };
   const mutateOwned = async (
-    action: (token: UndoGestureToken) => Promise<string | null>,
+    action: (token?: UndoGestureToken) => Promise<string | null>,
     admitted: () => boolean = () => true,
     owner: ParameterRequestOwner = store.parameterRequestOwner(),
   ): Promise<string | null> => {
@@ -725,7 +725,13 @@ export function OpenSynthEditor(props: {
     try {
       return await mutate(async () => {
         await written;
-        if (!ownsCurrentPreset() || !owner() || !admitted()) return null;
+        if (!ownsCurrentPreset() || !admitted()) return null;
+        // Authored clip projects commit through scoped clip IPCs with their own
+        // atomic undo step; `begin_parameter_gesture` is a score-only command.
+        if (store.authored()) {
+          return await action(undefined);
+        }
+        if (!owner()) return null;
         const token = await beginParameterGesture("preset", owner.requireStamp());
         try {
           if (!ownsCurrentPreset() || !owner() || !admitted()) return null;
@@ -1187,7 +1193,11 @@ export function OpenSynthEditor(props: {
       const written = endAutomationWrite();
       const learned = await mutate(async () => {
         await written;
-        if (!ownsCurrentPreset() || !owner()) return undefined;
+        if (!ownsCurrentPreset()) return undefined;
+        if (store.authored()) {
+          return await props.macroLearn(macro, key, undefined);
+        }
+        if (!owner()) return undefined;
         const token = await beginParameterGesture("preset", owner.requireStamp());
         try {
           if (!ownsCurrentPreset() || !owner()) return undefined;

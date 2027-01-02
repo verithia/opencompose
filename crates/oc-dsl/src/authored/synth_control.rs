@@ -97,6 +97,33 @@ pub(super) fn bind(key: &mut String) -> bool {
     true
 }
 
+/// Resolve the active FX module type declared on each rack slot `fx.1..=16.type`.
+pub(super) fn resolve_fx_slot_types(
+    params: &[(ParameterIdentity, Value)],
+) -> [Option<&'static synth::FxTypeSpec>; 16] {
+    let mut slots = [None; 16];
+    for (parameter, value) in params {
+        let key = parameter.canonical_text();
+        if let Some((slot, "type")) = synth::parse_fx_key(&key) {
+            let spec = match value {
+                Value::Text(label) | Value::Symbol(label) => {
+                    synth::find_fx_type(label).or_else(|| {
+                        SynthControl::new(&key)
+                            .and_then(|c| c.native(value))
+                            .and_then(|n| synth::synth_catalog().fx_types.get(n.round() as usize))
+                    })
+                }
+                Value::Number(n) if n.is_finite() && *n >= 0.0 => {
+                    synth::synth_catalog().fx_types.get(n.round() as usize)
+                }
+                _ => None,
+            };
+            slots[slot - 1] = spec;
+        }
+    }
+    slots
+}
+
 pub(super) struct SynthControl {
     pub domain: SynthNumericDomain,
     unit: SynthUnit,
@@ -126,6 +153,38 @@ impl SynthControl {
             options: enum_id
                 .and_then(synth::find_enum)
                 .map_or(&[], |enumeration| enumeration.options),
+        })
+    }
+
+    /// Resolve a preset parameter against static synth controls and, for
+    /// concrete rack keys `fx.<slot>.<field>`, the slot's declared FX type.
+    pub fn for_preset_param(
+        name: &str,
+        fx_slots: &[Option<&'static synth::FxTypeSpec>; 16],
+    ) -> Option<Self> {
+        Self::new(name).or_else(|| {
+            let (slot, field) = synth::parse_fx_key(name)?;
+            let fx_type = fx_slots.get(slot.checked_sub(1)?).copied().flatten()?;
+            Self::for_fx_param(fx_type, field)
+        })
+    }
+
+    /// Build a control for one numeric, boolean, or enum FX module parameter.
+    pub fn for_fx_param(fx_type: &'static synth::FxTypeSpec, field: &str) -> Option<Self> {
+        let spec = synth::find_fx_param(fx_type.id, field)?;
+        if spec.kind == SynthValueKind::String {
+            return None;
+        }
+        Some(Self {
+            domain: SynthNumericDomain {
+                min: spec.min,
+                max: spec.max,
+                default: spec.default,
+            },
+            unit: spec.unit,
+            kind: spec.kind,
+            status: fx_type.status,
+            options: spec.options,
         })
     }
 
@@ -162,6 +221,8 @@ impl SynthControl {
         };
         if self.kind == SynthValueKind::Array {
             format!("a list of 1 to 256 numbers, each from {min} to {max}")
+        } else if self.unit == SynthUnit::Percent {
+            range
         } else {
             format!("{range}, or a percentage from 0% to 100%")
         }
@@ -193,6 +254,9 @@ impl SynthControl {
     // The general score adapter converts both pitch spellings to cents.
     // Keep the authored dimension until we know the patch's storage unit.
     pub fn native(&self, value: &Value) -> Option<f64> {
+        if self.kind == SynthValueKind::Array {
+            return None;
+        }
         let native = match (self.unit, value) {
             (_, Value::Number(n)) => *n,
             (_, Value::Text(label) | Value::Symbol(label)) if !self.options.is_empty() => {
@@ -206,6 +270,7 @@ impl SynthControl {
                     matching.next().is_none().then_some(first.id as f64)
                 })?
             }
+            (SynthUnit::Percent, Value::Level(Level::Percent(n))) => *n,
             (_, Value::Level(Level::Percent(n))) if (0.0..=100.0).contains(n) => {
                 self.domain.denormalize_linear(*n / 100.)?
             }
@@ -217,6 +282,7 @@ impl SynthControl {
             (SynthUnit::Hz, Value::Kilohertz(n)) => *n * 1000.,
             (SynthUnit::Seconds, Value::Seconds(t)) => t.to_f64(),
             (SynthUnit::Ms, Value::Seconds(t)) => t.to_f64() * 1000.,
+            (SynthUnit::Ratio, Value::Ratio(a, b)) if *b > 0.0 => *a / *b,
             (SynthUnit::Cents, Value::Semitones(n)) => {
                 BendInterval::from_semitones(*n).point().as_f64()?
             }

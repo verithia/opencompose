@@ -877,4 +877,194 @@ mod tests {
             MacroLearnStatus::Unsupported
         );
     }
+
+    #[tokio::test]
+    async fn authored_opensynth_single_batch_clear_and_lfo_edits_save_undo_redo_and_reopen() {
+        let source = r#"@ocp "0.1.0"
+
+@project "Playable Authored Synth"
+  tempo: 120
+  time_signature: 4/4
+
+@preset Tone | source: builtin, plugin: "builtin.open_synth"
+  params: {osc.a.waveform: 1, filter.cutoff: 1200Hz, lfo.shape: 1, lfo.shape.points: 5, lfo.shape.x: [0, 0.25, 0.5, 0.75, 1], lfo.shape.y: [0, 0.75, 1, 0.35, 0], lfo.shape.curve: [0.5, 0.5, 0.5, 0.5, 0.5], fx.count: 2, fx.1.type: delay, fx.1.mix: 0.2, fx.1.time: 0.375, fx.2.type: conv, fx.2.mix: 0.1, fx.2.ir_file: "assets/Impulse.wav"}
+
+@clip Note
+  - tone | preset: Tone
+    @0 C4 h mp
+
+@track "Synth"
+  clip: Note [1:1 - 2:1]
+"#;
+        let (dir, state, base) = open_state(source);
+        let param_of = |name: &str| -> Option<Value> {
+            let inner = state.lock_inner();
+            let preset = inner
+                .authored
+                .as_ref()
+                .expect("authored document")
+                .project
+                .presets
+                .iter()
+                .find(|p| p.name == "Tone")
+                .expect("Tone preset");
+            preset
+                .params
+                .iter()
+                .find(|(key, _)| key.canonical_text() == name)
+                .map(|(_, value)| value.clone())
+        };
+
+        // 1. Atomic single edit: filter.routing = Reverse serial (2).
+        apply(
+            &state,
+            Request {
+                base,
+                preset_name: "Tone".into(),
+                action: Action::SetParams {
+                    params: vec![("filter.routing".into(), Some("2".into()))],
+                    replace_synth: false,
+                    effects: None,
+                    patch_label: None,
+                },
+            },
+        )
+        .await
+        .expect("set filter.routing");
+        assert_eq!(param_of("filter.routing"), Some(Value::Number(2.0)));
+
+        // 2. Batch edit: add FX modulation route 1.
+        let base = Base::capture(&state.lock_inner());
+        apply(
+            &state,
+            Request {
+                base,
+                preset_name: "Tone".into(),
+                action: Action::SetParams {
+                    params: vec![
+                        ("fxmod.1.source".into(), Some("0".into())),
+                        ("fxmod.1.fx_index".into(), Some("0".into())),
+                        ("fxmod.1.parameter".into(), Some("1".into())),
+                        ("fxmod.1.amount".into(), Some("0.5".into())),
+                        ("fxmod.1.bipolar".into(), Some("0".into())),
+                    ],
+                    replace_synth: false,
+                    effects: None,
+                    patch_label: None,
+                },
+            },
+        )
+        .await
+        .expect("add fxmod route");
+        assert_eq!(param_of("fxmod.1.amount"), Some(Value::Number(0.5)));
+
+        // 3. Clear convolution impulse file.
+        let base = Base::capture(&state.lock_inner());
+        apply(
+            &state,
+            Request {
+                base,
+                preset_name: "Tone".into(),
+                action: Action::SetParams {
+                    params: vec![("fx.2.ir_file".into(), None)],
+                    replace_synth: false,
+                    effects: None,
+                    patch_label: None,
+                },
+            },
+        )
+        .await
+        .expect("clear fx.2.ir_file");
+        assert_eq!(param_of("fx.2.ir_file"), None);
+
+        // 4. Batch LFO curve preset edit (Triangle: 3 points + arrays).
+        let base = Base::capture(&state.lock_inner());
+        apply(
+            &state,
+            Request {
+                base,
+                preset_name: "Tone".into(),
+                action: Action::SetParams {
+                    params: vec![
+                        ("lfo.shape".into(), Some("1".into())),
+                        ("lfo.shape.points".into(), Some("3".into())),
+                        ("lfo.shape.x".into(), Some("[0, 0.5, 1]".into())),
+                        ("lfo.shape.y".into(), Some("[0, 1, 0]".into())),
+                        ("lfo.shape.curve".into(), Some("[0.5, 0.5, 0.5]".into())),
+                    ],
+                    replace_synth: false,
+                    effects: None,
+                    patch_label: None,
+                },
+            },
+        )
+        .await
+        .expect("apply triangle LFO batch");
+        assert_eq!(param_of("lfo.shape.points"), Some(Value::Number(3.0)));
+        assert_eq!(
+            param_of("lfo.shape.x"),
+            Some(Value::Array(vec![0.0, 0.5, 1.0]))
+        );
+
+        // Save to disk and verify reopening parses cleanly with zero playback gap and exact params.
+        let saved_path = dir.path().join("saved-opensynth.ocp");
+        let saved_source = state.lock_inner().dsl_source.clone();
+        std::fs::write(&saved_path, &saved_source).expect("write saved ocp");
+        let reopened = Candidate::parse(std::fs::read_to_string(&saved_path).expect("read ocp"))
+            .expect("reopen saved ocp");
+        assert!(
+            reopened.document.playback_gap.is_none(),
+            "reopened document must stay playable: {:?}",
+            reopened.document.playback_gap
+        );
+        let reopened_tone = reopened
+            .document
+            .project
+            .presets
+            .iter()
+            .find(|p| p.name == "Tone")
+            .expect("reopened Tone preset");
+        let reopened_param = |name: &str| {
+            reopened_tone
+                .params
+                .iter()
+                .find(|(key, _)| key.canonical_text() == name)
+                .map(|(_, value)| value.clone())
+        };
+        assert_eq!(reopened_param("filter.routing"), Some(Value::Number(2.0)));
+        assert_eq!(reopened_param("fxmod.1.amount"), Some(Value::Number(0.5)));
+        assert_eq!(reopened_param("fx.2.ir_file"), None);
+        assert_eq!(reopened_param("lfo.shape.points"), Some(Value::Number(3.0)));
+        assert_eq!(
+            reopened_param("lfo.shape.y"),
+            Some(Value::Array(vec![0.0, 1.0, 0.0]))
+        );
+
+        // Undo all four atomic steps one by one, then Redo back to the final state.
+        state.lock_inner().undo_step().expect("undo LFO batch");
+        assert_eq!(param_of("lfo.shape.points"), Some(Value::Number(5.0)));
+        assert_eq!(param_of("fx.2.ir_file"), None);
+
+        state.lock_inner().undo_step().expect("undo IR clear");
+        assert_eq!(
+            param_of("fx.2.ir_file"),
+            Some(Value::Text("assets/Impulse.wav".into()))
+        );
+        assert_eq!(param_of("fxmod.1.amount"), Some(Value::Number(0.5)));
+
+        state.lock_inner().undo_step().expect("undo fxmod batch");
+        assert_eq!(param_of("fxmod.1.amount"), None);
+        assert_eq!(param_of("filter.routing"), Some(Value::Number(2.0)));
+
+        state.lock_inner().undo_step().expect("undo filter.routing");
+        assert_eq!(param_of("filter.routing"), None);
+
+        for _ in 0..4 {
+            state.lock_inner().redo_step().expect("redo step");
+        }
+        assert_eq!(param_of("filter.routing"), Some(Value::Number(2.0)));
+        assert_eq!(param_of("fxmod.1.amount"), Some(Value::Number(0.5)));
+        assert_eq!(param_of("fx.2.ir_file"), None);
+        assert_eq!(param_of("lfo.shape.points"), Some(Value::Number(3.0)));
+    }
 }

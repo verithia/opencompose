@@ -3806,10 +3806,16 @@ fn mod_destination(module: &str, instance: i64, parameter: &str) -> Option<ModDe
             _ => None,
         },
         "SpectralOsc" => match parameter {
-            "kParamWarp" | "kParamWarp2" => match instance {
+            "kParamWarp" => match instance {
                 0 => Some(ModDestination::SourceMorphA),
                 1 => Some(ModDestination::SourceMorphB),
                 2 => Some(ModDestination::SourceMorphC),
+                _ => None,
+            },
+            "kParamWarp2" => match instance {
+                0 => Some(ModDestination::Warp2AmountA),
+                1 => Some(ModDestination::Warp2AmountB),
+                2 => Some(ModDestination::Warp2AmountC),
                 _ => None,
             },
             "kParamSpecFltShift" => match instance {
@@ -10476,8 +10482,12 @@ mod tests {
             Some(ModDestination::SourceDensityB)
         );
         assert_eq!(
-            mod_destination("SpectralOsc", 2, "kParamWarp2"),
+            mod_destination("SpectralOsc", 2, "kParamWarp"),
             Some(ModDestination::SourceMorphC)
+        );
+        assert_eq!(
+            mod_destination("SpectralOsc", 2, "kParamWarp2"),
+            Some(ModDestination::Warp2AmountC)
         );
         assert_eq!(
             mod_destination("SpectralOsc", 0, "kParamSpecFltShift"),
