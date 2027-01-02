@@ -23,7 +23,7 @@ import { recoveryStore } from "./recovery";
 import { admitWorkspaceView, captureDocumentDrafts, documentWritePending, type DraftReader, hasClipDraft, hasDocumentDraft, hasTerminalDraft, holdDocumentWrite, workspaceEpoch } from "./documentAdmission";
 import { i18n } from "./i18n";
 import { gainEnvelopeWindow } from "./gainEnvelopeWindow";
-import { effectTypeToString, paramValueToRawString, type AuthoredPresetRaw } from "../utils/authoredAdapters";
+import { authoredPresetsToDefs, effectTypeToString, paramValueToRawString, type AuthoredPresetRaw } from "../utils/authoredAdapters";
 import { createMixerActions } from "./mixerActions";
 import { createNotesActions } from "./notesActions";
 import { createPlaybackStore } from "./playbackStore";
@@ -2958,8 +2958,12 @@ async function setAudioTakeMute(track: string, take: number, muted: boolean) {
 
 async function openSynthNoteOn(presetName: string, note: number) {
   try {
-    const preset = project.presets.find(preset => preset.name === presetName);
-    if (preset?.plugin === "builtin.open_synth") await playDryKey(presetName, note);
+    const preset = authored()
+      ? authoredPresetsToDefs(authored()).find(p => p.name === presetName)
+      : project.presets.find(p => p.name === presetName);
+    const isOpenSynth = preset?.plugin === "builtin.open_synth"
+      || (preset?.source === "builtin" && preset.plugin == null);
+    if (isOpenSynth) await playDryKey(presetName, note);
     else await api.openSynthNoteOn(presetName, note);
   } catch (e) { setError(String(e)); }
 }

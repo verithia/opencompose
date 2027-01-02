@@ -2,10 +2,11 @@
 use super::{
     Issue, MacroLearnResult, MacroLearnStatus, ParameterIdentity, PresetDefinition, Value,
     authored_to_param_value, is_opensynth_preset, param_identity, param_value_to_authored,
-    upsert_param,
+    upsert_opensynth_param, upsert_param,
 };
 use oc_synth::synth::{
-    MAX_MOD_ROUTES, macro_mod_source, mod_source_value, random::randomize_params,
+    MAX_MOD_ROUTES, macro_mod_source, mod_destination_value, mod_source_value,
+    random::randomize_params,
 };
 
 type PresetParams = Vec<(ParameterIdentity, Value)>;
@@ -20,17 +21,24 @@ pub(crate) fn randomized_preset_params(
             "Randomisation requires an OpenSynth preset.",
         ));
     }
-    let current: Vec<_> = preset
-        .params
-        .iter()
-        .filter_map(|(key, value)| {
-            authored_to_param_value(value).map(|value| (key.canonical_text(), value))
-        })
-        .collect();
-    randomize_params(&current, seed)
-        .into_iter()
-        .map(|(key, value)| Ok((param_identity(&key)?, param_value_to_authored(&value)?)))
-        .collect()
+    let current = preset.playback_parameters().unwrap_or_else(|_| {
+        preset
+            .params
+            .iter()
+            .filter_map(|(key, value)| {
+                authored_to_param_value(value).map(|value| (key.canonical_text(), value))
+            })
+            .collect()
+    });
+    let mut out = Vec::new();
+    for (key, value) in randomize_params(&current, seed) {
+        upsert_opensynth_param(
+            &mut out,
+            param_identity(&key)?,
+            param_value_to_authored(&value)?,
+        );
+    }
+    Ok(out)
 }
 
 pub(crate) struct PresetMacroLearn {
@@ -42,6 +50,7 @@ pub(crate) fn macro_learn_preset_params(
     preset: &PresetDefinition,
     macro_index: usize,
     control: &str,
+    root: Option<&std::path::Path>,
 ) -> Result<PresetMacroLearn, Issue> {
     if !is_opensynth_preset(preset) {
         return Err(Issue::refusal(
@@ -70,7 +79,25 @@ pub(crate) fn macro_learn_preset_params(
             },
         });
     };
-    let routes = modulation_routes(&preset.params);
+    let mut routes = modulation_routes(&preset.params);
+    let mut inherited_active = [false; MAX_MOD_ROUTES];
+    if preset.declares_synth_patch()
+        && let Ok(playback_params) = preset.playback_parameters()
+        && let Ok(loaded) = crate::live_synth::patch(&playback_params, root)
+    {
+        for (index, route) in loaded.mod_routes.iter().enumerate().take(MAX_MOD_ROUTES) {
+            if route.amount.abs() >= 0.0001 {
+                inherited_active[index] = true;
+                if !routes[index].has_params {
+                    routes[index].source = Some(usize::from(mod_source_value(route.source)));
+                    routes[index].destination =
+                        mod_destination_value(route.destination).map(usize::from);
+                    routes[index].amount = Some(route.amount);
+                    routes[index].has_params = true;
+                }
+            }
+        }
+    }
     let existing = routes.iter().position(|route| {
         route.source.unwrap_or(0) == source
             && route.destination.unwrap_or(0) == destination
@@ -82,7 +109,17 @@ pub(crate) fn macro_learn_preset_params(
     let (status, slot, params) = if let Some(index) = existing {
         let slot = index + 1;
         let mut params = preset.params.clone();
-        clear_mod_slot(&mut params, slot);
+        if inherited_active[index] {
+            // Mute an inherited route explicitly instead of deleting the override,
+            // otherwise the state file's route would reappear on load.
+            upsert_opensynth_param(
+                &mut params,
+                param_identity(&format!("mod.{slot}.amount"))?,
+                Value::Number(0.0),
+            );
+        } else {
+            clear_mod_slot(&mut params, slot);
+        }
         (MacroLearnStatus::Unbound, Some(slot), Some(params))
     } else if let Some(index) = free {
         let slot = index + 1;
@@ -120,12 +157,20 @@ struct ModSlotState {
     has_params: bool,
 }
 
+fn parse_mod_slot(text: &str) -> Option<usize> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<usize>()
+        .ok()
+        .filter(|slot| (1..=MAX_MOD_ROUTES).contains(slot))
+}
+
 fn clear_mod_slot(params: &mut PresetParams, slot: usize) {
-    let slot_text = slot.to_string();
     params.retain(|(key, _)| {
         !matches!(
             key.schema_path(),
-            Some([kind, index, _]) if kind == "mod" && index == &slot_text
+            Some([kind, index, _]) if kind == "mod" && parse_mod_slot(index) == Some(slot)
         )
     });
 }
@@ -169,15 +214,10 @@ fn modulation_routes(params: &[(ParameterIdentity, Value)]) -> [ModSlotState; MA
         let Some([kind, slot, field]) = key.schema_path() else {
             continue;
         };
-        if kind != "mod" || slot.starts_with('0') || !slot.bytes().all(|b| b.is_ascii_digit()) {
+        let Some(slot) = (kind == "mod").then(|| parse_mod_slot(slot)).flatten() else {
             continue;
-        }
-        let Some(route) = slot
-            .parse::<usize>()
-            .ok()
-            .and_then(|slot| slot.checked_sub(1))
-            .and_then(|index| routes.get_mut(index))
-        else {
+        };
+        let Some(route) = slot.checked_sub(1).and_then(|index| routes.get_mut(index)) else {
             continue;
         };
         route.has_params = true;
@@ -216,7 +256,7 @@ mod tests {
             ));
         }
         let control = "filter.cutoff";
-        let full = macro_learn_preset_params(&preset, 1, control).unwrap();
+        let full = macro_learn_preset_params(&preset, 1, control, None).unwrap();
         assert_eq!(full.result.status, MacroLearnStatus::Full);
         assert!(full.params.is_none());
 
@@ -234,7 +274,7 @@ mod tests {
             let key = param_identity(&format!("mod.{slot}.{field}")).unwrap();
             upsert_param(&mut preset.params, key, value);
         }
-        let learned = macro_learn_preset_params(&preset, 1, control).unwrap();
+        let learned = macro_learn_preset_params(&preset, 1, control, None).unwrap();
         assert_eq!(learned.result.status, MacroLearnStatus::Unbound);
         assert_eq!(learned.result.slot, Some(slot));
         assert_eq!(learned.params.unwrap(), preset.params[..slot - 1]);
@@ -269,7 +309,7 @@ mod tests {
 
         // Macro 1 -> filter.cutoff must NOT overwrite active slot 1 (0, 0) and
         // must NOT falsely unbind zeroed slot 2; it should reuse slot 2 cleanly.
-        let bound = macro_learn_preset_params(&preset, 1, "filter.cutoff").unwrap();
+        let bound = macro_learn_preset_params(&preset, 1, "filter.cutoff", None).unwrap();
         assert_eq!(bound.result.status, MacroLearnStatus::Bound);
         assert_eq!(bound.result.slot, Some(2));
         let next_params = bound.params.expect("bound params");
@@ -289,7 +329,7 @@ mod tests {
 
         // Macro 2 -> filter.cutoff matches symbolic slot 3 and unbinds it.
         preset.params = next_params;
-        let unbound = macro_learn_preset_params(&preset, 2, "filter.cutoff").unwrap();
+        let unbound = macro_learn_preset_params(&preset, 2, "filter.cutoff", None).unwrap();
         assert_eq!(unbound.result.status, MacroLearnStatus::Unbound);
         assert_eq!(unbound.result.slot, Some(3));
         assert!(

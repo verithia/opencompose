@@ -47,7 +47,28 @@ fn validate_fx_spec_value(
             "Invalid OpenSynth FX parameter '{key}': expected {expected}; received {value:?}. Use devices_catalog with instrument builtin.open_synth and group 'fx' for the authoritative schema."
         )
     };
-    let number = physical_number(value, spec.unit, spec.kind).ok_or_else(error)?;
+    let number = match (spec.unit, value) {
+        (unit, ParamValue::Percentage(percent))
+            if unit != SynthUnit::Percent && (0.0..=100.0).contains(percent) =>
+        {
+            spec.min + (*percent / 100.0) * (spec.max - spec.min)
+        }
+        (SynthUnit::Semitones, ParamValue::Cents(cents)) if cents.is_finite() => *cents / 100.0,
+        (_, ParamValue::String(label)) if !spec.options.is_empty() => {
+            let trimmed = label.trim();
+            trimmed
+                .parse::<f64>()
+                .ok()
+                .or_else(|| {
+                    spec.options
+                        .iter()
+                        .find(|option| option.label.eq_ignore_ascii_case(trimmed))
+                        .map(|option| option.id as f64)
+                })
+                .ok_or_else(error)?
+        }
+        _ => physical_number(value, spec.unit, spec.kind).ok_or_else(error)?,
+    };
     if !number.is_finite() || number < spec.min || number > spec.max {
         return Err(error());
     }

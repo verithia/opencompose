@@ -553,13 +553,24 @@ function ParamControl(props: {
   let disposed = false;
 
   function captureTarget(): ParameterRequestOwner {
-    const ownsDocument = store.parameterRequestOwner();
     const target = props.target;
     const index = props.index;
     const parameter = props.param.id;
     const type = JSON.stringify(props.effect.effect_type);
-    return withParameterTarget(ownsDocument, () => !disposed && props.target === target && props.index === index
-      && props.param.id === parameter && JSON.stringify(props.effect.effect_type) === type);
+    const sameTarget = () => !disposed && props.target === target && props.index === index
+      && props.param.id === parameter && JSON.stringify(props.effect.effect_type) === type;
+    if (store.authored()) {
+      const generation = store.documentIdentity().generation;
+      const owns = () => Boolean(store.authored())
+        && store.documentIdentity().generation === generation
+        && sameTarget();
+      return Object.assign(owns, {
+        expectedStamp: null,
+        requireStamp: () => { throw new Error(i18n.t("synth.ui.ownerChanged")); },
+      });
+    }
+    const ownsDocument = store.parameterRequestOwner();
+    return withParameterTarget(ownsDocument, sameTarget);
   }
 
   /** Bar numerator a sampled quarter is read against. */
@@ -570,6 +581,7 @@ function ParamControl(props: {
 
   /** The write surface for this control; null when it has no automation lane. */
   const writeSurface = (): AutomationWriteSurface | null => {
+    if (store.authored()) return null;
     const target = writeTarget();
     if (!target.available) return null;
     const param = props.param;
@@ -601,7 +613,7 @@ function ParamControl(props: {
    * ordinary edit and shows the device schema's reason instead.
    */
   function captureWrite(owns = captureTarget()): () => OwnedWrite | null {
-    const armed = automationWriteArmed();
+    const armed = !store.authored() && automationWriteArmed();
     const surface = armed ? writeSurface() : null;
     const target = armed && !surface ? writeTarget() : null;
     return () => {
@@ -637,6 +649,7 @@ function ParamControl(props: {
 
   /** The lane on this owner that drives this parameter, if one targets it. */
   const lane = (): string | null => {
+    if (store.authored()) return null;
     const address = `fx${props.index + 1}`;
     const type = canonicalDeviceId(props.device.id).replaceAll("-", "_");
     const found = ownerAutomationLanes(store.project, props.target).find((entry) => {
@@ -685,7 +698,7 @@ function ParamControl(props: {
     if (!isCurrent()) return;
     const clamped = clampParam(props.param, next);
     setDraft(clamped);
-    if (!ordinary && automationWriteArmed()) {
+    if (!ordinary && !store.authored() && automationWriteArmed()) {
       const surface = writeSurface();
       const handle = surface ? openAutomationWrite(surface) : null;
       if (handle) {
@@ -759,6 +772,15 @@ function ParamControl(props: {
 
   let latestTouch: object | null = null;
   function captureTouch(initial: number, owns: ParameterRequestOwner): () => TouchSession {
+    if (store.authored()) {
+      return () => ({
+        accepted: Promise.resolve(false),
+        update() {},
+        end() {},
+        isEngaged: () => false,
+        onRetired() {},
+      });
+    }
     const target = props.target;
     const index = props.index;
     const parameter = props.param.id;
@@ -1474,9 +1496,21 @@ function TimeViz(props: {
     const type = JSON.stringify(props.effect.effect_type);
     const device = props.device.id;
     const definition = findParam(props.device, "mix");
-    const owner = withParameterTarget(store.parameterRequestOwner(), () => !disposed
+    const sameMixTarget = () => !disposed
       && props.target === target && props.index === index && props.device.id === device
-      && JSON.stringify(props.effect.effect_type) === type);
+      && JSON.stringify(props.effect.effect_type) === type;
+    const owner: ParameterRequestOwner = store.authored()
+      ? (() => {
+          const generation = store.documentIdentity().generation;
+          const owns = () => Boolean(store.authored())
+            && store.documentIdentity().generation === generation
+            && sameMixTarget();
+          return Object.assign(owns, {
+            expectedStamp: null,
+            requireStamp: () => { throw new Error(i18n.t("synth.ui.ownerChanged")); },
+          });
+        })()
+      : withParameterTarget(store.parameterRequestOwner(), sameMixTarget);
     latestMixOwner = owner;
     return (next: number) => {
       if (!definition || !owner()) {

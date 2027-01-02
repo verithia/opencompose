@@ -386,18 +386,14 @@ impl<'a> Context<'a> {
                                 .map(|advisory| advisory.finding(key));
                             None
                         }
-                    } else if preset.declares_synth_patch()
-                        && synth_control::SynthControl::accepts_deferred_fx_assignment(
-                            key, value, slots,
-                        ) == Some(false)
-                    {
-                        Some((
-                            ValueDomain::Synth,
-                            synth_control::SynthControl::deferred_fx_expectation(key),
-                            key.clone(),
-                        ))
                     } else {
-                        None
+                        synth_control::SynthControl::invalid_fx_assignment(
+                            key,
+                            value,
+                            slots,
+                            preset.declares_synth_patch(),
+                        )
+                        .map(|expected| (ValueDomain::Synth, expected, key.clone()))
                     }
                 }
                 CanonicalParameter::Hosted(_) if !values::ValueRule::Hosted.accepts(value) => {

@@ -3,6 +3,8 @@ import { cleanup, fireEvent, render, screen } from "@solidjs/testing-library";
 import { synthPointer } from "../helpers/synthRange";
 import { OpenSynthEditor } from "../../components/OpenSynthEditor";
 import { PresetEditor } from "../../components/PresetEditor";
+import { authoredPresetsToDefs, authoredPresetToDef } from "../../utils/authoredAdapters";
+import { decodeExactDecimal } from "../../utils/clipRows";
 import { store } from "../../stores/project";
 import { resetAutomationWriteForTests, setAutomationWriteArmed } from "../../stores/automationWrite";
 import type { ParameterTargetStamp, PresetDef, ProjectSnapshot } from "../../types/project";
@@ -541,5 +543,165 @@ describe("authored OpenSynth parameter edits", () => {
     await vi.waitFor(() => {
       expect(document.body.textContent).toContain("Hook · Lead");
     });
+  });
+
+  it("decodes Rust ExactDecimal Seconds wire payloads for Amp ADSR, FX time, and rack reorder", async () => {
+    authoredSnapshot = {
+      ...makeAuthoredPreset([]),
+      authored: {
+        project: {
+          presets: [{
+            id: 1,
+            name: "Tone",
+            source: {
+              Device: {
+                kind: "Builtin",
+                plugin: "builtin.open_synth",
+                program: null,
+                file: null,
+                root_note: null,
+              },
+            },
+            params: [
+              [{ SchemaPath: ["amp", "attack"] }, { Seconds: { mantissa: 12, scale: 2 } }],
+              [{ SchemaPath: ["amp", "decay"] }, { Seconds: { exact_mantissa: "400", scale: 3 } }],
+              [{ SchemaPath: ["amp", "release"] }, { Seconds: { mantissa: 35, scale: 2 } }],
+              [{ SchemaPath: ["fx", "count"] }, { Number: 2 }],
+              [{ SchemaPath: ["fx", "1", "type"] }, { Symbol: "delay" }],
+              [{ SchemaPath: ["fx", "1", "time"] }, { Seconds: { mantissa: 375, scale: 3 } }],
+              [{ SchemaPath: ["fx", "2", "type"] }, { Symbol: "conv" }],
+              [{ SchemaPath: ["fx", "2", "ir_file"] }, { Text: "assets/Impulse.wav" }],
+            ],
+            effects: [],
+          }],
+          clips: [],
+          tracks: [],
+        },
+        playback_gap: null,
+        dormant_hosted_automation: [],
+      } as unknown as ProjectSnapshot["authored"],
+    };
+    await store.initProject();
+
+    render(() => <OpenSynthEditor
+      preset={authoredPresetsToDefs(store.authored())[0]}
+      setParam={(name, value, token) => store.setPresetParam("Tone", name, value, token)}
+      setParams={(params, replace, token) => store.setPresetParams("Tone", params, replace, token)}
+      macroLearn={(macro, control, token) => store.macroLearn("Tone", macro, control, token)}
+      loadPatch={(target, label, params, effects, token) => store.loadSynthPatch(target, label, params, effects, token)}
+      noteOn={async () => {}}
+      noteOff={async () => {}}
+      auditionPatch={async () => {}}
+      stopAudition={async () => {}}
+      auditioning={() => null}
+      auditionStatus={() => null}
+      libraryPatches={() => []}
+      libraryWarnings={() => []}
+      refreshLibrary={async () => null}
+      patchActions={{
+        rename: async () => null,
+        duplicate: async () => null,
+        saveAs: async () => null,
+        saveToLibrary: async () => null,
+        randomize: (token) => store.randomizePreset("Tone", token),
+      }}
+    />);
+
+    // Sound -> Amp shows decoded 120ms / 400ms / 350ms rather than catalog defaults.
+    fireEvent.click(screen.getByRole("button", { name: "AMP" }));
+    expect(document.querySelector('[data-param="amp.attack"] .synth-param-value')?.textContent).toContain("120");
+    expect(document.querySelector('[data-param="amp.decay"] .synth-param-value')?.textContent).toContain("400");
+    expect(document.querySelector('[data-param="amp.release"] .synth-param-value')?.textContent).toContain("350");
+
+    // FX view shows Delay at 0.375 s; moving Delay down deletes fx.1.time and writes fx.2.time: "0.375s".
+    fireEvent.click(screen.getByRole("button", { name: "FX" }));
+    expect(document.querySelector('[data-param="fx.1.time"] output')?.textContent).toContain("0.375");
+    const moveDown = document.querySelectorAll<HTMLButtonElement>(".synth-fx-module .synth-fx-module-actions button")[1]!;
+    fireEvent.click(moveDown);
+    await vi.waitFor(() => expect(calls("clip_edit_preset")).toHaveLength(1));
+    const batch = (calls("clip_edit_preset")[0][1] as { request: { action: { params: [string, string | null][] } } })
+      .request.action.params;
+    expect(batch).toContainEqual(["fx.1.time", null]);
+    expect(batch).toContainEqual(["fx.2.time", "0.375s"]);
+    expect(batch).toContainEqual(["fx.1.type", "conv"]);
+    expect(batch).toContainEqual(["fx.2.type", "delay"]);
+  });
+
+  it("inspects inherited state-file FX racks, locks destructive edits while pending, and decodes aliases and fxmod percentages", async () => {
+    let resolveInspect!: (slots: unknown) => void;
+    const inspectPromise = new Promise(resolve => { resolveInspect = resolve; });
+    const baseImpl = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === "inspect_synth_fx_rack") return inspectPromise;
+      return baseImpl(command, args);
+    });
+
+    authoredSnapshot = makeAuthoredPreset([
+      ["open_synth_state_file", { String: "delay.json" }],
+      ["osc.a.unison", { Number: 7 }],
+      ["fx.1.time", { Time: 0.375 }],
+      ["fxmod.1.source", { String: "LFO 1" }],
+      ["fxmod.1.fx_index", { Number: 0 }],
+      ["fxmod.1.parameter", { String: "Mix" }],
+      ["fxmod.1.amount", { Percentage: 75 }],
+    ]);
+    await store.initProject();
+    mountAuthored();
+
+    // Canonical `osc.a.unison: 7` resolves on the `unison.voices` dropdown control.
+    expect(document.querySelector('[data-param="unison.voices"] .oc-dropdown-trigger')?.textContent)
+      .toContain("7v");
+
+    // FX tab stays locked while inherited rack inspection is pending.
+    fireEvent.click(screen.getByRole("button", { name: "FX" }));
+    await vi.waitFor(() => expect(calls("inspect_synth_fx_rack")).toHaveLength(1));
+    expect(document.querySelector<HTMLButtonElement>(".synth-fx-rack .synth-fx-add-button")?.disabled).toBe(true);
+    // Linear [-1, 1] percentage decoding: 75% -> +0.50 (formatted as +50%, not +75%).
+    expect(document.querySelector(".synth-fxmod-amount output")?.textContent).toContain("+50%");
+
+    // Once inspection resolves, Delay displays with live 0.375 s override and Add FX route unlocks.
+    resolveInspect([
+      { index: 1, kind: "delay", enabled: true, params: [["time", { Number: 0.25 }], ["feedback", { Number: 0.45 }]] },
+    ]);
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-param="fx.1.time"] output')?.textContent).toContain("0.375");
+    });
+    expect(document.querySelector<HTMLButtonElement>(".synth-fx-rack .synth-fx-add-button")?.disabled).toBe(false);
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: /add fx route/i }).disabled).toBe(false);
+  });
+
+  it("adapts hosted parameter identities, bend_range, kit pad levels, and rejects empty exact decimals", () => {
+    expect(decodeExactDecimal("")).toBeUndefined();
+    expect(decodeExactDecimal("   ")).toBeUndefined();
+    expect(decodeExactDecimal({ mantissa: 375, scale: 3 })).toBeCloseTo(0.375, 9);
+    expect(decodeExactDecimal({ exact_mantissa: "1250", scale: 3 })).toBeCloseTo(1.25, 9);
+
+    const hosted = authoredPresetToDef({
+      name: "Hosted",
+      bend_range: 24,
+      source: { Device: { kind: "Clap", plugin: "vendor.synth" } },
+      params: [[{ Hosted: { label: "Cutoff", id: 7 } }, { Number: 0.5 }]],
+      effects: [],
+    });
+    expect(hosted.bend_range).toBe(24);
+    expect(hosted.params).toContainEqual(['"Cutoff"#7', { Number: 0.5 }]);
+
+    const kit = authoredPresetToDef({
+      name: "Drums",
+      source: {
+        Kit: {
+          pads: [
+            { name: "kick", note: { note: "C", accidental: "Natural", octave: 2 }, gain: { Percent: 50 }, decay: { mantissa: 25, scale: 2 } },
+            { name: "ghost", note: { note: "D", accidental: "Natural", octave: 2 }, gain: "Silence" },
+          ],
+        },
+      },
+      params: [],
+      effects: [],
+    });
+    const kickGain = kit.params.find(([k]) => k === "pad.kick.gain")?.[1];
+    expect(kickGain && "Db" in kickGain ? kickGain.Db : NaN).toBeCloseTo(20 * Math.log10(0.5), 4);
+    expect(kit.params).toContainEqual(["pad.kick.decay", { Time: 0.25 }]);
+    expect(kit.params).toContainEqual(["pad.ghost.gain", { Db: -120 }]);
   });
 });

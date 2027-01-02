@@ -36,6 +36,17 @@ function numericValue(value: ParamValue | undefined, fallback: number): number {
   return fallback;
 }
 
+/** Decode `fxmod.N.amount` using the catalog's linear [-1, 1] percentage domain. */
+function amountValue(value: ParamValue | undefined, fallback: number): number {
+  if (!value) return fallback;
+  if ("Percentage" in value) {
+    const pct = value.Percentage;
+    if (Number.isFinite(pct) && pct >= 0 && pct <= 100) return -1 + (pct / 100) * 2;
+    return fallback;
+  }
+  return numericValue(value, fallback);
+}
+
 function enumValue(
   value: ParamValue | undefined,
   options: readonly { value: number; label: string }[],
@@ -66,12 +77,13 @@ function readFxModRoutes(preset: PresetDef): FxModRoute[] {
   const slots = new Set<number>();
   const raw = new Map<string, ParamValue>();
   for (const [key, value] of preset.params) {
-    if (!key.startsWith("fxmod.")) continue;
-    raw.set(key, value);
-    const match = /^fxmod\.(\d+)\./.exec(key);
+    const match = /^fxmod\.(\d+)\.(.+)$/.exec(key);
     if (!match) continue;
     const slot = Number(match[1]);
-    if (Number.isInteger(slot) && slot >= 1 && slot <= FX_MOD_SLOTS) slots.add(slot);
+    const field = match[2];
+    if (!Number.isInteger(slot) || slot < 1 || slot > FX_MOD_SLOTS) continue;
+    slots.add(slot);
+    raw.set(`fxmod.${slot}.${field}`, value);
   }
   return [...slots]
     .sort((left, right) => left - right)
@@ -80,7 +92,7 @@ function readFxModRoutes(preset: PresetDef): FxModRoute[] {
       source: enumValue(raw.get(`fxmod.${slot}.source`), MOD_SOURCES, 0),
       fxIndex: Math.round(numericValue(raw.get(`fxmod.${slot}.fx_index`), 0)),
       parameter: enumValue(raw.get(`fxmod.${slot}.parameter`), FX_PARAM_OPTIONS, 0),
-      amount: numericValue(raw.get(`fxmod.${slot}.amount`), 0),
+      amount: amountValue(raw.get(`fxmod.${slot}.amount`), 0),
       bipolar: numericValue(raw.get(`fxmod.${slot}.bipolar`), 0) >= 0.5,
     }));
 }
@@ -105,9 +117,10 @@ function fxParamOptionLabel(paramId: number): string {
 export function SynthFxModEditor(props: {
   preset: PresetDef;
   setParams: (params: [string, string | null][], replaceSynth?: boolean) => Promise<string | null>;
+  modules?: readonly FxModule[];
 }) {
   const [drafts, setDrafts] = createSignal<Record<number, number>>({});
-  const modules = createMemo(() => readModules(props.preset));
+  const modules = createMemo(() => props.modules ?? readModules(props.preset));
   const routes = createMemo(() => readFxModRoutes(props.preset));
 
   const routeSlots = createMemo(() => routes().map((route) => route.slot));

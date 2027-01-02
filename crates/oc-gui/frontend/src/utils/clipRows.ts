@@ -46,6 +46,7 @@ export interface ClipRowPlacement {
 type Project = NonNullable<ProjectSnapshot["authored"]>["project"];
 type Rational = { num: number; den: number };
 export type Decimal = { mantissa: number; scale: number };
+export type WireDecimal = Decimal | { exact_mantissa: string; scale: number };
 type Length = { Quarters: Rational } | { Seconds: Decimal };
 type Position = BarBeat & {
   authored?: string;
@@ -76,8 +77,49 @@ interface TimelineProject extends Project {
   tracks: { id: number; name: string; muted: boolean; color?: string | null; placements: Placement[] }[];
 }
 
-export function seconds(value: Decimal) {
-  return value.mantissa / 10 ** value.scale;
+export function exactDecimalText(value: WireDecimal): string {
+  const signed = "exact_mantissa" in value ? value.exact_mantissa : String(value.mantissa);
+  const { scale } = value;
+  if (!scale) return signed;
+  const sign = signed.startsWith("-") ? "-" : "";
+  const digits = signed.slice(sign.length).padStart(scale + 1, "0");
+  return sign + digits.slice(0, -scale) + "." + digits.slice(-scale);
+}
+
+/** Decode a Rust `ExactDecimal` wire payload (or plain number/string) to seconds. */
+export function decodeExactDecimal(value: unknown): number | undefined {
+  if (typeof value === "number") return Number.isFinite(value) ? value : undefined;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return undefined;
+    const num = Number(trimmed);
+    return Number.isFinite(num) ? num : undefined;
+  }
+  if (!value || typeof value !== "object") return undefined;
+  const candidate = value as Record<string, unknown>;
+  const scale = candidate.scale;
+  if (typeof scale !== "number" || !Number.isInteger(scale) || scale < 0) return undefined;
+  let signed: string;
+  if (typeof candidate.exact_mantissa === "string") {
+    if (!/^[+-]?\d+$/.test(candidate.exact_mantissa.trim())) return undefined;
+    signed = candidate.exact_mantissa.trim();
+  } else if (typeof candidate.mantissa === "number" && Number.isFinite(candidate.mantissa)) {
+    signed = String(candidate.mantissa);
+  } else {
+    return undefined;
+  }
+  if (scale === 0) {
+    const num = Number(signed);
+    return Number.isFinite(num) ? num : undefined;
+  }
+  const sign = signed.startsWith("-") ? "-" : "";
+  const digits = signed.slice(sign.length).replace(/^\+/, "").padStart(scale + 1, "0");
+  const num = Number(`${sign}${digits.slice(0, -scale)}.${digits.slice(-scale)}`);
+  return Number.isFinite(num) ? num : undefined;
+}
+
+export function seconds(value: WireDecimal) {
+  return decodeExactDecimal(value) ?? 0;
 }
 
 /** A slip can put the source origin before zero. The first tempo extends

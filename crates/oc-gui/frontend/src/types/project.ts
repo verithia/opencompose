@@ -43,6 +43,7 @@ export interface PresetDef {
   source: string | null;
   plugin: string | null;
   program: number | null;
+  bend_range?: number | null;
   patch: string | null;
   file: string | null;
   root_note: Pitch | null;

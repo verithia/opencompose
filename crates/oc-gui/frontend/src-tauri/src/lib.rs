@@ -730,6 +730,7 @@ pub fn run_with_options(path: Option<String>, diag: DiagOptions) {
             commands::open_synth_note_off,
             commands::warm_open_synth_keyboard,
             commands::synth_waveform_preview,
+            commands::inspect_synth_fx_rack,
             commands::preview_track,
             commands::resume_track_preview,
             commands::preview_block,

@@ -2630,6 +2630,8 @@ fn desktop_dispatch_admits_clip_capture_and_detector_workflows_only_with_their_o
         "poll_plugin_gui_closed",
         "clip_edit_output",
         "preview_authored",
+        "inspect_synth_fx_rack",
+        "remove_library_patch",
         "import_external_preset",
         "preview_preset",
         "audition_factory_patch",

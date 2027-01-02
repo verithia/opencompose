@@ -31,10 +31,10 @@ pub(super) fn capture(
     // The runtime applies the authored overrides once to the saved base. In
     // particular, a partial LFO array must read the original breakpoint order.
     let mut resolved = base.clone();
-    resolved.apply_params(Some(&overrides));
+    resolved.try_apply_project_params(&overrides)?;
     resolved.validate_state()?;
     if overrides.iter().any(|(key, _)| key.starts_with("fx.")) {
-        let source_slots = validate_rack(&overrides, &resolved.fx)?;
+        let source_slots = validate_rack(&overrides, &base.fx, &resolved.fx)?;
         write_rack(&mut overrides, &resolved.fx, &source_slots);
         // Preserve embedded custom convolution impulses at their compacted slot
         // indices so the frozen library state file stays self-contained.
@@ -84,7 +84,11 @@ fn materialize_module(module: &mut SynthFx) {
     module.params = settings.params;
 }
 
-fn validate_rack(params: &[(String, ParamValue)], rack: &[SynthFx]) -> Result<Vec<usize>, String> {
+fn validate_rack(
+    params: &[(String, ParamValue)],
+    base_rack: &[SynthFx],
+    rack: &[SynthFx],
+) -> Result<Vec<usize>, String> {
     let mut slots = BTreeMap::<usize, Vec<(&str, &ParamValue)>>::new();
     for (key, value) in params {
         let Some(suffix) = key.strip_prefix("fx.").filter(|suffix| *suffix != "count") else {
@@ -95,6 +99,31 @@ fn validate_rack(params: &[(String, ParamValue)], rack: &[SynthFx]) -> Result<Ve
             .and_then(|(slot, field)| Some((slot.parse::<usize>().ok()?, field)))
             .ok_or_else(|| format!("Invalid OpenSynth FX parameter '{key}'"))?;
         slots.entry(slot).or_default().push((field, value));
+    }
+    let inherited_mode = !base_rack.is_empty()
+        && slots
+            .values()
+            .all(|controls| !controls.iter().any(|(field, _)| *field == "type"));
+    if inherited_mode {
+        for (&slot, controls) in &slots {
+            let Some(module) = slot.checked_sub(1).and_then(|index| rack.get(index)) else {
+                return Err(format!("Invalid OpenSynth FX slot {slot}"));
+            };
+            let schema = &synth::synth_catalog().fx_types[module.fx_type.index()];
+            for (field, value) in controls {
+                let valid = match (*field, value) {
+                    ("enabled", ParamValue::Bool(_)) => true,
+                    ("enabled", ParamValue::Number(value)) => *value == 0.0 || *value == 1.0,
+                    _ => validate_fx_param(schema, field, value).is_ok(),
+                };
+                if !valid {
+                    return Err(format!(
+                        "Invalid OpenSynth FX parameter 'fx.{slot}.{field}'"
+                    ));
+                }
+            }
+        }
+        return Ok((1..=rack.len()).collect());
     }
     if slots.len() != rack.len() {
         return Err("An OpenSynth FX slot has settings without an active module type".into());
@@ -112,10 +141,14 @@ fn validate_rack(params: &[(String, ParamValue)], rack: &[SynthFx]) -> Result<Ve
             }),
             _ => None,
         };
-        if !controls
+        let has_inline_type = controls
             .iter()
-            .any(|(field, value)| *field == "type" && matches_type(value) == Some(module.fx_type))
-        {
+            .any(|(field, value)| *field == "type" && matches_type(value) == Some(module.fx_type));
+        let inherited_matches = slot
+            .checked_sub(1)
+            .and_then(|index| base_rack.get(index))
+            .is_some_and(|base| base.fx_type == module.fx_type);
+        if !has_inline_type && !inherited_matches {
             return Err(format!("Invalid OpenSynth FX type in slot {slot}"));
         }
         let schema = &synth::synth_catalog().fx_types[module.fx_type.index()];

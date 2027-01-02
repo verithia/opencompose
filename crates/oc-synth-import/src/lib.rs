@@ -833,9 +833,77 @@ mod tests {
             "delay-only time override on a compressor slot must be refused"
         );
         assert!(
+            lower_and_load("open_synth_state_file: \"comp.json\", fx.1.time: 0.375").is_err(),
+            "bare wrong-module field on an inherited slot must be refused"
+        );
+        assert!(
             lower_and_load("open_synth_state_file: \"delay.json\", fx.2.time: 0.375s").is_err(),
             "dimensioned override targeting an unpopulated slot must be refused"
         );
+        assert!(
+            lower_and_load("open_synth_state_file: \"delay.json\", fx.2.time: 0.375").is_err(),
+            "bare override targeting an unpopulated slot must be refused"
+        );
+        assert!(
+            lower_and_load("open_synth_state_file: \"delay.json\", fx.2.enabled: false").is_err(),
+            "enabled override targeting an unpopulated slot must be refused"
+        );
+
+        // Explicit `fx.count: 1` without `fx.1.type` preserves the inherited slot rather than
+        // dropping it, while `fx.count: 0` clears the inherited rack.
+        let kept_with_count =
+            lower_and_load("open_synth_state_file: \"delay.json\", fx.count: 1, fx.1.time: 375ms")
+                .expect("fx.count matching inherited slot must preserve delay");
+        assert_eq!(kept_with_count.fx.len(), 1);
+        assert_eq!(kept_with_count.fx[0].fx_type, super::SynthFxType::Delay);
+        assert_eq!(kept_with_count.fx[0].param("time"), Some(0.375));
+        assert_eq!(kept_with_count.fx[0].param("feedback"), Some(0.45));
+
+        let cleared = lower_and_load("open_synth_state_file: \"delay.json\", fx.count: 0")
+            .expect("fx.count: 0 must clear inherited rack");
+        assert!(cleared.fx.is_empty());
+
+        // Overriding slot 1 type on a 2-slot inherited rack preserves slot 2.
+        write_state(
+            "two.json",
+            &[
+                ("fx.count".into(), ParamValue::Number(2.0)),
+                ("fx.1.type".into(), ParamValue::String("delay".into())),
+                ("fx.1.time".into(), ParamValue::Number(0.25)),
+                ("fx.2.type".into(), ParamValue::String("compressor".into())),
+                ("fx.2.ratio".into(), ParamValue::Number(4.0)),
+            ],
+        );
+        let swapped = lower_and_load("open_synth_state_file: \"two.json\", fx.1.type: reverb")
+            .expect("replacing slot 1 type must keep slot 2");
+        assert_eq!(swapped.fx.len(), 2);
+        assert_eq!(swapped.fx[0].fx_type, super::SynthFxType::Reverb);
+        assert_eq!(swapped.fx[1].fx_type, super::SynthFxType::Compressor);
+
+        // Custom LFO contour arrays take precedence over a competing `lfo*.waveform`
+        // scalar when no explicit `lfo*.shape` overrides them, and infer point count.
+        let contour = lower_and_load(
+            "lfo.waveform: 2, lfo.shape.x: [0, 0.2, 0.5, 0.8, 1], lfo.shape.y: [0, 1, 0.15, 0.85, 0], lfo.shape.curve: [0.5, 0.5, 0.5, 0.5, 0.5], lfo2.waveform: 2, lfo2.shape.x: [0, 0.4, 1], lfo2.shape.y: [0, 1, 0], lfo2.shape.curve: [0.5, 0.5, 0.5]",
+        )
+        .expect("custom contour with competing waveform must load");
+        assert_eq!(
+            contour.lfo_shape_type,
+            oc_synth_core::synth::LfoShapeType::Curve
+        );
+        assert_eq!(contour.lfo_shape.points, 5);
+        assert_eq!(&contour.lfo_shape.x[..5], &[0.0, 0.2, 0.5, 0.8, 1.0]);
+        assert_eq!(
+            contour.extra_lfos[0].shape_type,
+            oc_synth_core::synth::LfoShapeType::Curve
+        );
+        assert_eq!(contour.extra_lfos[0].shape.points, 3);
+
+        // Cents on a semitone parameter converts via / 100.
+        let mut cents_patch = super::SynthPatch::default();
+        cents_patch
+            .try_apply_project_params(&[("osc.a.semitones".into(), ParamValue::Cents(50.0))])
+            .expect("cents on semitones must apply");
+        assert!((cents_patch.oscillator_a_semitones - 0.5).abs() < 1e-9);
 
         let _ = std::fs::remove_dir_all(&root);
     }

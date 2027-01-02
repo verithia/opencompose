@@ -30,9 +30,10 @@ pub(in crate::agent_tools::clips) fn macro_learn(
     index: usize,
     macro_index: usize,
     control: &str,
+    root: Option<&std::path::Path>,
 ) -> Result<(Patches, MacroLearnResult), Issue> {
     let preset = document.project.presets.get(index).ok_or_else(missing)?;
-    let learned = macro_learn_preset_params(preset, macro_index, control)?;
+    let learned = macro_learn_preset_params(preset, macro_index, control, root)?;
     let patches = match learned.params {
         Some(params) => vec![parameter_patch(document, source, index, &params)?],
         None => Vec::new(),
@@ -134,7 +135,8 @@ mod tests {
             "      - compression: ratio=2:1 // insert\r\n",
         );
         let base = Candidate::parse(source.into()).unwrap();
-        let (patches, bound) = macro_learn(&base.document, source, 0, 8, "filter.cutoff").unwrap();
+        let (patches, bound) =
+            macro_learn(&base.document, source, 0, 8, "filter.cutoff", None).unwrap();
         assert_eq!(bound.status, MacroLearnStatus::Bound);
         assert_eq!(bound.slot, Some(1));
         let after = render_splices(source, patches).unwrap();
@@ -142,7 +144,7 @@ mod tests {
         assert!(after.ends_with("      - compression: ratio=2:1 // insert\r\n"));
         let next = Candidate::parse_edit(after.clone(), &base.document.project).unwrap();
         let (patches, unbound) =
-            macro_learn(&next.document, &after, 0, 8, "filter.cutoff").unwrap();
+            macro_learn(&next.document, &after, 0, 8, "filter.cutoff", None).unwrap();
         assert_eq!(unbound.status, MacroLearnStatus::Unbound);
         assert_eq!(unbound.slot, bound.slot);
         let cleared = render_splices(&after, patches).unwrap();
@@ -156,11 +158,11 @@ mod tests {
     fn macro_learn_reports_unsupported_controls_without_writing() {
         let source = "@preset lead | source: builtin, plugin: \"builtin.open_synth\"";
         let base = Candidate::parse(source.into()).unwrap();
-        let (patches, result) = macro_learn(&base.document, source, 0, 1, "missing").unwrap();
+        let (patches, result) = macro_learn(&base.document, source, 0, 1, "missing", None).unwrap();
         assert!(patches.is_empty());
         assert_eq!(result.status, MacroLearnStatus::Unsupported);
         assert!(matches!(
-            macro_learn(&base.document, source, 0, 9, "filter.cutoff"),
+            macro_learn(&base.document, source, 0, 9, "filter.cutoff", None),
             Err(issue) if issue.code == "clip.invalid_param"
         ));
         assert!(randomize(&base.document, source, 1, 0).is_err());

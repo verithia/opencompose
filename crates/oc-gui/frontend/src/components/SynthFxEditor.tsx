@@ -3,6 +3,7 @@ import { paramValueToRawString } from "../utils/authoredAdapters";
 import type { UnitId } from "../data/units.gen";
 import { For, Show, createMemo, createSignal } from "solid-js";
 import type { ParamValue, PresetDef } from "../types/project";
+import type { ResolvedSynthFxSlot } from "../stores/trackApi";
 import { Dropdown } from "./Dropdown";
 import { useTooltip } from "./Tooltip";
 import { SYNTH_CATALOG } from "../data/synthCatalog";
@@ -105,6 +106,9 @@ function numberFromParam(
   if ("Time" in value && spec?.unit === "ms") {
     return Number.isFinite(value.Time) ? value.Time * 1000 : fallback;
   }
+  if ("Cents" in value && spec?.unit === "st") {
+    return Number.isFinite(value.Cents) ? value.Cents / 100 : fallback;
+  }
   if ("Percentage" in value && spec && spec.unit !== "%") {
     const pct = value.Percentage;
     if (Number.isFinite(pct) && pct >= 0 && pct <= 100) {
@@ -156,44 +160,138 @@ function defaultFields(kind: FxKind): [string, string][] {
   return catalogSpecs(kind).map((spec): [string, string] => [spec.key, String(spec.fallback)]);
 }
 
-export function readModules(preset: PresetDef): FxModule[] {
-  const indexes = new Set<number>();
-  for (const [key] of preset.params) {
-    const match = /^fx\.(\d+)\./.exec(key);
-    if (match) indexes.add(Number(match[1]));
-  }
-  return [...indexes]
-    .sort((left, right) => left - right)
-    .map((index) => {
-      const lookup = (field: string) =>
-        preset.params.find(([key]) => key === `fx.${index}.${field}`)?.[1];
-      const enabledValue = lookup("enabled");
-      const fields: [string, string][] = [];
-      for (const [key, value] of preset.params) {
-        if (!key.startsWith(`fx.${index}.`)) continue;
-        const field = key.slice(`fx.${index}.`.length);
-        if (field === "type" || field === "enabled" || !field) continue;
-        fields.push([field, rackFieldText(value)]);
-      }
-      return {
-        index,
-        kind: kindFromParam(lookup("type")),
-        enabled: enabledValue === undefined ? true : numberFromParam(enabledValue, 1) >= 0.5,
-        fields,
-      };
-    });
+/** True when a preset loads base synth state from an external file or origin. */
+export function hasInheritedSynthState(preset: PresetDef): boolean {
+  if (preset.state?.trim()) return true;
+  if (preset.create_from) return true;
+  return preset.params.some(([key, value]) =>
+    (key === "open_synth_state_file" || key === "serum_file")
+    && "String" in value && value.String.trim().length > 0,
+  );
 }
 
 /**
- * Rebuild the whole rack as one batch. Deleting the old keys before writing the
- * new ones keeps removed/reordered modules from leaving stale `fx.N.*` entries.
+ * True when authored `fx.*` keys fully specify the rack without relying on
+ * inherited state-file slots (no inherited state, explicit `fx.count: 0`, or
+ * explicit `fx.count` with every active slot typed).
  */
-function rackParams(current: FxModule[], next: FxModule[]): [string, string | null][] {
+export function hasExplicitFxRack(preset: PresetDef): boolean {
+  if (!hasInheritedSynthState(preset)) return true;
+  const countEntry = preset.params.findLast(([key]) => key === "fx.count");
+  if (!countEntry) return false;
+  const count = Math.round(numberFromParam(countEntry[1], -1));
+  if (count === 0) return true;
+  if (count < 0) return false;
+  for (let slot = 1; slot <= count; slot += 1) {
+    const hasType = preset.params.some(([key]) => {
+      const match = /^fx\.(\d+)\.type$/.exec(key);
+      return match !== null && Number(match[1]) === slot;
+    });
+    if (!hasType) return false;
+  }
+  return true;
+}
+
+/**
+ * Effective rack modules: uses authored `fx.*` keys when explicit, or merges
+ * the backend-resolved inherited slots with live authored overrides (preserving
+ * raw authored units such as `0.375s` and `50%`). Returns `[]` while an
+ * inherited rack is unresolved so untyped overrides never masquerade as Drive.
+ */
+export function resolveFxModules(
+  preset: PresetDef,
+  resolvedRack?: readonly ResolvedSynthFxSlot[] | null,
+): FxModule[] {
+  if (hasExplicitFxRack(preset)) return readModules(preset);
+  if (!resolvedRack) return [];
+  const authoredBySlot = new Map<number, Map<string, ParamValue>>();
+  for (const [key, value] of preset.params) {
+    const match = /^fx\.(\d+)\.(.+)$/.exec(key);
+    if (!match) continue;
+    const slot = Number(match[1]);
+    const field = match[2];
+    let map = authoredBySlot.get(slot);
+    if (!map) {
+      map = new Map();
+      authoredBySlot.set(slot, map);
+    }
+    map.set(field, value);
+  }
+  return resolvedRack.map((slot) => {
+    const authored = authoredBySlot.get(slot.index);
+    const mergedFields = new Map<string, string>();
+    for (const [field, value] of slot.params) {
+      mergedFields.set(field, rackFieldText(value));
+    }
+    if (authored) {
+      for (const [field, value] of authored) {
+        if (field === "type" || field === "enabled") continue;
+        mergedFields.set(field, rackFieldText(value));
+      }
+    }
+    const authoredEnabled = authored?.get("enabled");
+    return {
+      index: slot.index,
+      kind: slot.kind,
+      enabled: authoredEnabled !== undefined ? numberFromParam(authoredEnabled, 1) >= 0.5 : slot.enabled,
+      fields: [...mergedFields.entries()],
+    };
+  });
+}
+
+export function readModules(preset: PresetDef): FxModule[] {
+  const slots = new Map<number, { type?: ParamValue; enabled?: ParamValue; fields: Map<string, string> }>();
+  for (const [key, value] of preset.params) {
+    const match = /^fx\.(\d+)\.(.+)$/.exec(key);
+    if (!match) continue;
+    const index = Number(match[1]);
+    const field = match[2];
+    if (!Number.isInteger(index) || index < 1 || !field) continue;
+    let slot = slots.get(index);
+    if (!slot) {
+      slot = { fields: new Map() };
+      slots.set(index, slot);
+    }
+    if (field === "type") slot.type = value;
+    else if (field === "enabled") slot.enabled = value;
+    else slot.fields.set(field, rackFieldText(value));
+  }
+  return [...slots.entries()]
+    .sort(([left], [right]) => left - right)
+    .map(([index, slot]) => ({
+      index,
+      kind: kindFromParam(slot.type),
+      enabled: slot.enabled === undefined ? true : numberFromParam(slot.enabled, 1) >= 0.5,
+      fields: [...slot.fields.entries()],
+    }));
+}
+
+/**
+ * Rebuild the whole rack as one batch. Deleting every prior `fx.N.*` key before
+ * writing the new slots keeps removed/reordered modules from leaving orphans.
+ */
+function rackParams(
+  current: FxModule[],
+  next: FxModule[],
+  preset?: PresetDef,
+): [string, string | null][] {
+  const deleted = new Set<string>();
   const params: [string, string | null][] = [];
+  const markDelete = (key: string) => {
+    if (deleted.has(key)) return;
+    deleted.add(key);
+    params.push([key, null]);
+  };
   for (const module of current) {
-    params.push([`fx.${module.index}.type`, null], [`fx.${module.index}.enabled`, null]);
+    markDelete(`fx.${module.index}.type`);
+    markDelete(`fx.${module.index}.enabled`);
     for (const [field] of module.fields) {
-      params.push([`fx.${module.index}.${field}`, null]);
+      markDelete(`fx.${module.index}.${field}`);
+    }
+  }
+  if (preset) {
+    for (const [key] of preset.params) {
+      if (/^fx\.\d+\./.test(key)) markDelete(key);
     }
   }
   next.forEach((module, position) => {
@@ -230,12 +328,22 @@ export function SynthFxEditor(props: {
   preset: PresetDef;
   setParams: (params: [string, string | null][], replaceSynth?: boolean) => Promise<string | null>;
   onError?: (message: string, key?: I18nKey) => void;
+  resolvedRack?: readonly ResolvedSynthFxSlot[] | null;
+  rackState?: "ready" | "loading" | "error";
 }) {
   const [newType, setNewType] = createSignal<FxKind>("drive");
   const [drafts, setDrafts] = createSignal<Record<string, number>>({});
-  const modules = createMemo(() => readModules(props.preset));
+  const rackLocked = () => props.rackState === "loading" || props.rackState === "error";
+  const modules = createMemo(() => resolveFxModules(props.preset, props.resolvedRack));
   const rawValues = createMemo(() => {
     const map = new Map<string, ParamValue>();
+    if (!hasExplicitFxRack(props.preset) && props.resolvedRack) {
+      for (const slot of props.resolvedRack) {
+        for (const [field, val] of slot.params) {
+          map.set(`fx.${slot.index}.${field}`, val);
+        }
+      }
+    }
     for (const [key, value] of props.preset.params) {
       if (key.startsWith("fx.")) map.set(key, value);
     }
@@ -248,7 +356,8 @@ export function SynthFxEditor(props: {
     return raw && "String" in raw && raw.String.trim() ? raw.String : null;
   };
   const commitRack = async (next: FxModule[]) => {
-    await props.setParams(rackParams(modules(), next));
+    if (rackLocked()) return;
+    await props.setParams(rackParams(modules(), next, props.preset));
     setDrafts({});
   };
   const setEnabled = async (module: FxModule, enabled: boolean) => {
@@ -294,12 +403,14 @@ export function SynthFxEditor(props: {
             label={i18n.t("synth.ui.fxType")}
             hideLabel
             class="synth-fx-type-picker"
+            disabled={rackLocked()}
             value={newType()}
             options={FX_TYPES.map((entry) => ({ value: entry.id, label: synthOptionLabel(entry.label) }))}
             onSelect={(next) => setNewType(next)}
           />
           <button
             class="synth-fx-add-button"
+            disabled={rackLocked()}
             onClick={() => void commitRack([
               ...modules(),
               { index: 0, kind: newType(), enabled: true, fields: defaultFields(newType()) },
@@ -310,7 +421,13 @@ export function SynthFxEditor(props: {
 
       <Show
         when={modules().length > 0}
-        fallback={<div class="synth-fx-empty">{i18n.t("synth.ui.fxEmpty")}</div>}
+        fallback={
+          <div class="synth-fx-empty">
+            {props.rackState === "loading"
+              ? i18n.t("synth.ui.loading")
+              : i18n.t("synth.ui.fxEmpty")}
+          </div>
+        }
       >
         <div class="synth-fx-chain">
           <For each={modules()}>
@@ -322,6 +439,7 @@ export function SynthFxEditor(props: {
                     label={i18n.t("synth.ui.fxModuleType", { n: position() + 1 })}
                     hideLabel
                     class="synth-fx-type"
+                    disabled={rackLocked()}
                     value={module.kind}
                     options={FX_TYPES.map((entry) => ({ value: entry.id, label: synthOptionLabel(entry.label) }))}
                     onSelect={(kind) => {
@@ -343,7 +461,7 @@ export function SynthFxEditor(props: {
                   <div class="synth-fx-module-actions">
                     <button
                       aria-label={i18n.t("synth.ui.fxUp")}
-                      disabled={position() === 0}
+                      disabled={rackLocked() || position() === 0}
                       onClick={() => {
                         const next = [...modules()];
                         const target = next[position()];
@@ -354,7 +472,7 @@ export function SynthFxEditor(props: {
                     >↑</button>
                     <button
                       aria-label={i18n.t("synth.ui.fxDown")}
-                      disabled={position() === modules().length - 1}
+                      disabled={rackLocked() || position() === modules().length - 1}
                       onClick={() => {
                         const next = [...modules()];
                         const target = next[position()];
@@ -365,6 +483,7 @@ export function SynthFxEditor(props: {
                     >↓</button>
                     <button
                       aria-label={i18n.t("synth.ui.fxRemove")}
+                      disabled={rackLocked()}
                       onClick={() => void commitRack(modules().filter((_, index) => index !== position()))}
                     >×</button>
                   </div>

@@ -450,4 +450,42 @@ describe("live effect touch ownership", () => {
       expect(edits()).toEqual([]);
     } finally { vi.useRealTimers(); }
   });
+
+  it("commits knob drags via clip_edit_effect in authored mode without calling score-only touch IPCs", async () => {
+    const authoredBackend: ProjectSnapshot = {
+      ...backend,
+      document_start: 1,
+      content_epoch: 1,
+      save_epoch: 0,
+      authored: {
+        project: { presets: [], clips: [], tracks: [] },
+        playback_gap: null,
+        dormant_hosted_automation: [],
+      } as unknown as ProjectSnapshot["authored"],
+    };
+    const base = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === "get_project") return authoredBackend;
+      if (command === "begin_guarded_effect_param_touch" || command === "begin_guarded_effect_param_write") {
+        throw new Error("Score-only command called in authored clip mode");
+      }
+      if (command === "clip_edit_effect") return authoredBackend;
+      return base(command, args);
+    });
+    await store.initProject();
+    invokeMock.mockClear();
+
+    const view = mountedDevice();
+    const knob = knobIn(view);
+    fireEvent.mouseDown(knob, { button: 0, clientY: 100 });
+    fireEvent.mouseMove(document, { clientY: 60 });
+    fireEvent.mouseUp(document);
+
+    await waitFor(() => {
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "clip_edit_effect")).toHaveLength(1);
+    });
+    expect(touchCalls("begin_guarded_effect_param_touch")).toEqual([]);
+    expect(touchCalls("begin_guarded_effect_param_write")).toEqual([]);
+    expect(edits()).toEqual([]);
+  });
 });

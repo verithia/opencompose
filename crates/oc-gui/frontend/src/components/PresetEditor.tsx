@@ -347,11 +347,12 @@ function paramValueText(value: ParamValue): string {
   if ("Time" in value) return `${value.Time}s`;
   if ("String" in value) return value.String;
   if ("Bool" in value) return String(value.Bool);
+  if ("Array" in value) return `[${value.Array.join(", ")}]`;
   return "";
 }
 
 function getPresetParam(preset: PresetDef, name: string): string {
-  const found = preset.params.find(([key]) => key === name);
+  const found = preset.params.findLast(([key]) => key === name);
   return found ? paramValueText(found[1]) : "";
 }
 
@@ -1035,7 +1036,7 @@ function PresetDetail(props: { preset: PresetDef; onSelect?: (name: string | nul
       return;
     }
     if (name !== oldName) {
-      await setParams([[oldName, null], [name, nextValue]]);
+      await setParams([[oldName, null], [name, nextValue.trim() === "" ? null : nextValue]]);
       return;
     }
     await setParam(name, nextValue);

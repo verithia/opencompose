@@ -116,7 +116,9 @@ pub(super) fn resolve_fx_slot_types(
                 Value::Number(n) if n.is_finite() && *n >= 0.0 => {
                     synth::synth_catalog().fx_types.get(n.round() as usize)
                 }
-                _ => None,
+                _ => SynthControl::new(&key)
+                    .and_then(|c| c.native(value))
+                    .and_then(|n| synth::synth_catalog().fx_types.get(n.round() as usize)),
             };
             slots[slot - 1] = spec;
         }
@@ -129,6 +131,7 @@ pub(super) struct SynthControl {
     unit: SynthUnit,
     kind: SynthValueKind,
     status: SupportStatus,
+    enum_id: Option<&'static str>,
     options: &'static [synth::SynthEnumOption],
 }
 
@@ -150,6 +153,7 @@ impl SynthControl {
             unit,
             kind,
             status,
+            enum_id,
             options: enum_id
                 .and_then(synth::find_enum)
                 .map_or(&[], |enumeration| enumeration.options),
@@ -184,8 +188,42 @@ impl SynthControl {
             unit: spec.unit,
             kind: spec.kind,
             status: fx_type.status,
+            enum_id: None,
             options: spec.options,
         })
+    }
+
+    /// Validate `fx.<slot>.<field>` assignments that `for_preset_param` does
+    /// not cover directly (string fields like `ir_file`, unknown fields on an
+    /// inline-typed slot, or deferred fields on a state/file-backed preset).
+    /// Returns `Some(expected)` when the assignment is invalid.
+    pub fn invalid_fx_assignment(
+        key: &str,
+        value: &Value,
+        fx_slots: &[Option<&'static synth::FxTypeSpec>; 16],
+        declares_synth_patch: bool,
+    ) -> Option<String> {
+        let (slot, field) = synth::parse_fx_key(key)?;
+        if matches!(field, "type" | "enabled") || synth::is_raw_imported_fx_field(field) {
+            return None;
+        }
+        if let Some(fx_type) = fx_slots.get(slot.checked_sub(1)?).copied().flatten() {
+            let Some(spec) = synth::find_fx_param(fx_type.id, field) else {
+                return Some(format!("a parameter defined on FX type '{}'", fx_type.id));
+            };
+            if spec.kind == SynthValueKind::String {
+                return (!matches!(value, Value::Text(_))).then(|| "a quoted file path".to_owned());
+            }
+            return None;
+        }
+        if declares_synth_patch {
+            match Self::accepts_deferred_fx_assignment(key, value, fx_slots) {
+                Some(true) => return None,
+                Some(false) => return Some(Self::deferred_fx_expectation(key)),
+                None => return Some("a known OpenSynth FX parameter".to_owned()),
+            }
+        }
+        None
     }
 
     /// Check a rack slot parameter `fx.<slot>.<field>` when `fx.<slot>.type`
@@ -310,12 +348,28 @@ impl SynthControl {
             (_, Value::Text(label) | Value::Symbol(label)) if !self.options.is_empty() => {
                 let label = label.trim();
                 label.parse::<f64>().ok().or_else(|| {
-                    let mut matching = self
+                    if self.enum_id == Some("fxType")
+                        && let Some(fx) = synth::find_fx_type(label)
+                    {
+                        return Some(fx.index as f64);
+                    }
+                    let mut exact = self
                         .options
                         .iter()
                         .filter(|o| o.label.eq_ignore_ascii_case(label));
-                    let first = matching.next()?;
-                    matching.next().is_none().then_some(first.id as f64)
+                    if let Some(first) = exact.next() {
+                        return exact.next().is_none().then_some(first.id as f64);
+                    }
+                    let normalize = |text: &str| {
+                        text.chars()
+                            .filter(|ch| !matches!(ch, ' ' | '_' | '-'))
+                            .map(|ch| ch.to_ascii_lowercase())
+                            .collect::<String>()
+                    };
+                    let needle = normalize(label);
+                    let mut fuzzy = self.options.iter().filter(|o| normalize(o.label) == needle);
+                    let first = fuzzy.next()?;
+                    fuzzy.next().is_none().then_some(first.id as f64)
                 })?
             }
             (SynthUnit::Percent, Value::Level(Level::Percent(n))) => *n,
@@ -375,6 +429,7 @@ mod tests {
             },
             unit: SynthUnit::None,
             kind: SynthValueKind::Enum,
+            enum_id: None,
             status: SupportStatus::Working,
             options: &OPTIONS,
         };

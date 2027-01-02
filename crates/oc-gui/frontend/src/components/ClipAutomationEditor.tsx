@@ -13,7 +13,7 @@ import { automationValueBounds, clampToBounds } from "../utils/automationBounds"
 import { lanePolyline, valueToY, yToValue, type LaneDomain, type LaneTiming } from "../utils/automationRow";
 import { bezierControlPoint } from "../utils/bezier";
 import { fixedStep, type Level, type Step } from "../utils/clipMusic";
-import { clipPosition, isPitchAutomationTarget } from "../utils/clipRows";
+import { clipPosition, decodeExactDecimal, exactDecimalText, isPitchAutomationTarget } from "../utils/clipRows";
 import { clipAutomationTiming } from "../utils/clipAutomationTiming";
 import { beginPointerDrag } from "../utils/pointerDrag";
 import { changedSlots, rememberRetainedSlots } from "../utils/retainedSlots";
@@ -63,16 +63,8 @@ const withGain = (value: AuthoredAutomationValue, gain: Level): AuthoredAutomati
   "Band" in value ? { Band: { ...value.Band, gain } } : { Level: gain };
 const frequencyOf = (value: AuthoredAutomationValue) => "Band" in value ? value.Band.frequency : undefined;
 
-const secondsMantissa = (seconds: AutomationSeconds) => "exact_mantissa" in seconds
-  ? seconds.exact_mantissa : seconds.mantissa;
-
 function secondsText(seconds: AutomationSeconds): string {
-  const { scale } = seconds;
-  const signed = String(secondsMantissa(seconds));
-  if (!scale) return signed;
-  const sign = signed.startsWith("-") ? "-" : "";
-  const digits = signed.slice(sign.length).padStart(scale + 1, "0");
-  return sign + digits.slice(0, -scale) + "." + digits.slice(-scale);
+  return exactDecimalText(seconds);
 }
 
 function encodeSeconds(text: string): { Seconds: AutomationSeconds } | undefined {
@@ -106,7 +98,7 @@ function scalar(value: AuthoredAutomationValue): Scalar | undefined {
     return { value: level.Percent, unit: "%", encode: n => withGain(value, { Percent: n }) };
   }
   if ("Seconds" in value) return {
-    value: Number(secondsMantissa(value.Seconds)) / 10 ** value.Seconds.scale, unit: "s",
+    value: decodeExactDecimal(value.Seconds) ?? 0, unit: "s",
     encode: n => ({ Seconds: { mantissa: Math.round(n * 1e6), scale: 6 } }),
   };
   const units = { Number: "", Hertz: "Hz", Kilohertz: "kHz", Semitones: "st",

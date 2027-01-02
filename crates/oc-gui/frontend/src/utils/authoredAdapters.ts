@@ -7,6 +7,7 @@
 import type { Effect, EffectType, ParamValue, Pitch, PresetDef } from "../types/project";
 import { DRUMKIT_PLUGIN } from "./drumkit";
 import type { ClipEffect, Port } from "./clipMusic";
+import { decodeExactDecimal, type WireDecimal } from "./clipRows";
 
 type AuthoredLike = { project: unknown } | null | undefined;
 
@@ -15,20 +16,22 @@ type AuthoredValue =
   | { Level: "Silence" | { Db: number } | { Percent: number } }
   | { Hertz: number }
   | { Kilohertz: number }
-  | { Seconds: number | string }
+  | { Seconds: number | string | WireDecimal }
   | { Semitones: number }
   | { Cents: number }
   | { TruePeak: number }
   | { Bool: boolean }
   | { Symbol: string }
   | { Text: string }
+  | { Array: number[] }
   | { Ratio: [number, number] };
 
-type AuthoredParamIdentity = { SchemaPath?: string[]; Hosted?: { name: string } };
+type AuthoredParamIdentity = { SchemaPath?: string[]; Hosted?: { label?: string; id: number; name?: string } };
 
 export interface AuthoredPresetRaw {
   id?: number;
   name: string;
+  bend_range?: number | null;
   source: {
     Device?: {
       kind: string;
@@ -43,7 +46,7 @@ export interface AuthoredPresetRaw {
         name: string;
         note: Pitch;
         gain?: "Silence" | { Db: number } | { Percent: number } | null;
-        decay?: number | string | null;
+        decay?: number | string | WireDecimal | null;
         one_shot?: boolean | null;
         choke?: number | null;
       }[];
@@ -74,8 +77,8 @@ export function authoredValueToParamValue(value: unknown): ParamValue | undefine
   if (typeof v.Symbol === "string") return { String: v.Symbol };
   if (typeof v.Text === "string") return { String: v.Text };
   if (v.Seconds !== undefined) {
-    const num = typeof v.Seconds === "number" ? v.Seconds : Number(v.Seconds);
-    if (Number.isFinite(num)) return { Time: num };
+    const num = decodeExactDecimal(v.Seconds);
+    if (num !== undefined) return { Time: num };
   }
   if (Array.isArray(v.Array) && v.Array.every(n => typeof n === "number")) {
     return { Array: v.Array as number[] };
@@ -96,7 +99,12 @@ export function authoredValueToParamValue(value: unknown): ParamValue | undefine
 
 function keyName(key: AuthoredParamIdentity): string | undefined {
   if (Array.isArray(key.SchemaPath) && key.SchemaPath.length > 0) return key.SchemaPath.join(".");
-  if (key.Hosted?.name) return key.Hosted.name;
+  if (key.Hosted) {
+    if (key.Hosted.label !== undefined && typeof key.Hosted.id === "number") {
+      return `${JSON.stringify(key.Hosted.label)}#${key.Hosted.id}`;
+    }
+    if (key.Hosted.name) return key.Hosted.name;
+  }
   return undefined;
 }
 
@@ -166,12 +174,19 @@ export function authoredPresetToDef(preset: AuthoredPresetRaw): PresetDef {
     }
     for (const pad of kit.pads) {
       params.push([`pad.${pad.name}.note`, { Number: pitchToMidi(pad.note) }]);
-      if (pad.gain && typeof pad.gain === "object" && "Db" in pad.gain) {
-        params.push([`pad.${pad.name}.gain`, { Db: pad.gain.Db }]);
+      if (pad.gain === "Silence") {
+        params.push([`pad.${pad.name}.gain`, { Db: -120 }]);
+      } else if (pad.gain && typeof pad.gain === "object") {
+        if ("Db" in pad.gain) {
+          params.push([`pad.${pad.name}.gain`, { Db: pad.gain.Db }]);
+        } else if ("Percent" in pad.gain) {
+          const db = pad.gain.Percent > 0 ? 20 * Math.log10(pad.gain.Percent / 100) : -120;
+          params.push([`pad.${pad.name}.gain`, { Db: db }]);
+        }
       }
       if (pad.decay != null) {
-        const d = typeof pad.decay === "number" ? pad.decay : Number(pad.decay);
-        if (Number.isFinite(d)) params.push([`pad.${pad.name}.decay`, { Time: d }]);
+        const d = decodeExactDecimal(pad.decay);
+        if (d !== undefined) params.push([`pad.${pad.name}.decay`, { Time: d }]);
       }
       if (pad.one_shot != null) {
         params.push([`pad.${pad.name}.one_shot`, { Bool: pad.one_shot }]);
@@ -200,6 +215,7 @@ export function authoredPresetToDef(preset: AuthoredPresetRaw): PresetDef {
     source,
     plugin,
     program,
+    bend_range: preset.bend_range ?? null,
     patch: null,
     file,
     root_note,

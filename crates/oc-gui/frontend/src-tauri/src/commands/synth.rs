@@ -29,6 +29,65 @@ pub(super) fn is_provenance_file(key: &str) -> bool {
     matches!(key, "serum_file" | "serum_root" | "open_synth_state_file")
 }
 
+/// One resolved slot of an OpenSynth preset's effective FX rack, including
+/// modules inherited from an external state or patch file.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedSynthFxSlot {
+    pub index: usize,
+    pub kind: String,
+    pub enabled: bool,
+    pub params: Vec<(String, ast::ParamValue)>,
+}
+
+/// Inspect the effective OpenSynth FX rack for `preset_name` using the same
+/// patch loader as playback. Read-only and non-mutating.
+#[tauri::command]
+pub fn inspect_synth_fx_rack(
+    preset_name: String,
+    state: State<AppState>,
+) -> Result<Vec<ResolvedSynthFxSlot>, String> {
+    let inner = state.lock_inner();
+    inspect_synth_fx_rack_inner(&inner, &preset_name)
+}
+
+pub(crate) fn inspect_synth_fx_rack_inner(
+    inner: &crate::state::AppStateInner,
+    preset_name: &str,
+) -> Result<Vec<ResolvedSynthFxSlot>, String> {
+    let preset = resolve_audition_preset(inner, preset_name)?;
+    if preset.plugin.as_deref() != Some(oc_synth::synth::PLUGIN_ID) {
+        return Err(format!("Preset '{preset_name}' is not OpenSynth"));
+    }
+    let root = inner.file_path.as_deref().and_then(std::path::Path::parent);
+    let patch = crate::live_synth::patch(&preset.params, root)?;
+    Ok(patch
+        .fx
+        .iter()
+        .enumerate()
+        .map(|(position, module)| {
+            let index = position + 1;
+            let mut params: Vec<(String, ast::ParamValue)> = module
+                .params
+                .iter()
+                .map(|(key, value)| (key.clone(), ast::ParamValue::Number(*value)))
+                .collect();
+            let ir_key = format!("fx.{index}.ir_file");
+            if module.fx_type == oc_synth::synth::SynthFxType::Conv
+                && let Some((_, ir_value)) = preset.params.iter().rev().find(|(k, _)| k == &ir_key)
+            {
+                params.push(("ir_file".to_owned(), ir_value.clone()));
+            }
+            ResolvedSynthFxSlot {
+                index,
+                kind: module.fx_type.label().to_owned(),
+                enabled: module.enabled,
+                params,
+            }
+        })
+        .collect())
+}
+
 /// Render one oscillator's real waveform for the patch editor. This is an
 /// offline call; the trace comes from the same synth the instrument plays.
 #[tauri::command]
@@ -44,9 +103,16 @@ pub fn synth_waveform_preview(
     let mut parsed = Vec::with_capacity(params.len());
     for (name, value) in params {
         let key = name.trim();
-        // The fixed-note trace uses the oscillator settings without loading
-        // external preset state or using its MIDI routing.
-        if key.is_empty() || is_provenance_file(key) || MpeConfig::is_parameter(key) {
+        // The fixed-note trace isolates oscillator synthesis (WaveformPreviewer
+        // clears FX immediately), so skip provenance files, MPE, and FX keys
+        // whose inherited slots aren't loaded without the provenance state file.
+        if key.is_empty()
+            || is_provenance_file(key)
+            || MpeConfig::is_parameter(key)
+            || key == "fx.count"
+            || key.starts_with("fx.")
+            || key.starts_with("fxmod.")
+        {
             continue;
         }
         if let Some(value) = value.filter(|value| !value.trim().is_empty()) {
@@ -605,6 +671,8 @@ pub(crate) fn replace_synth_patch(
     replacement.file = None;
     replacement.patch = None;
     replacement.program = None;
+    replacement.state = None;
+    replacement.create_from = None;
     let previous = std::mem::replace(&mut project.presets[index], replacement);
     if let Err(error) = apply_preset_params_with_mpe_check(project, name, params, replaces_mpe) {
         project.presets[index] = previous;
@@ -701,8 +769,16 @@ fn apply_preset_params_with_mpe_check(
 fn apply_preset_param(preset: &mut ast::PresetDef, key: String, parsed: Option<ast::ParamValue>) {
     match parsed {
         Some(parsed) => {
-            if let Some(idx) = preset.params.iter().position(|(k, _)| k == &key) {
-                preset.params[idx] = (key, parsed);
+            // Retain only the last matching entry so duplicate keys in legacy
+            // files cannot shadow the updated value on reload.
+            if let Some(idx) = preset.params.iter().rposition(|(k, _)| k == &key) {
+                preset.params[idx] = (key.clone(), parsed);
+                let mut i = 0;
+                preset.params.retain(|(k, _)| {
+                    let keep = k != &key || i == idx;
+                    i += 1;
+                    keep
+                });
             } else {
                 preset.params.push((key, parsed));
             }
@@ -750,9 +826,13 @@ fn authored_preset_to_audition_def(
                 oc_dsl::authored::DeviceKind::Au => "au",
                 oc_dsl::authored::DeviceKind::Lv2 => "lv2",
             };
+            let resolved_plugin = plugin.clone().or_else(|| {
+                (kind == &oc_dsl::authored::DeviceKind::Builtin)
+                    .then(|| oc_synth::synth::PLUGIN_ID.to_owned())
+            });
             (
                 Some(kind_str.to_owned()),
-                plugin.clone(),
+                resolved_plugin,
                 *program,
                 file.clone(),
                 *root_note,
@@ -776,8 +856,25 @@ fn authored_preset_to_audition_def(
                         ast::ParamValue::Number(f64::from(midi)),
                     ));
                 }
-                if let Some(oc_dsl::authored::Level::Db(db)) = pad.gain {
-                    params.push((format!("pad.{}.gain", pad.name), ast::ParamValue::Db(db)));
+                match pad.gain {
+                    Some(oc_dsl::authored::Level::Db(db)) => {
+                        params.push((format!("pad.{}.gain", pad.name), ast::ParamValue::Db(db)));
+                    }
+                    Some(oc_dsl::authored::Level::Percent(pct)) => {
+                        let db = if pct > 0.0 {
+                            20.0 * (pct / 100.0).log10()
+                        } else {
+                            -120.0
+                        };
+                        params.push((format!("pad.{}.gain", pad.name), ast::ParamValue::Db(db)));
+                    }
+                    Some(oc_dsl::authored::Level::Silence) => {
+                        params.push((
+                            format!("pad.{}.gain", pad.name),
+                            ast::ParamValue::Db(-120.0),
+                        ));
+                    }
+                    None => {}
                 }
                 if let Some(decay) = pad.decay {
                     params.push((
@@ -831,7 +928,6 @@ fn authored_preset_to_audition_def(
         .effects
         .iter()
         .find(|group| group.selector.is_main_port())
-        .or_else(|| def.effects.first())
     {
         for effect in &main_group.chain {
             effects.push(

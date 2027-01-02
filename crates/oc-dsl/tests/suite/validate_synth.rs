@@ -531,3 +531,55 @@ fn lfo_custom_contour_arrays_and_new_mod_fields_validate_round_trip_and_lower() 
         &next.to_string(),
     );
 }
+
+#[test]
+fn authored_fx_type_labels_unknown_fields_and_implicit_builtin_opensynth() {
+    // Canonical FX type ids and aliases resolve in validation and lowering.
+    for label in [
+        "split_ms", "split3", "parallel", "hyperd", "comp", "\"dist\"", "verb", "eq",
+    ] {
+        let source = format!(
+            "@preset p | source: {SYNTH}\n  params: {{fx.count: 1, fx.1.type: {label}}}\n@clip c\n  - x | preset: p\n    @0 C4 w\n@track t\n  clip: c [0 - 4]"
+        );
+        let lowered = valid(&source).lower().expect("fx label must lower");
+        assert!(
+            lowered.presets[0]
+                .params
+                .iter()
+                .any(|(k, v)| k == "fx.1.type" && v.as_f64().is_some()),
+            "fx.1.type: {label} should lower to a numeric type index"
+        );
+    }
+
+    // Wrong-module and unknown FX fields are rejected during validation.
+    let wrong_field = format!(
+        "@preset bad | source: {SYNTH}\n  params: {{fx.count: 1, fx.1.type: compressor, fx.1.time: 375ms}}"
+    );
+    one(&wrong_field, "authored.invalid_value", "bad", "375ms");
+
+    let non_string_ir = format!(
+        "@preset bad | source: {SYNTH}\n  params: {{fx.count: 1, fx.1.type: conv, fx.1.ir_file: 123}}"
+    );
+    one(&non_string_ir, "authored.invalid_value", "bad", "123");
+
+    let unknown_deferred = format!(
+        "@preset bad | source: {SYNTH}\n  params: {{open_synth_state_file: \"delay.json\", fx.1.nonexistent: 1}}"
+    );
+    one(&unknown_deferred, "authored.invalid_value", "bad", "1");
+
+    // Implicit `source: builtin` without an explicit `plugin:` lowers as OpenSynth.
+    let implicit = r#"@preset p | source: builtin
+  params: {osc.a.waveform: saw, filter.cutoff: 1200Hz}
+@clip c
+  - x | preset: p
+    @0 C4 w
+@track t
+  clip: c [0 - 4]"#;
+    let lowered = valid(implicit)
+        .lower()
+        .expect("implicit builtin must lower");
+    assert_eq!(
+        lowered.presets[0].plugin.as_deref(),
+        Some(oc_device_schema::synth::SYNTH_PLUGIN_ID)
+    );
+}

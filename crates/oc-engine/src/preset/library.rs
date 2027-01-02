@@ -1425,4 +1425,48 @@ mod tests {
             "compacted library Conv module must preserve its embedded impulse response"
         );
     }
+
+    #[test]
+    fn library_save_preserves_in_place_inherited_fx_overrides() {
+        let temp = TempLibrary::new("inherited-fx");
+        let root = tempfile::tempdir().unwrap();
+        let mut base = oc_synth::synth::SynthPatch::default();
+        let mut delay = oc_synth::synth::SynthFx::new(oc_synth::synth::SynthFxType::Delay);
+        delay.set_param("time", 0.25);
+        delay.set_param("feedback", 0.45);
+        base.fx.push(delay);
+        let doc = oc_synth::synth::document::PatchDocument {
+            version: oc_synth::synth::document::PatchDocument::PORTABLE_VERSION,
+            name: "Delay Base".into(),
+            author: "OpenCompose".into(),
+            category: "Synth".into(),
+            use_policy: "free".into(),
+            patch: base,
+        };
+        std::fs::write(root.path().join("delay.json"), doc.to_json().unwrap()).unwrap();
+
+        let mut preset = synth_preset("Delay Override");
+        preset.params = vec![
+            (
+                "open_synth_state_file".into(),
+                ParamValue::String("delay.json".into()),
+            ),
+            ("fx.1.time".into(), ParamValue::Time(0.375)),
+            ("fx.1.mix".into(), ParamValue::Percentage(50.0)),
+        ];
+        temp.library
+            .save_project_patch(&preset, Some(root.path()), false)
+            .expect("saving file-backed preset with in-place FX overrides must succeed");
+        drop(root);
+
+        let scan = temp.library.scan();
+        assert!(scan.warnings.is_empty(), "{:?}", scan.warnings);
+        let saved = scan.presets.into_iter().next().unwrap();
+        let loaded = oc_synth::synth::load_project_patch(&saved.params, None).unwrap();
+        assert_eq!(loaded.fx.len(), 1);
+        assert_eq!(loaded.fx[0].fx_type, oc_synth::synth::SynthFxType::Delay);
+        assert_eq!(loaded.fx[0].param("time"), Some(0.375));
+        assert_eq!(loaded.fx[0].param("mix"), Some(0.5));
+        assert_eq!(loaded.fx[0].param("feedback"), Some(0.45));
+    }
 }

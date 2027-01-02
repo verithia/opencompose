@@ -247,6 +247,16 @@ export const synthWaveformPreview = (
   samples: number,
 ) => invoke<WaveformPreview>("synth_waveform_preview", { params, oscillator, samples });
 
+export interface ResolvedSynthFxSlot {
+  index: number;
+  kind: string;
+  enabled: boolean;
+  params: [string, ParamValue][];
+}
+
+export const inspectSynthFxRack = (presetName: string) =>
+  invoke<ResolvedSynthFxSlot[]>("inspect_synth_fx_rack", { presetName });
+
 export const synthMacroLearn = (name: string, macroIndex: number, control: string) =>
   scoreEditEnvelope<MacroLearnResponse, "snapshot">("snapshot", "synth_macro_learn", { name, macroIndex, control });
 

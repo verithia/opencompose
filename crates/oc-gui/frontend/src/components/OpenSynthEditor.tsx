@@ -8,7 +8,12 @@ import { EffectsRack } from "./EffectsRack";
 import { FactoryPatchBrowser, type FactoryPatchInfo } from "./FactoryPatchBrowser";
 import { PatchActionDialog } from "./PatchActionDialog";
 import { FACTORY_PRESETS, factoryParams } from "../data/factoryPresets";
-import { SynthFxEditor } from "./SynthFxEditor";
+import {
+  SynthFxEditor,
+  hasExplicitFxRack,
+  hasInheritedSynthState,
+  resolveFxModules,
+} from "./SynthFxEditor";
 import { SynthFxModEditor } from "./SynthFxModEditor";
 import { SynthWaveDisplay } from "./synth/SynthWaveDisplay";
 import { SynthParameterButton } from "./synth/SynthParameterButton";
@@ -29,7 +34,16 @@ import {
 } from "../stores/automationReadout";
 import { store, type AbCandidateInput } from "../stores/project";
 import { importExternalPreset, type ExternalPresetImport } from "../stores/api";
-import { beginParameterGesture, endOwnedUndoGesture, exportPatchBundle, importPatchBundle, type AbSnapshot, type UndoGestureToken } from "../stores/api";
+import {
+  beginParameterGesture,
+  endOwnedUndoGesture,
+  exportPatchBundle,
+  importPatchBundle,
+  inspectSynthFxRack,
+  type AbSnapshot,
+  type ResolvedSynthFxSlot,
+  type UndoGestureToken,
+} from "../stores/api";
 import { isSecondaryClick } from "../stores/gesture";
 import { paramValueToRawString as paramText } from "../utils/authoredAdapters";
 import {
@@ -101,6 +115,32 @@ const MOD_CONTROL_BY_ALIAS = new Map(
   [...MOD_ALIASES_BY_CONTROL].flatMap(([key, aliases]) => aliases.map(alias => [alias, key] as const)),
 );
 const learnTargetKey = (key: string) => MOD_CONTROL_BY_ALIAS.get(key) ?? key;
+/**
+ * Concrete parameter synonyms matching Rust `synth_control::bind`: `spec.ids[0]`
+ * with `spec.aliases`, plus Oscillator A's shared unison descriptors where
+ * multiple `spec.ids` refer to the same voice control. Distinct sibling controls
+ * that only share a range descriptor (such as `osc.a/b/c.pitch_track`) stay separate.
+ */
+const SHARED_UNISON_CANONICAL = new Set(["osc.a.unison", "osc.a.detune", "osc.a.width"]);
+const PARAM_SYNONYMS = (() => {
+  const groups = new Map<string, readonly string[]>();
+  for (const spec of SYNTH_CATALOG.params) {
+    const canonical = spec.ids[0];
+    if (!canonical || canonical.includes("{")) continue;
+    const members = [
+      ...(SHARED_UNISON_CANONICAL.has(canonical) ? spec.ids : [canonical]),
+      ...spec.aliases,
+    ].filter((id) => !id.includes("{"));
+    if (members.length < 2) continue;
+    const unique = [...new Set(members)];
+    for (const id of unique) groups.set(id, unique);
+  }
+  return groups;
+})();
+const normalizeSlotParamKey = (key: string) => {
+  const match = /^mod\.0*(\d+)\.(.+)$/.exec(key);
+  return match ? `mod.${Number(match[1])}.${match[2]}` : key;
+};
 const LFO_SHAPES = enumOptions("lfoShape").map((option) => option.label);
 const LFO_COUNT = 10;
 const MATRIX_SLOTS = 64;
@@ -164,11 +204,12 @@ function factoryPatchInfos(library: FactoryPatchInfo[]): FactoryPatchInfo[] {
 }
 
 function storedParameter(preset: PresetDef, name: string) {
-  const canonical = learnTargetKey(name);
-  const aliases = MOD_ALIASES_BY_CONTROL.get(canonical);
-  return aliases
-    ? preset.params.findLast(([key]) => key === canonical || aliases.includes(key))
-    : preset.params.find(([key]) => key === name);
+  const canonical = normalizeSlotParamKey(learnTargetKey(name));
+  const synonyms = PARAM_SYNONYMS.get(canonical);
+  if (synonyms) {
+    return preset.params.findLast(([key]) => synonyms.includes(normalizeSlotParamKey(key)));
+  }
+  return preset.params.findLast(([key]) => normalizeSlotParamKey(key) === canonical);
 }
 
 function storedValue(preset: PresetDef, name: string, fallback: number): number {
@@ -179,6 +220,9 @@ function storedValue(preset: PresetDef, name: string, fallback: number): number 
   const spec = specForConcreteKey(name);
   if ("Time" in raw && spec?.unit === "ms") {
     return Number.isFinite(raw.Time) ? raw.Time * 1000 : fallback;
+  }
+  if ("Cents" in raw && spec?.unit === "st") {
+    return Number.isFinite(raw.Cents) ? raw.Cents / 100 : fallback;
   }
   if ("Percentage" in raw && spec && spec.unit !== "%") {
     const pct = raw.Percentage;
@@ -699,6 +743,44 @@ export function OpenSynthEditor(props: {
   const [matrixPage, setMatrixPage] = createSignal(0);
   const [selectedRoute, setSelectedRoute] = createSignal<number | null>(null);
   const [lfoIndex, setLfoIndex] = createSignal(1);
+  const [resolvedFxRack, setResolvedFxRack] = createSignal<ResolvedSynthFxSlot[] | null>(null);
+  const [fxRackState, setFxRackState] = createSignal<"ready" | "loading" | "error">("ready");
+  let fxInspectSeq = 0;
+  const needsFxInspection = createMemo(() =>
+    hasInheritedSynthState(props.preset) && !hasExplicitFxRack(props.preset),
+  );
+  const fxInspectionKey = createMemo(() => {
+    if (!needsFxInspection()) return null;
+    const relevant = props.preset.params.filter(([key]) =>
+      key === "open_synth_state_file" || key === "serum_file" || key === "fx.count" || key.startsWith("fx."),
+    );
+    return JSON.stringify([props.preset.name, props.preset.state ?? null, props.preset.create_from ?? null, relevant]);
+  });
+  createEffect(() => {
+    const key = fxInspectionKey();
+    const seq = ++fxInspectSeq;
+    if (!key) {
+      setResolvedFxRack(null);
+      setFxRackState("ready");
+      return;
+    }
+    const presetName = props.preset.name;
+    setFxRackState("loading");
+    void inspectSynthFxRack(presetName)
+      .then((slots) => {
+        if (disposed || seq !== fxInspectSeq) return;
+        setResolvedFxRack(Array.isArray(slots) ? slots : []);
+        setFxRackState("ready");
+      })
+      .catch(() => {
+        if (disposed || seq !== fxInspectSeq) return;
+        setResolvedFxRack(null);
+        setFxRackState("error");
+      });
+  });
+  const effectiveFxModules = createMemo(() =>
+    resolveFxModules(props.preset, resolvedFxRack()),
+  );
   /** Macro learn: which macro receives the click, and whether clicks are armed. */
   const [learnMacro, setLearnMacro] = createSignal(1);
   const [learnArmed, setLearnArmed] = createSignal(false);
@@ -989,7 +1071,7 @@ export function OpenSynthEditor(props: {
         return next => commit(key, next, owner);
       },
       capturePreview: () => {
-        if (!key.startsWith("macro.") || !ownsCurrentPreset()) return null;
+        if (store.authored() || !key.startsWith("macro.") || !ownsCurrentPreset()) return null;
         const source = store.project.properties.control_links?.find(({ source }) =>
           source.kind === "preset_macro"
           && source.preset === props.preset.name && `macro.${source.index}` === key,
@@ -3133,6 +3215,8 @@ export function OpenSynthEditor(props: {
           <div class="synth-fx-view">
             <SynthFxEditor
               preset={props.preset}
+              resolvedRack={resolvedFxRack()}
+              rackState={fxRackState()}
               setParams={async (params, replaceSynth) => {
                 const error = await setBatch(params, replaceSynth);
                 setPatchError(error ?? "");
@@ -3142,6 +3226,7 @@ export function OpenSynthEditor(props: {
             />
             <SynthFxModEditor
               preset={props.preset}
+              modules={effectiveFxModules()}
               setParams={async (params, replaceSynth) => {
                 const error = await setBatch(params, replaceSynth);
                 setPatchError(error ?? "");

@@ -154,10 +154,15 @@ pub(crate) fn import_bundle_for_agent(
             },
         };
         Some(
-            clip_presets::stage(doc.project, doc.session.as_ref(), request)
-                .map_err(|issue| issue.message)?
-                .0
-                .ok_or("The bundled patch could not be applied to the authored preset")?,
+            clip_presets::stage(
+                doc.project,
+                doc.session.as_ref(),
+                Some(root.as_path()),
+                request,
+            )
+            .map_err(|issue| issue.message)?
+            .0
+            .ok_or("The bundled patch could not be applied to the authored preset")?,
         )
     } else {
         None

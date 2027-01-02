@@ -62,14 +62,7 @@ impl Project {
             .iter()
             .find(|preset| preset.name == name)
             .ok_or_else(|| format!("Preset '{name}' was not found"))?;
-        if !matches!(
-            &definition.source,
-            PresetSource::Device {
-                kind: DeviceKind::Builtin,
-                plugin: Some(plugin),
-                ..
-            } if plugin == oc_device_schema::synth::SYNTH_PLUGIN_ID
-        ) {
+        if !definition.source.is_open_synth() {
             return Err(format!("Preset '{name}' is not an OpenSynth patch"));
         }
         let mut chains = definition
@@ -661,14 +654,12 @@ impl PresetDefinition {
     /// Resolve one definition's parameter values in playback coordinates.
     /// The caller does not need to prepare the project or load patch assets.
     pub fn playback_parameters(&self) -> Result<Vec<(String, ParamValue)>> {
-        let plugin = match &self.source {
-            PresetSource::Device { plugin, .. } => plugin.as_deref(),
-            PresetSource::Kit { .. } => None,
-        };
         device_params(
             &self.params,
             &mut control_discovery_budget(),
-            plugin,
+            self.source
+                .is_open_synth()
+                .then_some(oc_device_schema::synth::SYNTH_PLUGIN_ID),
             self.declares_synth_patch(),
         )
     }
@@ -746,18 +737,20 @@ fn preset(
     };
     budget
         .payload(plugin.as_ref().map_or(0, String::len) + file.as_ref().map_or(0, String::len))?;
+    let is_open_synth = p.source.is_open_synth();
     let parameters = device_params(
         &p.params,
         budget,
-        p.source
-            .is_open_synth()
-            .then_some(oc_device_schema::synth::SYNTH_PLUGIN_ID),
+        is_open_synth.then_some(oc_device_schema::synth::SYNTH_PLUGIN_ID),
         p.declares_synth_patch(),
     )?;
+    let resolved_plugin = plugin
+        .clone()
+        .or_else(|| is_open_synth.then(|| oc_device_schema::synth::SYNTH_PLUGIN_ID.to_owned()));
     Ok(score::PresetDef {
         name: key.into(),
         source: Some(kind.token().into()),
-        plugin: plugin.clone(),
+        plugin: resolved_plugin,
         program: *program,
         patch: None,
         file: file.clone(),
