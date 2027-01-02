@@ -38,10 +38,10 @@ x ──► 3-band crossover (120 Hz, 2.5 kHz) ──► RMS detector + static g
   compressors start with it disabled and contribute zero lookahead latency.
   You can enable it explicitly in the rack state. The synth master ceiling
   still applies after the rack.
-- Imported compressors and multiband racks (`import_gain_range = 1`) retain
+- Rack compressors and multiband racks with `extended_gain_range = 1` retain
   authored wet make-up up to +36 dB (−24..+36 dB), band trims within ±24 dB,
   extended threshold floors down to −120 dBFS, ratios up to 1000:1, and attack
-  times up to 500 ms. Native racks keep a ±12 dB static-gain safety range.
+  times up to 500 ms. Standard racks keep a ±12 dB static-gain safety range.
 
 ## 2. Crossover flatness
 
@@ -256,7 +256,7 @@ crossover's group delay.
   zero-crossing droop on high-crest high-frequency bands) and offers per-band
   thresholds, deadbands and ratios. Imported multiband racks select 24 dB/oct
   Linkwitz-Riley crossovers (`slope = 2`), hard knees (`band*_knee = 0`),
-  `import_gain_range = 1`, and unlinked per-band detectors. Global makeup
+  `extended_gain_range = 1`, and unlinked per-band detectors. Global makeup
   applies to the wet signal before the mix in both modules. Each multiband
   makeup route moves one band's gain in dB, and offsets to the same band add
   before clamping. The multiband `global_threshold` fader scales each band's

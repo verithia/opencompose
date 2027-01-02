@@ -148,6 +148,7 @@ impl SynthPatch {
             }
             if p.fx.iter().any(|effect| {
                 effect.filter_slope.is_some()
+                    || effect.filter_peak_response.is_some()
                     || effect.filter_cutoff != super::fx::RackFilterCutoff::Native
             }) {
                 return Err(
@@ -1201,7 +1202,7 @@ mod tests {
                 samples: std::sync::Arc::new((0..64).map(|n| (n as f64 * 0.098).sin()).collect()),
                 frame_count: 1,
                 frame_size: 64,
-                imported_readout: false,
+                readout: super::super::WavetableReadout::Standard,
                 mips: Default::default(),
             }),
             oscillator_a_waveform: super::super::Waveform::Wavetable,
@@ -1238,7 +1239,7 @@ mod tests {
             samples: std::sync::Arc::new((0..64).map(|n| (n as f64 * 0.098).sin()).collect()),
             frame_count: 1,
             frame_size: 64,
-            imported_readout: false,
+            readout: super::super::WavetableReadout::Standard,
             mips: Default::default(),
         });
         d.patch.oscillator_a_waveform = super::super::Waveform::Wavetable;

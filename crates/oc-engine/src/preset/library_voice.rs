@@ -40,9 +40,8 @@ pub(super) fn capture(
 
     // The runtime applies the authored overrides once to the saved base. In
     // particular, a partial LFO array must read the original breakpoint order.
-    let resolved_rack = base.resolve_fx_params(&rack_inputs)?;
     let mut resolved = base.clone();
-    resolved.try_apply_project_params(&rack_inputs)?;
+    let resolved_rack = resolved.try_apply_project_params_with_fx_rack(&rack_inputs)?;
     resolved.validate_state()?;
     if let Some(rack) = resolved_rack {
         validate_resolved_rack_overrides(&overrides, &rack)?;
@@ -111,7 +110,7 @@ fn validate_resolved_rack_overrides(
             if key_slot != slot.source_slot || matches!(field, "type" | "enabled") {
                 continue;
             }
-            validate_fx_param(schema, field, value)
+            validate_fx_param(schema, field, value, slot.inherited)
                 .map_err(|_| format!("Invalid OpenSynth FX parameter '{key}'"))?;
         }
     }

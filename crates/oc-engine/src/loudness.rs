@@ -294,12 +294,10 @@ fn write_trim(dir: &Path, key: TrimKey, trim: f64) {
 
 fn uses_external_assets(preset: &PresetDef) -> bool {
     preset.file.is_some()
-        || preset.params.iter().any(|(key, _)| {
-            matches!(
-                key.as_str(),
-                "open_synth_state_file" | "wavetable.file" | "serum_file" | "serum_root"
-            )
-        })
+        || preset
+            .params
+            .iter()
+            .any(|(key, _)| oc_dsp::schema::synth::is_project_asset_key(key))
 }
 
 /// Warm independent native patches before the streaming graph needs them.

@@ -1558,61 +1558,12 @@ impl FxParam {
         FxParam::SplitFreq,
     ];
 
-    /// Native `SynthFx` parameter name. This is a lookup key, not the patch
-    /// ABI (which is the numeric variant).
+    /// Native `SynthFx` parameter name. Delegates to `oc-device-schema` as the
+    /// single owner. This is a lookup key, not the patch ABI (which is the
+    /// numeric variant).
     pub fn native_name(self) -> &'static str {
-        match self {
-            FxParam::Wet => "mix",
-            FxParam::Feedback => "feedback",
-            FxParam::Depth => "depth",
-            FxParam::Gain1 => "low",
-            FxParam::Gain2 => "high",
-            FxParam::Drive => "drive",
-            FxParam::Freq1 => "low_freq",
-            FxParam::Freq2 => "high_freq",
-            FxParam::LevelOut => "level_out",
-            FxParam::Bandwidth => "bw",
-            FxParam::Cutoff => "cutoff",
-            FxParam::Tone => "tone",
-            FxParam::Rate => "rate",
-            FxParam::Shift => "shift",
-            FxParam::Range => "range",
-            FxParam::Width => "width",
-            FxParam::Hpf => "hpf",
-            FxParam::Lpf => "lpf",
-            FxParam::Balance => "balance",
-            FxParam::Reso1 => "reso1",
-            FxParam::Reso2 => "reso2",
-            FxParam::Time => "time",
-            FxParam::Makeup => "makeup",
-            FxParam::Resonance => "resonance",
-            FxParam::OutputMix => "output_mix",
-            FxParam::OutputWidth => "output_width",
-            FxParam::DelayTime => "delay",
-            FxParam::ReverbSize => "size",
-            FxParam::Band1Makeup => "band1_makeup",
-            FxParam::Band2Makeup => "band2_makeup",
-            FxParam::Band3Makeup => "band3_makeup",
-            FxParam::MultibandThreshold => "global_threshold",
-            FxParam::Variation => "variation",
-            FxParam::FilterShape => "filter_shape",
-            FxParam::DimSize => "dim_size",
-            FxParam::DimWet => "dim_wet",
-            FxParam::Quarters => "quarters",
-            FxParam::Depth2 => "depth2",
-            FxParam::Blur => "blur",
-            FxParam::BranchGain1 => "gain1",
-            FxParam::BranchGain2 => "gain2",
-            FxParam::BranchGain3 => "gain3",
-            FxParam::Predelay => "predelay",
-            FxParam::Damp => "damp",
-            FxParam::ReverbLow => "low",
-            FxParam::ReverbHigh => "high",
-            FxParam::CompressorThreshold => "threshold",
-            FxParam::Spread => "spread",
-            FxParam::Level => "level",
-            FxParam::SplitFreq => "freq",
-        }
+        oc_dsp::schema::synth::fx_param_native_name(self as usize)
+            .expect("FxParam variant must be registered in oc-device-schema")
     }
 
     /// True when `self` matches the unit and semantics of `fx_type`'s native
@@ -2797,8 +2748,6 @@ impl SynthPatch {
         }
     }
 
-    /// Apply preset parameters together so the final layout determines whether
-    /// MPE endpoints can move or a zone can be added.
     /// Apply project parameters on top of a loaded patch, refusing MPE layout
     /// conflicts or FX overrides incompatible with the concrete rack slot schema
     /// atomically without mutating `self`.
@@ -2806,6 +2755,17 @@ impl SynthPatch {
         &mut self,
         params: &[(String, ParamValue)],
     ) -> Result<(), String> {
+        self.try_apply_project_params_with_fx_rack(params)?;
+        Ok(())
+    }
+
+    /// Apply project parameters in one pass and return the resolved FX rack
+    /// (including pre-compaction 1-based source slots) so playback, inspection
+    /// and library capture never evaluate `resolve_fx_params` twice.
+    pub fn try_apply_project_params_with_fx_rack(
+        &mut self,
+        params: &[(String, ParamValue)],
+    ) -> Result<Option<ResolvedFxRack>, String> {
         let next_mpe = MpeConfig::with_params(self.mpe, params).map_err(|e| e.to_string())?;
         let next_fx = self.resolve_fx_params(params)?;
         self.mpe = next_mpe;
@@ -2819,12 +2779,12 @@ impl SynthPatch {
                 }
             }
         }
-        if let Some(rack) = next_fx {
-            self.fx = rack.into_modules();
+        if let Some(rack) = &next_fx {
+            self.fx = rack.slots.iter().map(|slot| slot.module.clone()).collect();
             self.fx_slot_impulses = [const { None }; fx::MAX_SYNTH_FX];
         }
         self.apply_non_fx_params(params);
-        Ok(())
+        Ok(next_fx)
     }
 
     pub fn try_apply_params(
@@ -3177,7 +3137,8 @@ impl SynthPatch {
         let apply_slot = |index: usize,
                           module: &mut SynthFx,
                           slot_values: &[(&str, &ParamValue)],
-                          inherited_slot: bool|
+                          inherited_slot: bool,
+                          source_backed_slot: bool|
          -> Result<(), String> {
             if module.fx_type == SynthFxType::Conv
                 && let Some(impulse) = &self.fx_slot_impulses[index]
@@ -3191,6 +3152,7 @@ impl SynthPatch {
                     field,
                     raw_value,
                     inherited_slot,
+                    source_backed_slot,
                 )?
                 else {
                     continue;
@@ -3230,7 +3192,7 @@ impl SynthPatch {
                 if let Some(flag) = enabled[index] {
                     module.enabled = flag;
                 }
-                apply_slot(index, module, slot_values, true)?;
+                apply_slot(index, module, slot_values, true, true)?;
             }
             let slots = chain
                 .into_iter()
@@ -3276,8 +3238,11 @@ impl SynthPatch {
 
         let mut slots = Vec::with_capacity(target_count);
         for (index, slot_values) in values.iter().enumerate().take(target_count) {
-            let (mut module, inherited_slot) = if let Some(fx_type) = types[index] {
+            let (mut module, inherited_slot, source_backed_slot) = if let Some(fx_type) =
+                types[index]
+            {
                 let mut module = SynthFx::new(fx_type);
+                let mut source_backed = false;
                 if let Some(source) = self
                     .fx
                     .get(index)
@@ -3288,15 +3253,17 @@ impl SynthPatch {
                     }
                     module.filter_cutoff = source.filter_cutoff;
                     module.filter_slope = source.filter_slope;
+                    module.filter_peak_response = source.filter_peak_response;
+                    source_backed = true;
                 }
                 module.enabled = enabled[index].unwrap_or(true);
-                (module, false)
+                (module, false, source_backed)
             } else if let Some(inherited) = self.fx.get(index) {
                 let mut module = inherited.clone();
                 if let Some(flag) = enabled[index] {
                     module.enabled = flag;
                 }
-                (module, true)
+                (module, true, true)
             } else if declared_count.is_none() && slot_values.is_empty() && enabled[index].is_none()
             {
                 // Preserve sparse inline rack compaction (`fx.2.type: reverb`)
@@ -3309,7 +3276,13 @@ impl SynthPatch {
                     index + 1
                 ));
             };
-            apply_slot(index, &mut module, slot_values, inherited_slot)?;
+            apply_slot(
+                index,
+                &mut module,
+                slot_values,
+                inherited_slot,
+                source_backed_slot,
+            )?;
             slots.push(ResolvedFxSlot {
                 source_slot: index + 1,
                 inherited: inherited_slot,
@@ -4123,15 +4096,31 @@ pub fn physical_param_to_normalized(name: &str, physical: f64) -> Option<f64> {
     normalized.is_finite().then(|| normalized.clamp(0.0, 1.0))
 }
 
+/// Wavetable interpolation kernel and start-phase alignment convention.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WavetableReadout {
+    /// Band-limited mip readout bank with adaptive cutoff bins.
+    #[default]
+    Standard,
+    /// 16-tap polyphase readout with global start-phase group-delay alignment.
+    PolyphaseAligned,
+}
+
+impl WavetableReadout {
+    fn is_standard(&self) -> bool {
+        *self == Self::Standard
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CustomWavetable {
     samples: Arc<Vec<f64>>,
     frame_size: usize,
     frame_count: usize,
-    /// Imported tables use the 16-tap reader and its start-phase alignment.
-    #[serde(default, alias = "serum_readout")] // allow-re-name: patch compat
-    imported_readout: bool,
+    /// Wavetable interpolation kernel and phase-alignment mode.
+    #[serde(default, skip_serializing_if = "WavetableReadout::is_standard")]
+    readout: WavetableReadout,
     #[serde(skip)]
     mips: Arc<OnceLock<MipChain>>,
 }
@@ -4167,10 +4156,9 @@ impl MipState {
         self.dt = dt;
         let position = table.level_position(dt);
         let level = (position.floor() as i32).clamp(0, max_level as i32) as usize;
-        let bin = if table.imported_readout {
-            0
-        } else {
-            readout_bin(position)
+        let bin = match table.readout {
+            WavetableReadout::PolyphaseAligned => 0,
+            WavetableReadout::Standard => readout_bin(position),
         };
         if level != self.level || (!fresh && bin != self.bin) {
             self.previous = self.level;
@@ -4856,7 +4844,7 @@ impl CustomWavetable {
             samples: Arc::new(samples),
             frame_size: WAVETABLE_SIZE,
             frame_count: DEFAULT_SHAPE_COUNT,
-            imported_readout: false,
+            readout: WavetableReadout::Standard,
             mips: Default::default(),
         };
         table.mips.get_or_init(|| {
@@ -4941,10 +4929,9 @@ impl CustomWavetable {
             .get()
             .expect("imported mip levels must be prepared before audio");
         mip.set_pitch(self, mips.levels.len().saturating_sub(1), output_dt);
-        let phase = if self.imported_readout {
-            phase - phase_delay
-        } else {
-            phase
+        let phase = match self.readout {
+            WavetableReadout::PolyphaseAligned => phase - phase_delay,
+            WavetableReadout::Standard => phase,
         };
         let frames = self.position_frames(position);
         mip.read(|level, bin| self.read_level(mips, level, phase, frames, bin))
@@ -4988,7 +4975,7 @@ impl CustomWavetable {
         let stride = level_len + self.taps_at(level) - 1;
         let first_block = &data[frames.first * stride..];
         let second_block = frames.second.map(|frame| &data[frame * stride..]);
-        if self.imported_readout {
+        if self.readout == WavetableReadout::PolyphaseAligned {
             return read_polyphase(first_block, second_block, level_len, phase, frames.mix);
         }
         // Both position frames read the same fractional delay, so the blended
@@ -5003,23 +4990,51 @@ impl CustomWavetable {
     }
 
     fn taps_at(&self, level: usize) -> usize {
-        if self.imported_readout {
-            POLYPHASE_TAPS
-        } else {
-            readout_taps(level)
+        match self.readout {
+            WavetableReadout::PolyphaseAligned => POLYPHASE_TAPS,
+            WavetableReadout::Standard => readout_taps(level),
         }
     }
 
+    /// Construct a wavetable directly from pre-normalized mono frame samples.
+    pub fn from_frames(
+        samples: Vec<f64>,
+        frame_size: usize,
+        frame_count: usize,
+        readout: WavetableReadout,
+    ) -> Result<Self, String> {
+        if frame_size == 0
+            || frame_count == 0
+            || frame_size.checked_mul(frame_count) != Some(samples.len())
+            || samples.len() > MAX_CUSTOM_WAVETABLE_SAMPLES
+            || samples.iter().any(|sample| !sample.is_finite())
+        {
+            return Err("invalid custom wavetable frame layout or samples".into());
+        }
+        Ok(Self {
+            samples: Arc::new(samples),
+            frame_size,
+            frame_count,
+            readout,
+            mips: Default::default(),
+        })
+    }
+
+    /// Interpolation kernel and start-phase convention used by this wavetable.
+    pub fn readout(&self) -> WavetableReadout {
+        self.readout
+    }
+
     pub fn load(path: &str) -> Result<Self, String> {
-        Self::load_with_readout(path, false)
+        Self::load_with_readout(path, WavetableReadout::Standard)
     }
 
-    /// Load an imported wavetable with the aligned 16-tap readout.
-    pub fn load_imported(path: &str) -> Result<Self, String> {
-        Self::load_with_readout(path, true)
+    /// Load a wavetable using the 16-tap polyphase phase-aligned readout.
+    pub fn load_polyphase_aligned(path: &str) -> Result<Self, String> {
+        Self::load_with_readout(path, WavetableReadout::PolyphaseAligned)
     }
 
-    fn load_with_readout(path: &str, imported_readout: bool) -> Result<Self, String> {
+    fn load_with_readout(path: &str, readout: WavetableReadout) -> Result<Self, String> {
         let mut reader = oc_audio::wav::open_reader(std::path::Path::new(path))
             .map_err(|error| format!("failed to open WAV: {error}"))?;
         let spec = reader.spec();
@@ -5113,7 +5128,7 @@ impl CustomWavetable {
             samples: Arc::new(samples),
             frame_size,
             frame_count,
-            imported_readout,
+            readout,
             mips: Default::default(),
         })
     }
@@ -7124,7 +7139,7 @@ impl StateVariableFilter {
         damping: f64,
         recip: f64,
         peak_band_gain: f64,
-        imported_peak: bool,
+        peak_response: fx::FilterPeakResponse,
         variation: f64,
         mode: FilterMode,
     ) -> f64 {
@@ -7139,15 +7154,14 @@ impl StateVariableFilter {
             FilterMode::BandPass => band,
             FilterMode::HighPass => hp,
             FilterMode::Notch => low + hp,
-            FilterMode::Peak => {
-                if imported_peak {
+            FilterMode::Peak => match peak_response {
+                fx::FilterPeakResponse::TptResonant => {
                     // TPT peaking transfer `1 + (1 - k) * H_bp(s)`: yields -6 dB at
                     // k = 2 (r = 0) and a smooth resonant boost as k decreases.
                     input + (1.0 - damping) * band
-                } else {
-                    input + peak_band_gain * damping * band
                 }
-            }
+                fx::FilterPeakResponse::Bell => input + peak_band_gain * damping * band,
+            },
             FilterMode::MorphLpHp => fx::svf_morph_blend(
                 low,
                 band,
@@ -7334,13 +7348,13 @@ impl StateVariableFilter {
         skirt_damping: f64,
         skirt_recip: f64,
         peak_band_gain: f64,
-        imported_peak: bool,
+        peak_response: fx::FilterPeakResponse,
         variation: f64,
         mode: FilterMode,
         extra_poles: usize,
     ) -> f64 {
         if mode == FilterMode::Peak && extra_poles == 2 {
-            if imported_peak {
+            if peak_response == fx::FilterPeakResponse::TptResonant {
                 // Cascade two identical TPT peaking sections (`P24`), matching the
                 // rack SVF second-pair damping law.
                 let stage1 = self.process_mode_cached(
@@ -7349,7 +7363,7 @@ impl StateVariableFilter {
                     damping,
                     recip,
                     peak_band_gain,
-                    true,
+                    fx::FilterPeakResponse::TptResonant,
                     variation,
                     FilterMode::Peak,
                 );
@@ -7368,7 +7382,7 @@ impl StateVariableFilter {
                 damping,
                 recip,
                 0.0,
-                false,
+                fx::FilterPeakResponse::Bell,
                 variation,
                 FilterMode::BandPass,
             );
@@ -7388,7 +7402,7 @@ impl StateVariableFilter {
             damping,
             recip,
             peak_band_gain,
-            imported_peak,
+            peak_response,
             variation,
             mode,
         );
@@ -7517,7 +7531,7 @@ enum FilterCoeffKind {
         skirt_recip: f64,
         peak_band_gain: f64,
         variation: f64,
-        imported_peak: bool,
+        peak_response: fx::FilterPeakResponse,
     },
     DualSvf {
         g: f64,
@@ -7559,7 +7573,7 @@ impl Default for FilterCoeffKind {
             skirt_recip: 1.0,
             peak_band_gain: 0.0,
             variation: 0.0,
-            imported_peak: false,
+            peak_response: fx::FilterPeakResponse::Bell,
         }
     }
 }
@@ -7684,7 +7698,7 @@ impl FilterCoefficients {
                 skirt_recip: 1.0 / (1.0 + g * (g + BUTTERWORTH_DAMPING)),
                 peak_band_gain: fx::peak_band_gain(resonance).min(1.0),
                 variation: 0.0,
-                imported_peak: false,
+                peak_response: fx::FilterPeakResponse::Bell,
             };
             coefficients.input_gain = svf_input_gain(resonance);
         } else if model == FilterModel::Svf1 {
@@ -7696,7 +7710,7 @@ impl FilterCoefficients {
                 skirt_recip: 1.0,
                 peak_band_gain: 0.0,
                 variation: 0.0,
-                imported_peak: false,
+                peak_response: fx::FilterPeakResponse::Bell,
             };
         } else {
             let tan_g = angle.tan();
@@ -7823,7 +7837,7 @@ impl FilterCoefficients {
                         skirt_recip: 1.0 / (1.0 + g * (g + skirt_damping)),
                         peak_band_gain: 0.0,
                         variation,
-                        imported_peak: false,
+                        peak_response: fx::FilterPeakResponse::Bell,
                     };
                     if wide_headroom {
                         coefficients.drive_input = FILTER_HEADROOM.recip();
@@ -7847,7 +7861,7 @@ impl FilterCoefficients {
                 skirt_recip: 1.0,
                 peak_band_gain: 0.0,
                 variation,
-                imported_peak: false,
+                peak_response: fx::FilterPeakResponse::Bell,
             };
             if wide_headroom {
                 coefficients.drive_input = FILTER_HEADROOM.recip();
@@ -7883,7 +7897,7 @@ impl FilterCoefficients {
                     recip,
                     skirt_damping,
                     skirt_recip,
-                    imported_peak,
+                    peak_response,
                     variation: svf_var,
                     ..
                 } => {
@@ -7898,7 +7912,11 @@ impl FilterCoefficients {
                     *recip = 1.0 / (1.0 + tan_g * (tan_g + k));
                     *skirt_damping = sk;
                     *skirt_recip = 1.0 / (1.0 + tan_g * (tan_g + sk));
-                    *imported_peak = mode == FilterMode::Peak;
+                    *peak_response = if mode == FilterMode::Peak {
+                        fx::FilterPeakResponse::TptResonant
+                    } else {
+                        fx::FilterPeakResponse::Bell
+                    };
                     *svf_var = variation;
                     // Linear passband compensation interpolates from 1/(1 + 3.5*r)
                     // at variation = 0 to unity at variation = 1.
@@ -14360,7 +14378,9 @@ fn apply_warp(
     // The readout kernel's group delay is a time shift: apply it before the
     // phase map so a folded map is not wrapped past the table edge.
     let readout_delay = match wavetable.custom {
-        Some(table) if table.imported_readout => IMPORTED_READOUT_DELAY * output_dt,
+        Some(table) if table.readout == WavetableReadout::PolyphaseAligned => {
+            IMPORTED_READOUT_DELAY * output_dt
+        }
         _ => 0.0,
     };
     let mut warped = wrap_unit(phase - readout_delay);
@@ -14798,7 +14818,7 @@ fn process_voice_filter(
             skirt_recip,
             peak_band_gain,
             variation,
-            imported_peak,
+            peak_response,
         } => match model {
             FilterModel::Scream | FilterModel::Wasp => {
                 svf.process_nonlinear_svf(
@@ -14820,7 +14840,7 @@ fn process_voice_filter(
                 skirt_damping,
                 skirt_recip,
                 peak_band_gain,
-                imported_peak,
+                peak_response,
                 variation,
                 mode,
                 model.poles() - 2,
@@ -14831,7 +14851,7 @@ fn process_voice_filter(
                 damping,
                 recip,
                 peak_band_gain,
-                imported_peak,
+                peak_response,
                 variation,
                 mode,
             ),
@@ -14900,6 +14920,7 @@ impl ResolvedFxRack {
         self.slots.iter().any(|slot| {
             slot.module.impulse.is_some()
                 || slot.module.filter_slope.is_some()
+                || slot.module.filter_peak_response.is_some()
                 || slot.module.filter_cutoff != fx::RackFilterCutoff::Native
         })
     }
@@ -14915,6 +14936,7 @@ fn resolve_fx_param_value(
     field: &str,
     raw: &ParamValue,
     inherited_slot: bool,
+    source_backed_slot: bool,
 ) -> Result<Option<f64>, String> {
     use oc_dsp::schema::synth::{SynthUnit, SynthValueKind, find_fx_param};
     if field == "ir_file" {
@@ -14927,8 +14949,14 @@ fn resolve_fx_param_value(
         return Ok(None);
     }
     let Some(spec) = find_fx_param(fx_type.label(), field) else {
-        if oc_dsp::schema::synth::is_raw_imported_fx_field(field) && !is_dimensioned_param(raw) {
-            return Ok(param_as_f64(raw));
+        if oc_dsp::schema::synth::is_raw_imported_fx_field(field) {
+            if source_backed_slot && !is_dimensioned_param(raw) {
+                return Ok(param_as_f64(raw));
+            }
+            return Err(format!(
+                "fx.{slot}.{field}: parameter is not defined on FX type '{}'",
+                fx_type.label()
+            ));
         }
         if inherited_slot || is_dimensioned_param(raw) {
             return Err(format!(
@@ -15153,14 +15181,9 @@ fn parse_live_fx_parameter(
     fx::SynthFxChain::supports_live_parameter(fx_type(index)?, name).then_some((index, name))
 }
 
-/// Split `fx.<index>.<field>` (the field may itself contain dots).
+/// Split `fx.<index>.<field>` using `oc-device-schema` as the single owner.
 fn parse_fx_param_name(name: &str) -> Option<(usize, &str)> {
-    let rest = name.strip_prefix("fx.")?;
-    let (index, field) = rest.split_once('.')?;
-    if field.is_empty() {
-        return None;
-    }
-    Some((index.parse().ok()?, field))
+    oc_dsp::schema::synth::parse_fx_key(name)
 }
 
 fn fx_type_from_param(value: &ParamValue) -> Option<SynthFxType> {

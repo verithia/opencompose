@@ -29,14 +29,15 @@ pub fn prepare_project(
         Ok(())
     };
     fn file_param(key: &str) -> bool {
-        matches!(
-            oc_host::preset_parameters::host_parameter_key(key).as_str(),
-            "opensynthstatefile"
-                | "wavetablefile"
-                | "samplersfzfile"
-                | "samplersamplefile"
-                | "samplerroot"
-        )
+        if oc_dsp::schema::synth::is_project_asset_key(key) {
+            return true;
+        }
+        let normalized = oc_host::preset_parameters::host_parameter_key(key);
+        oc_dsp::schema::synth::classify_normalized_project_asset_key(&normalized).is_some()
+            || matches!(
+                normalized.as_str(),
+                "samplersfzfile" | "samplersamplefile" | "samplerroot"
+            )
     }
     state_paths::prepare(&mut project, root)?;
     for preset in &mut project.presets {
@@ -363,15 +364,15 @@ impl BlockSource {
         {
             let patch = oc_synth::synth::load_project_patch(params, root)?;
             let binding = oc_synth::native_performance::program_binding(params)?;
-            return Ok(Self::Performance(Box::new(
-                oc_synth::native_performance::PerformanceRenderer::new_in(
-                    patch,
-                    commands,
-                    binding,
-                    tempo,
-                    &mut assets.samples,
-                )?,
-            )));
+            let mut renderer = oc_synth::native_performance::PerformanceRenderer::new_in(
+                patch,
+                commands,
+                binding,
+                tempo,
+                &mut assets.samples,
+            )?;
+            renderer.prepare_live_parameters(sample_rate);
+            return Ok(Self::Performance(Box::new(renderer)));
         }
         if !matches!(
             preset.source.as_deref(),
@@ -943,9 +944,11 @@ impl BlockSource {
         }
     }
 
-    /// Reported latency of the hosted instrument.
+    /// Reported latency of the instrument, in samples.
     pub fn latency_samples(&self) -> u32 {
         match self {
+            Self::Synth(s) => s.fx_latency_samples() as u32,
+            Self::Performance(p) => p.latency_samples() as u32,
             Self::Clap(p) => p.latency_samples(),
             Self::Vst3(p) => p.latency_samples(),
             #[cfg(target_os = "macos")]
@@ -1212,6 +1215,7 @@ impl SmartSource {
     pub fn processing_failed(&self) -> bool {
         match &self.source {
             BlockSource::Clap(instance) => instance.processing_failed(),
+            BlockSource::Vst3(instance) => instance.processing_failed(),
             BlockSource::Vst2(instance) => instance.failed(),
             #[cfg(target_os = "macos")]
             BlockSource::TranslatedVst3(instance) => instance.failed(),
@@ -1230,6 +1234,7 @@ impl SmartSource {
     pub fn take_processing_failure(&self) -> oc_audio::ProcessingFailureReport {
         match &self.source {
             BlockSource::Clap(instance) => instance.take_processing_failure(),
+            BlockSource::Vst3(instance) => instance.take_processing_failure(),
             BlockSource::Vst2(instance) => instance.take_failure(),
             #[cfg(target_os = "macos")]
             BlockSource::TranslatedVst3(instance) => instance.take_processing_failure(),
@@ -1862,6 +1867,20 @@ mod tests {
                 }
             }
             assert!(peak > 0.0, "a source with no tail report keeps rendering");
+        }
+
+        #[test]
+        fn streaming_opensynth_reports_prepared_fx_latency_for_pdc() {
+            let mut patch = oc_synth::synth::SynthPatch::default();
+            patch.fx.push(oc_synth::synth::SynthFx::new(
+                oc_synth::synth::SynthFxType::Compressor,
+            ));
+            let expected = patch.fx_latency_samples(RATE) as u32;
+            assert!(expected > 0, "compressor limiter adds lookahead latency");
+            let mut synth = oc_synth::synth::OpenSynth::new(patch);
+            synth.prepare_live_parameters(RATE);
+            let source = SmartSource::new(BlockSource::Synth(Box::new(synth)), RATE, true);
+            assert_eq!(source.latency_samples(), expected);
         }
     }
 }

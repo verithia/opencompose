@@ -1420,6 +1420,7 @@ fn omitted_params_use_the_module_defaults() {
         impulse: None,
         filter_cutoff: Default::default(),
         filter_slope: None,
+        filter_peak_response: None,
         fx_type: SynthFxType::Eq3,
         enabled: true,
         params: Vec::new(),
@@ -1451,7 +1452,7 @@ fn dynamics_preserve_native_and_imported_gain_ranges() {
     let fx_type = SynthFxType::Compressor;
     assert!(!SynthFxChain::supports_live_parameter(
         fx_type,
-        "import_gain_range"
+        "extended_gain_range"
     ));
     let mut fx = SynthFx::new(fx_type);
     fx.set_param("ratio", 1.0);
@@ -1475,7 +1476,7 @@ fn dynamics_preserve_native_and_imported_gain_ranges() {
     fx.set_param("makeup", 42.0);
     let native_db = 20.0 * (measure(&fx) / reference).log10();
     assert!((native_db - 12.0).abs() < 1e-4);
-    fx.set_param("import_gain_range", 1.0);
+    fx.set_param("extended_gain_range", 1.0);
     let imported_db = 20.0 * (measure(&fx) / reference).log10();
     assert!((imported_db - 36.0).abs() < 1e-4);
     fx.set_param("makeup", 30.0);
@@ -1486,7 +1487,7 @@ fn dynamics_preserve_native_and_imported_gain_ranges() {
     fx.set_param("band1_gain", -19.5);
     let imported_db = 20.0 * (measure(&fx) / reference).log10();
     assert!((imported_db + 19.5).abs() < 1e-4);
-    fx.set_param("import_gain_range", 0.0);
+    fx.set_param("extended_gain_range", 0.0);
     let native_db = 20.0 * (measure(&fx) / reference).log10();
     assert!((native_db + 12.0).abs() < 1e-4);
 }
@@ -3013,7 +3014,7 @@ fn multiband_global_threshold_updates_down_knees_in_place() {
     // ceiling while upward knees stay at their authored thresholds instead of
     // lifting above 0 dBFS.
     let mut low_routed = SynthFx::new(SynthFxType::Multiband);
-    low_routed.set_param("import_gain_range", 1.0);
+    low_routed.set_param("extended_gain_range", 1.0);
     low_routed.set_param("global_threshold", 0.085);
     low_routed.set_param("band2_threshold", -15.0);
     low_routed.set_param("band2_threshold_below", -28.0);
@@ -3666,9 +3667,10 @@ fn imported_rack_filter_preserves_the_four_pole_corner_and_separate_makeup() {
 
 #[test]
 fn imported_peak_shapes_the_corner_and_passband_independently() {
-    let measure = |slope, freq: f64, resonance, variation| {
+    let measure = |slope, peak_response, freq: f64, resonance, variation| {
         let mut fx = SynthFx::new(SynthFxType::Filter);
         fx.filter_slope = Some(slope);
+        fx.filter_peak_response = Some(peak_response);
         let module = FxModule::from_patch(&fx, 0);
         let mut values = [0.0; MAX_FX_VALUE_SLOTS];
         values[0] = 1000.0;
@@ -3688,14 +3690,29 @@ fn imported_peak_shapes_the_corner_and_passband_independently() {
         (power / 24.0).sqrt()
     };
     use RackFilterSlope::{Db12, Db24};
-    assert!((measure(Db12, 1000.0, 0.0, 0.0) - 0.5).abs() < 1e-9);
-    assert!((measure(Db24, 1000.0, 0.0, 0.0) - 0.25).abs() < 1e-9);
+    assert!((measure(Db12, FilterPeakResponse::TptResonant, 1000.0, 0.0, 0.0) - 0.5).abs() < 1e-9);
+    assert!((measure(Db24, FilterPeakResponse::TptResonant, 1000.0, 0.0, 0.0) - 0.25).abs() < 1e-9);
+    // Explicit Bell peak response overrides the slope-based TPT resonant peak:
+    // at r = 0.65, Bell applies its own passband/band-gain law instead of TPT's 1.3..1.4 gain.
+    let tpt_center = measure(Db12, FilterPeakResponse::TptResonant, 1000.0, 0.65, 0.0);
+    let bell_center = measure(Db12, FilterPeakResponse::Bell, 1000.0, 0.65, 0.0);
+    assert!(
+        (bell_center - tpt_center).abs() > 0.2,
+        "explicit Bell response ({bell_center}) must diverge from TptResonant ({tpt_center})"
+    );
     for slope in [Db12, Db24] {
-        let center = measure(slope, 1000.0, 0.65, 0.0);
+        let center = measure(slope, FilterPeakResponse::TptResonant, 1000.0, 0.65, 0.0);
         assert!((1.3..1.4).contains(&center));
         for sideband in [100.0, 10_000.0] {
-            assert!((measure(slope, sideband, 0.65, 1.0) - 1.0).abs() < 0.02);
-            assert!((measure(slope, sideband, 0.65, 0.0) - 1.0 / 3.6).abs() < 0.005);
+            assert!(
+                (measure(slope, FilterPeakResponse::TptResonant, sideband, 0.65, 1.0) - 1.0).abs()
+                    < 0.02
+            );
+            assert!(
+                (measure(slope, FilterPeakResponse::TptResonant, sideband, 0.65, 0.0) - 1.0 / 3.6)
+                    .abs()
+                    < 0.005
+            );
         }
     }
 }
@@ -3995,7 +4012,7 @@ fn empty_chain_allocates_minimal_heap_bytes() {
 fn multiband_high_global_threshold_and_hf_peak_detector_stay_accurate() {
     let rate = 48_000.0;
     let mut fx = SynthFx::new(SynthFxType::Multiband);
-    fx.set_param("import_gain_range", 1.0);
+    fx.set_param("extended_gain_range", 1.0);
     fx.set_param("slope", 2.0);
     fx.set_param("global_threshold", 1.0);
     for prefix in ["band1", "band2", "band3"] {
@@ -4011,7 +4028,7 @@ fn multiband_high_global_threshold_and_hf_peak_detector_stay_accurate() {
     fx.set_param("mix", 1.0);
     let mut chain = SynthFxChain::new();
     chain.sync_from_patch(&[fx]);
-    // At global_threshold = 1.0 with import_gain_range = 1.0, band2 threshold
+    // At global_threshold = 1.0 with extended_gain_range = 1.0, band2 threshold
     // drops below -100 dBFS, so a -80 dBFS 1 kHz sine is compressed well below -80 dBFS.
     let amp = 10f64.powf(-80.0 / 20.0);
     let mut energy = 0.0;
@@ -4025,7 +4042,7 @@ fn multiband_high_global_threshold_and_hf_peak_detector_stay_accurate() {
     let out_db = 20.0 * (2.0 * energy / 12_000.0).sqrt().max(1e-20).log10();
     assert!(
         out_db < -86.0,
-        "import_gain_range must allow compression below -60 dBFS: got {out_db:+.2} dBFS"
+        "extended_gain_range must allow compression below -60 dBFS: got {out_db:+.2} dBFS"
     );
 
     // Linear-domain HF peak detector tracks a 6 kHz tone with < 0.8 dB droop vs true peak.

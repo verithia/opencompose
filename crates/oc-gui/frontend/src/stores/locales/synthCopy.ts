@@ -250,7 +250,7 @@ const rows = [
   ["synth.param.band2_gain", "Band 2 gain", "频段 2 增益", "頻段 2 增益", "バンド 2 ゲイン", "Ganancia de banda 2"],
   ["synth.param.band3_gain", "Band 3 gain", "频段 3 增益", "頻段 3 增益", "バンド 3 ゲイン", "Ganancia de banda 3"],
   ["synth.param.limiter", "Output limiter", "输出限制器", "輸出限制器", "出力リミッター", "Limitador de salida"],
-  ["synth.param.import_gain_range", "Extended gain range", "扩展增益范围", "擴展增益範圍", "拡張ゲイン範囲", "Rango de ganancia extendido"],
+  ["synth.param.extended_gain_range", "Extended gain range", "扩展增益范围", "擴展增益範圍", "拡張ゲイン範囲", "Rango de ganancia extendido"],
   ["synth.param.low_band_type", "Low band type", "低频段类型", "低頻段類型", "低域バンドタイプ", "Tipo de banda grave"],
   ["synth.param.high_band_type", "High band type", "高频段类型", "高頻段類型", "高域バンドタイプ", "Tipo de banda aguda"],
   ["synth.param.reso1", "Band 1 resonance", "频段 1 共振", "頻段 1 共振", "バンド 1 レゾナンス", "Resonancia de banda 1"],

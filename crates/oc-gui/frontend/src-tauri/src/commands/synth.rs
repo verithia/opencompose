@@ -445,7 +445,7 @@ pub(crate) fn set_preset_params_blocking(
     name: String,
     params: Vec<(String, Option<String>)>,
     replace_synth: bool,
-    effects: impl Into<Option<Vec<ast::Effect>>>,
+    effects: Option<Vec<ast::Effect>>,
     patch_label: Option<String>,
     ticket: Option<u64>,
 ) -> Result<ProjectSnapshot, String> {
@@ -455,7 +455,7 @@ pub(crate) fn set_preset_params_blocking(
             name,
             params,
             replace_synth,
-            effects: effects.into(),
+            effects,
             patch_label,
             ticket,
         },
@@ -684,7 +684,7 @@ pub(crate) fn load_synth_patch_into_project(
     name: &str,
     patch_label: Option<&str>,
     params: Vec<(String, Option<String>)>,
-    effects: impl Into<Option<Vec<ast::Effect>>>,
+    effects: Option<Vec<ast::Effect>>,
 ) -> Result<(), String> {
     replace_synth_patch(project, name, params)?;
     let label = patch_label
@@ -696,7 +696,7 @@ pub(crate) fn load_synth_patch_into_project(
         .iter_mut()
         .find(|preset| preset.name == name)
         .ok_or_else(|| format!("Preset '{name}' not found"))?;
-    if let Some(effects) = effects.into() {
+    if let Some(effects) = effects {
         preset.effects = effects;
     }
     preset.patch = label;
@@ -1302,22 +1302,12 @@ pub(crate) fn import_external_preset_at(
         .iter()
         .map(|(key, value)| (key.clone(), Some(param_text(value))))
         .collect();
-    // Provenance plus the single-file asset slots the load must not inherit.
+    // Provenance plus every single-file/directory asset slot the load must not inherit.
     params.push(("serum_file".into(), Some(text.to_string())));
-    for key in [
-        "wavetable.file",
-        "open_synth_state_file",
-        "osc.a.wavetable_file",
-        "osc.b.wavetable_file",
-        "osc.c.wavetable_file",
-        "osc.a.granular.sample",
-        "osc.b.granular.sample",
-        "osc.c.granular.sample",
-        "osc.a.spectral.sample",
-        "osc.b.spectral.sample",
-        "osc.c.spectral.sample",
-    ] {
-        params.push((key.into(), None));
+    for key in oc_synth::synth::PROJECT_ASSET_KEYS {
+        if key != "serum_file" {
+            params.push((key.into(), None));
+        }
     }
     Ok(ExternalPresetImport {
         label,

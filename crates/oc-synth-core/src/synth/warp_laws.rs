@@ -147,7 +147,9 @@ pub(super) fn stage(
     }
     let phase = if phase.is_finite() { phase } else { 0.0 };
     let readout_delay = match custom_wavetable {
-        Some(table) if table.imported_readout => IMPORTED_READOUT_DELAY * output_dt,
+        Some(table) if table.readout == WavetableReadout::PolyphaseAligned => {
+            IMPORTED_READOUT_DELAY * output_dt
+        }
         _ => 0.0,
     };
     let mut warped = (phase - readout_delay).rem_euclid(1.0);

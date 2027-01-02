@@ -176,6 +176,43 @@ pub struct SampleRegion {
     pub ampeg: AmpEnvelope,
 }
 
+impl SampleRegion {
+    /// Construct a full-keyboard, full-velocity sample region with default
+    /// envelope, unity gain and standard pitch tracking.
+    pub fn full_keyboard(sample: PathBuf, pitch_keycenter: f64) -> Self {
+        Self {
+            sample,
+            oscillator_slot: None,
+            lokey: 0,
+            hikey: 127,
+            lovel: 0,
+            hivel: 127,
+            pitch_keycenter,
+            loop_start: None,
+            loop_end: None,
+            loop_crossfade: 0.0,
+            loop_mode: LoopMode::NoLoop,
+            offset: None,
+            end: None,
+            tune_cents: 0.0,
+            gain: 1.0,
+            amp_veltrack: 100.0,
+            amp_keytrack: 0.0,
+            amp_keycenter: 60.0,
+            pan: 0.0,
+            seq_position: None,
+            seq_length: None,
+            group: None,
+            off_by: None,
+            unison: 1,
+            unison_detune_cents: 0.0,
+            unison_width: 0.0,
+            pitch_track: true,
+            ampeg: AmpEnvelope::default(),
+        }
+    }
+}
+
 fn default_pitch_track() -> bool {
     true
 }
@@ -1783,34 +1820,10 @@ pub fn patch_from_params_in(
         };
         SamplerPatch {
             regions: vec![SampleRegion {
-                sample,
-                oscillator_slot: None,
-                lokey: 0,
-                hikey: 127,
-                lovel: 0,
-                hivel: 127,
-                pitch_keycenter: root_note,
                 loop_start,
                 loop_end,
-                loop_crossfade: 0.0,
                 loop_mode,
-                offset: None,
-                end: None,
-                tune_cents: 0.0,
-                gain: 1.0,
-                amp_veltrack: 100.0,
-                amp_keytrack: 0.0,
-                amp_keycenter: 60.0,
-                pan: 0.0,
-                seq_position: None,
-                seq_length: None,
-                group: None,
-                off_by: None,
-                unison: 1,
-                unison_detune_cents: 0.0,
-                unison_width: 0.0,
-                pitch_track: true,
-                ampeg: AmpEnvelope::default(),
+                ..SampleRegion::full_keyboard(sample, root_note)
             }],
             sfz: None,
             ..SamplerPatch::default()

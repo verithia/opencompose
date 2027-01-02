@@ -139,7 +139,7 @@ fn probe_preset_click_latency() {
             "lead".into(),
             batch.clone(),
             true,
-            Vec::new(),
+            None,
             Some("Glass Pad".to_string()),
             Some(ticket),
         )
@@ -167,7 +167,7 @@ fn probe_preset_click_latency() {
                 "lead".into(),
                 batch,
                 true,
-                Vec::new(),
+                None,
                 Some("Glass Pad".to_string()),
                 Some(ticket),
             )

@@ -235,13 +235,13 @@ fn a_loaded_patch_keeps_its_name_and_provenance_through_an_ocp_round_trip() {
         .into_iter()
         .map(|(key, value)| (key.into(), Some(value.into())))
         .collect(),
-        vec![oc_dsl::ast::Effect {
+        Some(vec![oc_dsl::ast::Effect {
             label: None,
             effect_type: oc_dsl::ast::EffectType::Delay,
             params: vec![("time".into(), ParamValue::Time(0.25))],
             bypass: false,
             sidechain_source: None,
-        }],
+        }]),
     )
     .unwrap();
 
@@ -326,7 +326,7 @@ fn load_replaces_params_effects_and_provenance() {
             ("osc.a.level".into(), Some("0.7".into())),
             ("filter.cutoff".into(), Some("740".into())),
         ],
-        effects.clone(),
+        Some(effects.clone()),
     )
     .unwrap();
     let preset = project
@@ -364,9 +364,10 @@ fn loading_a_then_b_then_a_reproduces_the_same_parameter_set() {
         preset
     };
 
-    load_synth_patch_into_project(&mut project, "source", Some("A"), a.clone(), vec![]).unwrap();
+    load_synth_patch_into_project(&mut project, "source", Some("A"), a.clone(), Some(vec![]))
+        .unwrap();
     let first = snapshot(&project);
-    load_synth_patch_into_project(&mut project, "source", Some("B"), b, vec![]).unwrap();
+    load_synth_patch_into_project(&mut project, "source", Some("B"), b, Some(vec![])).unwrap();
     let second = snapshot(&project);
     assert_ne!(first.params, second.params);
     // B declared nothing from A, so A's keys are gone rather than left behind.
@@ -375,7 +376,7 @@ fn loading_a_then_b_then_a_reproduces_the_same_parameter_set() {
         "load B kept A's filter cutoff"
     );
 
-    load_synth_patch_into_project(&mut project, "source", Some("A"), a, vec![]).unwrap();
+    load_synth_patch_into_project(&mut project, "source", Some("A"), a, Some(vec![])).unwrap();
     assert_eq!(snapshot(&project), first);
 }
 
@@ -430,7 +431,8 @@ fn loading_a_full_patch_clears_parameters_it_does_not_declare() {
         ("osc.b.pan".into(), Some("-0.25".into())),
         ("filter.wet".into(), Some("0.8".into())),
     ];
-    load_synth_patch_into_project(&mut project, "source", Some("Bank"), full, vec![]).unwrap();
+    load_synth_patch_into_project(&mut project, "source", Some("Bank"), full, Some(vec![]))
+        .unwrap();
     let preset = project
         .presets
         .iter()
@@ -645,7 +647,7 @@ fn library_patch_reuses_its_inherited_wavetable_from_another_project() {
         "target",
         Some(&saved.name),
         params,
-        saved.effects,
+        Some(saved.effects),
     )
     .unwrap();
     let receiving_text = oc_dsl::serialize(&receiving_project.project);

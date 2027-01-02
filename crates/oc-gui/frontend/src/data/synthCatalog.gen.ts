@@ -7215,8 +7215,8 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "options": []
         },
         {
-          "key": "import_gain_range",
-          "label": "synth.param.import_gain_range",
+          "key": "extended_gain_range",
+          "label": "synth.param.extended_gain_range",
           "unit": "none",
           "min": 0.0,
           "max": 1.0,
@@ -7225,7 +7225,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "kind": "bool",
           "control": "none",
           "options": [],
-          "note": "Enables +/-24 dB band and makeup trim range for imported patches."
+          "note": "Enables +/-24 dB band trim and +36 dB makeup gain range."
         }
       ]
     },
@@ -9881,8 +9881,8 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "options": []
         },
         {
-          "key": "import_gain_range",
-          "label": "synth.param.import_gain_range",
+          "key": "extended_gain_range",
+          "label": "synth.param.extended_gain_range",
           "unit": "none",
           "min": 0.0,
           "max": 1.0,
@@ -9891,7 +9891,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "kind": "bool",
           "control": "none",
           "options": [],
-          "note": "Enables extended threshold, ratio and makeup ranges for imported patches."
+          "note": "Enables extended threshold, ratio and makeup ranges."
         }
       ]
     }

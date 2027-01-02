@@ -11,28 +11,7 @@ use oc_synth_core::synth::{
 };
 use std::sync::Arc;
 
-/// Fixed patch parameter names that hold project-relative asset paths.
-/// Dynamic `fx.<1..=16>.ir_file` paths are matched by [`is_project_asset_key`].
-pub const PROJECT_ASSET_KEYS: [&str; 13] = [
-    "open_synth_state_file",
-    "serum_file",
-    "serum_root",
-    "wavetable.file",
-    "osc.a.wavetable_file",
-    "osc.b.wavetable_file",
-    "osc.c.wavetable_file",
-    "osc.a.granular.sample",
-    "osc.b.granular.sample",
-    "osc.c.granular.sample",
-    "osc.a.spectral.sample",
-    "osc.b.spectral.sample",
-    "osc.c.spectral.sample",
-];
-
-/// True for any static or dynamic (`fx.<1..=16>.ir_file`) OpenSynth asset key.
-pub fn is_project_asset_key(key: &str) -> bool {
-    PROJECT_ASSET_KEYS.contains(&key) || parse_fx_ir_slot(key).is_some()
-}
+pub use oc_device_schema::synth::{PROJECT_ASSET_KEYS, is_project_asset_key};
 
 fn parse_fx_ir_slot(key: &str) -> Option<usize> {
     oc_device_schema::synth::parse_fx_key(key)
@@ -205,6 +184,9 @@ impl<'a> ProjectPatchAssets<'a> {
 }
 
 /// Resolve all effective project asset references (last assignment wins per key).
+/// Coalesces Osc A's `wavetable.file` and `osc.a.wavetable_file` aliases into
+/// `fixed[4]` (`osc.a.wavetable_file`) so cache keys and loaders agree on one
+/// winning assignment.
 pub fn project_patch_assets(params: &[(String, ParamValue)]) -> ProjectPatchAssets<'_> {
     let mut fixed = PROJECT_ASSET_KEYS.map(|key| {
         params
@@ -214,6 +196,12 @@ pub fn project_patch_assets(params: &[(String, ParamValue)]) -> ProjectPatchAsse
             .map(|(_, value)| value)
     });
     fixed[2] = fixed[1].and(fixed[2].filter(|value| matches!(value, ParamValue::String(_))));
+    fixed[3] = None;
+    fixed[4] = params
+        .iter()
+        .rev()
+        .find(|(name, _)| oc_device_schema::synth::is_osc_a_wavetable_key(name))
+        .map(|(_, value)| value);
     let fx_ir_files = std::array::from_fn(|slot| {
         params
             .iter()
@@ -241,20 +229,19 @@ pub fn load_project_patch(
 }
 
 /// Build a patch and also return the resolved FX rack (including pre-compaction
-/// 1-based source slots) so GUI inspection and capture match playback 1:1.
+/// 1-based source slots) in a single authoritative resolution pass so GUI
+/// inspection, capture and playback match 1:1.
 pub fn load_project_patch_with_fx_rack(
     params: &[(String, ParamValue)],
     root: Option<&std::path::Path>,
 ) -> Result<(SynthPatch, Option<oc_synth_core::synth::ResolvedFxRack>), String> {
-    let base = load_project_patch_assets(params, root)?;
+    let mut patch = load_project_patch_assets(params, root)?;
     let overrides: Vec<_> = params
         .iter()
         .filter(|(key, _)| !PROJECT_ASSET_KEYS.contains(&key.as_str()))
         .cloned()
         .collect();
-    let rack = base.resolve_fx_params(&overrides)?;
-    let mut patch = base;
-    patch.try_apply_project_params(&overrides)?;
+    let rack = patch.try_apply_project_params_with_fx_rack(&overrides)?;
     Ok((patch, rack))
 }
 
@@ -287,7 +274,7 @@ fn load_patch_assets(
         foreign,
         content_root,
         _wavetable_legacy,
-        _osc_a_wt,
+        osc_a_wt,
         osc_b_wt,
         osc_c_wt,
         gran_a,
@@ -327,12 +314,9 @@ fn load_patch_assets(
             .to_playable_synth_patch(content_root.as_deref())
             .map_err(|error| format!("Synth asset '{}': {error}", file.display()))?;
     }
-    // Osc A wavetable: last assignment between `wavetable.file` and `osc.a.wavetable_file` wins.
-    if let Some((_, value)) = params
-        .iter()
-        .rev()
-        .find(|(key, _)| matches!(key.as_str(), "wavetable.file" | "osc.a.wavetable_file"))
-    {
+    // Osc A wavetable: `project_patch_assets` already coalesced `wavetable.file`
+    // and `osc.a.wavetable_file` into `osc_a_wt`.
+    if let Some(value) = osc_a_wt {
         let file = path(value)?;
         patch.custom_wavetable = Some(CustomWavetable::load(
             file.to_str().ok_or("Synth resource path is not UTF-8")?,
@@ -956,6 +940,31 @@ mod tests {
             .try_apply_project_params(&[("osc.a.semitones".into(), ParamValue::Cents(50.0))])
             .expect("cents on semitones must apply");
         assert!((cents_patch.oscillator_a_semitones - 0.5).abs() < 1e-9);
+
+        // Osc A wavetable aliases coalesce into one canonical fixed slot so
+        // cache keys cannot distinguish `wavetable.file` from `osc.a.wavetable_file`.
+        let legacy_params = [
+            (
+                "wavetable.file".into(),
+                ParamValue::String("old.wav".into()),
+            ),
+            (
+                "osc.a.wavetable_file".into(),
+                ParamValue::String("new.wav".into()),
+            ),
+        ];
+        let canonical_params = [(
+            "osc.a.wavetable_file".into(),
+            ParamValue::String("new.wav".into()),
+        )];
+        let legacy_then_canonical = super::project_patch_assets(&legacy_params);
+        let canonical_only = super::project_patch_assets(&canonical_params);
+        assert_eq!(legacy_then_canonical.fixed, canonical_only.fixed);
+        assert_eq!(
+            legacy_then_canonical.fixed[4],
+            Some(&ParamValue::String("new.wav".into()))
+        );
+        assert_eq!(legacy_then_canonical.fixed[3], None);
 
         let _ = std::fs::remove_dir_all(&root);
     }

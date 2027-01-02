@@ -4488,7 +4488,7 @@ fn dispatch_builtin_tool(
                 request.name,
                 params,
                 replace_synth,
-                Vec::new(),
+                None,
                 None,
                 ticket,
             )?)

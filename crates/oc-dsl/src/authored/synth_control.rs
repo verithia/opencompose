@@ -222,7 +222,7 @@ impl SynthControl {
             return None;
         }
         if let Some(fx_type) = fx_slots.get(slot.checked_sub(1)?).copied().flatten() {
-            if synth::is_raw_imported_fx_field(field) {
+            if declares_synth_patch && synth::is_raw_imported_fx_field(field) {
                 return None;
             }
             let Some(spec) = synth::find_fx_param(fx_type.id, field) else {

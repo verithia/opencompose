@@ -1559,7 +1559,7 @@ pub(crate) fn typed_builtin_value(
         (E::Resonance, name, P::Bool(on)) if resonance::switch_param(name) => {
             Some(if *on { 1.0 } else { 0.0 })
         }
-        (E::Doubler, "voices", P::Number(number)) => Some(number.round().clamp(2.0, 4.0)),
+        (E::Doubler, "voices", P::Number(number)) if number.fract() == 0.0 => Some(*number),
         (E::Doubler, "detune", P::Cents(cents)) => Some(*cents),
         (E::Doubler, "delay" | "depth", P::Time(seconds)) => Some(seconds * 1000.0),
         (E::Doubler, "rate" | "focus", P::Frequency(hz)) => Some(*hz),
@@ -2067,14 +2067,14 @@ pub(crate) fn try_create_effect_with_resources(
         ) {
             let mut seen = std::collections::HashSet::new();
             for (name, value) in params {
-                if !seen.insert(name) {
-                    return Err(format!("duplicate effect parameter: {name}"));
-                }
                 let effective_name = match (effect_type, name.as_str(), value) {
                     (E::Reverb, "decay", P::Time(_)) => "decay_seconds",
                     (E::Delay, "time", _) => "time_l",
                     _ => name.as_str(),
                 };
+                if !seen.insert(effective_name) {
+                    return Err(format!("duplicate effect parameter: {name}"));
+                }
                 let actual = fx
                     .get_param(effective_name)
                     .ok_or_else(|| format!("unsupported effect parameter: {name}"))?;

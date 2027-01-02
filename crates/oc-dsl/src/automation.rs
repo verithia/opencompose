@@ -456,7 +456,11 @@ pub(crate) fn validate_effect_parameter(
     let Some(device) = effect.device_id().and_then(oc_device_schema::find_device) else {
         return Ok(());
     };
-    if device.params.iter().any(|schema| schema.id == param) {
+    if device
+        .params
+        .iter()
+        .any(|schema| schema.id == param || schema.aliases.contains(&param))
+    {
         return Ok(());
     }
     let expected = device

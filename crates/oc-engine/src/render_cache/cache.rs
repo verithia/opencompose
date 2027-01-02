@@ -2121,7 +2121,7 @@ impl RenderCache {
             )?;
             if let Some(pair) = group
                 .iter()
-                .flat_map(|&index| self.aux_pairs[index].iter())
+                .flat_map(|&index| self.aux_pairs[targets[index]].iter())
                 .find(|pair| **pair > 0)
             {
                 return Err(format!(

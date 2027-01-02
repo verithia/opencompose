@@ -131,6 +131,7 @@ fn delay_and_distortion_wet_law() {
         impulse: None,
         filter_cutoff: Default::default(),
         filter_slope: None,
+        filter_peak_response: None,
         fx_type: SynthFxType::Delay,
         enabled: true,
         params: vec![
@@ -145,6 +146,7 @@ fn delay_and_distortion_wet_law() {
         impulse: None,
         filter_cutoff: Default::default(),
         filter_slope: None,
+        filter_peak_response: None,
         fx_type: SynthFxType::Distortion,
         enabled: true,
         params: vec![

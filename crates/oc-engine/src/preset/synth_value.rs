@@ -82,11 +82,20 @@ fn validate_fx_spec_value(
 }
 
 /// Validate one FX parameter value against the concrete FX module schema.
-pub fn validate_fx_param(fx: &FxTypeSpec, field: &str, value: &ParamValue) -> Result<f64, String> {
+///
+/// Raw source-format `kParam*` keys are admitted only when `allow_raw_imported`
+/// is true (an inherited slot on a source-backed patch); native presets refuse
+/// unknown fields.
+pub fn validate_fx_param(
+    fx: &FxTypeSpec,
+    field: &str,
+    value: &ParamValue,
+    allow_raw_imported: bool,
+) -> Result<f64, String> {
     if let Some(spec) = fx.params.iter().find(|param| param.key == field) {
         return validate_fx_spec_value(&format!("{}.{field}", fx.id), spec, value);
     }
-    if synth::is_raw_imported_fx_field(field) {
+    if allow_raw_imported && synth::is_raw_imported_fx_field(field) {
         let number = match value {
             ParamValue::Number(n) if n.is_finite() => Some(*n),
             ParamValue::Bool(flag) => Some(f64::from(u8::from(*flag))),
@@ -125,6 +134,9 @@ pub fn validate_synth_value_in_context(
     value: &ParamValue,
     effective_params: &[(String, ParamValue)],
 ) -> Result<(), String> {
+    let has_external_base = effective_params
+        .iter()
+        .any(|(name, _)| matches!(name.as_str(), "open_synth_state_file" | "serum_file"));
     if let Some((slot, field)) = synth::parse_fx_key(key)
         && !matches!(field, "type" | "enabled")
         && let Some((_, type_value)) = effective_params
@@ -133,8 +145,17 @@ pub fn validate_synth_value_in_context(
             .find(|(name, _)| synth::parse_fx_key(name) == Some((slot, "type")))
         && let Some(fx_spec) = resolve_fx_type_value(type_value)
     {
-        validate_fx_param(fx_spec, field, value).map(|_| ())?;
+        validate_fx_param(fx_spec, field, value, has_external_base).map(|_| ())?;
         return Ok(());
+    }
+    if let Some((_, field)) = synth::parse_fx_key(key)
+        && !matches!(field, "type" | "enabled")
+        && synth::is_raw_imported_fx_field(field)
+        && !has_external_base
+    {
+        return Err(format!(
+            "Unknown OpenSynth FX parameter '{key}'. Raw source fields require a linked or state-backed patch."
+        ));
     }
     validate_synth_value(key, value)
 }

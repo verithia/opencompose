@@ -172,6 +172,24 @@ impl PerformanceRenderer {
         Ok(())
     }
 
+    /// Prepare rack state and sample-rate buffers on every active channel
+    /// before entering the real-time audio callback.
+    pub fn prepare_live_parameters(&mut self, sample_rate: u32) {
+        for synth in self.channels.iter_mut().flatten() {
+            synth.prepare_live_parameters(sample_rate);
+        }
+    }
+
+    /// Latency reported by the prepared synth FX chain (identical across active
+    /// channels).
+    pub fn latency_samples(&self) -> usize {
+        self.channels
+            .iter()
+            .flatten()
+            .next()
+            .map_or(0, OpenSynth::fx_latency_samples)
+    }
+
     /// Return every channel to its construction state, keeping the prepared
     /// patches and the channel allocation.
     pub fn reset(&mut self) {

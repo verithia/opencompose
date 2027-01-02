@@ -44,6 +44,28 @@ pub mod units;
 pub mod vocoder;
 pub use units::Unit as ParamUnit;
 
+/// Normalize an enum option label for case- and separator-insensitive matching.
+/// Inserts `_` between a digit and a following ASCII letter so spellings such
+/// as `"12dB/oct"` and `"12 dB/oct"` or `"8x"` and `"8 x"` match identically
+/// across Rust and TypeScript adapters.
+pub fn normalize_choice(text: &str) -> String {
+    let mut normalized = String::new();
+    let mut previous_was_digit = false;
+    for character in text.trim().to_ascii_lowercase().chars() {
+        if character.is_ascii_alphanumeric() {
+            if previous_was_digit && character.is_ascii_alphabetic() {
+                normalized.push('_');
+            }
+            normalized.push(character);
+            previous_was_digit = character.is_ascii_digit();
+        } else {
+            normalized.push('_');
+            previous_was_digit = false;
+        }
+    }
+    normalized
+}
+
 /// Bounds for base and mapped tempos in a project clock.
 pub const PROJECT_TEMPO_BPM: std::ops::RangeInclusive<f64> = 1.0..=999.0;
 /// The score toolbar and tempo lane keep a higher entry floor.
@@ -2286,7 +2308,7 @@ pub static DEVICES: &[DeviceSchema] = &[
                 param(
                     "detune",
                     "Detune (cents)",
-                    ParamUnit::None,
+                    ParamUnit::Cents,
                     0.0,
                     20.0,
                     0.0,
@@ -3143,8 +3165,10 @@ mod tests {
                     assert!(param["steps"].as_u64().unwrap() >= 2);
                 }
                 assert!(
-                    ["Hz", "dB", "ms", "%", "fraction", "ratio", "none", "oct"]
-                        .contains(&param["unit"].as_str().unwrap())
+                    [
+                        "Hz", "dB", "ms", "%", "fraction", "ratio", "none", "oct", "ct"
+                    ]
+                    .contains(&param["unit"].as_str().unwrap())
                 );
             }
         }

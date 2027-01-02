@@ -264,7 +264,7 @@ impl SynthFxType {
                 ("mix", 1.0),
                 ("limiter", 1.0),
                 ("level_out", 1.0),
-                ("import_gain_range", 0.0),
+                ("extended_gain_range", 0.0),
             ],
             SynthFxType::Eq3 => &[
                 ("low_freq", 250.0),
@@ -510,7 +510,7 @@ impl SynthFxType {
                 ("band3_knee", 6.0),
                 ("band3_makeup", 0.0),
                 ("global_threshold", MULTIBAND_THRESHOLD_MIDPOINT),
-                ("import_gain_range", 0.0),
+                ("extended_gain_range", 0.0),
             ],
         }
     }
@@ -708,6 +708,26 @@ pub fn resonant_passband_gain(resonance: f64, variation: f64) -> f64 {
 /// Linear amplitude ratio for the wide-headroom voice and rack drive stages.
 pub const FILTER_HEADROOM: f64 = 3.162_277_660_168_379_5;
 
+/// Peaking-mode response law for TPT state-variable filters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FilterPeakResponse {
+    /// Scaled bandpass bell with passband attenuation.
+    #[default]
+    Bell,
+    /// Unit-referenced TPT resonant peak (`input + (1 - k) * band`).
+    TptResonant,
+}
+
+/// Dynamic range domain for rack compressor and multiband modules.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GainRangeMode {
+    /// Standard bounded static makeup and trim range (+/-12 dB).
+    #[default]
+    Standard,
+    /// Extended makeup (+36 dB), trim (+/-24 dB) and low-threshold range.
+    Extended,
+}
+
 /// Imported low-pass, high-pass or peak order. Native modules keep their own Q law.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RackFilterSlope {
@@ -732,6 +752,8 @@ pub struct SynthFx {
     pub filter_cutoff: RackFilterCutoff,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter_slope: Option<RackFilterSlope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_peak_response: Option<FilterPeakResponse>,
 }
 
 impl SynthFx {
@@ -743,12 +765,25 @@ impl SynthFx {
             impulse: None,
             filter_cutoff: RackFilterCutoff::Native,
             filter_slope: None,
+            filter_peak_response: None,
             params: fx_type
                 .default_params()
                 .iter()
                 .map(|(name, value)| ((*name).to_string(), *value))
                 .collect(),
         }
+    }
+
+    /// Effective peaking-mode response law for a rack Filter module.
+    ///
+    /// Explicit `filter_peak_response` always wins; when omitted in an older
+    /// document, a sloped filter retains the TPT resonant peak response.
+    pub fn effective_filter_peak_response(&self) -> FilterPeakResponse {
+        self.filter_peak_response
+            .unwrap_or(match self.filter_slope {
+                Some(_) => FilterPeakResponse::TptResonant,
+                None => FilterPeakResponse::Bell,
+            })
     }
 
     /// The stored value of one parameter, if the module declares it.
@@ -790,6 +825,7 @@ struct FxModule {
     impulse_timing: Option<ImpulseTiming>,
     filter_cutoff: RackFilterCutoff,
     filter_slope: Option<RackFilterSlope>,
+    filter_peak_response: FilterPeakResponse,
 }
 
 impl FxModule {
@@ -822,6 +858,7 @@ impl FxModule {
             impulse_timing: fx.impulse.as_deref().map(ConvolutionImpulse::timing),
             filter_cutoff: fx.filter_cutoff,
             filter_slope: fx.filter_slope,
+            filter_peak_response: fx.effective_filter_peak_response(),
         }
     }
 
@@ -887,6 +924,7 @@ impl Default for FxModule {
             impulse_timing: None,
             filter_cutoff: RackFilterCutoff::Native,
             filter_slope: None,
+            filter_peak_response: FilterPeakResponse::Bell,
         }
     }
 }
@@ -916,7 +954,7 @@ fn live_fx_parameter(fx_type: SynthFxType, name: &str) -> Option<LiveFxParameter
                 SynthFxType::Multiband,
                 "band_count" | "slope" | "phase_mode" | "crossover_1" | "crossover_2"
             )
-            | (_, "count1" | "count2" | "count3" | "import_gain_range")
+            | (_, "count1" | "count2" | "count3" | "extended_gain_range")
     ) {
         return None;
     }
@@ -2629,8 +2667,8 @@ impl FilterState {
         let slope = module
             .filter_slope
             .filter(|_| matches!(mode, 0 | 1 | 4 | 6..=10));
-        let imported_peak = mode == 4 && slope.is_some();
-        let headroom = if slope.is_some() && !imported_peak {
+        let tpt_peak = mode == 4 && module.filter_peak_response == FilterPeakResponse::TptResonant;
+        let headroom = if slope.is_some() && !tpt_peak {
             FILTER_HEADROOM
         } else {
             1.0
@@ -2808,7 +2846,7 @@ impl FilterState {
                             mode,
                             variation,
                         );
-                        if imported_peak {
+                        if tpt_peak {
                             input + (1.0 - k) * response
                         } else {
                             response
@@ -2819,7 +2857,7 @@ impl FilterState {
                         let response = Self::process_section(
                             ic1, ic2, wet, sa1, sa2, sa3, sk, mode, variation,
                         );
-                        wet = if imported_peak {
+                        wet = if tpt_peak {
                             wet + (1.0 - sk) * response
                         } else {
                             response
@@ -2840,7 +2878,7 @@ impl FilterState {
                     wet * trim
                 };
                 let (wet_left, wet_right) = (channel(0, driven_left), channel(1, driven_right));
-                let (wet_left, wet_right) = if mode == 4 && !imported_peak {
+                let (wet_left, wet_right) = if mode == 4 && !tpt_peak {
                     let passband = 1.0 - 0.95 * resonance.sqrt() * (1.0 - variation);
                     let band_gain = peak_band_gain(resonance);
                     (
@@ -2910,13 +2948,13 @@ impl CompressorState {
         }
         self.cached = *values;
         self.configured = true;
-        let imported = uses_imported_gain_range(SynthFxType::Compressor, values);
+        let gain_range = gain_range_mode(SynthFxType::Compressor, values);
         for (slot, (name, _)) in SynthFxType::Compressor.default_params().iter().enumerate() {
-            if matches!(*name, "level_out" | "import_gain_range") {
+            if matches!(*name, "level_out" | "extended_gain_range") {
                 continue;
             }
             let value = values[slot];
-            if imported {
+            if gain_range == GainRangeMode::Extended {
                 match *name {
                     "threshold" => compander.set_synth_threshold_db(value),
                     "threshold_below" => compander.set_synth_threshold_below_db(value),
@@ -3015,7 +3053,7 @@ impl MultibandState {
         }
         self.cached = *values;
         self.configured = true;
-        let imported = uses_imported_gain_range(SynthFxType::Multiband, values);
+        let extended = gain_range_mode(SynthFxType::Multiband, values) == GainRangeMode::Extended;
         let threshold_slot = fx_param_slot(SynthFxType::Multiband, "global_threshold")
             .expect("multiband defines a global threshold");
         // Scale downward knees across the full fader range. Scale upward knees
@@ -3044,7 +3082,7 @@ impl MultibandState {
             match *name {
                 "level_out"
                 | "global_threshold"
-                | "import_gain_range"
+                | "extended_gain_range"
                 | "band1_threshold"
                 | "band1_threshold_below"
                 | "band2_threshold"
@@ -3052,12 +3090,12 @@ impl MultibandState {
                 | "band3_threshold"
                 | "band3_threshold_below" => {}
                 "makeup" => {
-                    let limit = if imported {
+                    let limit = if extended {
                         36.0
                     } else {
                         MAX_FX_STATIC_GAIN_DB
                     };
-                    let floor = if imported {
+                    let floor = if extended {
                         -24.0
                     } else {
                         -MAX_FX_STATIC_GAIN_DB
@@ -3067,7 +3105,7 @@ impl MultibandState {
                 "band1_ratio" | "band2_ratio" | "band3_ratio" | "band1_ratio_below"
                 | "band2_ratio_below" | "band3_ratio_below" | "band1_makeup" | "band2_makeup"
                 | "band3_makeup"
-                    if imported => {}
+                    if extended => {}
                 _ => compressor.set_param(name, clamp_static_gain(name, values[slot])),
             }
         }
@@ -3088,7 +3126,7 @@ impl MultibandState {
         {
             let down = scale_down_knee(values[down_slot]);
             let up = scale_up_knee(values[up_slot]).min(down);
-            if imported {
+            if extended {
                 compressor.set_synth_band_thresholds_db(band, down, up);
                 compressor.set_synth_band_ratio(band, values[ratio_slot], values[ratio_below_slot]);
                 compressor.set_synth_band_makeup_db(band, values[makeup_slot]);
@@ -3143,8 +3181,12 @@ impl MultibandState {
     }
 }
 
-fn uses_imported_gain_range(fx_type: SynthFxType, values: &[f64; MAX_FX_VALUE_SLOTS]) -> bool {
-    fx_param_slot(fx_type, "import_gain_range").is_some_and(|slot| values[slot] >= 0.5)
+fn gain_range_mode(fx_type: SynthFxType, values: &[f64; MAX_FX_VALUE_SLOTS]) -> GainRangeMode {
+    if fx_param_slot(fx_type, "extended_gain_range").is_some_and(|slot| values[slot] >= 0.5) {
+        GainRangeMode::Extended
+    } else {
+        GainRangeMode::Standard
+    }
 }
 
 /// Largest static gain a native rack compressor may add per gain control
