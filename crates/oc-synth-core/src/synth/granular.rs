@@ -35,6 +35,47 @@ pub enum GrainWindow {
     Hann,
 }
 
+impl GrainWindow {
+    /// Convert a catalog selector index into a grain window shape.
+    pub fn from_value(value: f64) -> Self {
+        match value.round() as i32 {
+            1 => Self::ExpDec,
+            2 => Self::Triangle,
+            3 => Self::BlackmanHarris,
+            4 => Self::Gaussian,
+            5 => Self::Hann,
+            _ => Self::Tukey,
+        }
+    }
+}
+
+/// Convert a catalog selector index into a granular source channel mode.
+pub fn source_channel_mode_from_value(value: f64) -> SourceChannelMode {
+    if value.round() as i32 == 1 {
+        SourceChannelMode::Stereo
+    } else {
+        SourceChannelMode::Mono
+    }
+}
+
+/// Convert a catalog selector index into a granular pitch mode.
+pub fn pitch_mode_from_value(value: f64) -> PitchMode {
+    if value.round() as i32 == 1 {
+        PitchMode::Follow
+    } else {
+        PitchMode::Spawn
+    }
+}
+
+/// Convert a catalog selector index into a granular source read mode.
+pub fn read_mode_from_value(value: f64) -> ReadMode {
+    if value.round() as i32 == 1 {
+        ReadMode::Bandlimited
+    } else {
+        ReadMode::Linear
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 /// Grain-cloud settings and source sample.
@@ -107,6 +148,41 @@ fn default_granular_gain() -> f64 {
 
 fn is_default_granular_gain(value: &f64) -> bool {
     (*value - 1.0).abs() <= f64::EPSILON
+}
+
+impl Default for GranularPatch {
+    fn default() -> Self {
+        use oc_device_schema::granular as domain;
+        Self {
+            sample: PathBuf::new(),
+            channel_mode: SourceChannelMode::Mono,
+            pitch_mode: PitchMode::Spawn,
+            read_mode: ReadMode::Linear,
+            envelope: None,
+            root_note: domain::ROOT_NOTE.default,
+            density: domain::DENSITY.default,
+            grain_length: domain::LENGTH.default,
+            position: domain::POSITION.default,
+            loop_start: domain::POSITION.default,
+            loop_end: domain::POSITION.default,
+            ping_pong: false,
+            loop_grains: false,
+            scan_rate: domain::SCAN_RATE.default,
+            window: GrainWindow::Tukey,
+            window_param: domain::WINDOW_PARAM.default,
+            window_skew: domain::WINDOW_SKEW.default,
+            random_offset: domain::UNIT.default,
+            random_length: domain::UNIT.default,
+            random_pitch: domain::RANDOM_PITCH.default,
+            random_direction: domain::UNIT.default,
+            random_pan: domain::RANDOM_PAN.default,
+            random_gain: domain::UNIT.default,
+            reverse: false,
+            pitch_track: true,
+            gain: 1.0,
+            seed: 1,
+        }
+    }
 }
 
 impl GranularPatch {

@@ -8,7 +8,7 @@ pub fn unknown_synth_params(params: &[(String, Option<String>)]) -> Vec<String> 
     let mut probe = oc_synth::synth::SynthPatch::default();
     let mut unknown = std::collections::BTreeSet::new();
     for (key, _) in params {
-        let asset_key = oc_synth::synth::PROJECT_ASSET_KEYS.contains(&key.as_str());
+        let asset_key = oc_synth::synth::is_project_asset_key(key);
         if !asset_key && !oc_synth::synth::is_array_param(key) && !probe.set_param(key, 0.0) {
             unknown.insert(key.clone());
         }
@@ -33,6 +33,14 @@ fn validate_fx_spec_value(
     spec: &FxParamSpec,
     value: &ParamValue,
 ) -> Result<f64, String> {
+    if spec.kind == SynthValueKind::String {
+        return match value {
+            ParamValue::String(_) => Ok(0.0),
+            _ => Err(format!(
+                "Invalid OpenSynth FX parameter '{key}': expected a string file path; received {value:?}."
+            )),
+        };
+    }
     let expected = expected_range_message(spec.unit, spec.min, spec.max);
     let error = || {
         format!(

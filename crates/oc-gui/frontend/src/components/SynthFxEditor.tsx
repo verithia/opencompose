@@ -72,6 +72,12 @@ function paramText(value: ParamValue): string {
   return "";
 }
 
+/** Preserve JSON string quoting for path-backed FX fields such as `ir_file`. */
+function rackFieldText(value: ParamValue): string {
+  if ("String" in value) return JSON.stringify(value.String);
+  return paramText(value);
+}
+
 function numberFromParam(value: ParamValue | undefined, fallback: number, unit?: UnitId): number {
   if (!value) return fallback;
   if ("Time" in value && unit === "ms") {
@@ -124,7 +130,7 @@ function readModules(preset: PresetDef): FxModule[] {
         if (!key.startsWith(`fx.${index}.`)) continue;
         const field = key.slice(`fx.${index}.`.length);
         if (field === "type" || field === "enabled" || !field) continue;
-        fields.push([field, paramText(value)]);
+        fields.push([field, rackFieldText(value)]);
       }
       return {
         index,

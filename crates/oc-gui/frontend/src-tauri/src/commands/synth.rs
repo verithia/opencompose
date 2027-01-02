@@ -1088,10 +1088,23 @@ pub(crate) fn import_external_preset_at(
         .iter()
         .map(|(key, value)| (key.clone(), Some(param_text(value))))
         .collect();
-    // Provenance plus the single-file slots the load must not inherit.
+    // Provenance plus the single-file asset slots the load must not inherit.
     params.push(("serum_file".into(), Some(text.to_string())));
-    params.push(("wavetable.file".into(), None));
-    params.push(("open_synth_state_file".into(), None));
+    for key in [
+        "wavetable.file",
+        "open_synth_state_file",
+        "osc.a.wavetable_file",
+        "osc.b.wavetable_file",
+        "osc.c.wavetable_file",
+        "osc.a.granular.sample",
+        "osc.b.granular.sample",
+        "osc.c.granular.sample",
+        "osc.a.spectral.sample",
+        "osc.b.spectral.sample",
+        "osc.c.spectral.sample",
+    ] {
+        params.push((key.into(), None));
+    }
     Ok(ExternalPresetImport {
         label,
         name: metadata.name,

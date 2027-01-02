@@ -51,6 +51,7 @@ export interface FamilyField {
   control: SynthControl;
   status: SupportStatus;
   enumId?: string;
+  note?: string;
 }
 
 export interface SynthFamily {
@@ -134,6 +135,11 @@ export interface SynthCatalog {
   syncDivisions: SynthEnum;
   lfoSyncDivisions: SynthEnum;
   qualityModes: SynthEnum;
+  grainWindows: SynthEnum;
+  sourceChannelModes: SynthEnum;
+  pitchModes: SynthEnum;
+  readModes: SynthEnum;
+  spectralWarps: SynthEnum;
   fxParamKinds: SynthEnum;
   fxTypeEnum: SynthEnum;
   fxTypes: FxTypeSpec[];
@@ -142,7 +148,7 @@ export interface SynthCatalog {
 }
 
 export const SYNTH_CATALOG: SynthCatalog = {
-  "version": 6,
+  "version": 7,
   "units": [
     {
       "id": "none",
@@ -2919,6 +2925,924 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "control": "none",
       "status": "working",
       "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.wavetable_file",
+        "osc.b.wavetable_file",
+        "osc.c.wavetable_file"
+      ],
+      "label": "synth.param.wavetable_file",
+      "group": "file",
+      "unit": "none",
+      "min": 0.0,
+      "max": 0.0,
+      "step": 0.0,
+      "default": 0.0,
+      "curve": "linear",
+      "kind": "string",
+      "control": "none",
+      "status": "working",
+      "note": "Project-relative or absolute path to a wavetable audio file for this oscillator.",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.sample",
+        "osc.b.granular.sample",
+        "osc.c.granular.sample"
+      ],
+      "label": "synth.param.granular_sample",
+      "group": "file",
+      "unit": "none",
+      "min": 0.0,
+      "max": 0.0,
+      "step": 0.0,
+      "default": 0.0,
+      "curve": "linear",
+      "kind": "string",
+      "control": "none",
+      "status": "working",
+      "note": "Project-relative or absolute audio sample path used when this oscillator's waveform is Granular (5).",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.root_note",
+        "osc.b.granular.root_note",
+        "osc.c.granular.root_note"
+      ],
+      "label": "synth.param.root_note",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 127.0,
+      "step": 1.0,
+      "default": 60.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.density",
+        "osc.b.granular.density",
+        "osc.c.granular.density"
+      ],
+      "label": "synth.param.grain_density",
+      "group": "osc",
+      "unit": "Hz",
+      "min": 0.0,
+      "max": 4096.0,
+      "step": 0.1,
+      "default": 20.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.grain_length",
+        "osc.b.granular.grain_length",
+        "osc.c.granular.grain_length"
+      ],
+      "label": "synth.param.grain_length",
+      "group": "osc",
+      "unit": "s",
+      "min": 0.002,
+      "max": 10.0,
+      "step": 0.001,
+      "default": 0.1,
+      "curve": "log",
+      "dspNormalization": "log",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.position",
+        "osc.b.granular.position",
+        "osc.c.granular.position"
+      ],
+      "label": "synth.param.source_position",
+      "group": "osc",
+      "unit": "s",
+      "min": 0.0,
+      "max": 86400.0,
+      "step": 0.001,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.loop_start",
+        "osc.b.granular.loop_start",
+        "osc.c.granular.loop_start"
+      ],
+      "label": "synth.param.loop_start",
+      "group": "osc",
+      "unit": "s",
+      "min": 0.0,
+      "max": 86400.0,
+      "step": 0.001,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.loop_end",
+        "osc.b.granular.loop_end",
+        "osc.c.granular.loop_end"
+      ],
+      "label": "synth.param.loop_end",
+      "group": "osc",
+      "unit": "s",
+      "min": 0.0,
+      "max": 86400.0,
+      "step": 0.001,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.ping_pong",
+        "osc.b.granular.ping_pong",
+        "osc.c.granular.ping_pong"
+      ],
+      "label": "synth.param.ping_pong",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 1.0,
+      "default": 0.0,
+      "curve": "linear",
+      "kind": "bool",
+      "control": "toggle",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.loop_grains",
+        "osc.b.granular.loop_grains",
+        "osc.c.granular.loop_grains"
+      ],
+      "label": "synth.param.loop_grains",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 1.0,
+      "default": 0.0,
+      "curve": "linear",
+      "kind": "bool",
+      "control": "toggle",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.scan_rate",
+        "osc.b.granular.scan_rate",
+        "osc.c.granular.scan_rate"
+      ],
+      "label": "synth.param.scan_rate",
+      "group": "osc",
+      "unit": "none",
+      "min": -4096.0,
+      "max": 4096.0,
+      "step": 0.01,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.window",
+        "osc.b.granular.window",
+        "osc.c.granular.window"
+      ],
+      "label": "synth.param.grain_window",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 5.0,
+      "step": 1.0,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "enum",
+      "control": "select",
+      "status": "working",
+      "enumId": "grainWindow",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.window_param",
+        "osc.b.granular.window_param",
+        "osc.c.granular.window_param"
+      ],
+      "label": "synth.param.window_param",
+      "group": "osc",
+      "unit": "fraction",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "default": 0.5,
+      "curve": "linear",
+      "dspNormalization": "identity",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.window_skew",
+        "osc.b.granular.window_skew",
+        "osc.c.granular.window_skew"
+      ],
+      "label": "synth.param.window_skew",
+      "group": "osc",
+      "unit": "none",
+      "min": -1.0,
+      "max": 1.0,
+      "step": 0.01,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.random_offset",
+        "osc.b.granular.random_offset",
+        "osc.c.granular.random_offset"
+      ],
+      "label": "synth.param.random_offset",
+      "group": "osc",
+      "unit": "fraction",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "identity",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.random_length",
+        "osc.b.granular.random_length",
+        "osc.c.granular.random_length"
+      ],
+      "label": "synth.param.random_length",
+      "group": "osc",
+      "unit": "fraction",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "identity",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.random_pitch",
+        "osc.b.granular.random_pitch",
+        "osc.c.granular.random_pitch"
+      ],
+      "label": "synth.param.random_pitch",
+      "group": "osc",
+      "unit": "st",
+      "min": 0.0,
+      "max": 48.0,
+      "step": 0.01,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.random_direction",
+        "osc.b.granular.random_direction",
+        "osc.c.granular.random_direction"
+      ],
+      "label": "synth.param.random_direction",
+      "group": "osc",
+      "unit": "fraction",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "identity",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.random_pan",
+        "osc.b.granular.random_pan",
+        "osc.c.granular.random_pan"
+      ],
+      "label": "synth.param.random_pan",
+      "group": "osc",
+      "unit": "none",
+      "min": -1.0,
+      "max": 1.0,
+      "step": 0.01,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.random_gain",
+        "osc.b.granular.random_gain",
+        "osc.c.granular.random_gain"
+      ],
+      "label": "synth.param.random_gain",
+      "group": "osc",
+      "unit": "fraction",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "identity",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.reverse",
+        "osc.b.granular.reverse",
+        "osc.c.granular.reverse"
+      ],
+      "label": "synth.param.reverse",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 1.0,
+      "default": 0.0,
+      "curve": "linear",
+      "kind": "bool",
+      "control": "toggle",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.pitch_track",
+        "osc.b.granular.pitch_track",
+        "osc.c.granular.pitch_track"
+      ],
+      "label": "synth.param.keytrack",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 1.0,
+      "default": 1.0,
+      "curve": "linear",
+      "kind": "bool",
+      "control": "toggle",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.channel_mode",
+        "osc.b.granular.channel_mode",
+        "osc.c.granular.channel_mode"
+      ],
+      "label": "synth.param.channel_mode",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 1.0,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "enum",
+      "control": "select",
+      "status": "working",
+      "enumId": "sourceChannelMode",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.pitch_mode",
+        "osc.b.granular.pitch_mode",
+        "osc.c.granular.pitch_mode"
+      ],
+      "label": "synth.param.pitch_mode",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 1.0,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "enum",
+      "control": "select",
+      "status": "working",
+      "enumId": "pitchMode",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.read_mode",
+        "osc.b.granular.read_mode",
+        "osc.c.granular.read_mode"
+      ],
+      "label": "synth.param.read_mode",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 1.0,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "enum",
+      "control": "select",
+      "status": "working",
+      "enumId": "readMode",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.sample",
+        "osc.b.spectral.sample",
+        "osc.c.spectral.sample"
+      ],
+      "label": "synth.param.spectral_sample",
+      "group": "file",
+      "unit": "none",
+      "min": 0.0,
+      "max": 0.0,
+      "step": 0.0,
+      "default": 0.0,
+      "curve": "linear",
+      "kind": "string",
+      "control": "none",
+      "status": "working",
+      "note": "Project-relative or absolute audio sample path used when this oscillator's waveform is Spectral (6).",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.root_note",
+        "osc.b.spectral.root_note",
+        "osc.c.spectral.root_note"
+      ],
+      "label": "synth.param.root_note",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 127.0,
+      "step": 1.0,
+      "default": 60.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.position",
+        "osc.b.spectral.position",
+        "osc.c.spectral.position"
+      ],
+      "label": "synth.param.source_position",
+      "group": "osc",
+      "unit": "s",
+      "min": 0.0,
+      "max": 86400.0,
+      "step": 0.001,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.loop_start",
+        "osc.b.spectral.loop_start",
+        "osc.c.spectral.loop_start"
+      ],
+      "label": "synth.param.loop_start",
+      "group": "osc",
+      "unit": "s",
+      "min": 0.0,
+      "max": 86400.0,
+      "step": 0.001,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.loop_end",
+        "osc.b.spectral.loop_end",
+        "osc.c.spectral.loop_end"
+      ],
+      "label": "synth.param.loop_end",
+      "group": "osc",
+      "unit": "s",
+      "min": 0.0,
+      "max": 86400.0,
+      "step": 0.001,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.ping_pong",
+        "osc.b.spectral.ping_pong",
+        "osc.c.spectral.ping_pong"
+      ],
+      "label": "synth.param.ping_pong",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 1.0,
+      "default": 0.0,
+      "curve": "linear",
+      "kind": "bool",
+      "control": "toggle",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.scan_rate",
+        "osc.b.spectral.scan_rate",
+        "osc.c.spectral.scan_rate"
+      ],
+      "label": "synth.param.scan_rate",
+      "group": "osc",
+      "unit": "none",
+      "min": -4096.0,
+      "max": 4096.0,
+      "step": 0.01,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.pitch_track",
+        "osc.b.spectral.pitch_track",
+        "osc.c.spectral.pitch_track"
+      ],
+      "label": "synth.param.keytrack",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 1.0,
+      "default": 1.0,
+      "curve": "linear",
+      "kind": "bool",
+      "control": "toggle",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.warp",
+        "osc.b.spectral.warp",
+        "osc.c.spectral.warp"
+      ],
+      "label": "synth.param.warp_mode",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 15.0,
+      "step": 1.0,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "enum",
+      "control": "select",
+      "status": "working",
+      "enumId": "spectralWarp",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.morph",
+        "osc.b.spectral.morph",
+        "osc.c.spectral.morph"
+      ],
+      "label": "synth.param.spectral_morph",
+      "group": "osc",
+      "unit": "fraction",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "identity",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.warp_var",
+        "osc.b.spectral.warp_var",
+        "osc.c.spectral.warp_var"
+      ],
+      "label": "synth.param.warp_var",
+      "group": "osc",
+      "unit": "fraction",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "identity",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.warp2",
+        "osc.b.spectral.warp2",
+        "osc.c.spectral.warp2"
+      ],
+      "label": "synth.param.warp2_mode",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 15.0,
+      "step": 1.0,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "enum",
+      "control": "select",
+      "status": "working",
+      "enumId": "spectralWarp",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.morph2",
+        "osc.b.spectral.morph2",
+        "osc.c.spectral.morph2"
+      ],
+      "label": "synth.param.spectral_morph2",
+      "group": "osc",
+      "unit": "fraction",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "identity",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.warp2_var",
+        "osc.b.spectral.warp2_var",
+        "osc.c.spectral.warp2_var"
+      ],
+      "label": "synth.param.warp2_var",
+      "group": "osc",
+      "unit": "fraction",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "identity",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.bend",
+        "osc.b.spectral.bend",
+        "osc.c.spectral.bend"
+      ],
+      "label": "synth.param.spectral_bend",
+      "group": "osc",
+      "unit": "st",
+      "min": -24.0,
+      "max": 24.0,
+      "step": 0.1,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.filter_mix",
+        "osc.b.spectral.filter_mix",
+        "osc.c.spectral.filter_mix"
+      ],
+      "label": "synth.param.spectral_filter_mix",
+      "group": "osc",
+      "unit": "fraction",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "default": 1.0,
+      "curve": "linear",
+      "dspNormalization": "identity",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.phase_lock",
+        "osc.b.spectral.phase_lock",
+        "osc.c.spectral.phase_lock"
+      ],
+      "label": "synth.param.phase_lock",
+      "group": "osc",
+      "unit": "fraction",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "identity",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.transients",
+        "osc.b.spectral.transients",
+        "osc.c.spectral.transients"
+      ],
+      "label": "synth.param.transients",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 1.0,
+      "default": 0.0,
+      "curve": "linear",
+      "kind": "bool",
+      "control": "toggle",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.low_hz",
+        "osc.b.spectral.low_hz",
+        "osc.c.spectral.low_hz"
+      ],
+      "label": "synth.param.low_freq",
+      "group": "osc",
+      "unit": "Hz",
+      "min": 0.0,
+      "max": 20000.0,
+      "step": 1.0,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.high_hz",
+        "osc.b.spectral.high_hz",
+        "osc.c.spectral.high_hz"
+      ],
+      "label": "synth.param.high_freq",
+      "group": "osc",
+      "unit": "Hz",
+      "min": 0.0,
+      "max": 20000.0,
+      "step": 1.0,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.band_smooth",
+        "osc.b.spectral.band_smooth",
+        "osc.c.spectral.band_smooth"
+      ],
+      "label": "synth.param.band_smooth",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 1.0,
+      "default": 0.0,
+      "curve": "linear",
+      "kind": "bool",
+      "control": "toggle",
+      "status": "working",
+      "aliases": []
     }
   ],
   "primary": [
@@ -3108,7 +4032,8 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "kind": "enum",
           "control": "select",
           "status": "working",
-          "enumId": "modAux"
+          "enumId": "modAux",
+          "note": "Offset by +1 from modSource: 0 = None, 1 = LFO 1 (modSource 0), 2 = Filter Env (modSource 1), ..."
         },
         {
           "suffix": "aux_invert",
@@ -3172,7 +4097,8 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "curve": "linear",
           "kind": "continuous",
           "control": "select",
-          "status": "working"
+          "status": "working",
+          "note": "Zero-based index into the FX rack (0 targets fx.1, 1 targets fx.2, ...)."
         },
         {
           "suffix": "parameter",
@@ -5104,14 +6030,14 @@ export const SYNTH_CATALOG: SynthCatalog = {
         "id": 5,
         "label": "Granular",
         "status": "partial",
-        "note": "Needs a granular source patch; a bare waveform id plays nothing useful.",
+        "note": "Set osc.<slot>.granular.sample (or load a source patch) so the granular engine has audio to play.",
         "requiresSource": true
       },
       {
         "id": 6,
         "label": "Spectral",
         "status": "partial",
-        "note": "Needs a spectral source patch; a bare waveform id plays nothing useful.",
+        "note": "Set osc.<slot>.spectral.sample (or load a source patch) so the spectral engine has audio to play.",
         "requiresSource": true
       }
     ]
@@ -5502,6 +6428,176 @@ export const SYNTH_CATALOG: SynthCatalog = {
       }
     ]
   },
+  "grainWindows": {
+    "id": "grainWindow",
+    "label": "Grain window",
+    "options": [
+      {
+        "id": 0,
+        "label": "Tukey",
+        "status": "working"
+      },
+      {
+        "id": 1,
+        "label": "ExpDec",
+        "status": "working"
+      },
+      {
+        "id": 2,
+        "label": "Triangle",
+        "status": "working"
+      },
+      {
+        "id": 3,
+        "label": "Blackman-Harris",
+        "status": "working"
+      },
+      {
+        "id": 4,
+        "label": "Gaussian",
+        "status": "working"
+      },
+      {
+        "id": 5,
+        "label": "Hann",
+        "status": "working"
+      }
+    ]
+  },
+  "sourceChannelModes": {
+    "id": "sourceChannelMode",
+    "label": "Source channel mode",
+    "options": [
+      {
+        "id": 0,
+        "label": "Mono",
+        "status": "working"
+      },
+      {
+        "id": 1,
+        "label": "Stereo",
+        "status": "working"
+      }
+    ]
+  },
+  "pitchModes": {
+    "id": "pitchMode",
+    "label": "Grain pitch mode",
+    "options": [
+      {
+        "id": 0,
+        "label": "Spawn",
+        "status": "working"
+      },
+      {
+        "id": 1,
+        "label": "Follow",
+        "status": "working"
+      }
+    ]
+  },
+  "readModes": {
+    "id": "readMode",
+    "label": "Source read mode",
+    "options": [
+      {
+        "id": 0,
+        "label": "Linear",
+        "status": "working"
+      },
+      {
+        "id": 1,
+        "label": "Bandlimited",
+        "status": "working"
+      }
+    ]
+  },
+  "spectralWarps": {
+    "id": "spectralWarp",
+    "label": "Spectral warp mode",
+    "options": [
+      {
+        "id": 0,
+        "label": "Off",
+        "status": "working"
+      },
+      {
+        "id": 1,
+        "label": "Comb",
+        "status": "working"
+      },
+      {
+        "id": 2,
+        "label": "Gate",
+        "status": "working"
+      },
+      {
+        "id": 3,
+        "label": "Smear",
+        "status": "working"
+      },
+      {
+        "id": 4,
+        "label": "Spread",
+        "status": "working"
+      },
+      {
+        "id": 5,
+        "label": "Detune",
+        "status": "working"
+      },
+      {
+        "id": 6,
+        "label": "Pitch Shift",
+        "status": "working"
+      },
+      {
+        "id": 7,
+        "label": "Add Harmonics",
+        "status": "working"
+      },
+      {
+        "id": 8,
+        "label": "Add Subharmonics",
+        "status": "working"
+      },
+      {
+        "id": 9,
+        "label": "Shepard",
+        "status": "working"
+      },
+      {
+        "id": 10,
+        "label": "Peak Shift",
+        "status": "working"
+      },
+      {
+        "id": 11,
+        "label": "Mirror",
+        "status": "working"
+      },
+      {
+        "id": 12,
+        "label": "Phase Twist",
+        "status": "working"
+      },
+      {
+        "id": 13,
+        "label": "Filter LPF",
+        "status": "working"
+      },
+      {
+        "id": 14,
+        "label": "Filter HPF",
+        "status": "working"
+      },
+      {
+        "id": 15,
+        "label": "Self PD",
+        "status": "working"
+      }
+    ]
+  },
   "fxParamKinds": {
     "id": "fxParam",
     "label": "FX modulation target",
@@ -5524,12 +6620,14 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 3,
         "label": "Low Gain",
-        "status": "working"
+        "status": "working",
+        "note": "EQ3 low band gain in dB (use Reverb Low [44] for Reverb low-cut damping)."
       },
       {
         "id": 4,
         "label": "High Gain",
-        "status": "working"
+        "status": "working",
+        "note": "EQ3 high band gain in dB (use Reverb High [45] for Reverb high-cut damping)."
       },
       {
         "id": 5,
@@ -5729,12 +6827,14 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 44,
         "label": "Reverb Low",
-        "status": "working"
+        "status": "working",
+        "note": "Reverb low-cut damping fraction (use Low Gain [3] for EQ3)."
       },
       {
         "id": 45,
         "label": "Reverb High",
-        "status": "working"
+        "status": "working",
+        "note": "Reverb high-cut damping fraction (use High Gain [4] for EQ3)."
       },
       {
         "id": 46,
@@ -8220,6 +9320,19 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "kind": "continuous",
           "control": "slider",
           "options": []
+        },
+        {
+          "key": "ir_file",
+          "label": "synth.param.ir_file",
+          "unit": "none",
+          "min": 0.0,
+          "max": 0.0,
+          "step": 0.0,
+          "default": 0.0,
+          "kind": "string",
+          "control": "none",
+          "options": [],
+          "note": "Project-relative or absolute audio file path for a custom convolution impulse response."
         }
       ]
     },

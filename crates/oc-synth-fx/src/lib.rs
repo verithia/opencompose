@@ -624,6 +624,11 @@ impl ConvolutionImpulse {
         self
     }
 
+    /// Total stored mono/stereo samples retained by this impulse response.
+    pub fn sample_count(&self) -> usize {
+        self.left.len() + self.right.len()
+    }
+
     fn timing(&self) -> ImpulseTiming {
         ImpulseTiming {
             effective_rate: f64::from(self.rate) / self.duration_scale,

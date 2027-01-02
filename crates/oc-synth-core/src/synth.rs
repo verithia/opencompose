@@ -1627,21 +1627,9 @@ impl FxParam {
     }
 
     /// True when `self` matches the unit and semantics of `fx_type`'s native
-    /// parameter. Prevents same-name collisions with incompatible scales (for
-    /// example EQ3 dB `low`/`high` vs Reverb fractional `low`/`high`).
+    /// parameter. Delegates to `oc-device-schema` as the single owner.
     pub fn supports_fx_type(self, fx_type: SynthFxType) -> bool {
-        match self {
-            FxParam::Gain1 | FxParam::Gain2 => fx_type == SynthFxType::Eq3,
-            FxParam::ReverbLow | FxParam::ReverbHigh => fx_type == SynthFxType::Reverb,
-            FxParam::Tone => matches!(
-                fx_type,
-                SynthFxType::Drive | SynthFxType::Delay | SynthFxType::Distortion
-            ),
-            _ => fx_type
-                .default_params()
-                .iter()
-                .any(|(name, _)| *name == self.native_name()),
-        }
+        oc_device_schema::synth::fx_param_supports_type(self as usize, fx_type.index())
     }
 
     /// Frequency controls are swept exponentially; the others linearly.
@@ -2444,6 +2432,10 @@ pub struct SynthPatch {
     /// Synth-level FX rack. Missing in older documents, so it defaults empty.
     #[serde(default)]
     pub fx: Vec<SynthFx>,
+    /// Decoded custom convolution impulses keyed by 0-based `fx.<slot>.ir_file`
+    /// slot; attached onto `Conv` modules when `apply_fx_params` builds the rack.
+    #[serde(skip)]
+    pub fx_slot_impulses: [Option<Arc<fx::ConvolutionImpulse>>; fx::MAX_SYNTH_FX],
     /// Sample/multisample layers imported from a preset (or built directly).
     /// Decoded by `OpenSynth` at construction, never in the audio path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2642,6 +2634,7 @@ impl Default for SynthPatch {
             extra_macros: [0.0; 4],
             mod_routes: default_mod_routes(),
             fx: Vec::new(),
+            fx_slot_impulses: [const { None }; fx::MAX_SYNTH_FX],
             sampler: None,
             fx_mod_routes: Vec::new(),
             mpe: None,
@@ -2772,6 +2765,31 @@ impl SynthPatch {
         .flatten()
         .map(|table| table.samples.len())
         .sum()
+    }
+
+    /// Total embedded audio samples retained by this patch across wavetables
+    /// and decoded convolution impulse responses.
+    pub fn embedded_asset_samples(&self) -> usize {
+        let mut total = self.embedded_wavetable_samples();
+        for module in &self.fx {
+            if let Some(impulse) = &module.impulse {
+                total = total.saturating_add(impulse.sample_count());
+            }
+        }
+        for (slot, impulse) in self.fx_slot_impulses.iter().enumerate() {
+            let Some(impulse) = impulse else {
+                continue;
+            };
+            let already_counted = self
+                .fx
+                .get(slot)
+                .and_then(|module| module.impulse.as_ref())
+                .is_some_and(|existing| Arc::ptr_eq(existing, impulse));
+            if !already_counted {
+                total = total.saturating_add(impulse.sample_count());
+            }
+        }
+        total
     }
 
     fn waveforms(&self) -> [Waveform; 3] {
@@ -2982,8 +3000,16 @@ impl SynthPatch {
                 module.filter_cutoff = source.filter_cutoff;
                 module.filter_slope = source.filter_slope;
             }
+            if fx_type == SynthFxType::Conv
+                && let Some(impulse) = &self.fx_slot_impulses[index]
+            {
+                module.impulse = Some(Arc::clone(impulse));
+            }
             module.enabled = enabled[index].unwrap_or(true);
             for (name, raw_value) in std::mem::take(&mut values[index]) {
+                if name == "ir_file" {
+                    continue;
+                }
                 let unit = oc_dsp::schema::synth::find_fx_param(fx_type.label(), name)
                     .map(|spec| spec.unit);
                 let Some(value) = param_as_f64_for_unit(raw_value, unit) else {
@@ -3152,12 +3178,16 @@ impl SynthPatch {
         }
         if let Some((index, field)) = parse_fx_param_name(name) {
             if !(1..=fx::MAX_SYNTH_FX).contains(&index)
+                || field == "ir_file"
                 || !(oc_dsp::schema::synth::is_known_fx_field(field)
                     || oc_dsp::schema::synth::is_raw_imported_fx_field(field))
             {
                 return false;
             }
             self.set_fx_param(index, field, value);
+            return true;
+        }
+        if self.set_oscillator_source_param(name, value) {
             return true;
         }
         if self.set_oscillator_work_param(name, value) {
@@ -3472,6 +3502,78 @@ impl SynthPatch {
                 * patch.oscillator_b_unison
             + usize::from(patch.oscillator_c_level > 0.0) * patch.oscillator_c_unison;
         (lanes, patch.max_amp_release_seconds())
+    }
+
+    fn set_oscillator_source_param(&mut self, name: &str, value: f64) -> bool {
+        let Some((slot, rest)) = oscillator_source_slot(name) else {
+            return false;
+        };
+        if let Some(field) = rest.strip_prefix("granular.") {
+            if field == "sample" {
+                return false;
+            }
+            let target = self.granular[slot].get_or_insert_default();
+            match field {
+                "root_note" => target.root_note = schema_dsp_clamp(name, value),
+                "density" => target.density = schema_dsp_clamp(name, value),
+                "grain_length" => target.grain_length = schema_dsp_clamp(name, value),
+                "position" => target.position = schema_dsp_clamp(name, value),
+                "loop_start" => target.loop_start = schema_dsp_clamp(name, value),
+                "loop_end" => target.loop_end = schema_dsp_clamp(name, value),
+                "ping_pong" => target.ping_pong = value >= 0.5,
+                "loop_grains" => target.loop_grains = value >= 0.5,
+                "scan_rate" => target.scan_rate = schema_dsp_clamp(name, value),
+                "window" => target.window = granular::GrainWindow::from_value(value),
+                "window_param" => target.window_param = schema_dsp_clamp(name, value),
+                "window_skew" => target.window_skew = schema_dsp_clamp(name, value),
+                "random_offset" => target.random_offset = schema_dsp_clamp(name, value),
+                "random_length" => target.random_length = schema_dsp_clamp(name, value),
+                "random_pitch" => target.random_pitch = schema_dsp_clamp(name, value),
+                "random_direction" => target.random_direction = schema_dsp_clamp(name, value),
+                "random_pan" => target.random_pan = schema_dsp_clamp(name, value),
+                "random_gain" => target.random_gain = schema_dsp_clamp(name, value),
+                "reverse" => target.reverse = value >= 0.5,
+                "pitch_track" => target.pitch_track = value >= 0.5,
+                "channel_mode" => {
+                    target.channel_mode = granular::source_channel_mode_from_value(value);
+                }
+                "pitch_mode" => target.pitch_mode = granular::pitch_mode_from_value(value),
+                "read_mode" => target.read_mode = granular::read_mode_from_value(value),
+                _ => return false,
+            }
+            return true;
+        }
+        if let Some(field) = rest.strip_prefix("spectral.") {
+            if field == "sample" {
+                return false;
+            }
+            let target = self.spectral[slot].get_or_insert_default();
+            match field {
+                "root_note" => target.root_note = schema_dsp_clamp(name, value),
+                "position" => target.position = schema_dsp_clamp(name, value),
+                "loop_start" => target.loop_start = schema_dsp_clamp(name, value),
+                "loop_end" => target.loop_end = schema_dsp_clamp(name, value),
+                "ping_pong" => target.ping_pong = value >= 0.5,
+                "scan_rate" => target.scan_rate = schema_dsp_clamp(name, value),
+                "pitch_track" => target.pitch_track = value >= 0.5,
+                "warp" => target.warp = spectral::SpectralWarp::from_value(value),
+                "morph" => target.morph = schema_dsp_clamp(name, value),
+                "warp_var" => target.warp_var = schema_dsp_clamp(name, value),
+                "warp2" => target.warp2 = spectral::SpectralWarp::from_value(value),
+                "morph2" => target.morph2 = schema_dsp_clamp(name, value),
+                "warp2_var" => target.warp2_var = schema_dsp_clamp(name, value),
+                "bend" => target.bend = schema_dsp_clamp(name, value),
+                "filter_mix" => target.filter_mix = schema_dsp_clamp(name, value),
+                "phase_lock" => target.phase_lock = schema_dsp_clamp(name, value),
+                "transients" => target.transients = value >= 0.5,
+                "low_hz" => target.low_hz = schema_dsp_clamp(name, value),
+                "high_hz" => target.high_hz = schema_dsp_clamp(name, value),
+                "band_smooth" => target.band_smooth = value >= 0.5,
+                _ => return false,
+            }
+            return true;
+        }
+        false
     }
 
     fn set_oscillator_work_param(&mut self, name: &str, value: f64) -> bool {
@@ -14519,11 +14621,29 @@ fn supports_live_voice_parameter(waveforms: [Waveform; 3], name: &str, value: f6
             |waveform| matches!(waveform, Waveform::Granular | Waveform::Spectral);
         return current == next || (!uses_source_engine(current) && !uses_source_engine(next));
     }
+    // Changing granular channel or read mode requires rebuilding prepared source buffers.
+    if oscillator_source_slot(name)
+        .is_some_and(|(_, rest)| matches!(rest, "granular.channel_mode" | "granular.read_mode"))
+    {
+        return false;
+    }
     // Waveform and curve controls replace the shape. Construction unshares the
     // existing shapes, so a point-count edit can update its shape in place.
     name != "lfo.waveform"
         && lfo_curve_index(name).is_none()
         && extra_lfo_param(name).is_none_or(|(_, field)| field != "waveform")
+}
+
+fn oscillator_source_slot(name: &str) -> Option<(usize, &str)> {
+    let rest = name.strip_prefix("osc.")?;
+    let (slot, field) = rest.split_once('.')?;
+    let index = match slot {
+        "a" => 0,
+        "b" => 1,
+        "c" => 2,
+        _ => return None,
+    };
+    Some((index, field))
 }
 
 fn parse_live_fx_parameter(

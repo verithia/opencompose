@@ -150,7 +150,7 @@ fn user_preset_is_inlineable(preset: &SoundPreset) -> bool {
             if state_file.replace(path.as_str()).is_some() {
                 return false;
             }
-        } else if oc_synth::synth::PROJECT_ASSET_KEYS.contains(&key.as_str()) {
+        } else if oc_synth::synth::is_project_asset_key(key) {
             return false;
         }
     }
@@ -175,7 +175,7 @@ fn user_preset_source(preset: &SoundPreset) -> String {
     let params = preset
         .params
         .iter()
-        .filter(|(key, _)| !oc_synth::synth::PROJECT_ASSET_KEYS.contains(&key.as_str()))
+        .filter(|(key, _)| !oc_synth::synth::is_project_asset_key(key))
         .map(|(key, value)| format!("{key}: {}", format_ocp_param_value(value)))
         .collect::<Vec<_>>()
         .join(", ");

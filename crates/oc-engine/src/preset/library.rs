@@ -1392,4 +1392,37 @@ mod tests {
         let loaded = PresetPreferences::at(path).load();
         assert!(loaded.patches.is_empty());
     }
+
+    #[test]
+    fn library_save_preserves_custom_conv_ir_across_rack_compaction() {
+        let temp = TempLibrary::new("conv-ir");
+        let root = tempfile::tempdir().unwrap();
+        let ir = root.path().join("hall.wav");
+        std::fs::write(
+            &ir,
+            crate::wav::mono_wav_bytes(&[0.75, 0.0, 0.25, 0.0], 48_000).unwrap(),
+        )
+        .unwrap();
+        let mut preset = synth_preset("Custom IR");
+        // Sparse slot 2 compacts into slot 1 on save; the decoded impulse must survive.
+        preset.params = vec![
+            ("fx.2.type".into(), ParamValue::String("conv".into())),
+            ("fx.2.ir_file".into(), ParamValue::String("hall.wav".into())),
+            ("fx.2.mix".into(), ParamValue::Number(1.0)),
+        ];
+        temp.library
+            .save_project_patch(&preset, Some(root.path()), false)
+            .unwrap();
+        drop(root);
+        let scan = temp.library.scan();
+        assert!(scan.warnings.is_empty(), "{:?}", scan.warnings);
+        let saved = scan.presets.into_iter().next().unwrap();
+        let loaded = oc_synth::synth::load_project_patch(&saved.params, None).unwrap();
+        assert_eq!(loaded.fx.len(), 1);
+        assert_eq!(loaded.fx[0].fx_type, oc_synth::synth::SynthFxType::Conv);
+        assert!(
+            loaded.fx[0].impulse.is_some(),
+            "compacted library Conv module must preserve its embedded impulse response"
+        );
+    }
 }

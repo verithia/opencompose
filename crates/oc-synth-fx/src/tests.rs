@@ -3762,6 +3762,19 @@ fn fx_schema_matches_default_params_exactly() {
 
         let mut schema_map = BTreeMap::new();
         for param in spec.params {
+            if param.kind == SynthValueKind::String {
+                assert_eq!(
+                    (fx_type, param.key),
+                    (SynthFxType::Conv, "ir_file"),
+                    "unexpected string FX param {}.{}",
+                    spec.id,
+                    param.key
+                );
+                assert_eq!(param.min, 0.0);
+                assert_eq!(param.max, 0.0);
+                assert_eq!(param.step, 0.0);
+                continue;
+            }
             assert!(
                 schema_map.insert(param.key, param).is_none(),
                 "duplicate schema key {}.{}",

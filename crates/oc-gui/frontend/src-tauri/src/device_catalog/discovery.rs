@@ -662,6 +662,21 @@ fn synth_rows(
     let mut seen = BTreeSet::new();
     let selection = exact.map(synth_key);
     let active_sources = active_sources(state);
+    let active_fx_rack: Vec<&'static synth::FxTypeSpec> = {
+        let count = state
+            .values
+            .get("fx.count")
+            .and_then(number)
+            .map_or(16, |n| (n.round().max(0.0) as usize).min(16));
+        (1..=count)
+            .filter_map(|slot| {
+                state
+                    .values
+                    .get(&format!("fx.{slot}.type"))
+                    .and_then(effect_type)
+            })
+            .collect()
+    };
     let active_destinations: BTreeSet<_> = state
         .values
         .iter()
@@ -743,6 +758,49 @@ fn synth_rows(
         }
         if activity == Activity::Active && mod_amount.is_some() && value == Some(0.0) {
             activity = Activity::Inactive;
+        }
+        if matches!(activity, Activity::Active | Activity::Unknown)
+            && !state.external_state
+            && state.target.is_some()
+            && let Some((fxmod_slot, fxmod_field)) = key
+                .strip_prefix("fxmod.")
+                .and_then(|rest| rest.split_once('.'))
+            && matches!(fxmod_field, "fx_index" | "parameter")
+            && (state
+                .values
+                .contains_key(&format!("fxmod.{fxmod_slot}.fx_index"))
+                || state
+                    .values
+                    .contains_key(&format!("fxmod.{fxmod_slot}.parameter"))
+                || state
+                    .values
+                    .contains_key(&format!("fxmod.{fxmod_slot}.amount")))
+        {
+            let target_idx = state
+                .synth_number(&format!("fxmod.{fxmod_slot}.fx_index"))
+                .unwrap_or(0.0)
+                .round()
+                .max(0.0) as usize;
+            if let Some(target_fx) = active_fx_rack.get(target_idx) {
+                if fxmod_field == "parameter" {
+                    let param_id = state
+                        .synth_number(&format!("fxmod.{fxmod_slot}.parameter"))
+                        .unwrap_or(0.0)
+                        .round()
+                        .max(0.0) as usize;
+                    if !synth::fx_param_supports_type(param_id, target_fx.index) {
+                        activity = Activity::Inactive;
+                        note = Some(
+                            "Selected FX modulation parameter is not supported by the target FX module type.",
+                        );
+                    }
+                }
+            } else {
+                activity = Activity::Inactive;
+                note = Some(
+                    "Target fx_index is past the active FX rack; fx_index is 0-based (0 targets fx.1).",
+                );
+            }
         }
         if matches!(activity, Activity::Active | Activity::Unknown)
             && matches!(slot, Some((_, "pitch_range")))
@@ -903,7 +961,7 @@ fn synth_rows(
                         kind: field.kind,
                         status: field.status,
                         options: choices(field.enum_id),
-                        note: None,
+                        note: field.note,
                     },
                 );
             }
@@ -924,7 +982,7 @@ fn synth_rows(
                             kind: param.kind,
                             status: effect.status,
                             options: param.options,
-                            note: effect.note,
+                            note: param.note.or(effect.note),
                         },
                     );
                 }
@@ -1181,5 +1239,57 @@ mod tests {
         assert!(keys.contains(&"range"));
         assert!(keys.contains(&"detector"));
         assert!(!keys.contains(&"relative_threshold"));
+    }
+
+    #[test]
+    fn control_discovery_exposes_family_notes_and_flags_misconfigured_fxmod() {
+        let state = AppState::new();
+        let fx_idx = ask(
+            &state,
+            json!({"instrument":"builtin.open_synth","key":"fxmod.1.fx_index"}),
+        );
+        assert!(
+            fx_idx["controls"][0]["note"]
+                .as_str()
+                .is_some_and(|n| n.contains("Zero-based")),
+            "fxmod.1.fx_index must expose zero-based note: {fx_idx}"
+        );
+        let aux = ask(
+            &state,
+            json!({"instrument":"builtin.open_synth","key":"mod.1.aux"}),
+        );
+        assert!(
+            aux["controls"][0]["note"]
+                .as_str()
+                .is_some_and(|n| n.contains("Offset by +1")),
+            "mod.1.aux must expose +1 offset note: {aux}"
+        );
+
+        let mut live = State {
+            target: Some("Pluck".into()),
+            ..Default::default()
+        };
+        live.values
+            .insert("fx.1.type".into(), ParamValue::String("reverb".into()));
+        live.values
+            .insert("fxmod.1.amount".into(), ParamValue::Number(0.5));
+        live.values
+            .insert("fxmod.1.fx_index".into(), ParamValue::Number(1.0));
+        live.values
+            .insert("fxmod.1.parameter".into(), ParamValue::Number(0.0));
+        let oob = &synth_rows(Some("fxmod.1.fx_index"), &live, None, false)[0];
+        assert_eq!(serde_json::to_value(oob).unwrap()["activity"], "inactive");
+        assert!(oob.note.unwrap().contains("0-based"));
+
+        live.values
+            .insert("fxmod.1.fx_index".into(), ParamValue::Number(0.0));
+        live.values
+            .insert("fxmod.1.parameter".into(), ParamValue::Number(3.0));
+        let mismatch = &synth_rows(Some("fxmod.1.parameter"), &live, None, false)[0];
+        assert_eq!(
+            serde_json::to_value(mismatch).unwrap()["activity"],
+            "inactive"
+        );
+        assert!(mismatch.note.unwrap().contains("not supported"));
     }
 }

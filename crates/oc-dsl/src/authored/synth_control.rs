@@ -37,6 +37,36 @@ impl PresetDefinition {
                     )
             })
     }
+
+    /// True when the preset supplies source data for the oscillator waveform
+    /// selected by `key = value` (either via an external patch document or via
+    /// the slot's own `osc.<slot>.granular.sample` / `osc.<slot>.spectral.sample`).
+    pub(super) fn declares_source_for(&self, key: &str, value: &Value) -> bool {
+        if self.declares_synth_patch() {
+            return true;
+        }
+        let slot = match key {
+            "osc.a.waveform" | "osc.waveform" | "waveform" => "a",
+            "osc.b.waveform" => "b",
+            "osc.c.waveform" => "c",
+            _ => return false,
+        };
+        let Some(control) = SynthControl::new(key) else {
+            return false;
+        };
+        let Some(id) = control.native(value).map(|v| v.round() as i32) else {
+            return false;
+        };
+        let asset_key = match id {
+            5 => format!("osc.{slot}.granular.sample"),
+            6 => format!("osc.{slot}.spectral.sample"),
+            _ => return false,
+        };
+        self.params.iter().any(|(param, val)| {
+            param.canonical_text() == asset_key
+                && matches!(val, Value::Text(path) if !path.trim().is_empty())
+        })
+    }
 }
 
 /// Normalize only identities confirmed by the catalogue. Multiple concrete
@@ -247,5 +277,66 @@ mod tests {
             whole_no_op.advisory(&Value::Number(0.0), false),
             Some(Advisory::NoOp(None))
         ));
+    }
+
+    #[test]
+    fn per_slot_source_samples_and_fxmod_validation_emit_targeted_warnings() {
+        let validate_src = |src: &str| {
+            let doc = crate::authored::parse_document(src).unwrap();
+            crate::authored::validate(&doc)
+        };
+        // 1. Slot-aware granular sample satisfies authored.synth_missing_source only for that slot.
+        let findings = validate_src(
+            "@project \"G\"\n  tempo: 120\n@preset g | source: builtin, plugin: \"builtin.open_synth\"\n  params: {osc.a.waveform: 5, osc.a.granular.sample: \"pad.wav\"}\n",
+        );
+        assert!(
+            !findings
+                .iter()
+                .any(|f| f.code() == "authored.synth_missing_source"),
+            "matching slot sample must clear missing-source warning: {findings:?}"
+        );
+
+        let findings = validate_src(
+            "@project \"G\"\n  tempo: 120\n@preset g | source: builtin, plugin: \"builtin.open_synth\"\n  params: {osc.a.waveform: 5, osc.b.granular.sample: \"pad.wav\"}\n",
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.code() == "authored.synth_missing_source"),
+            "other slot's sample must not clear osc.a missing-source warning"
+        );
+
+        // 2. Out-of-range fxmod.1.fx_index warns with 0-based hint.
+        let findings = validate_src(
+            "@project \"F\"\n  tempo: 120\n@preset f | source: builtin, plugin: \"builtin.open_synth\"\n  params: {fx.1.type: reverb, fxmod.1.fx_index: 1, fxmod.1.parameter: 0, fxmod.1.amount: 0.4}\n",
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.code() == "authored.synth_fxmod_target"
+                    && f.to_string().contains("0-based")),
+            "out-of-range fx_index must warn: {findings:?}"
+        );
+
+        // 3. Incompatible fxmod parameter (Gain1=3 on Reverb) warns; ReverbLow=44 passes.
+        let findings = validate_src(
+            "@project \"F\"\n  tempo: 120\n@preset f | source: builtin, plugin: \"builtin.open_synth\"\n  params: {fx.1.type: reverb, fxmod.1.fx_index: 0, fxmod.1.parameter: 3, fxmod.1.amount: 0.4}\n",
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.code() == "authored.synth_fxmod_target"),
+            "incompatible fxmod parameter must warn: {findings:?}"
+        );
+
+        let findings = validate_src(
+            "@project \"F\"\n  tempo: 120\n@preset f | source: builtin, plugin: \"builtin.open_synth\"\n  params: {fx.1.type: reverb, fxmod.1.fx_index: 0, fxmod.1.parameter: 44, fxmod.1.amount: 0.4}\n",
+        );
+        assert!(
+            !findings
+                .iter()
+                .any(|f| f.code() == "authored.synth_fxmod_target"),
+            "compatible fxmod parameter must not warn: {findings:?}"
+        );
     }
 }

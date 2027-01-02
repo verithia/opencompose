@@ -37,6 +37,11 @@ export function findEnum(id: string): SynthEnum | undefined {
     catalog.syncDivisions,
     catalog.lfoSyncDivisions,
     catalog.qualityModes,
+    catalog.grainWindows,
+    catalog.sourceChannelModes,
+    catalog.pitchModes,
+    catalog.readModes,
+    catalog.spectralWarps,
     catalog.fxParamKinds,
     catalog.fxTypeEnum,
   ].find((entry) => entry.id === id);
@@ -93,6 +98,7 @@ function familyFieldSpec(key: string): SynthParamSpec | undefined {
       control: field.control,
       status: field.status,
       enumId: field.enumId,
+      note: field.note,
       aliases: [],
     };
   }

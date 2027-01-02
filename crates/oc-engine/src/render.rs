@@ -1276,7 +1276,8 @@ fn declared_release_seconds(
         Some("builtin") if preset.plugin.as_deref() == Some(oc_synth::synth::PLUGIN_ID) => {
             let params =
                 crate::preset::builtin_track_params_untrimmed(project, Some(preset), track);
-            let [native, foreign, _, _] = oc_synth::synth::project_patch_asset_paths(&params);
+            let paths = oc_synth::synth::project_patch_asset_paths(&params);
+            let (native, foreign) = (paths[0], paths[1]);
             if (native.is_some() || foreign.is_some())
                 && let Ok(patch) = oc_synth::synth::load_project_patch(&params, resource_root)
                 && let Some(release) = patch.modulated_damped_amp_release_seconds()

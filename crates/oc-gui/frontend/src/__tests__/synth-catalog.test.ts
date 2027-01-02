@@ -33,11 +33,11 @@ function editorFactoryKeys(): string[] {
 
 describe("OpenSynth parameter catalog", () => {
   it("pins the catalog shape so deleting entries fails", () => {
-    expect(SYNTH_CATALOG.version).toBe(6);
+    expect(SYNTH_CATALOG.version).toBe(7);
     expect(SYNTH_CATALOG.pluginId).toBe("builtin.open_synth");
     expect(SYNTH_CATALOG.waveforms.options.filter(option => option.requiresSource).map(option => option.id))
       .toEqual([5, 6]);
-    expect(SYNTH_CATALOG.params).toHaveLength(139);
+    expect(SYNTH_CATALOG.params).toHaveLength(185);
     for (const [key, value] of [["osc.a.waveform", 1], ["osc.b.waveform", 2], ["osc.c.waveform", 0],
       ["osc.a.level", 0.78], ["osc.b.level", 0], ["osc.c.level", 0]] as const) {
       expect(specForConcreteKey(key)?.ids).toEqual([key]);
@@ -45,8 +45,8 @@ describe("OpenSynth parameter catalog", () => {
     }
     expect(SYNTH_CATALOG.families).toHaveLength(7);
     expect(SYNTH_CATALOG.groups).toHaveLength(12);
-    expect(expandedKeys()).toHaveLength(1612);
-    expect(new Set(expandedKeys()).size).toBe(1612);
+    expect(expandedKeys()).toHaveLength(1750);
+    expect(new Set(expandedKeys()).size).toBe(1750);
     expect(SYNTH_CATALOG.modSources.options).toHaveLength(45);
     expect(SYNTH_CATALOG.modDestinations.options.map(option => option.id)).toEqual(
       Array.from({ length: 125 }, (_, id) => id),
@@ -60,7 +60,14 @@ describe("OpenSynth parameter catalog", () => {
     expect(SYNTH_CATALOG.warpModes.options).toHaveLength(70);
     expect(SYNTH_CATALOG.waveforms.options).toHaveLength(7);
     expect(SYNTH_CATALOG.lfoShapes.options).toHaveLength(5);
+    expect(SYNTH_CATALOG.grainWindows.options).toHaveLength(6);
+    expect(SYNTH_CATALOG.sourceChannelModes.options).toHaveLength(2);
+    expect(SYNTH_CATALOG.pitchModes.options).toHaveLength(2);
+    expect(SYNTH_CATALOG.readModes.options).toHaveLength(2);
+    expect(SYNTH_CATALOG.spectralWarps.options).toHaveLength(16);
     expect(SYNTH_CATALOG.fxTypes).toHaveLength(19);
+    expect(paramSpec("fxmod.1.fx_index")?.note).toContain("Zero-based");
+    expect(paramSpec("mod.1.aux")?.note).toContain("Offset by +1");
   });
 
   it("keeps learn targets inside the catalog and its destination ids", () => {
@@ -203,6 +210,11 @@ describe("OpenSynth parameter catalog", () => {
           SYNTH_CATALOG.syncDivisions,
           SYNTH_CATALOG.lfoSyncDivisions,
           SYNTH_CATALOG.qualityModes,
+          SYNTH_CATALOG.grainWindows,
+          SYNTH_CATALOG.sourceChannelModes,
+          SYNTH_CATALOG.pitchModes,
+          SYNTH_CATALOG.readModes,
+          SYNTH_CATALOG.spectralWarps,
           SYNTH_CATALOG.fxParamKinds,
           SYNTH_CATALOG.fxTypeEnum,
         ].find((entry) => entry.id === param.enumId);

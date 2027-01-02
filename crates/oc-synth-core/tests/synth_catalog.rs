@@ -33,6 +33,15 @@ fn every_catalog_key_is_accepted_by_set_param() {
         "open_synth_state_file",
         "serum_file",
         "serum_root",
+        "osc.a.wavetable_file",
+        "osc.b.wavetable_file",
+        "osc.c.wavetable_file",
+        "osc.a.granular.sample",
+        "osc.b.granular.sample",
+        "osc.c.granular.sample",
+        "osc.a.spectral.sample",
+        "osc.b.spectral.sample",
+        "osc.c.spectral.sample",
     ];
     for key in synth::parameter_keys() {
         // Test one key against a valid baseline. Reusing the last patch would
@@ -159,6 +168,26 @@ fn catalog_enums_match_the_engine_numeric_abi() {
     });
     assert_enum_ids("fxmod.1.parameter", &catalog.fx_param_kinds, |json| {
         json["fx_mod_routes"][0]["parameter"].clone()
+    });
+    assert_enum_ids("osc.a.granular.window", &catalog.grain_windows, |json| {
+        json["granular"][0]["window"].clone()
+    });
+    assert_enum_ids(
+        "osc.a.granular.channel_mode",
+        &catalog.source_channel_modes,
+        |json| json["granular"][0]["channel_mode"].clone(),
+    );
+    assert_enum_ids("osc.a.granular.pitch_mode", &catalog.pitch_modes, |json| {
+        json["granular"][0]["pitch_mode"].clone()
+    });
+    assert_enum_ids("osc.a.granular.read_mode", &catalog.read_modes, |json| {
+        json["granular"][0]["read_mode"].clone()
+    });
+    assert_enum_ids("osc.a.spectral.warp", &catalog.spectral_warps, |json| {
+        json["spectral"][0]["warp"].clone()
+    });
+    assert_enum_ids("osc.a.spectral.warp2", &catalog.spectral_warps, |json| {
+        json["spectral"][0]["warp2"].clone()
     });
 }
 

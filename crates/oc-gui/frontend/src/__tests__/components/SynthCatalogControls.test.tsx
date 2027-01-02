@@ -476,4 +476,31 @@ describe("localized OpenSynth controls", () => {
     fireEvent.click(lfMonoToggle);
     await waitFor(() => expect(writes).toContainEqual([["fx.2.lf_mono", "1"]]));
   });
+
+  it("preserves quoted ir_file string paths when reordering Conv modules", async () => {
+    const writes: [string, string | null][][] = [];
+    const preset: PresetDef = {
+      ...PRESET,
+      params: [
+        ["fx.count", { Number: 2 }],
+        ["fx.1.type", { String: "drive" }],
+        ["fx.2.type", { String: "conv" }],
+        ["fx.2.ir_file", { String: "assets/hall.wav" }],
+        ["fx.2.mix", { Number: 0.5 }],
+      ],
+    };
+    render(() => (
+      <SynthFxEditor
+        preset={preset}
+        setParams={async (params) => {
+          writes.push(params);
+          return null;
+        }}
+      />
+    ));
+    const moveUpButtons = screen.getAllByRole("button", { name: "Move effect up" });
+    fireEvent.click(moveUpButtons[1]);
+    await waitFor(() => expect(writes.length).toBeGreaterThan(0));
+    expect(writes[0]).toContainEqual(["fx.1.ir_file", "\"assets/hall.wav\""]);
+  });
 });

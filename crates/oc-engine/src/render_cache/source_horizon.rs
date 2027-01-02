@@ -7,11 +7,15 @@ use crate::render_memory::PcmBudget;
 use oc_synth::sampler::{DurationCapture, SampleDuration, SamplePool, sample_duration_for_capture};
 use oc_synth::synth::{
     PROJECT_ASSET_KEYS, SynthPatch, apply_project_patch_params, document::LoadedPatchState,
-    load_project_patch_assets, load_project_patch_assets_with_evidence, project_patch_asset_paths,
+    fx::MAX_SYNTH_FX, load_project_patch_assets, load_project_patch_assets_with_evidence,
+    project_patch_assets,
 };
 use std::sync::Arc;
 
-type AssetPaths = [Option<String>; PROJECT_ASSET_KEYS.len()];
+type AssetPaths = (
+    [Option<String>; PROJECT_ASSET_KEYS.len()],
+    [Option<String>; MAX_SYNTH_FX],
+);
 
 /// Resolved asset layers belong to the render request. Timing and the source
 /// jobs use the same snapshot; each lane applies its own parameter overrides.
@@ -51,8 +55,8 @@ impl SynthAssets {
         if let Some(key) = key {
             let samples = self
                 .samples
-                .checked_add(base.embedded_wavetable_samples())
-                .ok_or("Synth wavetable storage length overflow")?;
+                .checked_add(base.embedded_asset_samples())
+                .ok_or("Synth embedded asset storage length overflow")?;
             charge_synth_tables(&mut PcmBudget::default(), samples)?;
             self.samples = samples;
             self.bases.insert(
@@ -72,8 +76,9 @@ impl SynthAssets {
 }
 
 fn asset_paths(params: &[(String, ParamValue)]) -> Option<AssetPaths> {
-    let mut paths = std::array::from_fn(|_| None);
-    for (slot, value) in paths.iter_mut().zip(project_patch_asset_paths(params)) {
+    let assets = project_patch_assets(params);
+    let mut fixed = std::array::from_fn(|_| None);
+    for (slot, value) in fixed.iter_mut().zip(assets.fixed) {
         if let Some(value) = value {
             let ParamValue::String(path) = value else {
                 return None;
@@ -81,7 +86,17 @@ fn asset_paths(params: &[(String, ParamValue)]) -> Option<AssetPaths> {
             *slot = Some(path.clone());
         }
     }
-    paths.iter().any(Option::is_some).then_some(paths)
+    let mut fx_ir = std::array::from_fn(|_| None);
+    for (slot, value) in fx_ir.iter_mut().zip(assets.fx_ir_files) {
+        if let Some(value) = value {
+            let ParamValue::String(path) = value else {
+                return None;
+            };
+            *slot = Some(path.clone());
+        }
+    }
+    (fixed.iter().any(Option::is_some) || fx_ir.iter().any(Option::is_some))
+        .then_some((fixed, fx_ir))
 }
 
 fn charge_synth_tables(memory: &mut PcmBudget, samples: usize) -> Result<(), String> {
@@ -99,8 +114,8 @@ fn synth_tail(
     prove_state: bool,
 ) -> Result<u32, String> {
     let params = crate::preset::builtin_track_params_untrimmed(project, Some(preset), track);
-    let paths = project_patch_asset_paths(&params);
-    let [native, foreign, _, _] = paths;
+    let patch_assets = project_patch_assets(&params);
+    let (native, foreign) = (patch_assets.fixed[0], patch_assets.fixed[1]);
     let has_matrix_layer =
         native.is_some() || foreign.is_some() || SynthPatch::params_target_amp_release(&params);
     let timing_params: Vec<_> = params
@@ -113,7 +128,7 @@ fn synth_tail(
         })
         .cloned()
         .collect();
-    if timing_params.is_empty() && paths.iter().all(Option::is_none) {
+    if timing_params.is_empty() && !patch_assets.any() {
         // The unmodified amplitude release fits inside the standard source margin.
         return Ok(0);
     }

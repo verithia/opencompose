@@ -6,8 +6,8 @@ use std::path::Path;
 use crate::dsp::schema::synth;
 use oc_dsl::ast::ParamValue;
 use oc_synth::synth::{
-    LFO_SHAPE_POINTS, PROJECT_ASSET_KEYS, SynthFx, SynthFxType, SynthPatch,
-    anchor_project_patch_assets, load_project_patch,
+    LFO_SHAPE_POINTS, SynthFx, SynthFxType, SynthPatch, anchor_project_patch_assets,
+    is_project_asset_key, load_project_patch,
 };
 
 use super::synth_value::validate_fx_param;
@@ -20,7 +20,7 @@ pub(super) fn capture(
     validate_controls(&preset.params)?;
     let (mut resources, mut overrides): (Vec<_>, Vec<_>) = std::mem::take(&mut preset.params)
         .into_iter()
-        .partition(|(key, _)| PROJECT_ASSET_KEYS.contains(&key.as_str()));
+        .partition(|(key, _)| is_project_asset_key(key));
     anchor_project_patch_assets(&mut resources, project_dir)?;
     let mut base = load_project_patch(&resources, None)?;
     base.validate_state()?;
@@ -36,7 +36,13 @@ pub(super) fn capture(
     if overrides.iter().any(|(key, _)| key.starts_with("fx.")) {
         let source_slots = validate_rack(&overrides, &resolved.fx)?;
         write_rack(&mut overrides, &resolved.fx, &source_slots);
-        base.fx.clear();
+        // Preserve embedded custom convolution impulses at their compacted slot
+        // indices so the frozen library state file stays self-contained.
+        if resolved.fx.iter().any(|module| module.impulse.is_some()) {
+            base.fx = resolved.fx.clone();
+        } else {
+            base.fx.clear();
+        }
     }
     preset.params = overrides;
     Ok(base)

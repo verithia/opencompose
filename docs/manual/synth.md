@@ -235,9 +235,7 @@ Sub-oscillator keys are `sub.level`, `sub.semitones`, `sub.fine`, `sub.pan`,
 the ring modulator have `noise.level`, `noise.pan` and `ring.level`.
 The sub and noise pan controls scale from −1 (left) to +1 (right).
 
-`wavetable.file` loads a custom wavetable; the wavetable browser in the editor
-sets it. A relative path resolves against the project directory, as described
-under Presets in the [DSL manual](dsl.md).
+`wavetable.file` (or `osc.a.wavetable_file`, `osc.b.wavetable_file`, `osc.c.wavetable_file`) loads a custom wavetable per oscillator; the wavetable browser in the editor sets oscillator A. Similarly, `osc.<slot>.granular.sample` and `osc.<slot>.spectral.sample` (along with `osc.<slot>.granular.*` and `osc.<slot>.spectral.*` controls) author native granular and spectral oscillators directly in `.ocp` without an external state document. Relative paths resolve against the project directory, as described under Presets in the [DSL manual](dsl.md).
 
 Each pitched voice of oscillators A, B and C fades across the last 4% of the
 output band and falls silent when its fundamental reaches half the sample rate.
@@ -380,7 +378,7 @@ The routes are `mod.1` … `mod.64`. Each one has these fields:
 | Field | Meaning |
 |---|---|
 | `mod.N.source` | `0` LFO 1, `1` filter envelope, `2` velocity, `3`–`6` macro 1–4, `7` keytrack, `8` aftertouch, `9` mod wheel, `10` step sequencer, `11`–`19` LFO 2–10, `20` env 3, `21` env 4, `22`–`25` macro 5–8, `26` amp envelope, `27` pitch bend, `28` timbre (CC74), `29`–`38` LFO 1–10 path Y, `39`–`40` note random 1–2, `41`–`42` alternate 1–2, `43` constant, `44` note number |
-| `mod.N.destination` | `0` filter cutoff, `1` global pitch, `2` oscillator mix, `3` resonance, `4` stereo width, `5` pulse width A, `6` ring mod level, `7` wavetable position A, `8` oscillator B tuning, `9` filter drive, `10` oscillator C level, `11` wavetable position C, `12`–`14` filter 2 cutoff/resonance/drive, `15` voice amp, `16`–`21` warp and warp-2 amounts A/B/C, `22` wavetable position B, `23`–`34` source density/position/morph/bend A/B/C, `35` oscillator A level, `36` noise level, `37` sub level, `38` filter wet, `39` filter 2 wet, `40`–`42` oscillator pitch A/B/C, `43`–`45` oscillator fine tune A/B/C, `46`–`48` oscillator pan A/B/C, `49`–`64` Env 1–4 attack/decay/sustain/release in groups of four, `65`–`67` oscillator A/B/C unison detune, `68` sub pitch, `69` sub fine tune, `70`–`79` LFO 1–10 rates, `80` filter 1 output level, `81` filter 2 output level, `82`–`89` macro 1–8 values, `90`–`91` filter 1 and 2 variation, `92` sub pan, `93` noise pan |
+| `mod.N.destination` | `0` filter cutoff, `1` global pitch, `2` oscillator mix, `3` resonance, `4` stereo width, `5` pulse width A, `6` ring mod level, `7` wavetable position A, `8` oscillator B tuning, `9` filter drive, `10` oscillator C level, `11` wavetable position C, `12`–`14` filter 2 cutoff/resonance/drive, `15` voice amp, `16`–`21` warp and warp-2 amounts A/B/C, `22` wavetable position B, `23`–`34` source density/position/morph/bend A/B/C, `35` oscillator A level, `36` noise level, `37` sub level, `38` filter wet, `39` filter 2 wet, `40`–`42` oscillator pitch A/B/C, `43`–`45` oscillator fine tune A/B/C, `46`–`48` oscillator pan A/B/C, `49`–`64` Env 1–4 attack/decay/sustain/release in groups of four, `65`–`67` oscillator A/B/C unison detune, `68` sub pitch, `69` sub fine tune, `70`–`79` LFO 1–10 rates, `80` filter 1 output level, `81` filter 2 output level, `82`–`89` macro 1–8 values, `90`–`91` filter 1 and 2 variation, `92` sub pan, `93` noise pan, `94` noise color, `95`–`124` LFO 1–10 phase/rise/delay |
 | `mod.N.amount` | −1…1 |
 | `mod.N.pitch_range` | 0…96 semitones (default `12`; full-scale depth for global pitch, oscillator pitch A/B/C and sub pitch) |
 | `mod.N.bipolar` | recenter a unipolar source on zero |
@@ -431,7 +429,10 @@ The macros are `macro.1` … `macro.8`. The step sequencer has `step.rate`,
 `step.sync`, `step.division` and `step.smoothing`.
 
 The FX rack has its own modulation slots, `fxmod.N.*`, with the fields `source`,
-`parameter`, `fx_index`, `amount` and `bipolar`. Imported primary transfer
+`parameter`, `fx_index`, `amount` and `bipolar`. Note that `fxmod.N.fx_index` is
+**0-based** (`0` targets `fx.1`, `1` targets `fx.2`, and so on), whereas `fx.N.*`
+slots are 1-based, and `mod.N.aux` is offset by +1 from `mod.N.source` (`0` is
+none, `1` is LFO 1). Imported primary transfer
 curves shape the source before bipolar centering and auxiliary scaling.
 Keep the original preset or a native patch document to preserve the curves.
 
@@ -489,6 +490,8 @@ The rack runs after the voice sum and before the output stage, and holds up to
   `fx.N.quarters` to a positive number of quarter notes to follow project tempo.
 - `split`, `split3`, `split_ms` and `parallel` take the slots that follow them as
   child chains.
+- `conv` accepts `fx.N.ir_file` with a project-relative or absolute audio file
+  path (WAV, FLAC or AIFF) to load a custom impulse response.
 
 The app creates a module only for a slot that has a `type`. A parameter on a slot
 without a type has no effect.

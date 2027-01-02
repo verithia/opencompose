@@ -362,10 +362,8 @@ impl<'a> Context<'a> {
                 &fx.attributes,
             ),
         };
-        let synth_patch = match owner {
-            AssignmentOwner::Preset(p) if p.source.is_open_synth() => {
-                Some(p.declares_synth_patch())
-            }
+        let synth_preset = match owner {
+            AssignmentOwner::Preset(p) if p.source.is_open_synth() => Some(p),
             _ => None,
         };
         let mut seen = HashSet::new();
@@ -374,14 +372,14 @@ impl<'a> Context<'a> {
             let mut identity = parameter.canonical_parameter();
             let mut advisory = None;
             let invalid_value = match &mut identity {
-                CanonicalParameter::Schema(key) if synth_patch.is_some() => {
+                CanonicalParameter::Schema(key) if let Some(preset) = synth_preset => {
                     synth_control::bind(key);
                     synth_control::SynthControl::new(key).and_then(|control| {
                         if !control.accepts_assignment(value) {
                             Some((ValueDomain::Synth, control.expectation(), key.clone()))
                         } else {
                             advisory = control
-                                .advisory(value, synth_patch.unwrap_or(false))
+                                .advisory(value, preset.declares_source_for(key, value))
                                 .map(|advisory| advisory.finding(key));
                             None
                         }
@@ -438,6 +436,150 @@ impl<'a> Context<'a> {
                     _ => key,
                 });
             r.issue(site.at(at), issue)?;
+        }
+        if let Some(preset) = synth_preset
+            && !preset.declares_synth_patch()
+        {
+            self.check_synth_fxmod_targets(preset, device, site, &mut spans, r)?;
+        }
+        Ok(())
+    }
+
+    fn check_synth_fxmod_targets(
+        &self,
+        preset: &PresetDefinition,
+        device: Device,
+        site: Site,
+        spans: &mut Option<Vec<(ByteSpan, ByteSpan)>>,
+        r: &mut Report,
+    ) -> Check {
+        use oc_device_schema::synth as schema;
+        use std::collections::BTreeMap;
+
+        #[derive(Default)]
+        struct FxModSlot {
+            fx_index: Option<(usize, usize)>,
+            parameter: Option<(usize, usize)>,
+        }
+
+        let mut fx_count: Option<usize> = None;
+        let mut raw_slots: [Option<&'static schema::FxTypeSpec>; 16] = [None; 16];
+        let mut fxmod_routes: BTreeMap<usize, FxModSlot> = BTreeMap::new();
+
+        for (i, (parameter, value)) in preset.params.iter().enumerate() {
+            let key = parameter.canonical_text();
+            if key == "fx.count" {
+                if let Value::Number(n) = value
+                    && n.is_finite()
+                {
+                    fx_count = Some((n.round().max(0.0) as usize).min(16));
+                }
+                continue;
+            }
+            if let Some((slot, field)) = schema::parse_fx_key(&key)
+                && field == "type"
+            {
+                let spec = match value {
+                    Value::Text(label) | Value::Symbol(label) => schema::find_fx_type(label),
+                    Value::Number(n) if n.is_finite() && *n >= 0.0 => {
+                        schema::synth_catalog().fx_types.get(n.round() as usize)
+                    }
+                    _ => None,
+                };
+                raw_slots[slot - 1] = spec;
+                continue;
+            }
+            if let Some(rest) = key.strip_prefix("fxmod.")
+                && let Some((slot_str, field)) = rest.split_once('.')
+                && let Ok(slot) = slot_str.parse::<usize>()
+                && (1..=64).contains(&slot)
+            {
+                match field {
+                    "fx_index" => {
+                        if let Value::Number(n) = value
+                            && n.is_finite()
+                            && *n >= 0.0
+                        {
+                            fxmod_routes.entry(slot).or_default().fx_index =
+                                Some((n.round() as usize, i));
+                        }
+                    }
+                    "parameter" => {
+                        if let Some(control) = synth_control::SynthControl::new(&key)
+                            && let Some(id) = control.native(value)
+                        {
+                            fxmod_routes.entry(slot).or_default().parameter =
+                                Some((id.round() as usize, i));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if fxmod_routes.is_empty() {
+            return Ok(());
+        }
+        // Runtime compacts populated slots in 0..fx_count into dense rack indices.
+        let limit = fx_count.unwrap_or(16);
+        let active_rack: Vec<(usize, &'static schema::FxTypeSpec)> = raw_slots[..limit]
+            .iter()
+            .enumerate()
+            .filter_map(|(slot_idx, spec)| spec.map(|s| (slot_idx + 1, s)))
+            .collect();
+
+        for (slot, route) in fxmod_routes {
+            let FxModSlot {
+                fx_index,
+                parameter,
+            } = route;
+            let target_idx = fx_index.map_or(0, |(idx, _)| idx);
+            if let Some(&(rack_slot, fx_spec)) = active_rack.get(target_idx) {
+                if let Some((param_id, assign_idx)) = parameter
+                    && !schema::fx_param_supports_type(param_id, fx_spec.index)
+                {
+                    let param_label = schema::synth_catalog()
+                        .fx_param_kinds
+                        .options
+                        .get(param_id)
+                        .map_or("unknown", |opt| opt.label);
+                    let at = spans
+                        .get_or_insert_with(|| r.assignments(device).unwrap_or_default())
+                        .get(assign_idx)
+                        .map(|&(_, value_span)| value_span);
+                    r.issue(
+                        site.at(at),
+                        F::IncompatibleSynthFxMod {
+                            slot,
+                            detail: format!(
+                                "parameter '{param_label}' ({param_id}) is not supported by '{}' in fx.{rack_slot}",
+                                fx_spec.id
+                            ),
+                        },
+                    )?;
+                }
+            } else {
+                let assign_idx = fx_index
+                    .map(|(_, idx)| idx)
+                    .or_else(|| parameter.map(|(_, idx)| idx));
+                let at = assign_idx.and_then(|idx| {
+                    spans
+                        .get_or_insert_with(|| r.assignments(device).unwrap_or_default())
+                        .get(idx)
+                        .map(|&(_, value_span)| value_span)
+                });
+                let detail = if active_rack.is_empty() {
+                    format!(
+                        "targets fx_index {target_idx}, but no FX modules are declared in this preset"
+                    )
+                } else {
+                    format!(
+                        "targets fx_index {target_idx} (slot fx.{}), which is past the {} active FX module(s); fx_index is 0-based (0 targets fx.1)",
+                        target_idx + 1,
+                        active_rack.len()
+                    )
+                };
+                r.issue(site.at(at), F::IncompatibleSynthFxMod { slot, detail })?;
+            }
         }
         Ok(())
     }

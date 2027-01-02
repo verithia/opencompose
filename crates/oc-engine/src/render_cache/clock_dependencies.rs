@@ -189,10 +189,7 @@ impl CaptureDependencies {
         pinned_trim: bool,
         state: Option<&oc_synth::synth::document::LoadedPatchState>,
     ) {
-        if !oc_synth::synth::project_patch_asset_paths(params)
-            .iter()
-            .any(Option::is_some)
-        {
+        if !oc_synth::synth::project_patch_assets(params).any() {
             return;
         }
         if pinned_trim && let Some(file) = state {
@@ -476,7 +473,7 @@ fn insert_issues(effects: &[Effect]) -> BTreeSet<DependencyIssue> {
 fn instrument_files(params: &[(String, ParamValue)], open_synth: bool) -> bool {
     params.iter().any(|(key, value)| {
         matches!(value, ParamValue::String(path) if !path.is_empty())
-            && !(open_synth && oc_synth::synth::PROJECT_ASSET_KEYS.contains(&key.as_str()))
+            && !(open_synth && oc_synth::synth::is_project_asset_key(key))
             && oc_dsl::media::instrument_parameter_media(key).is_some()
     })
 }
