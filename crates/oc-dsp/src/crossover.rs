@@ -453,17 +453,48 @@ impl Split {
     }
 }
 
-/// Fixed first-order allpass used as the dynamic alignment target.
+/// Corner-frequency-modulated first-order allpass for `Dynamic` phase alignment.
+///
+/// Modulating the allpass coefficient directly keeps `|H(e^{jw})| == 1` across
+/// every frequency and every control value in `0..=1`, avoiding the cancellation
+/// notch produced by linearly blending dry and phase-inverted wet paths.
 #[derive(Debug, Clone, Copy, Default)]
 struct DynamicStage {
     section: Section,
+    a_idle: f64,
+    a_active: f64,
+    k_idle: f64,
+    k: f64,
 }
 
 impl DynamicStage {
     fn configure(&mut self, sr: f64) {
         self.section = Section::default();
-        let freq = DYNAMIC_CORNER_HZ.min(sr * MAX_FREQ_RATIO);
-        design_first_order_allpass(&mut self.section, (PI * freq / sr).tan());
+        // Exact dyadic near-Nyquist idle pole (`k = 255` -> `a = 254/256`) keeps
+        // phase rotation negligible on stationary program without per-sample
+        // transcendentals and preserves an invertible bilinear integrator state.
+        self.k_idle = 255.0;
+        self.a_idle = (self.k_idle - 1.0) / (self.k_idle + 1.0);
+        let active_freq = DYNAMIC_CORNER_HZ.min(sr * MAX_FREQ_RATIO);
+        let k_active = (PI * active_freq / sr).tan().min(self.k_idle);
+        self.a_active = (k_active - 1.0) / (k_active + 1.0);
+        self.k = self.k_idle;
+        design_first_order_allpass(&mut self.section, self.k);
+    }
+
+    fn set_control(&mut self, control: f64) {
+        let next_k = if control <= 0.0 {
+            self.k_idle
+        } else {
+            let t = control.clamp(0.0, 1.0);
+            let a = self.a_idle + t * (self.a_active - self.a_idle);
+            (1.0 + a) / (1.0 - a)
+        };
+        if (next_k - self.k).abs() > 1e-12 {
+            self.section
+                .retune(SectionSpec::FirstOrder, Passband::All, self.k, next_k);
+            self.k = next_k;
+        }
     }
 
     fn process(&mut self, channel: usize, input: f64) -> f64 {
@@ -471,6 +502,8 @@ impl DynamicStage {
     }
 
     fn reset(&mut self) {
+        self.k = self.k_idle;
+        design_first_order_allpass(&mut self.section, self.k);
         self.section.reset();
     }
 }
@@ -535,7 +568,7 @@ pub struct MultibandCrossover {
     dynamic_stages: [[DynamicStage; MAX_BANDS]; MAX_BANDS - 1],
     transient: TransientControl,
     iir_motion: IirFrequencyMotion,
-    linear: LinearSplitter,
+    linear: Option<Box<LinearSplitter>>,
     mix_position: Option<u32>,
     mix_transition_frames: u32,
     last_active_mix: f64,
@@ -648,7 +681,7 @@ impl MultibandCrossover {
             dynamic_stages: [[DynamicStage::default(); MAX_BANDS]; MAX_BANDS - 1],
             transient: TransientControl::default(),
             iir_motion: IirFrequencyMotion::new(sr, freqs),
-            linear: LinearSplitter::new(sample_rate),
+            linear: None,
             mix_position: None,
             mix_transition_frames: (sr * 0.003).round().max(1.0) as u32,
             last_active_mix: 0.0,
@@ -694,9 +727,12 @@ impl MultibandCrossover {
         self.mix_position = None;
         self.transient.reset();
         if phase.is_linear() {
-            self.linear.configure(self.bands, self.freqs, self.slope);
-        } else {
-            self.linear.reset_state();
+            let sr = self.sample_rate.round().max(1.0) as u32;
+            self.linear
+                .get_or_insert_with(|| Box::new(LinearSplitter::new(sr)))
+                .configure(self.bands, self.freqs, self.slope);
+        } else if let Some(linear) = &mut self.linear {
+            linear.reset_state();
         }
     }
 
@@ -727,6 +763,9 @@ impl MultibandCrossover {
                 stage.reset();
             }
         }
+        if let Some(linear) = &mut self.linear {
+            linear.set_sample_rate_rt(sr, self.freqs);
+        }
         self.mix_position = None;
     }
 
@@ -738,7 +777,9 @@ impl MultibandCrossover {
         self.freqs = sorted;
         if changed {
             if self.phase.is_linear() {
-                self.linear.set_frequencies(sorted);
+                if let Some(linear) = &mut self.linear {
+                    linear.set_frequencies(sorted);
+                }
             } else {
                 self.iir_motion.retuned |= self.iir_motion.started;
                 self.iir_motion.pending = true;
@@ -793,14 +834,9 @@ impl MultibandCrossover {
                     ];
                 }
                 if self.phase == PhaseMode::Dynamic {
-                    let aligned = [
-                        self.dynamic_stages[split][band].process(0, frame[0]),
-                        self.dynamic_stages[split][band].process(1, frame[1]),
-                    ];
-                    frame = [
-                        frame[0] + control * (aligned[0] - frame[0]),
-                        frame[1] + control * (aligned[1] - frame[1]),
-                    ];
+                    let stage = &mut self.dynamic_stages[split][band];
+                    stage.set_control(control);
+                    frame = [stage.process(0, frame[0]), stage.process(1, frame[1])];
                 }
             }
             bands[band] = frame;
@@ -846,18 +882,23 @@ impl MultibandCrossover {
     /// Prepare the initial response once the preset is complete.
     pub(crate) fn prepare_linear(&mut self) {
         if self.phase.is_linear() {
-            self.linear.prepare();
+            let sr = self.sample_rate.round().max(1.0) as u32;
+            self.linear
+                .get_or_insert_with(|| Box::new(LinearSplitter::new(sr)))
+                .prepare();
         }
     }
 
     /// Maximum input span sharing the current linear crossover targets.
     pub(crate) fn linear_frames_until_update(&self) -> usize {
-        self.linear.frames_until_update()
+        self.linear
+            .as_deref()
+            .map_or(linear::CONTROL_FRAMES, LinearSplitter::frames_until_update)
     }
 
     pub(crate) fn linear_parameter_clock(&self) -> (u32, u32) {
         (
-            self.linear.frames_until_update() as u32,
+            self.linear_frames_until_update() as u32,
             linear::CONTROL_FRAMES as u32,
         )
     }
@@ -865,13 +906,18 @@ impl MultibandCrossover {
     /// Split one block for `Linear` mode. `out` uses a
     /// `[band][channel][LINEAR_MAX_BLOCK]` layout.
     pub fn linear_split(&mut self, left: &[f64], right: &[f64], out: &mut [f64], frames: usize) {
-        self.linear.split(left, right, out, frames);
+        let sr = self.sample_rate.round().max(1.0) as u32;
+        self.linear
+            .get_or_insert_with(|| Box::new(LinearSplitter::new(sr)))
+            .split(left, right, out, frames);
     }
 
     /// Reported latency in samples, zero unless the phase mode is linear.
     pub fn latency_samples(&self) -> u32 {
         if self.phase.is_linear() {
-            self.linear.latency_samples()
+            self.linear
+                .as_deref()
+                .map_or(LINEAR_DELAY as u32, LinearSplitter::latency_samples)
         } else {
             0
         }
@@ -885,7 +931,8 @@ impl MultibandCrossover {
             let history = (LINEAR_TAPS - 1).checked_sub(self.latency_samples() as usize)?;
             return self
                 .linear
-                .static_audition()
+                .as_deref()
+                .is_none_or(LinearSplitter::static_audition)
                 .then_some([history as u64; MAX_BANDS]);
         }
         if self.iir_motion.retuned || (self.phase == PhaseMode::Dynamic && self.bands > 2) {
@@ -948,7 +995,9 @@ impl MultibandCrossover {
         }
         self.mix_position = None;
         self.transient.reset();
-        self.linear.reset_state();
+        if let Some(linear) = &mut self.linear {
+            linear.reset_state();
+        }
     }
 
     /// Configured band count.
@@ -1392,7 +1441,10 @@ mod tests {
                     let frames = size.min(LINEAR_MAX_BLOCK - pos);
                     split.linear_split(&left[pos..], &right[pos..], &mut chunk, frames);
                     if pos < 1_400 {
-                        assert_eq!(split.linear.pending, (pos + frames) % DIRECT_FRAMES);
+                        assert_eq!(
+                            split.linear.as_deref().expect("linear splitter").pending,
+                            (pos + frames) % DIRECT_FRAMES
+                        );
                     }
                     for lane in 0..MAX_BANDS * 2 {
                         let offset = lane * LINEAR_MAX_BLOCK;
@@ -1454,6 +1506,112 @@ mod tests {
                 (one_shot[frame] - pieces[frame]).abs() < 1e-9,
                 "block-size dependence at frame {frame}"
             );
+        }
+    }
+
+    #[test]
+    fn linear_splitter_allocates_lazily_and_retunes_without_allocating_on_sample_rate_change() {
+        let mut crossover = MultibandCrossover::new(48_000);
+        assert!(
+            crossover.linear.is_none(),
+            "minimum-phase crossover must not allocate linear FIR state eagerly"
+        );
+        crossover.configure(
+            2,
+            [1_000.0; MAX_BANDS - 1],
+            Slope::Oct24,
+            PhaseMode::Minimum,
+        );
+        assert!(crossover.linear.is_none());
+
+        crossover.configure(2, [1_000.0; MAX_BANDS - 1], Slope::Oct24, PhaseMode::Linear);
+        assert!(crossover.linear.is_some());
+
+        let mut buffer = vec![0.0; MAX_BANDS * 2 * LINEAR_MAX_BLOCK];
+        let sr_high = 96_000_u32;
+        let tone_hz = 1_500.0;
+        let frames = 4_096;
+        let input: Vec<f64> = (0..frames)
+            .map(|i| (2.0 * PI * tone_hz * i as f64 / f64::from(sr_high)).sin())
+            .collect();
+
+        let allocs = oc_test_support::operations(|| {
+            crossover.set_sample_rate_rt(sr_high);
+            let mut offset = 0;
+            while offset < frames {
+                let block = (frames - offset).min(LINEAR_MAX_BLOCK);
+                crossover.linear_split(
+                    &input[offset..offset + block],
+                    &input[offset..offset + block],
+                    &mut buffer,
+                    block,
+                );
+                offset += block;
+            }
+        });
+        assert_eq!(allocs, 0, "linear rate update must stay allocation-free");
+
+        // Compare against a freshly constructed 96 kHz linear splitter on the same 1.5 kHz tone:
+        // band 1 (high band above 1 kHz) must carry the majority of energy, not be mistuned to 2 kHz.
+        let mut fresh = MultibandCrossover::new(sr_high);
+        fresh.configure(2, [1_000.0; MAX_BANDS - 1], Slope::Oct24, PhaseMode::Linear);
+        let mut fresh_buf = vec![0.0; MAX_BANDS * 2 * LINEAR_MAX_BLOCK];
+        let mut low_energy = 0.0;
+        let mut high_energy = 0.0;
+        let mut offset = 0;
+        crossover.reset();
+        while offset < frames {
+            let block = (frames - offset).min(LINEAR_MAX_BLOCK);
+            crossover.linear_split(
+                &input[offset..offset + block],
+                &input[offset..offset + block],
+                &mut buffer,
+                block,
+            );
+            fresh.linear_split(
+                &input[offset..offset + block],
+                &input[offset..offset + block],
+                &mut fresh_buf,
+                block,
+            );
+            for i in 0..block {
+                let frame_idx = offset + i;
+                if frame_idx >= LINEAR_DELAY + 512 {
+                    let lo = buffer[i];
+                    let hi = buffer[2 * LINEAR_MAX_BLOCK + i];
+                    low_energy += lo * lo;
+                    high_energy += hi * hi;
+                    assert!(
+                        (lo - fresh_buf[i]).abs() < 1e-9
+                            && (hi - fresh_buf[2 * LINEAR_MAX_BLOCK + i]).abs() < 1e-9,
+                        "retuned linear splitter diverged from fresh 96 kHz splitter at frame {frame_idx}"
+                    );
+                }
+            }
+            offset += block;
+        }
+        assert!(
+            high_energy > low_energy * 4.0,
+            "1.5 kHz tone above 1 kHz split at 96 kHz should dominate high band (high={high_energy}, low={low_energy})"
+        );
+    }
+
+    #[test]
+    fn dynamic_stage_stays_unity_magnitude_at_mid_transient_control() {
+        let mut stage = DynamicStage::default();
+        stage.configure(SR as f64);
+        for control in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            for freq in [90.0, 250.0, 600.0, 1_000.0, 4_000.0, 12_000.0] {
+                stage.reset();
+                stage.set_control(control);
+                let input = sine(freq, 0.25, 8_000);
+                let output: Vec<f64> = input.iter().map(|&s| stage.process(0, s)).collect();
+                let deviation = level_db(&output, 4_000) - level_db(&input, 4_000);
+                assert!(
+                    deviation.abs() < 0.05,
+                    "DynamicStage at control={control}, freq={freq} Hz deviated by {deviation:.3} dB"
+                );
+            }
         }
     }
 }

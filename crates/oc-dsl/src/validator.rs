@@ -3858,11 +3858,7 @@ fn validate_control_route_cycles(
             }
         }
     }
-    let cyclic = cyclic_nodes(&edges);
-    let Some(start) = (0..cyclic.len()).find(|node| cyclic[*node]) else {
-        return;
-    };
-    let Some(cycle) = cycle_through(start, &edges, &cyclic) else {
+    let Some(cycle) = crate::graph_cycles::find_cycle(&edges) else {
         return;
     };
     let labels: Vec<String> = cycle
@@ -4008,37 +4004,21 @@ fn validate_signal_cycles(
             }
         }
     }
-    let mut cyclic = cyclic_nodes(&edges);
-    let mut reported: HashSet<Vec<usize>> = HashSet::new();
-    while let Some(start) = (0..cyclic.len()).find(|node| cyclic[*node]) {
-        let Some(cycle) = cycle_through(start, &edges, &cyclic) else {
-            cyclic[start] = false;
-            continue;
-        };
-        let mut members: Vec<usize> = cycle[..cycle.len() - 1].to_vec();
-        members.sort_unstable();
-        let through_key = cycle
-            .windows(2)
-            .any(|pair| key_edges.contains(&(pair[0], pair[1])));
-        if through_key && reported.insert(members) {
-            let labels: Vec<String> = cycle
-                .iter()
-                .map(|node| {
-                    let name = nodes[*node];
-                    if bus_names.contains(name) {
-                        format!("bus '{name}'")
-                    } else {
-                        format!("track '{name}'")
-                    }
-                })
-                .collect();
-            errors.push(ValidationError::SidechainCycle {
-                cycle: labels.join(" -> "),
-            });
-        }
-        for node in cycle {
-            cyclic[node] = false;
-        }
+    for cycle in crate::graph_cycles::find_cycles_containing_marked_edges(&edges, &key_edges) {
+        let labels: Vec<String> = cycle
+            .iter()
+            .map(|node| {
+                let name = nodes[*node];
+                if bus_names.contains(name) {
+                    format!("bus '{name}'")
+                } else {
+                    format!("track '{name}'")
+                }
+            })
+            .collect();
+        errors.push(ValidationError::SidechainCycle {
+            cycle: labels.join(" -> "),
+        });
     }
     emissions.attribute(
         start,
@@ -4048,48 +4028,6 @@ fn validate_signal_cycles(
             part: SourcePart::Whole,
         },
     );
-}
-
-/// Nodes that survive peeling every zero-indegree node: each is on a cycle or
-/// downstream of one.
-fn cyclic_nodes(edges: &[Vec<usize>]) -> Vec<bool> {
-    let mut indegree = vec![0_usize; edges.len()];
-    for targets in edges {
-        for &target in targets {
-            indegree[target] += 1;
-        }
-    }
-    let mut ready: Vec<usize> = (0..edges.len())
-        .filter(|index| indegree[*index] == 0)
-        .collect();
-    while let Some(node) = ready.pop() {
-        for &next in &edges[node] {
-            indegree[next] -= 1;
-            if indegree[next] == 0 {
-                ready.push(next);
-            }
-        }
-    }
-    indegree.into_iter().map(|degree| degree > 0).collect()
-}
-
-/// One cycle inside the residual graph, closed on its first node.
-fn cycle_through(start: usize, edges: &[Vec<usize>], cyclic: &[bool]) -> Option<Vec<usize>> {
-    let mut path = vec![start];
-    let mut visited = vec![usize::MAX; edges.len()];
-    visited[start] = 0;
-    let mut node = start;
-    loop {
-        let next = *edges[node].iter().find(|next| cyclic[**next])?;
-        if visited[next] != usize::MAX {
-            let mut cycle = path[visited[next]..].to_vec();
-            cycle.push(next);
-            return Some(cycle);
-        }
-        visited[next] = path.len();
-        path.push(next);
-        node = next;
-    }
 }
 
 fn validate_routing_cycles(
@@ -4116,14 +4054,14 @@ fn validate_routing_cycles(
                 .collect()
         })
         .collect();
-    let residual = cyclic_nodes(&edges);
+    let residual = crate::graph_cycles::cyclic_nodes(&edges);
     for (index, bus) in buses.iter().enumerate() {
         let root = names[bus.name.as_str()];
         if !residual[root] {
             continue;
         }
         let start = errors.len();
-        if let Some(path) = routing_cycle_at(root, &edges, &residual) {
+        if let Some(path) = crate::graph_cycles::cycle_containing_node(root, &edges, &residual) {
             let cycle = path
                 .into_iter()
                 .map(|i| buses[i].name.as_str())
@@ -4140,29 +4078,6 @@ fn validate_routing_cycles(
             },
         );
     }
-}
-
-// Unlike a signal-cycle summary, a routing diagnostic belongs to every
-// bus on the cycle. A residual node can also be downstream of a cycle.
-// Search for a return to this specific root in declaration order.
-fn routing_cycle_at(start: usize, edges: &[Vec<usize>], residual: &[bool]) -> Option<Vec<usize>> {
-    let mut seen = vec![false; edges.len()];
-    let mut stack = vec![(start, edges[start].iter())];
-    seen[start] = true;
-    while let Some((_, targets)) = stack.last_mut() {
-        let Some(&next) = targets.next() else {
-            stack.pop();
-            continue;
-        };
-        if next == start {
-            return Some(stack.into_iter().map(|(i, _)| i).chain([start]).collect());
-        }
-        if residual[next] && !seen[next] {
-            seen[next] = true;
-            stack.push((next, edges[next].iter()));
-        }
-    }
-    None
 }
 
 fn validate_mix(
@@ -7319,14 +7234,24 @@ mod tests {
             edges[base + 1].push(base + 3);
             edges[base + 2].push(base + 3);
         }
-        assert!(!cyclic_nodes(&edges).into_iter().any(|active| active));
+        assert!(
+            !crate::graph_cycles::cyclic_nodes(&edges)
+                .into_iter()
+                .any(|active| active)
+        );
         edges[5].push(3);
         edges[300].push(300);
-        let residual = cyclic_nodes(&edges);
-        assert_eq!(routing_cycle_at(3, &edges, &residual), Some(vec![3, 5, 3]));
-        assert_eq!(routing_cycle_at(6, &edges, &residual), None);
+        let residual = crate::graph_cycles::cyclic_nodes(&edges);
         assert_eq!(
-            routing_cycle_at(300, &edges, &residual),
+            crate::graph_cycles::cycle_containing_node(3, &edges, &residual),
+            Some(vec![3, 5, 3])
+        );
+        assert_eq!(
+            crate::graph_cycles::cycle_containing_node(6, &edges, &residual),
+            None
+        );
+        assert_eq!(
+            crate::graph_cycles::cycle_containing_node(300, &edges, &residual),
             Some(vec![300, 300])
         );
     }

@@ -372,7 +372,7 @@ fn padded_polyphase_matches_periodic_tap_arithmetic() {
             samples: Arc::new([first.clone(), second.clone()].concat()),
             frame_count: 2,
             frame_size,
-            imported_readout: true,
+            readout: WavetableReadout::PolyphaseAligned,
             mips: Default::default(),
         };
         let mips = table.prepare_mips();
@@ -2632,7 +2632,7 @@ fn default_wavetable_is_a_nine_frame_basic_shapes_bank() {
     let table = default_shapes_table();
     assert_eq!(table.frame_count, DEFAULT_SHAPE_COUNT);
     assert_eq!(table.frame_size, WAVETABLE_SIZE);
-    assert!(!table.imported_readout);
+    assert_eq!(table.readout, WavetableReadout::Standard);
     let frame_at =
         |index: usize| &table.samples[index * WAVETABLE_SIZE..(index + 1) * WAVETABLE_SIZE];
     for index in 0..DEFAULT_SHAPE_COUNT {
@@ -2987,7 +2987,7 @@ fn maximum_imported_bank_has_bounded_shared_storage() {
         ),
         frame_size: 2048,
         frame_count: MAX_CUSTOM_WAVETABLE_SAMPLES / 2048,
-        imported_readout: false,
+        readout: WavetableReadout::Standard,
         mips: Default::default(),
     };
     let started = std::time::Instant::now();
@@ -3018,7 +3018,7 @@ fn imported_mip_level_law_holds() {
         ),
         frame_size: WAVETABLE_SIZE,
         frame_count: 1,
-        imported_readout: false,
+        readout: WavetableReadout::Standard,
         mips: Default::default(),
     };
     table.prepare_mips();
@@ -3052,7 +3052,7 @@ fn square_table() -> CustomWavetable {
         ),
         frame_size: WAVETABLE_SIZE,
         frame_count: 1,
-        imported_readout: false,
+        readout: WavetableReadout::Standard,
         mips: Default::default(),
     };
     table.prepare_mips();
@@ -3180,7 +3180,7 @@ fn imported_mip_crossfade_lasts_64_samples() {
         ),
         frame_size: WAVETABLE_SIZE,
         frame_count: 1,
-        imported_readout: false,
+        readout: WavetableReadout::Standard,
         mips: Default::default(),
     };
     table.prepare_mips();
@@ -3212,7 +3212,7 @@ fn imported_mip_cache_is_shared_and_constructor_prepares_it() {
         ),
         frame_size: WAVETABLE_SIZE,
         frame_count: 2,
-        imported_readout: false,
+        readout: WavetableReadout::Standard,
         mips: Default::default(),
     };
     let serialized = serde_json::to_string(&table).unwrap();
@@ -3260,7 +3260,7 @@ fn wavetables_keep_their_frame_mean_and_are_peak_normalised() {
     let size = (bytes.len() as u32 - 8).to_le_bytes();
     bytes[4..8].copy_from_slice(&size);
     std::fs::write(&path, bytes).unwrap();
-    let imported = CustomWavetable::load_imported(path.to_str().unwrap()).unwrap();
+    let imported = CustomWavetable::load_polyphase_aligned(path.to_str().unwrap()).unwrap();
     assert_eq!(plain.samples, imported.samples);
     std::fs::remove_file(path).unwrap();
     let mean =
@@ -3294,14 +3294,14 @@ fn imported_readout_aligns_the_global_start_phase() {
         samples: samples.clone(),
         frame_size: WAVETABLE_SIZE,
         frame_count: 1,
-        imported_readout: true,
+        readout: WavetableReadout::PolyphaseAligned,
         mips: Default::default(),
     };
     let imported = CustomWavetable {
         samples,
         frame_size: WAVETABLE_SIZE,
         frame_count: 1,
-        imported_readout: true,
+        readout: WavetableReadout::PolyphaseAligned,
         mips: Default::default(),
     };
     undelayed.prepare_mips();
@@ -3391,7 +3391,7 @@ fn saw_wavetable() -> CustomWavetable {
         samples: Arc::new(samples),
         frame_size: WAVETABLE_SIZE,
         frame_count: 1,
-        imported_readout: true,
+        readout: WavetableReadout::PolyphaseAligned,
         mips: Default::default(),
     }
 }
@@ -3512,7 +3512,7 @@ fn readout_preserves_a_frame_mean() {
         samples: Arc::new(vec![0.5; WAVETABLE_SIZE]),
         frame_size: WAVETABLE_SIZE,
         frame_count: 1,
-        imported_readout: true,
+        readout: WavetableReadout::PolyphaseAligned,
         mips: Default::default(),
     };
     table.prepare_mips();
@@ -3536,7 +3536,7 @@ fn imported_wavetable_folded_ninth_is_suppressed() {
         ),
         frame_size: 2048,
         frame_count: 1,
-        imported_readout: false,
+        readout: WavetableReadout::Standard,
         mips: Default::default(),
     };
     table.prepare_mips();
@@ -4906,7 +4906,7 @@ fn appended_modulation_destinations_change_oscillator_c_and_filter2() {
             ),
             frame_size: WAVETABLE_SIZE,
             frame_count: 2,
-            imported_readout: false,
+            readout: WavetableReadout::Standard,
             mips: Default::default(),
         }),
         ..Default::default()
@@ -8455,7 +8455,7 @@ fn dlm_reads_a_triangle() {
 fn imported_saw_table() -> Option<CustomWavetable> {
     let root = std::env::var_os("OCP_PRESET_TABLES")?;
     let path = std::path::PathBuf::from(root).join("S2 Tables/Analog/Saw Alice.wav");
-    CustomWavetable::load_imported(path.to_str()?).ok()
+    CustomWavetable::load_polyphase_aligned(path.to_str()?).ok()
 }
 
 fn render_with_table(table: CustomWavetable, mode: WarpMode, amount: f64) -> Vec<f64> {
@@ -12415,14 +12415,14 @@ fn wavetable_accepts_frame_aligned_int16_double_size_header_and_rejects_ragged_t
         3 * WAVETABLE_SIZE,
         (3 * WAVETABLE_SIZE * 4) as u32,
     );
-    let loaded = CustomWavetable::load_imported(valid_double.to_str().unwrap())
+    let loaded = CustomWavetable::load_polyphase_aligned(valid_double.to_str().unwrap())
         .expect("exact 2x frame-aligned int16 header should load 3 frames");
     assert_eq!(loaded.frame_count, 3);
     assert_eq!(loaded.frame_size, WAVETABLE_SIZE);
 
     let ragged = build_wav("ragged.wav", 5_000, 20_000);
     assert!(
-        CustomWavetable::load_imported(ragged.to_str().unwrap()).is_err(),
+        CustomWavetable::load_polyphase_aligned(ragged.to_str().unwrap()).is_err(),
         "ragged truncated WAV must still fail"
     );
     let _ = std::fs::remove_dir_all(&dir);

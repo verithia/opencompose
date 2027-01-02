@@ -686,6 +686,24 @@ impl AudioEffect for Compressor {
     fn process(&mut self, buffer: &mut [f32], sample_rate: u32) {
         let _ = self.try_process(buffer, sample_rate);
     }
+
+    fn process_with_context(
+        &mut self,
+        buffer: &mut [f32],
+        context: oc_audio::AudioProcessContext<'_>,
+    ) {
+        match context.input {
+            oc_audio::AudioProcessInput::Main => {
+                let _ = self.try_process(buffer, context.sample_rate);
+            }
+            oc_audio::AudioProcessInput::Sidechain(sidechain) => {
+                let _ = self.try_process_with_sidechain(buffer, sidechain, context.sample_rate);
+            }
+            oc_audio::AudioProcessInput::Control(control) => {
+                let _ = self.try_process_with_control(buffer, control, context.sample_rate);
+            }
+        }
+    }
     fn process_with_sidechain(
         &mut self,
         buffer: &mut [f32],

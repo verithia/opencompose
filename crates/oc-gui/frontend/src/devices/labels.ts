@@ -23,6 +23,7 @@ const DESCRIPTION_KEYS: Record<string, TranslationKey> = {
   eq: "device.desc.eq",
   compression: "device.desc.compression",
   "de-esser": "device.desc.deesser",
+  plosive: "device.desc.plosive",
   multiband: "device.desc.multiband",
   leveler: "device.desc.leveler",
   opto: "device.desc.opto",
@@ -41,7 +42,7 @@ const DESCRIPTION_KEYS: Record<string, TranslationKey> = {
   distortion: "device.desc.distortion",
   flanger: "device.desc.flanger",
   phaser: "device.desc.phaser",
-  stereo_width: "device.desc.stereo_width",
+  "stereo-width": "device.desc.stereo_width",
   "stereo-matrix": "device.desc.stereo_matrix",
 };
 

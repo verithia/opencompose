@@ -1656,25 +1656,31 @@ read the bank, and apply one entry to an effect insert.
 | `device_presets_list` | no | enabled | `project-edit` | every preset row with `source`, `shadows` and `deletable`, plus `warnings` |
 | `device_preset_apply` | yes (Preset) | enabled | `project-edit` | the project snapshot after the one undo entry |
 
-* **Listing.** `device_presets_list {device?}` merges the shipped factory bank
-  with the user file under `~/.opencompose`. `device` narrows the answer to one
-  catalog device; an unknown id is refused, and omitting it lists the whole
-  library. Every row carries `source` (`factory` or `user`), `shadows` (a user
-  row replaced a factory row with the same id) and `deletable` (false for
-  factory rows). A broken user file lands in `warnings` while the factory rows
-  still list, exactly as the panel sees it.
-* **Applying.** `device_preset_apply {id, target, effect_index, device}` applies
-  one preset to the effect insert at `effect_index` on `target` (`track:N`,
-  `bus:name`, `master`, `preset:name`) as one `Preset` undo entry. The insert
-  must already hold the preset's device: a cross-device apply is refused with
-  the same sentence `apply_device_preset` returns, and an unknown id is refused
-  by name. All four arguments are declared because the dispatcher reads all
-  four; `expected_revision` is added to every mutation tool.
+* **Listing.** `device_presets_list {device?, id?, query?, tag?, source?, offset?, limit?}`
+  merges the shipped factory bank (69 presets, including 24 mixer reverbs plus
+  starter banks for delay, chorus, flanger, phaser, doubler, distortion,
+  saturator and exciter) with the user file under `~/.opencompose`. Omitting
+  `id` returns compact paged summaries (`id`, `device`, `name`, `category`,
+  `tags`, `intent`, `source`, `shadows`, `deletable`, `param_count`) so
+  listings stay bounded; passing an exact `id` returns the preset's full
+  `params`. `device` narrows to one catalog device (or `builtin.open_synth`
+  for OpenSynth patch discovery); an unknown id is refused. A broken user file
+  lands in `warnings` while the factory rows still list, exactly as the panel
+  sees it.
+* **Applying.** `device_preset_apply {id, target, effect_index, device, lock_mix?}`
+  applies one preset to the effect insert at `effect_index` on `target`
+  (`track:N`, `bus:name`, `master`, `preset:name`) as one `Preset` undo entry.
+  The insert must already hold the preset's device: a cross-device apply is
+  refused with the same sentence `apply_device_preset` returns, and an unknown
+  id is refused by name. Setting `lock_mix: true` preserves the insert's
+  existing wet/dry balance (`mix`, `dry_gain`, `wet_gain`) for 100% wet send
+  returns. `expected_revision` is added to every mutation tool.
 * **`intent` is authored data.** A preset may carry `intent`, one short
-  sentence saying what it is for; the 25 factory presets all do. The panel
-  shows it as a quiet line under the picker. It is stored as written and never
-  translated, like a preset name: it is authored text, not UI copy, so it does
-  not go through `i18n`. An empty or whitespace-only `intent` is absent.
+  sentence saying what it is for; all 69 factory presets do. The panel shows it
+  as a quiet line under the picker (and previews it before apply). It is stored
+  as written and never translated, like a preset name: it is authored text, not
+  UI copy, so it does not go through `i18n`. An empty or whitespace-only
+  `intent` is absent.
 * **Saving and deleting are deliberately not exposed.** A device preset save or
   delete mutates the operator's own library, outside the project and outside
   undo. That needs an approval model of its own, so the agent surface stops at

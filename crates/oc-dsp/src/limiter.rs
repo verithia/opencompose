@@ -21,8 +21,8 @@
 
 use super::AudioEffect;
 use super::audition::{RESIDUAL, settling_steps};
+use super::monotonic_window::MonotonicMaxWindow;
 use oc_audio::AuditionHistory;
-use std::collections::VecDeque;
 use std::sync::OnceLock;
 
 const MAX_LOOKAHEAD_MS: f64 = 20.0;
@@ -271,43 +271,10 @@ struct Release {
     program: ProgramCoefficients,
 }
 
-/// Monotonic maximum over the newest sample and the preceding samples.
-struct PeakWindow {
-    peaks: VecDeque<(u64, f64)>,
-    frame_index: u64,
-}
-
-impl PeakWindow {
-    fn with_capacity(capacity: usize) -> Self {
-        Self {
-            peaks: VecDeque::with_capacity(capacity),
-            frame_index: 0,
-        }
-    }
-
-    fn clear(&mut self) {
-        self.peaks.clear();
-        self.frame_index = 0;
-    }
-
-    fn push(&mut self, incoming: f64, lookahead: usize) -> f64 {
-        let oldest = self.frame_index.saturating_sub(lookahead as u64);
-        while self.peaks.front().is_some_and(|(frame, _)| *frame < oldest) {
-            self.peaks.pop_front();
-        }
-        while self.peaks.back().is_some_and(|(_, peak)| *peak <= incoming) {
-            self.peaks.pop_back();
-        }
-        self.peaks.push_back((self.frame_index, incoming));
-        self.frame_index += 1;
-        self.peaks.front().unwrap().1
-    }
-}
-
 /// One detector chain: the lookahead peak window and the release programme
 /// memory of one signal, either the linked sum or a single channel.
 struct Detector {
-    window: PeakWindow,
+    window: MonotonicMaxWindow,
     envelope: f64,
     program_depth: f64,
     program_memory: f64,
@@ -317,7 +284,7 @@ struct Detector {
 impl Detector {
     fn with_capacity(capacity: usize) -> Self {
         Self {
-            window: PeakWindow::with_capacity(capacity),
+            window: MonotonicMaxWindow::with_capacity(capacity),
             envelope: 0.0,
             program_depth: 0.0,
             program_memory: 0.0,
@@ -529,7 +496,7 @@ struct OutputPeakGuard {
     kernels: &'static [OutputPeakKernel; 2],
     history: [[f64; 2]; 2 * OUTPUT_PEAK_TAPS],
     program_gains: [[f64; 2]; OUTPUT_PEAK_TAPS],
-    sample_max: PeakWindow,
+    sample_max: MonotonicMaxWindow,
     position: usize,
     release_coeff: f64,
     linked: Detector,
@@ -542,7 +509,7 @@ impl OutputPeakGuard {
             kernels: output_peak_kernels(),
             history: [[0.0; 2]; 2 * OUTPUT_PEAK_TAPS],
             program_gains: [[1.0; 2]; OUTPUT_PEAK_TAPS],
-            sample_max: PeakWindow::with_capacity(OUTPUT_PEAK_TAPS),
+            sample_max: MonotonicMaxWindow::with_capacity(OUTPUT_PEAK_TAPS),
             position: 0,
             release_coeff: (-1.0 / (OUTPUT_PEAK_RELEASE_MS * 0.001 * f64::from(sample_rate))).exp(),
             linked: Detector::with_capacity(OUTPUT_PEAK_TAPS),
@@ -1034,15 +1001,21 @@ impl AudioEffect for Limiter {
             }
             "link" => {
                 let percent = value.clamp(0.0, 100.0);
+                let was_full = self.link_percent >= 100.0;
                 if percent != self.link_percent {
                     self.link_percent = percent;
-                    for detector in &mut self.channels {
-                        detector.clear();
+                    // Per-channel detectors only pause while link == 100%. Clear
+                    // stale state when leaving full link, but keep active channel
+                    // detectors continuous during partial-link automation sweeps.
+                    if was_full && percent < 100.0 {
+                        for detector in &mut self.channels {
+                            detector.clear();
+                        }
+                        self.output_peak
+                            .channels
+                            .iter_mut()
+                            .for_each(Detector::clear);
                     }
-                    self.output_peak
-                        .channels
-                        .iter_mut()
-                        .for_each(Detector::clear);
                 }
             }
             _ => {}
@@ -1127,7 +1100,7 @@ mod tests {
 
     #[test]
     fn output_guard_window_matches_scan_without_allocating() {
-        let mut window = PeakWindow::with_capacity(OUTPUT_PEAK_TAPS);
+        let mut window = MonotonicMaxWindow::with_capacity(OUTPUT_PEAK_TAPS);
         let mut history = [[0.0_f64; 2]; OUTPUT_PEAK_TAPS];
         let operations = oc_test_support::operations(|| {
             for pass in 0..2 {
@@ -2498,5 +2471,28 @@ mod tests {
         );
         assert!(right > 0.01 && right < linked_right - 0.5);
         assert_ceiling_holds(&half);
+    }
+
+    #[test]
+    fn automating_partial_link_preserves_channel_detector_state() {
+        let mut limiter = burst_limiter(60.0);
+        let mut audio = vec![0.0f32; 4_800 * 2];
+        for frame in audio.chunks_exact_mut(2) {
+            frame[0] = 2.0;
+            frame[1] = 0.0;
+        }
+        // Drive the limiter well into gain reduction on L, then step link from
+        // 60% to 40% mid-signal; the ceiling must hold on the very next sample.
+        limiter.process(&mut audio[..2_400 * 2], 48_000);
+        limiter.set_param("link", 40.0);
+        limiter.process(&mut audio[2_400 * 2..], 48_000);
+        let ceiling = db_to_lin(-1.0) + 1e-3;
+        for (idx, frame) in audio[2_400 * 2..].chunks_exact(2).enumerate() {
+            assert!(
+                f64::from(frame[0]).abs() <= ceiling,
+                "link automation overshoot at +{idx}: {}",
+                frame[0]
+            );
+        }
     }
 }

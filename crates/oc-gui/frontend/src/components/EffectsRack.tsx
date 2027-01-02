@@ -19,6 +19,7 @@ import { EffectIcon } from "./effectIcons";
 import { GainAutomationEditor } from "./GainAutomationEditor";
 import { EffectAutomation } from "./EffectAutomation";
 import { effectDeviceId, type DeviceId } from "../devices/effectIds";
+import { paramValueToRawString } from "../utils/authoredAdapters";
 import { SidechainInput, sidechainOwner, sidechainSource } from "./SidechainInput";
 import { InsertAutomationControls } from "./InsertAutomationControls";
 
@@ -30,6 +31,7 @@ const DEVICE_COLORS: Record<DeviceId, string> = {
   compression: "#ffb74d",
   "de-esser": "#ffd54f",
   "breath-split": "#ffa726",
+  plosive: "#ffca28",
   multiband: "#ff8a65",
   leveler: "#4db6ac",
   opto: "#f06292",
@@ -51,7 +53,7 @@ const DEVICE_COLORS: Record<DeviceId, string> = {
   distortion: "#ff8a65",
   flanger: "#4dd0e1",
   phaser: "#f48fb1",
-  stereo_width: "#9575cd",
+  "stereo-width": "#9575cd",
   "stereo-matrix": "#9575cd",
   "frequency-shift": "#9575cd",
   vocoder: "#9575cd",
@@ -364,14 +366,30 @@ function RawEffectParams(props: { target: string; index: number; effect: Effect 
         <For each={props.effect.params}>
           {([name, value]) => {
             const [editing, setEditing] = createSignal(false);
-            const [editVal, setEditVal] = createSignal(formatRawParamValue(value));
+            const [editVal, setEditVal] = createSignal("");
+            let initialRaw = "";
+            let canceled = false;
+            const commitRaw = () => {
+              setEditing(false);
+              if (canceled) {
+                canceled = false;
+                return;
+              }
+              const next = editVal().trim();
+              if (next === "" || next === initialRaw) return;
+              void store.setEffectParam(props.target, props.index, name, next);
+            };
             return (
               <div
                 class="effect-param-row"
                 style={{ cursor: "pointer" }}
                 onClick={() => {
-                  setEditing(!editing());
-                  setEditVal(formatRawParamValue(value));
+                  if (!editing()) {
+                    initialRaw = paramValueToRawString(value);
+                    canceled = false;
+                    setEditVal(initialRaw);
+                    setEditing(true);
+                  }
                 }}
               >
                 <span class="effect-param-name">{name}</span>
@@ -382,15 +400,16 @@ function RawEffectParams(props: { target: string; index: number; effect: Effect 
                     onInput={(event) => setEditVal(event.currentTarget.value)}
                     onKeyDown={(event) => {
                       if (event.key === "Enter") {
-                        store.setEffectParam(props.target, props.index, name, editVal());
+                        event.preventDefault();
+                        commitRaw();
+                      }
+                      if (event.key === "Escape") {
+                        event.preventDefault();
+                        canceled = true;
                         setEditing(false);
                       }
-                      if (event.key === "Escape") setEditing(false);
                     }}
-                    onBlur={() => {
-                      store.setEffectParam(props.target, props.index, name, editVal());
-                      setEditing(false);
-                    }}
+                    onBlur={commitRaw}
                     onClick={(event) => event.stopPropagation()}
                     style={{
                       width: "80px", background: "var(--bg-input)", color: "var(--text-primary)",

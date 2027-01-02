@@ -370,7 +370,9 @@ impl AudioEffect for Plosive {
             }
             "release" => {
                 self.release_ms = value.clamp(MIN_RELEASE_MS, MAX_RELEASE_MS);
-                self.update_rates();
+                // Update only the release coefficient so automating release does
+                // not reset the control clock or freeze an active shelf glide.
+                self.engage_release = one_pole(self.release_ms * 0.001, self.sample_rate as f64);
             }
             "monitor" => self.monitor = value >= 0.5,
             _ => {}
@@ -410,6 +412,10 @@ impl AudioEffect for Plosive {
         } else {
             self.depth_db() * self.engagement
         }
+    }
+
+    fn max_gain_reduction_db(&self) -> f64 {
+        self.peak_reduction_db
     }
 
     fn name(&self) -> &str {

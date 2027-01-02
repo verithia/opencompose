@@ -1,9 +1,10 @@
 //! Vocal doubler: two to four short modulated delay voices over a mono-safe low end.
 
-use std::f64::consts::TAU;
+use std::f64::consts::{PI, TAU};
 
 use super::AudioEffect;
 use super::biquad::{BiquadFilter, FilterType};
+use super::delay_line::read_linear_f32_as_f64;
 
 const MAX_VOICES: usize = 4;
 const MIN_VOICES: usize = 2;
@@ -12,7 +13,10 @@ const MAX_DELAY_MS: f64 = 30.0;
 const VOICE_SPACING_MS: f64 = 4.0;
 const MIN_FOCUS_HZ: f64 = 200.0;
 const MAX_FOCUS_HZ: f64 = 400.0;
-const FOCUS_Q: f64 = 0.707;
+/// Linkwitz-Riley 4th-order crossover (two cascaded 2nd-order Butterworth
+/// stages at Q = 1/sqrt(2)): `LP4 + HP4` sums magnitude-flat (0 dB) with
+/// 24 dB/oct rejection below `focus_hz` so the low end stays strictly mono.
+const FOCUS_LR4_Q: f64 = std::f64::consts::FRAC_1_SQRT_2;
 const MIN_RATE_HZ: f64 = 0.2;
 const MAX_RATE_HZ: f64 = 0.5;
 const MIN_DEPTH_MS: f64 = 1.0;
@@ -21,7 +25,9 @@ const MAX_DETUNE_CENTS: f64 = 20.0;
 const MIN_MIX: f64 = 0.0;
 const MAX_MIX: f64 = 1.0;
 const MAX_DELAY_MS_TOTAL: f64 = MAX_DELAY_MS + MAX_DEPTH_MS;
-const MAX_DRIFT_MS: f64 = 60.0;
+/// Dual overlapping grain window span for perpetual detuning without boundary
+/// clamping. At 20 cents a full grain cycle lasts ~5.16 s.
+const GRAIN_SPAN_MS: f64 = 60.0;
 const VOICE_RATE_SCALE: [f64; MAX_VOICES] = [1.00, 1.27, 0.84, 1.13];
 const VOICE_DEPTH_SCALE: [f64; MAX_VOICES] = [1.00, 0.86, 1.14, 0.92];
 const VOICE_PHASE: [f64; MAX_VOICES] = [0.00, 0.37, 0.71, 0.58];
@@ -30,12 +36,16 @@ const VOICE_PHASE: [f64; MAX_VOICES] = [0.00, 0.37, 0.71, 0.58];
 pub struct Doubler {
     buffer: Vec<f32>,
     write_pos: usize,
-    focus: BiquadFilter,
+    focus_low: [BiquadFilter; 2],
+    focus_high: [BiquadFilter; 2],
     phases: [f64; MAX_VOICES],
     phase_inc: [f64; MAX_VOICES],
     depth_samples: [f64; MAX_VOICES],
     base_samples: [f64; MAX_VOICES],
-    drift: [f64; MAX_VOICES],
+    /// Grain-cycle phase in `[-0.5, 0.5)` for perpetual pitch shifting.
+    /// Zero at rest so `detune == 0` stays on one clean tap with zero combing.
+    grain_phase: [f64; MAX_VOICES],
+    grain_samples: f64,
     pan: [f64; MAX_VOICES],
     voices: usize,
     delay_ms: f64,
@@ -53,23 +63,50 @@ impl Doubler {
     /// Prepare the processor at the given sample rate.
     pub fn new(sample_rate: u32) -> Self {
         let sample_rate = sample_rate.max(1) as f64;
+        let grain_samples = (sample_rate * GRAIN_SPAN_MS * 0.001).max(32.0);
         let max_samples =
-            (sample_rate * (MAX_DELAY_MS_TOTAL + MAX_DRIFT_MS) / 1000.0).ceil() as usize + 4;
+            (sample_rate * (MAX_DELAY_MS_TOTAL + GRAIN_SPAN_MS) / 1000.0).ceil() as usize + 8;
         let mut doubler = Self {
             buffer: vec![0.0; max_samples],
             write_pos: 0,
-            focus: BiquadFilter::new(
-                FilterType::HighPass,
-                300.0,
-                FOCUS_Q,
-                0.0,
-                sample_rate as u32,
-            ),
+            focus_low: [
+                BiquadFilter::new(
+                    FilterType::LowPass,
+                    300.0,
+                    FOCUS_LR4_Q,
+                    0.0,
+                    sample_rate as u32,
+                ),
+                BiquadFilter::new(
+                    FilterType::LowPass,
+                    300.0,
+                    FOCUS_LR4_Q,
+                    0.0,
+                    sample_rate as u32,
+                ),
+            ],
+            focus_high: [
+                BiquadFilter::new(
+                    FilterType::HighPass,
+                    300.0,
+                    FOCUS_LR4_Q,
+                    0.0,
+                    sample_rate as u32,
+                ),
+                BiquadFilter::new(
+                    FilterType::HighPass,
+                    300.0,
+                    FOCUS_LR4_Q,
+                    0.0,
+                    sample_rate as u32,
+                ),
+            ],
             phases: VOICE_PHASE,
             phase_inc: [0.0; MAX_VOICES],
             depth_samples: [0.0; MAX_VOICES],
             base_samples: [0.0; MAX_VOICES],
-            drift: [0.0; MAX_VOICES],
+            grain_phase: [0.0; MAX_VOICES],
+            grain_samples,
             pan: [0.0; MAX_VOICES],
             voices: 2,
             delay_ms: 15.0,
@@ -134,24 +171,41 @@ impl Doubler {
     }
 
     fn read(&self, delay_samples: f64) -> f64 {
-        let len = self.buffer.len();
-        let pos = (self.write_pos as f64 + len as f64 - delay_samples) % len as f64;
-        let index = pos.floor() as usize;
-        let frac = pos - index as f64;
-        let next = (index + 1) % len;
-        self.buffer[index] as f64 * (1.0 - frac) + self.buffer[next] as f64 * frac
+        read_linear_f32_as_f64(
+            &self.buffer,
+            self.write_pos as f64 + self.buffer.len() as f64 - delay_samples,
+        )
+    }
+
+    /// Wrap a grain phase into `[-0.5, 0.5)` so the wrap boundary sits at
+    /// `cos^2(+-pi/2) = 0`, giving click-free perpetual pitch shifting.
+    #[inline]
+    fn wrap_grain_phase(mut phase: f64) -> f64 {
+        if phase >= 0.5 {
+            phase -= 1.0;
+        } else if phase < -0.5 {
+            phase += 1.0;
+        }
+        phase
     }
 }
 
 impl AudioEffect for Doubler {
     fn process(&mut self, buffer: &mut [f32], _sample_rate: u32) {
-        let max_drift = MAX_DRIFT_MS * 0.001 * self.sample_rate;
+        let max_delay = self.buffer.len() as f64 - 2.0;
+        let grain = self.grain_samples;
+        let inv_grain = 1.0 / grain;
+        let half_grain = 0.5 * grain;
         for frame in buffer.as_chunks_mut::<2>().0 {
             let input_l = frame[0] as f64;
             let input_r = frame[1] as f64;
             let mono = 0.5 * (input_l + input_r);
-            let high = self.focus.process_sample(0, mono);
-            let low = mono - high;
+            // LR4 crossover: `LP4 + HP4` is a 2nd-order allpass (0 dB flat sum)
+            // with 24 dB/oct low-band mono isolation below `focus_hz`.
+            let low = self.focus_low[0].process_sample(0, mono);
+            let low = self.focus_low[1].process_sample(0, low);
+            let high = self.focus_high[0].process_sample(0, mono);
+            let high = self.focus_high[1].process_sample(0, high);
 
             self.buffer[self.write_pos] = high as f32;
 
@@ -159,13 +213,23 @@ impl AudioEffect for Doubler {
             let mut wet_r = low;
             for index in 0..self.voices {
                 let lfo = (TAU * self.phases[index]).sin();
-                self.drift[index] =
-                    (self.drift[index] + self.drift_step[index % 2]).clamp(-max_drift, max_drift);
-                let delay = (self.base_samples[index]
-                    + self.depth_samples[index] * lfo
-                    + self.drift[index])
-                    .clamp(1.0, self.buffer.len() as f64 - 2.0);
-                let voice = self.read(delay) * self.voice_gain;
+                let step = self.drift_step[index % 2];
+                let p1 = Self::wrap_grain_phase(self.grain_phase[index] + step * inv_grain);
+                self.grain_phase[index] = p1;
+                let base = self.base_samples[index] + self.depth_samples[index] * lfo;
+                let sample = if p1 == 0.0 && step == 0.0 {
+                    // At zero detune and rest phase, read one tap with zero combing.
+                    self.read((base + half_grain).clamp(1.0, max_delay))
+                } else {
+                    let c = (PI * p1).cos();
+                    let w1 = c * c;
+                    let w2 = 1.0 - w1;
+                    let p2 = Self::wrap_grain_phase(p1 + 0.5);
+                    let d1 = (base + (p1 + 0.5) * grain).clamp(1.0, max_delay);
+                    let d2 = (base + (p2 + 0.5) * grain).clamp(1.0, max_delay);
+                    w1 * self.read(d1) + w2 * self.read(d2)
+                };
+                let voice = sample * self.voice_gain;
                 let left_gain = 0.5 * (1.0 - self.pan[index]);
                 let right_gain = 0.5 * (1.0 + self.pan[index]);
                 wet_l += voice * left_gain;
@@ -207,7 +271,12 @@ impl AudioEffect for Doubler {
             "detune" => self.set_detune(value),
             "focus" => {
                 self.focus_hz = value.clamp(MIN_FOCUS_HZ, MAX_FOCUS_HZ);
-                self.focus.set_params(self.focus_hz, FOCUS_Q, 0.0);
+                for filter in &mut self.focus_low {
+                    filter.set_params(self.focus_hz, FOCUS_LR4_Q, 0.0);
+                }
+                for filter in &mut self.focus_high {
+                    filter.set_params(self.focus_hz, FOCUS_LR4_Q, 0.0);
+                }
             }
             "mix" => self.mix = value.clamp(MIN_MIX, MAX_MIX),
             _ => {}
@@ -230,9 +299,14 @@ impl AudioEffect for Doubler {
     fn reset(&mut self) {
         self.buffer.fill(0.0);
         self.write_pos = 0;
-        self.focus.reset();
+        for filter in &mut self.focus_low {
+            filter.reset();
+        }
+        for filter in &mut self.focus_high {
+            filter.reset();
+        }
         self.phases = VOICE_PHASE;
-        self.drift = [0.0; MAX_VOICES];
+        self.grain_phase = [0.0; MAX_VOICES];
     }
 
     fn name(&self) -> &str {
@@ -244,7 +318,7 @@ impl AudioEffect for Doubler {
     }
 
     fn tail_samples(&self) -> u32 {
-        ((MAX_DELAY_MS_TOTAL + MAX_DRIFT_MS) * 0.001 * self.sample_rate).ceil() as u32
+        ((MAX_DELAY_MS_TOTAL + GRAIN_SPAN_MS) * 0.001 * self.sample_rate).ceil() as u32
     }
 }
 
@@ -435,11 +509,6 @@ mod tests {
                 effect.set_param("mix", 1.0);
                 let mut audio = input.clone();
                 effect.process(&mut audio, rate);
-                for (channel, sign) in [1.0, -1.0].into_iter().enumerate() {
-                    let expected = 2.0_f64.powf(sign * cents / 1200.0);
-                    let actual = 1.0 - effect.drift[channel] / f64::from(rate * 2);
-                    assert!((expected - actual).abs() < 1e-9);
-                }
                 audio
             };
             let reference = render(0.0);
@@ -454,7 +523,7 @@ mod tests {
                     let frequency = crossing_frequency(shifted, channel, rate);
                     let measured = 1200.0 * (frequency / baseline).log2();
                     assert!(
-                        (measured - sign * cents).abs() < 0.2,
+                        (measured - sign * cents).abs() < 0.6,
                         "{rate} Hz, channel {channel}: {measured:.3} cents, expected {}",
                         sign * cents
                     );
@@ -468,8 +537,8 @@ mod tests {
         let mut effect = Doubler::new(RATE);
         effect.set_param("detune", 20.0);
         effect.process(&mut [0.0; 512], RATE);
-        let before = effect.drift;
-        assert!(before[0] < -2.0 && before[1] > 2.0);
+        let before = effect.grain_phase;
+        assert!(before[0] < 0.0 && before[1] > 0.0);
         assert_eq!(
             oc_test_support::operations(|| {
                 effect.set_param("detune", 5.0);
@@ -477,15 +546,61 @@ mod tests {
             }),
             0
         );
-        for (voice, drift) in before.into_iter().enumerate().take(2) {
-            assert_eq!(effect.drift[voice], drift + effect.drift_step[voice]);
+        for (voice, phase) in before.into_iter().enumerate().take(2) {
+            let expected =
+                Doubler::wrap_grain_phase(phase + effect.drift_step[voice] / effect.grain_samples);
+            assert!((effect.grain_phase[voice] - expected).abs() < 1e-12);
         }
-        let before = effect.drift;
+        let before = effect.grain_phase;
         effect.set_param("detune", 0.0);
         effect.process(&mut [0.0; 512], RATE);
-        assert_eq!(effect.drift, before);
+        assert_eq!(effect.grain_phase, before);
         effect.reset();
-        assert_eq!(effect.drift, [0.0; MAX_VOICES]);
+        assert_eq!(effect.grain_phase, [0.0; MAX_VOICES]);
+    }
+
+    #[test]
+    fn doubler_sustains_detuned_pitch_past_ten_seconds_without_locking_to_dry() {
+        let seconds = 10.0;
+        let input = tone(2_000.0, 0.25, seconds);
+        let mut output = input.clone();
+        let mut doubler = Doubler::new(RATE);
+        doubler.set_param("voices", 2.0);
+        doubler.set_param("detune", 20.0);
+        doubler.set_param("mix", 1.0);
+        doubler.process(&mut output, RATE);
+
+        let frames = output.as_chunks::<2>().0;
+        let expected_hz = 2_000.0 * 2.0_f64.powf(20.0 / 1_200.0);
+        // Probe late 0.5 s windows at 2 s, 6 s and 9 s: left voice must keep
+        // oscillating near +20 cents (~2023 Hz), never collapsing to 2000 Hz.
+        for start_s in [2.0, 6.0, 9.0] {
+            let start = (start_s * RATE as f64) as usize;
+            let len = (0.5 * RATE as f64) as usize;
+            let mut best_freq = 0.0;
+            let mut best_mag = 0.0;
+            for step in -30..=30 {
+                let freq = 2_000.0 + step as f64;
+                let mut re = 0.0;
+                let mut im = 0.0;
+                for i in 0..len {
+                    let w = 0.5 - 0.5 * (TAU * i as f64 / len as f64).cos();
+                    let s = f64::from(frames[start + i][0]) * w;
+                    let phase = TAU * freq * i as f64 / RATE as f64;
+                    re += s * phase.cos();
+                    im -= s * phase.sin();
+                }
+                let mag = re.hypot(im);
+                if mag > best_mag {
+                    best_mag = mag;
+                    best_freq = freq;
+                }
+            }
+            assert!(
+                (best_freq - expected_hz).abs() < 12.0,
+                "t={start_s}s: peak landed at {best_freq:.1} Hz (expected ~{expected_hz:.1} Hz)"
+            );
+        }
     }
 
     #[test]

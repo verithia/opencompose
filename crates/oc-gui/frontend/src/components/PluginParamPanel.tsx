@@ -198,7 +198,8 @@ function ParamRow(props: { preset: string; param: PluginPanelParam; track: strin
     dragPluginParam(props.preset, props.param, value, owner);
   };
   const endDrag = () => { if (dragOwner) finish(dragOwner); };
-  onCleanup(endDrag);
+  const cancelDrag = () => { if (dragOwner) finish(dragOwner, true); };
+  onCleanup(cancelDrag);
   const reset = (event: Event) => {
     event.preventDefault();
     void resetPluginParam(props.preset, props.param);
@@ -326,8 +327,17 @@ function ParamRow(props: { preset: string; param: PluginPanelParam; track: strin
         onPointerDown={beginPointer}
         onInput={(event) => drag(Number(event.currentTarget.value))}
         onChange={() => { if (!pointerSequence) endDrag(); }}
-        onKeyDown={() => { endDrag(); pointerSequence = false; }}
-        onBlur={endDrag}
+        onKeyDown={(event) => {
+          if (event.key === "Escape") {
+            event.preventDefault();
+            cancelDrag();
+            pointerSequence = false;
+            return;
+          }
+          endDrag();
+          pointerSequence = false;
+        }}
+        onBlur={cancelDrag}
       />
       <span class="plugin-panel-value" {...useTooltip(hint)}>{displayedText()}</span>
       <Show when={props.param.by_passing}>

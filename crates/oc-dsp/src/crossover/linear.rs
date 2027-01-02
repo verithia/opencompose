@@ -1,5 +1,7 @@
 //! Linear-phase crossover design and overlap-add processing.
 
+use std::sync::OnceLock;
+
 use super::{
     DIRECT_FRAMES, LINEAR_DELAY, LINEAR_FFT, LINEAR_MAX_BLOCK, LINEAR_TAPS, MAX_BANDS, Slope,
 };
@@ -59,6 +61,23 @@ fn kaiser_window(length: usize, beta: f64) -> Vec<f64> {
         .collect()
 }
 
+fn linear_fft_plan() -> &'static Fft {
+    static PLAN: OnceLock<Fft> = OnceLock::new();
+    PLAN.get_or_init(|| Fft::new(LINEAR_FFT))
+}
+
+fn design_fft_plan() -> &'static Fft {
+    static PLAN: OnceLock<Fft> = OnceLock::new();
+    PLAN.get_or_init(|| Fft::new(DESIGN_FFT))
+}
+
+fn linear_kaiser_window() -> &'static [f64] {
+    static WINDOW: OnceLock<Box<[f64]>> = OnceLock::new();
+    WINDOW
+        .get_or_init(|| kaiser_window(LINEAR_TAPS, LINEAR_KAISER_BETA).into_boxed_slice())
+        .as_ref()
+}
+
 pub(super) struct LinearSplitter {
     sample_rate: f64,
     bands: usize,
@@ -71,8 +90,8 @@ pub(super) struct LinearSplitter {
     dry_pos: usize,
     fading: bool,
     slope: Slope,
-    fft: Fft,
-    design_fft: Fft,
+    fft: &'static Fft,
+    design_fft: &'static Fft,
     block_fft: BlockFft,
     response_fft: BlockFft,
     response_bins: Vec<f64>,
@@ -88,15 +107,13 @@ pub(super) struct LinearSplitter {
     design_bins: Vec<f64>,
     remainder: Vec<f64>,
     bin_powers: Vec<f64>,
-    window: Vec<f64>,
+    window: &'static [f64],
     #[cfg(test)]
     designs: usize,
 }
 
 impl LinearSplitter {
     pub(super) fn new(sample_rate: u32) -> Self {
-        // The owning crossover starts in Minimum mode. Reserve scratch now,
-        // but only design FIRs when Linear is selected.
         Self {
             sample_rate: sample_rate.max(1) as f64,
             bands: 2,
@@ -109,8 +126,8 @@ impl LinearSplitter {
             dry_pos: 0,
             fading: false,
             slope: Slope::Oct24,
-            fft: Fft::new(LINEAR_FFT),
-            design_fft: Fft::new(DESIGN_FFT),
+            fft: linear_fft_plan(),
+            design_fft: design_fft_plan(),
             block_fft: BlockFft::new(LINEAR_FFT),
             response_fft: BlockFft::new(LINEAR_FFT / 4),
             response_bins: vec![0.; LINEAR_FFT / 2],
@@ -126,7 +143,7 @@ impl LinearSplitter {
             design_bins: vec![0.0; DESIGN_FFT / 2 + 1],
             remainder: vec![0.0; DESIGN_FFT / 2 + 1],
             bin_powers: vec![0.0; DESIGN_FFT / 2 + 1],
-            window: kaiser_window(LINEAR_TAPS, LINEAR_KAISER_BETA),
+            window: linear_kaiser_window(),
             #[cfg(test)]
             designs: 0,
         }
@@ -138,6 +155,19 @@ impl LinearSplitter {
         self.slope = slope;
         // A preset can change all structural parameters in succession.
         // Defer initial design until the owner has applied every write.
+        self.freqs = [0.0; MAX_BANDS - 1];
+        self.reset_state();
+    }
+
+    /// Update the sample rate in place without heap allocation and invalidate
+    /// cached crossover spectra so the next prepare/split redesigns for `sr`.
+    pub(super) fn set_sample_rate_rt(
+        &mut self,
+        sample_rate: f64,
+        target_freqs: [f64; MAX_BANDS - 1],
+    ) {
+        self.sample_rate = sample_rate;
+        self.target = target_freqs;
         self.freqs = [0.0; MAX_BANDS - 1];
         self.reset_state();
     }
@@ -280,7 +310,7 @@ impl LinearSplitter {
                     (tap as isize - LINEAR_DELAY as isize).rem_euclid(DESIGN_FFT as isize) as usize;
                 *value = self.design_time[index].re;
             }
-            for (value, weight) in taps.iter_mut().zip(&self.window) {
+            for (value, weight) in taps.iter_mut().zip(self.window) {
                 *value *= *weight;
             }
         }

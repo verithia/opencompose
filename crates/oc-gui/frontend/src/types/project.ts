@@ -380,6 +380,7 @@ export type EffectType =
   | "Compression"
   | "DeEsser"
   | "BreathSplit"
+  | "Plosive"
   | "Multiband"
   | "Leveler"
   | "Opto"

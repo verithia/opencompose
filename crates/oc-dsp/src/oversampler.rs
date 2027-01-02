@@ -19,6 +19,8 @@ const DOWN_CHAINS: usize = 8;
 pub const LATENCY: usize = 16; // two 32-high-rate-sample FIR group delays / 4
 /// Oldest contributing input frame relative to the uncompensated wet output.
 pub(crate) const MAX_INPUT_LAG: usize = (2 * (TAPS - 1)) / 4;
+/// Post-latency FIR ringout in base-rate frames.
+pub const TAIL_SAMPLES: usize = MAX_INPUT_LAG - LATENCY;
 
 pub struct Oversampler4x {
     coefficients: [f64; TAPS],
@@ -42,16 +44,18 @@ impl Default for Oversampler4x {
 
 impl Oversampler4x {
     pub fn new() -> Self {
+        // Nyquist-centered 4x interpolating FIR (fc = 0.125 = base Nyquist / 4)
+        // with Kaiser beta = 6.5: stays flat across the audible band at 44.1/48 kHz
+        // while retaining >70 dB image/alias rejection at 31+ kHz and preserving
+        // the 16-sample shared latency contract.
+        const CUTOFF: f64 = 0.125;
+        const KAISER_BETA: f64 = 6.5;
+        let center = (TAPS - 1) as f64 * 0.5;
         let mut coefficients = std::array::from_fn(|i| {
-            let x = i as f64 - 32.0;
-            let cutoff = 0.1125; // 90% of Nyquist at 4x
-            let sinc = if x == 0.0 {
-                2.0 * cutoff
-            } else {
-                (2.0 * std::f64::consts::PI * cutoff * x).sin() / (std::f64::consts::PI * x)
-            };
-            let phase = 2.0 * std::f64::consts::PI * i as f64 / 64.0;
-            sinc * (0.42 - 0.5 * phase.cos() + 0.08 * (2.0 * phase).cos())
+            let x = i as f64 - center;
+            2.0 * CUTOFF
+                * crate::kernel::sinc(2.0 * CUTOFF * x)
+                * crate::kernel::kaiser(i, TAPS, KAISER_BETA)
         });
         let sum: f64 = coefficients.iter().sum();
         for value in &mut coefficients {
@@ -422,6 +426,29 @@ mod tests {
             worst < 1e-14,
             "float drift {worst:e} is too large to be rounding"
         );
+    }
+
+    #[test]
+    fn kaiser_kernel_keeps_audible_passband_flat_and_rejects_images() {
+        let oversampler = Oversampler4x::new();
+        let center = (TAPS - 1) as f64 * 0.5;
+        let response_db = |hz: f64, sr: f64| {
+            let f = hz / (4.0 * sr);
+            let mag: f64 = oversampler
+                .coefficients
+                .iter()
+                .enumerate()
+                .map(|(i, &c)| c * (std::f64::consts::TAU * f * (i as f64 - center)).cos())
+                .sum::<f64>()
+                .abs();
+            20.0 * mag.max(1e-15).log10()
+        };
+        // Round-trip (upsample + downsample) passband flatness.
+        assert!(2.0 * response_db(18_000.0, 44_100.0) > -0.75);
+        assert!(2.0 * response_db(20_000.0, 48_000.0) > -1.0);
+        // Single-pass decimator stopband rejection against folded distortion harmonics.
+        assert!(response_db(31_600.0, 48_000.0) < -65.0);
+        assert!(response_db(33_000.0, 48_000.0) < -65.0);
     }
 
     #[test]

@@ -6799,12 +6799,12 @@ const COMPRESSOR_PARAMS: &[FxParamSpec] = &[
     fx_toggle("limiter", "synth.param.limiter", 1.0, TOGGLE),
     FX_LEVEL_OUT_PARAM,
     fx_toggle(
-        "import_gain_range",
-        "synth.param.import_gain_range",
+        "extended_gain_range",
+        "synth.param.extended_gain_range",
         0.0,
         NONE,
     )
-    .with_note("Enables +/-24 dB band and makeup trim range for imported patches."),
+    .with_note("Enables +/-24 dB band trim and +36 dB makeup gain range."),
 ];
 
 const EQ3_PARAMS: &[FxParamSpec] = &[
@@ -8420,12 +8420,12 @@ const MULTIBAND_PARAMS: &[FxParamSpec] = &[
         SLIDER,
     ),
     fx_toggle(
-        "import_gain_range",
-        "synth.param.import_gain_range",
+        "extended_gain_range",
+        "synth.param.extended_gain_range",
         0.0,
         NONE,
     )
-    .with_note("Enables extended threshold, ratio and makeup ranges for imported patches."),
+    .with_note("Enables extended threshold, ratio and makeup ranges."),
 ];
 
 const FX_TYPES: &[FxTypeSpec] = &[
@@ -8615,6 +8615,87 @@ pub fn find_enum(id: &str) -> Option<&'static SynthEnum> {
     ]
     .into_iter()
     .find(|spec| spec.id == id)
+}
+
+/// Fixed OpenSynth preset parameter keys that hold project-relative asset paths.
+/// Dynamic `fx.<1..=16>.ir_file` paths are classified by [`classify_project_asset_key`].
+pub const PROJECT_ASSET_KEYS: [&str; 13] = [
+    "open_synth_state_file",
+    "serum_file",
+    "serum_root",
+    "wavetable.file",
+    "osc.a.wavetable_file",
+    "osc.b.wavetable_file",
+    "osc.c.wavetable_file",
+    "osc.a.granular.sample",
+    "osc.b.granular.sample",
+    "osc.c.granular.sample",
+    "osc.a.spectral.sample",
+    "osc.b.spectral.sample",
+    "osc.c.spectral.sample",
+];
+
+/// Storage role of one OpenSynth asset parameter key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SynthAssetKind {
+    /// Portable native `PatchDocument` JSON with optional sibling samples.
+    NativeStateDocument,
+    /// Linked external preset file decoded through `oc-synth-import`.
+    LinkedPresetFile,
+    /// Directory searched for assets referenced by a linked external preset.
+    LinkedContentDirectory,
+    /// Single audio file (wavetable, granular/spectral sample, or FX convolution IR).
+    AudioFile,
+}
+
+/// True for either spelling of Oscillator A's custom wavetable file slot.
+pub fn is_osc_a_wavetable_key(key: &str) -> bool {
+    matches!(key, "wavetable.file" | "osc.a.wavetable_file")
+}
+
+/// Classify a separator-stripped lowercase OpenSynth asset key (for example
+/// `"wavetablefile"`, `"oscawavetablefile"`, `"opensynthstatefile"`).
+pub fn classify_normalized_project_asset_key(normalized: &str) -> Option<SynthAssetKind> {
+    match normalized {
+        "opensynthstatefile" => Some(SynthAssetKind::NativeStateDocument),
+        "serumfile" => Some(SynthAssetKind::LinkedPresetFile),
+        "serumroot" => Some(SynthAssetKind::LinkedContentDirectory),
+        "wavetablefile" | "oscawavetablefile" | "oscbwavetablefile" | "osccwavetablefile"
+        | "oscagranularsample" | "oscbgranularsample" | "osccgranularsample"
+        | "oscaspectralsample" | "oscbspectralsample" | "osccspectralsample" => {
+            Some(SynthAssetKind::AudioFile)
+        }
+        _ => None,
+    }
+}
+
+/// Classify an authored OpenSynth parameter key that references external media,
+/// including dynamic `fx.<1..=16>.ir_file` slots.
+pub fn classify_project_asset_key(key: &str) -> Option<SynthAssetKind> {
+    if parse_fx_key(key).is_some_and(|(_, field)| field == "ir_file") {
+        return Some(SynthAssetKind::AudioFile);
+    }
+    match key {
+        "open_synth_state_file" => Some(SynthAssetKind::NativeStateDocument),
+        "serum_file" => Some(SynthAssetKind::LinkedPresetFile),
+        "serum_root" => Some(SynthAssetKind::LinkedContentDirectory),
+        "wavetable.file"
+        | "osc.a.wavetable_file"
+        | "osc.b.wavetable_file"
+        | "osc.c.wavetable_file"
+        | "osc.a.granular.sample"
+        | "osc.b.granular.sample"
+        | "osc.c.granular.sample"
+        | "osc.a.spectral.sample"
+        | "osc.b.spectral.sample"
+        | "osc.c.spectral.sample" => Some(SynthAssetKind::AudioFile),
+        _ => None,
+    }
+}
+
+/// True for any static or dynamic (`fx.<1..=16>.ir_file`) OpenSynth asset key.
+pub fn is_project_asset_key(key: &str) -> bool {
+    classify_project_asset_key(key).is_some()
 }
 
 /// Split an `fx.<slot>.<field>` key when `slot` is in the valid `1..=16` rack range.

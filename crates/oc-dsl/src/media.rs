@@ -232,13 +232,19 @@ pub fn instrument_parameter_media(key: &str) -> Option<MediaKind> {
 }
 
 fn normalized_param_kind(key: &str) -> Option<MediaKind> {
+    if let Some(kind) = oc_device_schema::synth::classify_normalized_project_asset_key(key) {
+        return Some(match kind {
+            oc_device_schema::synth::SynthAssetKind::NativeStateDocument => {
+                MediaKind::SynthDocument
+            }
+            oc_device_schema::synth::SynthAssetKind::LinkedPresetFile
+            | oc_device_schema::synth::SynthAssetKind::AudioFile => MediaKind::File,
+            oc_device_schema::synth::SynthAssetKind::LinkedContentDirectory => MediaKind::Directory,
+        });
+    }
     match key {
-        "wavetablefile" | "oscawavetablefile" | "oscbwavetablefile" | "osccwavetablefile"
-        | "oscagranularsample" | "oscbgranularsample" | "osccgranularsample"
-        | "oscaspectralsample" | "oscbspectralsample" | "osccspectralsample" | "samplersfzfile"
-        | SAMPLER_FILE => Some(MediaKind::File),
+        "samplersfzfile" | SAMPLER_FILE => Some(MediaKind::File),
         "audioregionstatefile" => Some(MediaKind::Document),
-        "opensynthstatefile" => Some(MediaKind::SynthDocument),
         "samplerroot" => Some(MediaKind::Directory),
         key if matches!(
             normalized_plugin_state_parameter(key),
@@ -727,6 +733,7 @@ mod tests {
             "osc.c.spectral.sample",
             "fx.1.ir_file",
             "fx.16.ir_file",
+            "serum_file",
         ] {
             assert_eq!(
                 instrument_parameter_media(key),
@@ -734,6 +741,10 @@ mod tests {
                 "{key} must register as MediaKind::File"
             );
         }
+        assert_eq!(
+            instrument_parameter_media("serum_root"),
+            Some(MediaKind::Directory)
+        );
         assert_eq!(instrument_parameter_media("fx.17.ir_file"), None);
     }
 }

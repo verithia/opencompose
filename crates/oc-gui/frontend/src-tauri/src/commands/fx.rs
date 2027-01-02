@@ -39,6 +39,40 @@ fn empty_master() -> ast::Master {
     }
 }
 
+/// Resolve the canonical catalog device id at `target[effect_index]`, or `None` for hosted plugins.
+pub(crate) fn effect_device_id_at(
+    project: &ast::Project,
+    target: &str,
+    effect_index: usize,
+) -> Result<Option<&'static str>, String> {
+    let effects: &[ast::Effect] = if let Some(name) = target.strip_prefix("preset:") {
+        &project
+            .presets
+            .iter()
+            .find(|preset| preset.name == name)
+            .ok_or_else(|| format!("Preset '{name}' not found"))?
+            .effects
+    } else {
+        channel_effects(project, target)?
+    };
+    let effect = effects
+        .get(effect_index)
+        .ok_or_else(|| format!("Effect index {effect_index} out of range"))?;
+    Ok(oc_engine::dsp::device_for_effect(&effect.effect_type).map(|device| device.id))
+}
+
+/// Remove the conflicting partner on the same `reverb-fdn` axis so editing one
+/// control (`space` vs `decay`, `brightness` vs `damping`, `character` vs
+/// `modulation`, `distance` vs `early_late`) never leaves a stale alias behind.
+pub(crate) fn normalize_reverb_fdn_aliases(effect: &mut ast::Effect, name: &str) {
+    if effect.effect_type != ast::EffectType::ReverbFdn {
+        return;
+    }
+    if let Some(partner) = crate::device_presets::reverb_fdn_alias_partner(name) {
+        effect.params.retain(|(key, _)| key != partner);
+    }
+}
+
 /// The effect chain a panel target names. The rack and the device panel open on
 /// a track, bus, master, or preset chain; any other scope is refused in words.
 fn effect_chain_mut<'a>(
@@ -415,6 +449,8 @@ pub(crate) fn set_effect_params_inner(
         }
         if effect.effect_type == ast::EffectType::DynamicEq {
             normalize_dynamic_eq_mode(effect, &name);
+        } else if effect.effect_type == ast::EffectType::ReverbFdn {
+            normalize_reverb_fdn_aliases(effect, &name);
         }
     }
 

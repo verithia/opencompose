@@ -56,6 +56,7 @@ pub mod error;
 pub mod formula;
 pub mod gliss;
 pub mod gm;
+pub mod graph_cycles;
 pub mod groups;
 pub mod instruments;
 pub mod media;

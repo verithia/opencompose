@@ -150,6 +150,10 @@ export function DevicePanel(props: {
           canonicalId() === "limiter" ||
           canonicalId() === "dynamic-eq" ||
           canonicalId() === "de-esser" ||
+          canonicalId() === "plosive" ||
+          canonicalId() === "gate" ||
+          canonicalId() === "breath-split" ||
+          canonicalId() === "resonance" ||
           canonicalId() === "multiband" ||
           canonicalId() === "leveler" ||
           canonicalId() === "opto" ||
@@ -166,7 +170,7 @@ export function DevicePanel(props: {
       <Show when={canonicalId() === "delay"}>
         <TimeViz kind="delay" effect={props.effect} device={props.device} target={props.target} index={props.index} />
       </Show>
-      <Show when={canonicalId() === "reverb"}>
+      <Show when={canonicalId() === "reverb" || canonicalId() === "reverb-fdn"}>
         <TimeViz kind="reverb" effect={props.effect} device={props.device} target={props.target} index={props.index} />
       </Show>
 
@@ -246,11 +250,57 @@ export function presetParams(device: DeviceDef, effect: Effect): DevicePresetPar
   return params;
 }
 
+const FAVORITE_PRESETS_KEY = "opencompose.devicePresetFavorites";
+
+function loadFavoritePresetIds(): Set<string> {
+  try {
+    if (typeof window === "undefined") return new Set();
+    const raw = window.localStorage.getItem(FAVORITE_PRESETS_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? new Set(parsed.filter((entry): entry is string => typeof entry === "string"))
+      : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+function saveFavoritePresetIds(ids: Set<string>): void {
+  try {
+    if (typeof window === "undefined") return;
+    window.localStorage.setItem(FAVORITE_PRESETS_KEY, JSON.stringify([...ids]));
+  } catch {
+    // Ignore storage quota or private-mode restrictions.
+  }
+}
+
+/** Serialize the insert's owned parameters as `(name, rawString)` pairs for A/B recall. */
+function captureInsertParams(device: DeviceDef, effect: Effect): [string, string][] {
+  const derived = PRESET_DERIVED_CONTROLS[canonicalDeviceId(device.id)] ?? [];
+  const pairs: [string, string][] = [];
+  for (const def of device.params) {
+    if (derived.includes(def.id)) continue;
+    const value = readEffectParam(effect, device.id, def);
+    pairs.push([def.id, toParamString(def, value)]);
+  }
+  return pairs;
+}
+
+function isWetReturnDefault(target: string, device: DeviceDef, effect: Effect): boolean {
+  if (!target.startsWith("bus:")) return false;
+  const mixDef = findParam(device, "mix");
+  if (!mixDef) return false;
+  const value = readEffectParam(effect, device.id, mixDef);
+  return mixDef.unit === "fraction" ? value >= 0.99 : value >= 99;
+}
+
 /**
  * The preset row above the controls. It lists the factory and user presets for
- * this device, applies one as a single undoable edit, saves the current values
- * under a name, and deletes a user preset after a confirmation. A refusal keeps
- * the previous selection and shows the backend's sentence.
+ * this device, supports search, role/character tag filters, favourites, prev/next
+ * stepping, Mix Lock for 100% wet send returns, reversible single-insert A/B
+ * compare, save, and delete. A refusal keeps the previous selection and shows
+ * the backend's sentence.
  */
 function DevicePresetRow(props: {
   target: string;
@@ -268,15 +318,57 @@ function DevicePresetRow(props: {
   const [applied, setApplied] = createSignal<Map<string, string> | null>(null);
   const [promptOpen, setPromptOpen] = createSignal(false);
   const [confirmOpen, setConfirmOpen] = createSignal(false);
+  const [query, setQuery] = createSignal("");
+  const [activeTag, setActiveTag] = createSignal("");
+  const [favoritesOnly, setFavoritesOnly] = createSignal(false);
+  const [favoriteIds, setFavoriteIds] = createSignal<Set<string>>(loadFavoritePresetIds());
+  const [lockMix, setLockMix] = createSignal(
+    isWetReturnDefault(props.target, props.device, props.effect),
+  );
+  const [abBaseline, setAbBaseline] = createSignal<[string, string][] | null>(null);
+  const [abSide, setAbSide] = createSignal<"a" | "b">("b");
+
+  const hasMixControl = () => Boolean(
+    findParam(props.device, "mix")
+    || findParam(props.device, "dry_gain")
+    || findParam(props.device, "wet_gain"),
+  );
 
   const mine = () => presets().filter((preset) => preset.device === deviceId());
+  const availableTags = () => {
+    const counts = new Map<string, number>();
+    for (const preset of mine()) {
+      for (const tag of preset.tags ?? []) {
+        counts.set(tag, (counts.get(tag) ?? 0) + 1);
+      }
+    }
+    return [...counts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, 8)
+      .map(([tag]) => tag);
+  };
+  const filtered = () => {
+    const needle = query().trim().toLowerCase();
+    const tag = activeTag();
+    const favOnly = favoritesOnly();
+    const favs = favoriteIds();
+    return mine().filter((preset) => {
+      if (favOnly && !favs.has(preset.id)) return false;
+      if (tag && !(preset.tags ?? []).includes(tag)) return false;
+      if (!needle) return true;
+      return preset.name.toLowerCase().includes(needle)
+        || (preset.intent ?? "").toLowerCase().includes(needle)
+        || (preset.tags ?? []).some((t) => t.toLowerCase().includes(needle));
+    });
+  };
   const selectedPreset = () => mine().find((preset) => preset.id === selected());
   const busy = () => pending() !== null;
+  const isSelectedFavorite = () => Boolean(selected() && favoriteIds().has(selected()));
 
   /** True when the effect no longer matches the preset that was loaded. */
   const edited = () => {
     const base = applied();
-    if (!base || selected() === "") return false;
+    if (!base || selected() === "" || abSide() === "a") return false;
     const current = paramKey(props.effect.params);
     if (current.size !== base.size) return true;
     for (const [name, value] of base) {
@@ -285,20 +377,35 @@ function DevicePresetRow(props: {
     return false;
   };
 
-  const options = () => [
-    { value: "", label: i18n.t("device.presets.choose") },
-    ...mine().map((preset) => ({
-      value: preset.id,
-      label: preset.id === selected() && edited()
-        ? i18n.t("device.presets.edited", { name: preset.name })
-        : preset.name,
-      note: preset.shadows
-        ? i18n.t("device.presets.shadowsFactory")
-        : preset.source === "factory"
-          ? i18n.t("device.presets.sourceFactory")
-          : i18n.t("device.presets.sourceUser"),
-    })),
-  ];
+  const options = () => {
+    const rows = filtered();
+    const current = selectedPreset();
+    const listed = current && !rows.some((preset) => preset.id === current.id)
+      ? [current, ...rows]
+      : rows;
+    const favs = favoriteIds();
+    return [
+      { value: "", label: i18n.t("device.presets.choose") },
+      ...listed.map((preset) => {
+        const star = favs.has(preset.id) ? "★ " : "";
+        const baseLabel = preset.id === selected() && edited()
+          ? i18n.t("device.presets.edited", { name: preset.name })
+          : preset.name;
+        const sourceNote = preset.shadows
+          ? i18n.t("device.presets.shadowsFactory")
+          : preset.source === "factory"
+            ? i18n.t("device.presets.sourceFactory")
+            : i18n.t("device.presets.sourceUser");
+        const tagText = preset.tags?.length ? ` · ${preset.tags.slice(0, 3).join(", ")}` : "";
+        return {
+          value: preset.id,
+          label: `${star}${baseLabel}`,
+          note: `${sourceNote}${tagText}`,
+          hint: preset.intent,
+        };
+      }),
+    ];
+  };
 
   const pickerReason = () => {
     if (busy()) return i18n.t("device.presets.busy");
@@ -325,6 +432,15 @@ function DevicePresetRow(props: {
     }
   };
 
+  function toggleFavorite(id: string) {
+    if (!id) return;
+    const next = new Set(favoriteIds());
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    setFavoriteIds(next);
+    saveFavoritePresetIds(next);
+  }
+
   async function refresh() {
     setLoading(true);
     try {
@@ -348,22 +464,64 @@ function DevicePresetRow(props: {
     setWarnings(listing.warnings);
   }
 
-  async function apply(id: string) {
+  async function apply(id: string, captureBaseline = true) {
     if (id === "" || busy()) return;
+    const shouldLockMix = hasMixControl() && lockMix();
+    if (captureBaseline && abBaseline() === null) {
+      setAbBaseline(captureInsertParams(props.device, props.effect));
+    }
     setPending("apply");
     setFailure(null);
     try {
-      const snap = await store.applyDevicePreset(id, props.target, props.index, deviceId());
+      const snap = await store.applyDevicePreset(
+        id,
+        props.target,
+        props.index,
+        deviceId(),
+        shouldLockMix,
+      );
       const effect = store.authored()
-        ? props.effect
+        ? ownerEffects(store.project, props.target)?.[props.index] ?? props.effect
         : ownerEffects(snap.project, props.target)?.[props.index];
       setApplied(effect ? paramKey(effect.params) : null);
       setSelected(id);
+      setAbSide("b");
     } catch (error) {
       setFailure(String(error));
     } finally {
       setPending(null);
     }
+  }
+
+  async function toggleAb() {
+    const baseline = abBaseline();
+    const id = selected();
+    if (!baseline || !id || busy()) return;
+    if (abSide() === "b") {
+      setPending("apply");
+      setFailure(null);
+      try {
+        const owner = store.parameterRequestOwner();
+        await store.setEffectParams(props.target, props.index, baseline, owner);
+        setAbSide("a");
+      } catch (error) {
+        setFailure(String(error));
+      } finally {
+        setPending(null);
+      }
+    } else {
+      await apply(id, false);
+    }
+  }
+
+  function stepPreset(delta: -1 | 1) {
+    const list = filtered();
+    if (list.length === 0 || busy()) return;
+    const currentIndex = list.findIndex((preset) => preset.id === selected());
+    const nextIndex = currentIndex < 0
+      ? (delta > 0 ? 0 : list.length - 1)
+      : (currentIndex + delta + list.length) % list.length;
+    void apply(list[nextIndex].id);
   }
 
   async function save(name: string) {
@@ -389,6 +547,8 @@ function DevicePresetRow(props: {
       if (saved) {
         setSelected(saved.id);
         setApplied(paramKey(props.effect.params));
+        setAbBaseline(null);
+        setAbSide("b");
       }
     } catch (error) {
       setFailure(String(error));
@@ -406,6 +566,8 @@ function DevicePresetRow(props: {
       if (selected() === id) {
         setSelected("");
         setApplied(null);
+        setAbBaseline(null);
+        setAbSide("b");
       }
     } catch (error) {
       setFailure(String(error));
@@ -418,12 +580,18 @@ function DevicePresetRow(props: {
     void refresh();
   });
 
-  // A different device in the same slot owns a different library.
-  createEffect(on(deviceId, () => {
+  // A different device, target, or slot owns a different library and A/B baseline.
+  createEffect(on(() => [props.target, props.index, deviceId()], () => {
     setSelected("");
     setApplied(null);
     setFailure(null);
-  }));
+    setQuery("");
+    setActiveTag("");
+    setFavoritesOnly(false);
+    setAbBaseline(null);
+    setAbSide("b");
+    setLockMix(isWetReturnDefault(props.target, props.device, props.effect));
+  }, { defer: true }));
 
   return (
     <div class="device-preset-row" data-device-presets data-preset-loading={loading() ? "true" : "false"}>
@@ -432,22 +600,83 @@ function DevicePresetRow(props: {
         <Show
           when={!loading() && mine().length === 0}
           fallback={
-            <Dropdown
-              label={i18n.t("device.presets.label")}
-              hideLabel
-              class="device-preset-picker"
-              value={selected()}
-              options={options()}
-              disabled={busy() || loading()}
-              triggerAttrs={{ "data-preset-picker": "true" }}
-              triggerProps={{ title: pickerReason() }}
-              onSelect={(value) => void apply(String(value))}
-            />
+            <>
+              <Show when={mine().length > 1}>
+                <button
+                  type="button"
+                  class="device-preset-btn device-preset-step"
+                  data-preset-prev
+                  aria-label={i18n.t("device.presets.prev")}
+                  title={i18n.t("device.presets.prev")}
+                  disabled={busy() || loading() || filtered().length === 0}
+                  onClick={() => stepPreset(-1)}
+                >‹</button>
+              </Show>
+              <Dropdown
+                label={i18n.t("device.presets.label")}
+                hideLabel
+                class="device-preset-picker"
+                value={selected()}
+                options={options()}
+                disabled={busy() || loading()}
+                triggerAttrs={{ "data-preset-picker": "true" }}
+                triggerProps={{ title: pickerReason() }}
+                onSelect={(value) => void apply(String(value))}
+              />
+              <Show when={mine().length > 1}>
+                <button
+                  type="button"
+                  class="device-preset-btn device-preset-step"
+                  data-preset-next
+                  aria-label={i18n.t("device.presets.next")}
+                  title={i18n.t("device.presets.next")}
+                  disabled={busy() || loading() || filtered().length === 0}
+                  onClick={() => stepPreset(1)}
+                >›</button>
+              </Show>
+            </>
           }
         >
           <span class="device-preset-empty" data-preset-empty>
             {i18n.t("device.presets.empty")}
           </span>
+        </Show>
+        <Show when={selected()}>
+          <button
+            type="button"
+            class="device-preset-btn device-preset-fav"
+            classList={{ active: isSelectedFavorite() }}
+            data-preset-favorite
+            aria-label={i18n.t("device.presets.favorite")}
+            aria-pressed={isSelectedFavorite()}
+            title={i18n.t("device.presets.favorite")}
+            disabled={busy() || loading()}
+            onClick={() => toggleFavorite(selected())}
+          >{isSelectedFavorite() ? "★" : "☆"}</button>
+        </Show>
+        <Show when={hasMixControl()}>
+          <button
+            type="button"
+            class="device-preset-btn device-preset-lock"
+            classList={{ active: lockMix() }}
+            data-preset-lock-mix
+            aria-pressed={lockMix()}
+            title={i18n.t("device.presets.lockMixHint")}
+            disabled={busy() || loading()}
+            onClick={() => setLockMix((current) => !current)}
+          >{i18n.t("device.presets.lockMix")}</button>
+        </Show>
+        <Show when={abBaseline() && selected()}>
+          <button
+            type="button"
+            class="device-preset-btn device-preset-ab"
+            classList={{ active: abSide() === "a" }}
+            data-preset-ab
+            aria-pressed={abSide() === "a"}
+            title={i18n.t("device.presets.abCompareHint")}
+            disabled={busy()}
+            onClick={() => void toggleAb()}
+          >{abSide() === "a" ? "A" : i18n.t("device.presets.abCompare")}</button>
         </Show>
         <button
           type="button"
@@ -466,6 +695,54 @@ function DevicePresetRow(props: {
           onClick={() => setConfirmOpen(true)}
         >{i18n.t("device.presets.delete")}</button>
       </div>
+      <Show when={!loading() && mine().length >= 4}>
+        <div class="device-preset-filters" data-preset-filters>
+          <input
+            type="text"
+            class="device-preset-search"
+            data-preset-search
+            placeholder={i18n.t("device.presets.search")}
+            aria-label={i18n.t("device.presets.search")}
+            value={query()}
+            onInput={(event) => setQuery(event.currentTarget.value)}
+          />
+          <button
+            type="button"
+            class="device-preset-btn device-preset-fav-filter"
+            classList={{ active: favoritesOnly() }}
+            data-preset-fav-filter
+            aria-pressed={favoritesOnly()}
+            title={i18n.t("device.presets.favoritesOnly")}
+            onClick={() => setFavoritesOnly((current) => !current)}
+          >★</button>
+        </div>
+        <Show when={availableTags().length > 0}>
+          <div class="device-preset-tags" data-preset-tags>
+            <button
+              type="button"
+              class="device-preset-tag"
+              classList={{ active: activeTag() === "" }}
+              onClick={() => setActiveTag("")}
+            >{i18n.t("device.presets.allTags")}</button>
+            <For each={availableTags()}>
+              {(tag) => (
+                <button
+                  type="button"
+                  class="device-preset-tag"
+                  classList={{ active: activeTag() === tag }}
+                  data-preset-tag={tag}
+                  onClick={() => setActiveTag((current) => (current === tag ? "" : tag))}
+                >{tag}</button>
+              )}
+            </For>
+          </div>
+        </Show>
+      </Show>
+      <Show when={abBaseline() && selected()}>
+        <div class="device-preset-ab-status" data-preset-ab-status>
+          {abSide() === "a" ? i18n.t("device.presets.abShowingA") : i18n.t("device.presets.abShowingB")}
+        </div>
+      </Show>
       {/* Authored data, like a preset name: shown as written, never translated. */}
       <Show when={selectedPreset()?.intent}>
         {(intent) => (
@@ -1145,8 +1422,11 @@ function ParamControl(props: {
       <span
         class="device-control-name"
         {...useTooltip(() => {
+          const parts = [paramName()];
+          if (props.param.description) parts.push(props.param.description);
           const reason = laneReason();
-          return reason ? `${paramName()} — ${reason}` : paramName();
+          if (reason) parts.push(reason);
+          return parts.join(" — ");
         })}
       >{paramName()}</span>
       <Show when={driving()}>
@@ -1506,13 +1786,40 @@ function TimeViz(props: {
         .finally(() => { if (latestMixOwner === owner) setMixDraft(null); });
     };
   };
+  const mixWriteSurface = (): AutomationWriteSurface | null => {
+    if (store.authored()) return null;
+    const mixDef = findParam(props.device, "mix");
+    if (!mixDef) return null;
+    const targetInfo = effectAutomationTarget(props.target, props.device, props.index, mixDef);
+    if (!targetInfo.available) return null;
+    const ownerTarget = props.target;
+    const ownerIndex = props.index;
+    const ownerType = JSON.stringify(props.effect.effect_type);
+    const ownsDocument = store.parameterRequestOwner();
+    const numerator = Math.max(1, store.project.properties.time_signature.numerator);
+    return ownedParameterSurface({
+      key: `effect\u0000${ownerTarget}\u0000${ownerIndex}\u0000mix`,
+      label: targetInfo.label,
+      value: shownMix,
+      position: (quarter) => automationPositionAt(quarter, numerator),
+      isCurrent: () => !disposed && ownsDocument() && props.target === ownerTarget
+        && props.index === ownerIndex && JSON.stringify(props.effect.effect_type) === ownerType,
+      expectedStamp: ownsDocument.expectedStamp,
+      begin: (stamp) => api.beginGuardedEffectParamWrite(ownerTarget, ownerIndex, "mix", stamp),
+      point: (token, position, next) => api.updateOwnedEffectParamWrite(
+        token, ownerTarget, ownerIndex, "mix", position, toParamString(mixDef, next),
+      ),
+      end: (token) => api.endOwnedEffectParamWrite(token, ownerTarget, ownerIndex, "mix"),
+      apply: (result) => store.applyAiSnapshot(result.snapshot),
+    });
+  };
   const mixGesture = createParameterGesture({
     value: shownMix,
     draft: setMixDraft,
     clearDraft: () => setMixDraft(null),
     commit: next => captureMixCommit()(next),
     captureCommit: captureMixCommit,
-    surface: () => null,
+    surface: () => (automationWriteArmed() ? mixWriteSurface() : null),
     quarter: () => store.transport().position_beats,
   });
   onCleanup(() => { disposed = true; mixGesture.dispose(); });

@@ -73,6 +73,8 @@ export interface DevicePreset {
   device: string;
   name: string;
   category: string;
+  /** Optional role/character discovery tags. */
+  tags?: string[];
   /** One authored sentence saying what the preset is for; shown as written. */
   intent?: string;
   params: DevicePresetParams;

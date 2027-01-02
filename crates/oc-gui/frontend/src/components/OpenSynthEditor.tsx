@@ -227,7 +227,7 @@ function storedValue(preset: PresetDef, name: string, fallback: number): number 
   if ("Cents" in raw && spec?.unit === "st") {
     return Number.isFinite(raw.Cents) ? raw.Cents / 100 : fallback;
   }
-  if ("Percentage" in raw && spec && spec.unit !== "%") {
+  if ("Percentage" in raw && spec && (spec.unit === "fraction" || (spec.unit === "none" && spec.min === 0 && spec.max === 1))) {
     const pct = raw.Percentage;
     if (Number.isFinite(pct) && pct >= 0 && pct <= 100) {
       return spec.min + (pct / 100) * (spec.max - spec.min);
@@ -1559,9 +1559,9 @@ export function OpenSynthEditor(props: {
       if (seq === loadSeq) setLoading(false);
     }
   };
-  const auditionPatch = (name: string) => {
+  const auditionPatch = (name: string, patch?: FactoryPatchInfo) => {
     if (busy()) return;
-    const info = findPatch(name);
+    const info = patch ?? findPatch(name);
     if (info?.tier === "user") {
       void props.auditionPatch(name, libraryParams(info), info.effects ?? []);
     } else {
@@ -1569,9 +1569,9 @@ export function OpenSynthEditor(props: {
     }
   };
   /** A is the patch loaded in this editor; B is the candidate row. */
-  const comparePatch = (name: string) => {
+  const comparePatch = (name: string, patch?: FactoryPatchInfo) => {
     if (busy() || props.abBusy?.()) return;
-    const info = findPatch(name);
+    const info = patch ?? findPatch(name);
     if (!info) return;
     const a: AbCandidateInput = {
       label: props.preset.name,
@@ -2588,7 +2588,7 @@ export function OpenSynthEditor(props: {
             abError={props.abError}
             onCompare={comparePatch}
             onSwitchAb={() => { void props.switchAb?.(); }}
-            onLoad={(name) => { const info = findPatch(name); if (info) void loadPatch(info); }}
+            onLoad={(name, patch) => { const info = patch ?? findPatch(name); if (info) void loadPatch(info); }}
             onAudition={auditionPatch}
             onStopAudition={() => void props.stopAudition()}
             onClose={closeBrowser}

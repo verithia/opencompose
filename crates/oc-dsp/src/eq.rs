@@ -86,37 +86,41 @@ impl AudioEffect for ParametricEq {
             return;
         }
         match name {
-            "low_freq" => {
-                self.low
-                    .set_params(value, 0.707, self.get_param("low_gain").unwrap_or(0.0))
-            }
-            "low_gain" => {
-                self.low
-                    .set_params(self.get_param("low_freq").unwrap_or(200.0), 0.707, value)
-            }
+            "low_freq" => self.low.set_params(
+                value.clamp(20.0, 20_000.0),
+                0.707,
+                self.get_param("low_gain").unwrap_or(0.0),
+            ),
+            "low_gain" => self.low.set_params(
+                self.get_param("low_freq").unwrap_or(200.0),
+                0.707,
+                value.clamp(-24.0, 24.0),
+            ),
             "freq" | "mid_freq" => self.mid.set_params(
-                value,
+                value.clamp(20.0, 20_000.0),
                 self.get_param("q").unwrap_or(1.0),
                 self.get_param("mid_gain").unwrap_or(0.0),
             ),
             "gain" | "mid_gain" => self.mid.set_params(
                 self.get_param("mid_freq").unwrap_or(1000.0),
                 self.get_param("q").unwrap_or(1.0),
-                value,
+                value.clamp(-24.0, 24.0),
             ),
             "q" => self.mid.set_params(
                 self.get_param("mid_freq").unwrap_or(1000.0),
-                value,
+                value.clamp(0.1, 18.0),
                 self.get_param("mid_gain").unwrap_or(0.0),
             ),
-            "high_freq" => {
-                self.high
-                    .set_params(value, 0.707, self.get_param("high_gain").unwrap_or(0.0))
-            }
-            "high_gain" => {
-                self.high
-                    .set_params(self.get_param("high_freq").unwrap_or(8000.0), 0.707, value)
-            }
+            "high_freq" => self.high.set_params(
+                value.clamp(20.0, 20_000.0),
+                0.707,
+                self.get_param("high_gain").unwrap_or(0.0),
+            ),
+            "high_gain" => self.high.set_params(
+                self.get_param("high_freq").unwrap_or(8000.0),
+                0.707,
+                value.clamp(-24.0, 24.0),
+            ),
             _ => {}
         }
     }
@@ -208,4 +212,23 @@ fn eq_keeps_20_khz_at_cd_rate_and_bounds_the_filter_at_lower_rates() {
             assert!(impulse[16_000..].iter().all(|x| x.abs() < 1e-6));
         }
     }
+}
+
+#[test]
+fn extreme_gain_and_q_are_clamped_and_never_produce_nan() {
+    let mut eq = ParametricEq::new(48_000);
+    eq.set_param("low_gain", 1e6);
+    eq.set_param("mid_gain", -1e6);
+    eq.set_param("high_gain", 500.0);
+    eq.set_param("q", 1e9);
+    assert_eq!(eq.get_param("low_gain"), Some(24.0));
+    assert_eq!(eq.get_param("mid_gain"), Some(-24.0));
+    assert_eq!(eq.get_param("high_gain"), Some(24.0));
+    assert_eq!(eq.get_param("q"), Some(18.0));
+
+    let mut buffer = [0.0f32; 512];
+    buffer[0] = 1.0;
+    buffer[1] = -1.0;
+    eq.process(&mut buffer, 48_000);
+    assert!(buffer.iter().all(|s| s.is_finite()));
 }

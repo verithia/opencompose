@@ -1,6 +1,18 @@
 //! A causal first-order all-pass section, H(z) = (a + z^-1)/(1 + a z^-1).
 use crate::AudioEffect;
 use oc_device_schema::allpass::COEFFICIENT;
+use std::f64::consts::PI;
+
+const MAX_STAGE_ANGLE: f64 = PI * 0.45;
+
+/// Bilinear first-order all-pass pole placing the -90 degree phase transition
+/// at `frequency` Hz for `H(z) = (a + z^-1) / (1 + a z^-1)`:
+/// `a = (tan(pi*f/sr) - 1) / (tan(pi*f/sr) + 1)`.
+#[inline]
+pub(crate) fn first_order_coeff(frequency: f64, rate: f64) -> f64 {
+    let tangent = (PI * frequency / rate).clamp(1e-6, MAX_STAGE_ANGLE).tan();
+    (tangent - 1.0) / (tangent + 1.0)
+}
 
 /// Independent stereo state; no lookahead or host alignment latency.
 pub struct AllPass {

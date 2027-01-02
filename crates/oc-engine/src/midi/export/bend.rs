@@ -49,18 +49,7 @@ impl SmfPitchBudget {
     }
 }
 
-#[inline]
-fn snap_to_grid(raw_mid: u64, a: u64, b: u64, grid: u64) -> u64 {
-    if grid <= 1 {
-        return raw_mid;
-    }
-    let snapped = raw_mid.saturating_add(grid / 2) / grid * grid;
-    if snapped > a && snapped < b {
-        snapped
-    } else {
-        raw_mid
-    }
-}
+use crate::interpret::snap_to_grid;
 
 fn sampled_lane_ticks(
     clock: &ProjectClock,

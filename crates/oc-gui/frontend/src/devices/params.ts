@@ -66,8 +66,8 @@ export function toParamString(def: DeviceParamDef, value: number): string {
   if (def.kind === "enum") {
     const index = Math.round(clamped);
     const option = def.options?.[index];
-    // The DSL and the DSP use snake_case filter names; labels are display only.
-    return option ? normalizeChoice(option) : String(index);
+    // The DSL and the DSP use snake_case choice tokens; labels are display only.
+    return option ? formatChoiceToken(option) : String(index);
   }
   // Preserve exact bounds (e.g. 1/32 quarter) and positive octave widths.
   // A rounded-down width of zero would switch the filter to Q mode.
@@ -140,9 +140,35 @@ function optionIndex(options: string[] | undefined, text: string): number | null
   if (!options?.length) return null;
   const normalized = normalizeChoice(text);
   const index = options.findIndex((option) => normalizeChoice(option) === normalized);
-  return index >= 0 ? index : null;
+  if (index >= 0) return index;
+  // Accept bare numeric oversampling tokens ("4", "8", "16") against "4x"/"8x"/"16x".
+  const withX = `${normalized}_x`;
+  const xIndex = options.findIndex((option) => normalizeChoice(option) === withX);
+  return xIndex >= 0 ? xIndex : null;
 }
 
-function normalizeChoice(text: string): string {
-  return text.trim().toLowerCase().replace(/[\s-]+/g, "_");
+/** Format an enum display label as a canonical DSL token ("12 dB/oct" -> "12_db_oct", "8x" -> "8x"). */
+function formatChoiceToken(text: string): string {
+  return text.trim().toLowerCase().replace(/[\s/-]+/g, "_");
+}
+
+/** Matches Rust `oc_device_schema::normalize_choice` character-for-character. */
+export function normalizeChoice(text: string): string {
+  const lower = text.trim().toLowerCase();
+  let normalized = "";
+  let previousWasDigit = false;
+  for (let i = 0; i < lower.length; i += 1) {
+    const code = lower.charCodeAt(i);
+    const isDigit = code >= 48 && code <= 57;
+    const isAlpha = code >= 97 && code <= 122;
+    if (isDigit || isAlpha) {
+      if (previousWasDigit && isAlpha) normalized += "_";
+      normalized += lower[i];
+      previousWasDigit = isDigit;
+    } else {
+      normalized += "_";
+      previousWasDigit = false;
+    }
+  }
+  return normalized;
 }

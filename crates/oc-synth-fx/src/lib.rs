@@ -15,15 +15,19 @@
 use oc_dsp::AudioEffect;
 use oc_dsp::biquad::{BiquadCoefficients, BiquadState};
 use oc_dsp::compander::{Compander, lookahead_samples};
+use oc_dsp::delay_line::{
+    SINC_INTERP_PHASES, SINC_INTERP_TAPS, read_hermite_f64 as hermite_read,
+    read_sinc_f64 as sinc_read, sinc_interp_table,
+};
+use oc_dsp::fdn::{hadamard_normalized_f64, rt60_loop_gain};
 use oc_dsp::fft::{Complex, Fft};
 use oc_dsp::frequency_shift::{QUADRATURE_LATENCY, StereoQuadrature};
-use oc_dsp::kernel::{
-    HALF_BAND_CENTER, HALF_BAND_TAPS, half_band_kernel, kaiser, sinc, true_half_band_kernel,
-};
+use oc_dsp::kernel::{HALF_BAND_CENTER, HALF_BAND_TAPS, half_band_kernel, true_half_band_kernel};
 use oc_dsp::multiband::MultibandCompressor;
 use oc_dsp::oversampler::{LATENCY as DRIVE_LATENCY, Oversampler4x};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::{LN_2, PI, SQRT_2, TAU};
+use std::sync::OnceLock;
 
 /// Largest number of modules one synth rack can hold.
 pub const MAX_SYNTH_FX: usize = 16;
@@ -42,7 +46,7 @@ pub const MAX_DELAY_SECONDS: f64 = oc_dsp::schema::delay::SYNTH_MAX_SECONDS;
 const MAX_DELAY_SAMPLES: usize = 115_204; // 1.2 s at 96 kHz
 /// Cover the highest export rate without allocating when the rate changes.
 const DELAY_MAX_RATE: usize = 192_000;
-const DELAY_INTERP_TAPS: usize = 8;
+const DELAY_INTERP_TAPS: usize = SINC_INTERP_TAPS;
 const DELAY_QUARTERS_SLOT: usize = 5;
 const DELAY_RIGHT_TIME_SLOT: usize = 6;
 const DELAY_RIGHT_QUARTERS_SLOT: usize = 7;
@@ -68,7 +72,6 @@ const CONV_DECAY_SLOT: usize = 8;
 const DEFAULT_DELAY_TEMPO: f64 = 120.0;
 const DELAY_LINE_SAMPLES: usize =
     (MAX_DELAY_SECONDS * DELAY_MAX_RATE as f64) as usize + DELAY_INTERP_TAPS;
-const DELAY_INTERP_PHASES: usize = 256;
 const MAX_PREDELAY_SAMPLES: usize = 19_204; // 0.2 s at 96 kHz
 const MAX_CHORUS_SAMPLES: usize = 5_764; // 60 ms at 96 kHz
 const MAX_FLANGER_SAMPLES: usize = 1_536; // 16 ms at 96 kHz
@@ -261,7 +264,7 @@ impl SynthFxType {
                 ("mix", 1.0),
                 ("limiter", 1.0),
                 ("level_out", 1.0),
-                ("import_gain_range", 0.0),
+                ("extended_gain_range", 0.0),
             ],
             SynthFxType::Eq3 => &[
                 ("low_freq", 250.0),
@@ -507,7 +510,7 @@ impl SynthFxType {
                 ("band3_knee", 6.0),
                 ("band3_makeup", 0.0),
                 ("global_threshold", MULTIBAND_THRESHOLD_MIDPOINT),
-                ("import_gain_range", 0.0),
+                ("extended_gain_range", 0.0),
             ],
         }
     }
@@ -705,6 +708,26 @@ pub fn resonant_passband_gain(resonance: f64, variation: f64) -> f64 {
 /// Linear amplitude ratio for the wide-headroom voice and rack drive stages.
 pub const FILTER_HEADROOM: f64 = 3.162_277_660_168_379_5;
 
+/// Peaking-mode response law for TPT state-variable filters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FilterPeakResponse {
+    /// Scaled bandpass bell with passband attenuation.
+    #[default]
+    Bell,
+    /// Unit-referenced TPT resonant peak (`input + (1 - k) * band`).
+    TptResonant,
+}
+
+/// Dynamic range domain for rack compressor and multiband modules.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GainRangeMode {
+    /// Standard bounded static makeup and trim range (+/-12 dB).
+    #[default]
+    Standard,
+    /// Extended makeup (+36 dB), trim (+/-24 dB) and low-threshold range.
+    Extended,
+}
+
 /// Imported low-pass, high-pass or peak order. Native modules keep their own Q law.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RackFilterSlope {
@@ -729,6 +752,8 @@ pub struct SynthFx {
     pub filter_cutoff: RackFilterCutoff,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter_slope: Option<RackFilterSlope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_peak_response: Option<FilterPeakResponse>,
 }
 
 impl SynthFx {
@@ -740,12 +765,25 @@ impl SynthFx {
             impulse: None,
             filter_cutoff: RackFilterCutoff::Native,
             filter_slope: None,
+            filter_peak_response: None,
             params: fx_type
                 .default_params()
                 .iter()
                 .map(|(name, value)| ((*name).to_string(), *value))
                 .collect(),
         }
+    }
+
+    /// Effective peaking-mode response law for a rack Filter module.
+    ///
+    /// Explicit `filter_peak_response` always wins; when omitted in an older
+    /// document, a sloped filter retains the TPT resonant peak response.
+    pub fn effective_filter_peak_response(&self) -> FilterPeakResponse {
+        self.filter_peak_response
+            .unwrap_or(match self.filter_slope {
+                Some(_) => FilterPeakResponse::TptResonant,
+                None => FilterPeakResponse::Bell,
+            })
     }
 
     /// The stored value of one parameter, if the module declares it.
@@ -787,6 +825,7 @@ struct FxModule {
     impulse_timing: Option<ImpulseTiming>,
     filter_cutoff: RackFilterCutoff,
     filter_slope: Option<RackFilterSlope>,
+    filter_peak_response: FilterPeakResponse,
 }
 
 impl FxModule {
@@ -819,6 +858,7 @@ impl FxModule {
             impulse_timing: fx.impulse.as_deref().map(ConvolutionImpulse::timing),
             filter_cutoff: fx.filter_cutoff,
             filter_slope: fx.filter_slope,
+            filter_peak_response: fx.effective_filter_peak_response(),
         }
     }
 
@@ -884,6 +924,7 @@ impl Default for FxModule {
             impulse_timing: None,
             filter_cutoff: RackFilterCutoff::Native,
             filter_slope: None,
+            filter_peak_response: FilterPeakResponse::Bell,
         }
     }
 }
@@ -913,7 +954,7 @@ fn live_fx_parameter(fx_type: SynthFxType, name: &str) -> Option<LiveFxParameter
                 SynthFxType::Multiband,
                 "band_count" | "slope" | "phase_mode" | "crossover_1" | "crossover_2"
             )
-            | (_, "count1" | "count2" | "count3" | "import_gain_range")
+            | (_, "count1" | "count2" | "count3" | "extended_gain_range")
     ) {
         return None;
     }
@@ -976,31 +1017,6 @@ fn fast_sin_turns(turns: f64) -> f64 {
     let x = TAU * u;
     let x2 = x * x;
     x * (1.0 + x2 * (-1.0 / 6.0 + x2 * (1.0 / 120.0 + x2 * (-1.0 / 5_040.0 + x2 / 362_880.0))))
-}
-
-/// 4-point Catmull-Rom cubic Hermite fractional delay read (Smith 2010 §4.2).
-/// Exact at integer delays and eliminates high-frequency linear-interpolation droop.
-#[inline]
-fn hermite_read(buffer: &[f64], write: usize, delay: f64) -> f64 {
-    let len = buffer.len();
-    let wrapped = (write as f64 - delay).rem_euclid(len as f64);
-    let i1 = wrapped.floor() as usize;
-    let t = wrapped - i1 as f64;
-    if t == 0.0 {
-        return buffer[i1];
-    }
-    let i0 = if i1 == 0 { len - 1 } else { i1 - 1 };
-    let i2 = if i1 + 1 == len { 0 } else { i1 + 1 };
-    let i3 = if i2 + 1 == len { 0 } else { i2 + 1 };
-    let y0 = buffer[i0];
-    let y1 = buffer[i1];
-    let y2 = buffer[i2];
-    let y3 = buffer[i3];
-    let c0 = y1;
-    let c1 = 0.5 * (y2 - y0);
-    let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
-    let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
-    ((c3 * t + c2) * t + c1) * t + c0
 }
 
 /// Flush IEEE-754 subnormals and non-finite values to exact zero so decaying
@@ -2651,8 +2667,8 @@ impl FilterState {
         let slope = module
             .filter_slope
             .filter(|_| matches!(mode, 0 | 1 | 4 | 6..=10));
-        let imported_peak = mode == 4 && slope.is_some();
-        let headroom = if slope.is_some() && !imported_peak {
+        let tpt_peak = mode == 4 && module.filter_peak_response == FilterPeakResponse::TptResonant;
+        let headroom = if slope.is_some() && !tpt_peak {
             FILTER_HEADROOM
         } else {
             1.0
@@ -2830,7 +2846,7 @@ impl FilterState {
                             mode,
                             variation,
                         );
-                        if imported_peak {
+                        if tpt_peak {
                             input + (1.0 - k) * response
                         } else {
                             response
@@ -2841,7 +2857,7 @@ impl FilterState {
                         let response = Self::process_section(
                             ic1, ic2, wet, sa1, sa2, sa3, sk, mode, variation,
                         );
-                        wet = if imported_peak {
+                        wet = if tpt_peak {
                             wet + (1.0 - sk) * response
                         } else {
                             response
@@ -2862,7 +2878,7 @@ impl FilterState {
                     wet * trim
                 };
                 let (wet_left, wet_right) = (channel(0, driven_left), channel(1, driven_right));
-                let (wet_left, wet_right) = if mode == 4 && !imported_peak {
+                let (wet_left, wet_right) = if mode == 4 && !tpt_peak {
                     let passband = 1.0 - 0.95 * resonance.sqrt() * (1.0 - variation);
                     let band_gain = peak_band_gain(resonance);
                     (
@@ -2932,13 +2948,13 @@ impl CompressorState {
         }
         self.cached = *values;
         self.configured = true;
-        let imported = uses_imported_gain_range(SynthFxType::Compressor, values);
+        let gain_range = gain_range_mode(SynthFxType::Compressor, values);
         for (slot, (name, _)) in SynthFxType::Compressor.default_params().iter().enumerate() {
-            if matches!(*name, "level_out" | "import_gain_range") {
+            if matches!(*name, "level_out" | "extended_gain_range") {
                 continue;
             }
             let value = values[slot];
-            if imported {
+            if gain_range == GainRangeMode::Extended {
                 match *name {
                     "threshold" => compander.set_synth_threshold_db(value),
                     "threshold_below" => compander.set_synth_threshold_below_db(value),
@@ -3037,7 +3053,7 @@ impl MultibandState {
         }
         self.cached = *values;
         self.configured = true;
-        let imported = uses_imported_gain_range(SynthFxType::Multiband, values);
+        let extended = gain_range_mode(SynthFxType::Multiband, values) == GainRangeMode::Extended;
         let threshold_slot = fx_param_slot(SynthFxType::Multiband, "global_threshold")
             .expect("multiband defines a global threshold");
         // Scale downward knees across the full fader range. Scale upward knees
@@ -3066,7 +3082,7 @@ impl MultibandState {
             match *name {
                 "level_out"
                 | "global_threshold"
-                | "import_gain_range"
+                | "extended_gain_range"
                 | "band1_threshold"
                 | "band1_threshold_below"
                 | "band2_threshold"
@@ -3074,12 +3090,12 @@ impl MultibandState {
                 | "band3_threshold"
                 | "band3_threshold_below" => {}
                 "makeup" => {
-                    let limit = if imported {
+                    let limit = if extended {
                         36.0
                     } else {
                         MAX_FX_STATIC_GAIN_DB
                     };
-                    let floor = if imported {
+                    let floor = if extended {
                         -24.0
                     } else {
                         -MAX_FX_STATIC_GAIN_DB
@@ -3089,7 +3105,7 @@ impl MultibandState {
                 "band1_ratio" | "band2_ratio" | "band3_ratio" | "band1_ratio_below"
                 | "band2_ratio_below" | "band3_ratio_below" | "band1_makeup" | "band2_makeup"
                 | "band3_makeup"
-                    if imported => {}
+                    if extended => {}
                 _ => compressor.set_param(name, clamp_static_gain(name, values[slot])),
             }
         }
@@ -3110,7 +3126,7 @@ impl MultibandState {
         {
             let down = scale_down_knee(values[down_slot]);
             let up = scale_up_knee(values[up_slot]).min(down);
-            if imported {
+            if extended {
                 compressor.set_synth_band_thresholds_db(band, down, up);
                 compressor.set_synth_band_ratio(band, values[ratio_slot], values[ratio_below_slot]);
                 compressor.set_synth_band_makeup_db(band, values[makeup_slot]);
@@ -3165,8 +3181,12 @@ impl MultibandState {
     }
 }
 
-fn uses_imported_gain_range(fx_type: SynthFxType, values: &[f64; MAX_FX_VALUE_SLOTS]) -> bool {
-    fx_param_slot(fx_type, "import_gain_range").is_some_and(|slot| values[slot] >= 0.5)
+fn gain_range_mode(fx_type: SynthFxType, values: &[f64; MAX_FX_VALUE_SLOTS]) -> GainRangeMode {
+    if fx_param_slot(fx_type, "extended_gain_range").is_some_and(|slot| values[slot] >= 0.5) {
+        GainRangeMode::Extended
+    } else {
+        GainRangeMode::Standard
+    }
 }
 
 /// Largest static gain a native rack compressor may add per gain control
@@ -3654,50 +3674,6 @@ impl ZdfDamping {
     }
 }
 
-/// 8-tap, 256-phase windowed-sinc table. Phase 0 is the centre tap.
-fn delay_interpolation_taps() -> [[f64; DELAY_INTERP_TAPS]; DELAY_INTERP_PHASES] {
-    let mut table = [[0.0; DELAY_INTERP_TAPS]; DELAY_INTERP_PHASES];
-    for (phase, row) in table.iter_mut().enumerate() {
-        let fraction = phase as f64 / DELAY_INTERP_PHASES as f64;
-        let mut sum = 0.0;
-        for (tap, coefficient) in row.iter_mut().enumerate() {
-            let offset = fraction - (tap as f64 - 3.0);
-            *coefficient = sinc(offset) * kaiser(tap, DELAY_INTERP_TAPS, 8.0);
-            sum += *coefficient;
-        }
-        for coefficient in row.iter_mut() {
-            *coefficient /= sum;
-        }
-    }
-    table
-}
-
-/// Fractional read of `buffer` at `position`, wrapped into the buffer.
-fn sinc_read(
-    buffer: &[f64],
-    position: f64,
-    taps: &[[f64; DELAY_INTERP_TAPS]; DELAY_INTERP_PHASES],
-) -> f64 {
-    let len = buffer.len();
-    let wrapped = position.rem_euclid(len as f64);
-    // Tiny negative positions can round up to `len as f64` in IEEE-754 rem_euclid.
-    let base = (wrapped.floor() as usize) % len;
-    let phase = ((wrapped - wrapped.floor()) * DELAY_INTERP_PHASES as f64).round() as usize;
-    if phase == 0 {
-        return buffer[base];
-    }
-    if phase >= DELAY_INTERP_PHASES {
-        return buffer[(base + 1) % len];
-    }
-    let row = &taps[phase];
-    let mut sum = 0.0;
-    for (tap, coefficient) in row.iter().enumerate() {
-        let index = (base + len + tap - 3) % len;
-        sum += coefficient * buffer[index];
-    }
-    sum
-}
-
 /// Transparent C1 soft guard above +/-2.0 (asymptotic ceiling +/-4.0) so linear
 /// feedback loops remain exact while high or inverted feedback stays finite.
 #[inline]
@@ -3732,7 +3708,7 @@ struct DelayState {
     damping_right: ZdfDamping,
     time_smooth: [ParamSmoother; 2],
     mix_smooth: LinearSmoother,
-    taps: Option<Box<[[f64; DELAY_INTERP_TAPS]; DELAY_INTERP_PHASES]>>,
+    taps: Option<&'static [[f64; SINC_INTERP_TAPS]; SINC_INTERP_PHASES]>,
     staging: PowerSplit,
 }
 
@@ -3780,7 +3756,7 @@ impl DelayState {
         self.sample_rate = sr;
         self.staging.prepare(sr);
         if self.left.is_empty() {
-            self.taps = Some(Box::new(delay_interpolation_taps()));
+            self.taps = Some(sinc_interp_table());
             self.left = vec![0.0; DELAY_LINE_SAMPLES].into_boxed_slice();
             self.right = vec![0.0; DELAY_LINE_SAMPLES].into_boxed_slice();
         }
@@ -3804,7 +3780,7 @@ impl DelayState {
         let [target_left, target_right] = module.delay_samples(sr);
         let time_left = self.time_smooth[0].next(target_left, SMOOTH_DELAY_S, sr);
         let time_right = self.time_smooth[1].next(target_right, SMOOTH_DELAY_S, sr);
-        let taps = self.taps.as_deref().expect("prepared delay table");
+        let taps = self.taps.expect("prepared delay table");
         let delayed_left = sinc_read(&self.left, self.write as f64 - time_left, taps);
         let delayed_right = sinc_read(&self.right, self.write as f64 - time_right, taps);
 
@@ -3989,7 +3965,7 @@ fn reverb_rt60_mid(size: f64) -> f64 {
 /// Amplitude lost per line loop so a band reaches -60 dB in `rt60` seconds.
 fn reverb_band_gain(rt60: f64, line_delay: f64) -> f64 {
     let decay = (rt60 * REVERB_DECAY_CALIBRATION).max(1e-3);
-    (10f64.powf(-3.0 * line_delay / decay)).min(REVERB_MAX_GAIN)
+    rt60_loop_gain(line_delay, decay).min(REVERB_MAX_GAIN)
 }
 
 fn reverb_feedback_scale(feedback: f64) -> f64 {
@@ -3998,38 +3974,6 @@ fn reverb_feedback_scale(feedback: f64) -> f64 {
 
 fn reverb_tail_seconds(size: f64, predelay: f64, feedback: f64) -> f64 {
     reverb_rt60_mid(size) * reverb_feedback_scale(feedback) * REVERB_LOW_RATIO + predelay
-}
-
-fn hadamard8(values: &mut [f64; REVERB_LINES]) {
-    let mut stride = 1;
-    while stride < REVERB_LINES {
-        let mut base = 0;
-        while base < REVERB_LINES {
-            for offset in 0..stride {
-                let a = values[base + offset];
-                let b = values[base + offset + stride];
-                values[base + offset] = a + b;
-                values[base + offset + stride] = a - b;
-            }
-            base += stride * 2;
-        }
-        stride *= 2;
-    }
-    let scale = 1.0 / (REVERB_LINES as f64).sqrt();
-    for value in values.iter_mut() {
-        *value *= scale;
-    }
-}
-
-fn hadamard4(values: &mut [f64; REVERB_TANKS]) {
-    let a = values[0];
-    let b = values[1];
-    let c = values[2];
-    let d = values[3];
-    values[0] = (a + b + c + d) * 0.5;
-    values[1] = (a - b + c - d) * 0.5;
-    values[2] = (a + b - c - d) * 0.5;
-    values[3] = (a - b - c + d) * 0.5;
 }
 
 /// Low-rate incommensurate tank modulation rates (Hz) across 8 lines (2 per
@@ -4347,7 +4291,7 @@ impl ReverbState {
         wet_right *= wet_scale;
 
         for tank in taps.iter_mut() {
-            hadamard8(tank);
+            hadamard_normalized_f64(tank);
         }
         let [row0, row1, row2, row3] = &mut taps;
         for (((r0, r1), r2), r3) in row0
@@ -4357,7 +4301,7 @@ impl ReverbState {
             .zip(row3.iter_mut())
         {
             let mut column = [*r0, *r1, *r2, *r3];
-            hadamard4(&mut column);
+            hadamard_normalized_f64(&mut column);
             *r0 = column[0];
             *r1 = column[1];
             *r2 = column[2];
@@ -4731,9 +4675,15 @@ fn interpolate_impulse(source: &[f32], position: f64, step: f64) -> f64 {
         .sum()
 }
 
+/// Shared read-only 256-point radix-2 FFT plan for all `ConvState` instances.
+fn conv_fft_plan() -> &'static Fft {
+    static PLAN: OnceLock<Fft> = OnceLock::new();
+    PLAN.get_or_init(|| Fft::new(2 * CONV_BLOCK))
+}
+
 /// Conv: true-stereo partitioned convolution of generated or supplied IR channels.
 struct ConvState {
-    fft: Fft,
+    fft: &'static Fft,
     left: ConvolutionChannel,
     right: ConvolutionChannel,
     predelay_left: Box<[f64]>,
@@ -4765,7 +4715,7 @@ impl ConvState {
     /// nothing for it.
     fn new() -> Self {
         Self {
-            fft: Fft::new(2 * CONV_BLOCK),
+            fft: conv_fft_plan(),
             left: ConvolutionChannel::new(),
             right: ConvolutionChannel::new(),
             predelay_left: vec![0.0; MAX_PREDELAY_SAMPLES].into_boxed_slice(),
@@ -4899,8 +4849,8 @@ impl ConvState {
             self.left.ir_samples = active_end.max(1);
             self.right.ir_samples = active_end.max(1);
         }
-        self.left.load(&self.fft);
-        self.right.load(&self.fft);
+        self.left.load(self.fft);
+        self.right.load(self.fft);
         self.reset();
     }
 
@@ -4934,8 +4884,8 @@ impl ConvState {
         let pre_right = self.predelay_right[read];
         self.predelay_write = (self.predelay_write + 1) % len;
 
-        let wet_left = self.left.push(&self.fft, pre_left);
-        let wet_right = self.right.push(&self.fft, pre_right);
+        let wet_left = self.left.push(self.fft, pre_left);
+        let wet_right = self.right.push(self.fft, pre_right);
         let damping = values[1].clamp(0.0, 1.0);
         if damping > 0.0 {
             if self.cached_damping != damping || self.cached_damping_sr != sr {
@@ -6021,6 +5971,34 @@ fn module_timing(module: &FxModule, sr: f64, mode: TimingMode) -> FxTiming {
         0
     } else {
         match module.fx_type {
+            SynthFxType::Drive if values[3] > 0.0 => oc_dsp::oversampler::TAIL_SAMPLES,
+            SynthFxType::Distortion if values[3] > 0.0 => DISTORTION_LATENCY,
+            SynthFxType::Multiband
+                if prepared_value(module, "phase_mode").round() == 2.0
+                    && prepared_value(module, "mix") > 0.0 =>
+            {
+                oc_dsp::crossover::LINEAR_DELAY
+            }
+            SynthFxType::Phaser if values[3] > 0.0 => {
+                let fb = values[2].abs().clamp(0.0, 0.95);
+                let step = (0.005 * sr).ceil() as usize;
+                step * (1 + decay_repeats(fb))
+            }
+            SynthFxType::Filter if values[3] > 0.0 => {
+                let mode = values[2].round() as i32;
+                if (16..=19).contains(&mode) {
+                    let cutoff = values[0].clamp(20.0, sr * 0.45);
+                    let resonance = values[1].clamp(0.0, 1.0);
+                    let fb = (resonance * (1.0 + resonance * (0.6 - 0.6 * resonance)))
+                        .min(RACK_COMB_MAX_FEEDBACK);
+                    let tap = (sr / cutoff)
+                        .clamp(2.0, (RACK_COMB_HISTORY_LEN - 2) as f64)
+                        .ceil() as usize;
+                    tap * (1 + decay_repeats(fb))
+                } else {
+                    0
+                }
+            }
             SynthFxType::Delay if values[3] > 0.0 => {
                 let [left, right] = module.delay_samples(sr);
                 let period = if module.delay_ping_pong() {

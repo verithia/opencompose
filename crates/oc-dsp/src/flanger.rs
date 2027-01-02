@@ -2,6 +2,7 @@
 
 use super::AudioEffect;
 use super::delay::feedback_echo_tail;
+use super::delay_line::read_linear_f32;
 use oc_device_schema::flanger::{MAX_DELAY_MS, MAX_GAIN_PERCENT, MAX_VOICES, MIN_DELAY_MS};
 use std::f64::consts::PI;
 
@@ -77,15 +78,6 @@ impl Flanger {
         }
     }
 
-    fn read_interpolated(buf: &[f32], position: f64) -> f32 {
-        let len = buf.len() as isize;
-        let base = position.floor() as isize;
-        let frac = position - base as f64;
-        let first = base.rem_euclid(len) as usize;
-        let second = (first + 1) % buf.len();
-        buf[first] * (1.0 - frac) as f32 + buf[second] * frac as f32
-    }
-
     fn tap_geometry(&self, taps: &mut [Tap]) {
         let span = self.voices.saturating_sub(1).max(1) as f64;
         let spread = self.spread * 0.01;
@@ -132,8 +124,8 @@ impl AudioEffect for Flanger {
                 let left_phase = *phase + tap.phase_offset;
                 let read_l = position - tap.delay_samples(left_phase, self.sample_rate);
                 let read_r = position - tap.delay_samples(left_phase + 0.25, self.sample_rate);
-                delayed_l += Self::read_interpolated(&self.buf_l, read_l);
-                delayed_r += Self::read_interpolated(&self.buf_r, read_r);
+                delayed_l += read_linear_f32(&self.buf_l, read_l);
+                delayed_r += read_linear_f32(&self.buf_r, read_r);
                 *phase += tap.phase_step;
                 if *phase >= 1.0 {
                     *phase -= phase.floor();

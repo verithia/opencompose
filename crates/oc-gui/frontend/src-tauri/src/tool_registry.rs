@@ -727,10 +727,10 @@ pub fn catalog() -> Vec<ToolSpec> {
             "List built-ins or query a device, instrument, OpenSynth preset (intent or key), or mixer target + effect_index.",
         ),
         arguments::tool::<crate::agent_tools::device::DevicePresetsListArgs>(
-            "List mixer insert presets, or choose device builtin.open_synth for paged factory and profile user patch discovery. For OpenSynth, filter by source and query, then pass a listed factory id to get a portable authored preset declaration. User patches return metadata and desktop loading guidance.",
+            "List mixer insert presets or OpenSynth patches with search, tag/source filtering, and paging. Pass an exact id to inspect full parameters (or an OpenSynth authored declaration); omit id for bounded summaries.",
         ),
         arguments::tool::<crate::agent_tools::device::DevicePresetApplyArgs>(
-            "Apply a device preset to the effect insert at index on target, as one undo entry. The preset must belong to the device the insert holds: a preset for another device is refused with the same sentence the apply_device_preset command returns. An unknown preset id is refused by name. Use device_presets_list for ids and devices_catalog for the insert's device.",
+            "Apply a device preset to the effect insert at index on target, as one undo entry. The preset must belong to the device the insert holds: a preset for another device is refused with the same sentence the apply_device_preset command returns. Set lock_mix true on 100% wet send returns to keep existing wet/dry controls untouched. An unknown preset id is refused by name. Use device_presets_list for ids and devices_catalog for the insert's device.",
         ),
         arguments::tool::<crate::agent_tools::effects::EffectsAddArgs>(
             "Add an effect to track:N, bus:name, master, or preset:name.",

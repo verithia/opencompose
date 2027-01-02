@@ -78,7 +78,14 @@ export const applyDevicePreset = (
   target: string,
   effectIndex: number,
   device: string,
-) => scoreEdit("apply_device_preset", { id, target, effectIndex, device });
+  lockMix?: boolean,
+) => scoreEdit("apply_device_preset", {
+  id,
+  target,
+  effectIndex,
+  device,
+  ...(lockMix ? { lockMix: true } : {}),
+});
 
 
 export interface DetectorInventory {

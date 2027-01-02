@@ -60,7 +60,7 @@ fn malformed_parameter_keys_cannot_corrupt_a_saved_project() {
                 (key.into(), Some("0.5".into())),
             ],
             false,
-            Vec::new(),
+            None,
             None,
             None,
         )
@@ -84,7 +84,7 @@ fn unknown_synth_parameters_are_refused_by_batches_and_dsl_edits_atomically() {
         "lead".into(),
         vec![("env.3.decay".into(), Some("0.035".into()))],
         false,
-        Vec::new(),
+        None,
         None,
         None,
     )
@@ -198,7 +198,7 @@ fn a_superseded_click_leaves_the_project_untouched() {
         "lead".into(),
         batch(),
         true,
-        Vec::new(),
+        None,
         Some("Glass Pad".to_string()),
         Some(stale),
     )
@@ -226,7 +226,7 @@ fn the_newest_click_still_replaces_the_whole_patch() {
         "lead".into(),
         batch(),
         true,
-        Vec::new(),
+        None,
         Some("Glass Pad".to_string()),
         Some(ticket),
     )
@@ -248,6 +248,34 @@ fn the_newest_click_still_replaces_the_whole_patch() {
 }
 
 #[test]
+fn replacing_synth_params_with_none_effects_preserves_existing_effect_chain() {
+    let (state, _dir) = state();
+    let delay = oc_dsl::ast::Effect {
+        label: Some("keep-me".into()),
+        effect_type: oc_dsl::ast::EffectType::Delay,
+        params: vec![("time".into(), oc_dsl::ast::ParamValue::Time(0.25))],
+        bypass: false,
+        sidechain_source: None,
+    };
+    state.lock_inner().project.presets[0]
+        .effects
+        .push(delay.clone());
+
+    let ticket = state.patch_load.begin();
+    let snapshot = set_preset_params_blocking(
+        &state,
+        "lead".into(),
+        batch(),
+        true,
+        None,
+        Some("Glass Pad".to_string()),
+        Some(ticket),
+    )
+    .unwrap();
+    assert_eq!(snapshot.project.presets[0].effects, vec![delay]);
+}
+
+#[test]
 fn a_parameter_batch_is_never_treated_as_a_superseded_click() {
     let (state, _dir) = state();
     state.patch_load.begin();
@@ -259,7 +287,7 @@ fn a_parameter_batch_is_never_treated_as_a_superseded_click() {
         "lead".into(),
         vec![("osc.a.level".into(), Some("0.8".into()))],
         false,
-        Vec::new(),
+        None,
         None,
         None,
     )

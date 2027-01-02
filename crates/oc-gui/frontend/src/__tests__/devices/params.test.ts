@@ -117,4 +117,22 @@ describe("device parameter schema helpers", () => {
     expect(readEffectParam(effect as never, "dynamic-eq", type)).toBe(1);
     expect(readEffectParam(effect as never, "dynamic-eq", toggle)).toBe(0);
   });
+
+  it("aligns enum choice normalization with Rust across slopes, oversampling and keys", () => {
+    const multiband = FALLBACK_DEVICES.find((device) => device.id === "multiband")!;
+    const slope = multiband.params.find((param) => param.id === "slope")!;
+    expect(readEffectParam({ effect_type: "Multiband", params: [["slope", { String: "12dB/oct" }]] } as never, "multiband", slope)).toBe(1);
+    expect(readEffectParam({ effect_type: "Multiband", params: [["slope", { String: "24_db_oct" }]] } as never, "multiband", slope)).toBe(2);
+    expect(toParamString(slope, 2)).toBe("24_db_oct");
+
+    const limiter = FALLBACK_DEVICES.find((device) => device.id === "limiter")!;
+    const oversampling = limiter.params.find((param) => param.id === "oversampling")!;
+    expect(readEffectParam({ effect_type: "Limiter", params: [["oversampling", { String: "8x" }]] } as never, "limiter", oversampling)).toBe(1);
+    expect(readEffectParam({ effect_type: "Limiter", params: [["oversampling", { String: "16" }]] } as never, "limiter", oversampling)).toBe(2);
+    expect(toParamString(oversampling, 1)).toBe("8x");
+
+    const tuner = FALLBACK_DEVICES.find((device) => device.id === "tuner")!;
+    const key = tuner.params.find((param) => param.id === "key")!;
+    expect(readEffectParam({ effect_type: "Tuner", params: [["key", { String: "C#" }]] } as never, "tuner", key)).toBe(1);
+  });
 });

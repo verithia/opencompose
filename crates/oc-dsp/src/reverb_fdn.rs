@@ -7,6 +7,7 @@
 
 use super::AudioEffect;
 use super::biquad::{BiquadCoefficients, BiquadState, FilterType};
+use super::fdn::{hadamard_f32, rt60_loop_gain};
 
 const MAX_PREDELAY_MS: f64 = 500.0;
 const MAX_DECAY_RATE_PERCENT: f64 = 200.0;
@@ -807,9 +808,15 @@ impl FdnLine {
         }
     }
 
-    fn recompute(&mut self, delay_seconds: f64, band_t60: &[f64; TILT_BANDS], sample_rate: f64) {
+    fn recompute(
+        &mut self,
+        delay_seconds: f64,
+        band_t60: &[f64; TILT_BANDS],
+        sample_rate: f64,
+        points: &[(f64, f64, f64, f64); TILT_BANDS],
+    ) {
         let t60_mid = band_t60[1];
-        self.gain = 10.0f64.powf(-3.0 * delay_seconds / t60_mid) as f32;
+        self.gain = rt60_loop_gain(delay_seconds, t60_mid) as f32;
         // Input injection is weaker than the loop gain at short T60; the
         // exponent is calibrated to the measured short-Space RT60.
         self.input_gain = self.gain.powf(0.8);
@@ -818,13 +825,19 @@ impl FdnLine {
             target[band] = 60.0 * delay_seconds * (1.0 / t60_mid - 1.0 / band_t60[band]);
         }
         let mut coefficients = self.tilt;
+        // Cache each band filter's dB response at the six fixed TILT_HZ probe
+        // points so each update refreshes only its own row instead of re-evaluating
+        // all six biquads with sin/cos on every sweep.
+        let mut resp: [[f64; TILT_BANDS]; TILT_BANDS] = std::array::from_fn(|k| {
+            std::array::from_fn(|b| coefficients[k].response_db_precomputed(points[b]))
+        });
         for _ in 0..3 {
             for band in 0..TILT_BANDS {
                 let mut current = 0.0;
-                for coefficient in &coefficients {
-                    current += coefficient.response_db(TILT_HZ[band], sample_rate);
+                for row in &resp {
+                    current += row[band];
                 }
-                let own = coefficients[band].response_db(TILT_HZ[band], sample_rate);
+                let own = resp[band][band];
                 let gain = (target[band] - (current - own)).clamp(-60.0, 60.0);
                 coefficients[band] = if band == TILT_BANDS - 1 {
                     BiquadCoefficients::design(
@@ -843,6 +856,9 @@ impl FdnLine {
                         sample_rate,
                     )
                 };
+                for b in 0..TILT_BANDS {
+                    resp[band][b] = coefficients[band].response_db_precomputed(points[b]);
+                }
             }
         }
         self.tilt = coefficients;
@@ -862,23 +878,6 @@ impl FdnLine {
         for state in &mut self.state {
             state.reset();
         }
-    }
-}
-
-fn hadamard<const N: usize>(values: &mut [f32; N]) {
-    let mut half = 1;
-    while half < N {
-        let mut base = 0;
-        while base < N {
-            for index in base..base + half {
-                let a = values[index];
-                let b = values[index + half];
-                values[index] = a + b;
-                values[index + half] = a - b;
-            }
-            base += half * 2;
-        }
-        half *= 2;
     }
 }
 
@@ -903,10 +902,15 @@ impl<const N: usize> Tank<N> {
         }
     }
 
-    fn recompute(&mut self, band_t60: &[f64; TILT_BANDS], sample_rate: u32) {
+    fn recompute(
+        &mut self,
+        band_t60: &[f64; TILT_BANDS],
+        sample_rate: u32,
+        points: &[(f64, f64, f64, f64); TILT_BANDS],
+    ) {
         for line in &mut self.lines {
             let delay_seconds = line.line.buffer.len() as f64 / sample_rate as f64;
-            line.recompute(delay_seconds, band_t60, sample_rate as f64);
+            line.recompute(delay_seconds, band_t60, sample_rate as f64, points);
         }
     }
 
@@ -921,7 +925,7 @@ impl<const N: usize> Tank<N> {
             *output = line.line.read_oldest();
             *feedback = line.process(*output);
         }
-        hadamard(&mut feedback);
+        hadamard_f32(&mut feedback);
         for value in &mut feedback {
             *value *= self.scale;
         }
@@ -1069,7 +1073,9 @@ impl ModulatedStage {
         self.time_mod.rate = raw_rate;
         self.amp_mod.rate = raw_rate;
         self.depth = depth;
-        self.amp_depth = amp_depth;
+        // Bound amplitude modulation strictly below unity so the tail envelope
+        // never inverts polarity at high Character settings.
+        self.amp_depth = amp_depth.clamp(0.0, 0.99);
         self.blend = blend;
     }
 
@@ -1244,7 +1250,10 @@ impl ReverbFdn {
         for (band, ratio) in band_t60.iter_mut().zip(ratios) {
             *band *= ratio * multiplier;
         }
-        let trims = self.decay_eq_trims_db();
+        let points: [(f64, f64, f64, f64); TILT_BANDS] = std::array::from_fn(|band| {
+            BiquadCoefficients::precompute_response_point(TILT_HZ[band], self.sample_rate as f64)
+        });
+        let trims = self.decay_eq_trims_db(&points);
         for (band, trim_db) in band_t60.iter_mut().zip(trims) {
             if trim_db != 0.0 {
                 *band *= 10.0_f64.powf(trim_db / 20.0);
@@ -1257,15 +1266,15 @@ impl ReverbFdn {
             self.sample_rate as f64,
         );
         for channel in 0..2 {
-            self.tank16[channel].recompute(&band_t60, self.sample_rate);
-            self.tank2[channel].recompute(&band_t60, self.sample_rate);
+            self.tank16[channel].recompute(&band_t60, self.sample_rate, &points);
+            self.tank2[channel].recompute(&band_t60, self.sample_rate, &points);
         }
         self.er_level = er_level(n);
     }
 
     /// Gain in dB that each feedback band's trim contributes, before it is
     /// folded into the RT30 targets. `None` shapes keep the bare band trim.
-    fn decay_eq_trims_db(&self) -> [f64; TILT_BANDS] {
+    fn decay_eq_trims_db(&self, points: &[(f64, f64, f64, f64); TILT_BANDS]) -> [f64; TILT_BANDS] {
         let rate = self.sample_rate as f64;
         let mut trims = [0.0; TILT_BANDS];
         for (band, eq) in self.decay_eq.iter().enumerate() {
@@ -1279,7 +1288,7 @@ impl ReverbFdn {
                     let coefficients =
                         BiquadCoefficients::design(filter_type, eq.freq, eq.q, trim, rate);
                     for (target, value) in trims.iter_mut().enumerate() {
-                        *value += coefficients.response_db(TILT_HZ[target], rate);
+                        *value += coefficients.response_db_precomputed(points[target]);
                     }
                 }
             }

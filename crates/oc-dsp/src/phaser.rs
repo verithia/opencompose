@@ -1,6 +1,7 @@
 //! Six-stage first-order allpass phaser with a swept centre frequency.
 
 use super::AudioEffect;
+use super::allpass::first_order_coeff;
 use super::audition::phase_at;
 use super::delay::feedback_echo_tail;
 use std::f64::consts::PI;
@@ -8,14 +9,13 @@ use std::f64::consts::PI;
 const STAGES: usize = 6;
 const STAGGER: [f64; STAGES] = [1.0, 1.32, 1.74, 2.30, 3.04, 4.02];
 const CENTER_HZ: f64 = 600.0;
-const MAX_STAGE_ANGLE: f64 = PI * 0.45;
 const MAX_FEEDBACK: f64 = 0.95;
+/// Recompute swept allpass coefficients every 8 frames (~0.17 ms at 48 kHz),
+/// cutting per-sample trig/pow cost by ~8x with no audible stepping.
+const CONTROL_STRIDE: usize = 8;
 
 fn stage_coefficient(frequency: f64, rate: f64) -> f64 {
-    // Limit each stage before prewarping. Crossing Nyquist reverses the
-    // tangent's sign and puts the pole outside the unit circle.
-    let tangent = (PI * frequency / rate).min(MAX_STAGE_ANGLE).tan();
-    (1.0 - tangent) / (1.0 + tangent)
+    first_order_coeff(frequency, rate)
 }
 
 /// A six-stage allpass phaser with a swept centre frequency.
@@ -23,6 +23,8 @@ pub struct Phaser {
     state_x: [[f64; STAGES]; 2],
     state_y: [[f64; STAGES]; 2],
     feedback_state: [f64; 2],
+    coeffs: [[f64; STAGES]; 2],
+    control_phase: usize,
     phase: f64,
     rate_hz: f64,
     depth: f64,
@@ -38,10 +40,12 @@ pub struct Phaser {
 impl Phaser {
     /// Prepare the processor at the given sample rate.
     pub fn new(sample_rate: u32) -> Self {
-        Self {
+        let mut phaser = Self {
             state_x: [[0.0; STAGES]; 2],
             state_y: [[0.0; STAGES]; 2],
             feedback_state: [0.0; 2],
+            coeffs: [[0.0; STAGES]; 2],
+            control_phase: 0,
             phase: 0.0,
             rate_hz: 0.5,
             depth: 0.5,
@@ -52,6 +56,22 @@ impl Phaser {
             depth_automated: false,
             feedback_automated: false,
             mix_automated: false,
+        };
+        phaser.update_coeffs(0.0);
+        phaser
+    }
+
+    #[inline]
+    fn update_coeffs(&mut self, phase: f64) {
+        let sample_rate = self.sample_rate as f64;
+        // Channel 1 is in quadrature (+0.25 turn), so its LFO is cos(2*pi*phase).
+        let (lfo_l, lfo_r) = (2.0 * PI * phase).sin_cos();
+        let depth_scale = self.depth * 2.5;
+        for (channel, lfo) in [lfo_l, lfo_r].into_iter().enumerate() {
+            let centre = CENTER_HZ * 2.0_f64.powf(lfo * depth_scale);
+            for (stage, &stagger) in STAGGER.iter().enumerate() {
+                self.coeffs[channel][stage] = stage_coefficient(centre * stagger, sample_rate);
+            }
         }
     }
 
@@ -70,7 +90,12 @@ impl AudioEffect for Phaser {
     }
 
     fn seek_audition(&mut self, frame: u64) {
-        self.phase = phase_at(frame, (self.rate_hz / f64::from(self.sample_rate)).fract());
+        let phase_inc = (self.rate_hz / f64::from(self.sample_rate)).fract();
+        let offset = (frame as usize) % CONTROL_STRIDE;
+        let tick_frame = frame - offset as u64;
+        self.phase = phase_at(frame, phase_inc);
+        self.control_phase = offset;
+        self.update_coeffs(phase_at(tick_frame, phase_inc));
     }
 
     fn process(&mut self, buffer: &mut [f32], _sample_rate: u32) {
@@ -89,8 +114,19 @@ impl AudioEffect for Phaser {
                 .chain(&self.feedback_state)
                 .all(|sample| sample.to_bits() == 0)
         {
+            let mut last_tick_phase = None;
             for _ in frames {
+                if self.control_phase == 0 {
+                    last_tick_phase = Some(self.phase);
+                }
                 self.advance_phase(phase_inc);
+                self.control_phase += 1;
+                if self.control_phase == CONTROL_STRIDE {
+                    self.control_phase = 0;
+                }
+            }
+            if let Some(tick_phase) = last_tick_phase {
+                self.update_coeffs(tick_phase);
             }
             return;
         }
@@ -98,14 +134,15 @@ impl AudioEffect for Phaser {
         let wet = self.mix;
         let dry = 1.0 - wet;
         for frame in frames {
+            if self.control_phase == 0 {
+                self.update_coeffs(self.phase);
+            }
             for (channel, sample) in frame.iter_mut().enumerate() {
-                let lfo = (2.0 * PI * (self.phase + channel as f64 * 0.25)).sin();
-                let centre = CENTER_HZ * 2.0_f64.powf(lfo * self.depth * 2.5);
                 let input = *sample as f64;
                 let mut signal = input + self.feedback * self.feedback_state[channel].tanh();
+                let coeffs = &self.coeffs[channel];
 
-                for (stage, &stagger) in STAGGER.iter().enumerate() {
-                    let coefficient = stage_coefficient(centre * stagger, sample_rate);
+                for (stage, &coefficient) in coeffs.iter().enumerate() {
                     let output = coefficient * signal + self.state_x[channel][stage]
                         - coefficient * self.state_y[channel][stage];
                     self.state_x[channel][stage] = signal;
@@ -118,6 +155,10 @@ impl AudioEffect for Phaser {
             }
 
             self.advance_phase(phase_inc);
+            self.control_phase += 1;
+            if self.control_phase == CONTROL_STRIDE {
+                self.control_phase = 0;
+            }
         }
     }
 
@@ -127,7 +168,13 @@ impl AudioEffect for Phaser {
         }
         match name {
             "rate" => self.rate_hz = value.clamp(0.05, 10.0),
-            "depth" => self.depth = value.clamp(0.0, 1.0),
+            "depth" => {
+                let clamped = value.clamp(0.0, 1.0);
+                if clamped != self.depth {
+                    self.depth = clamped;
+                    self.update_coeffs(self.phase);
+                }
+            }
             "feedback" => self.feedback = value.clamp(0.0, MAX_FEEDBACK),
             "mix" => self.mix = value.clamp(0.0, 1.0),
             _ => {}
@@ -160,6 +207,8 @@ impl AudioEffect for Phaser {
         self.state_y = [[0.0; STAGES]; 2];
         self.feedback_state = [0.0; 2];
         self.phase = 0.0;
+        self.control_phase = 0;
+        self.update_coeffs(0.0);
     }
 
     fn tail_samples(&self) -> u32 {
@@ -417,4 +466,44 @@ fn quiet_phaser_matches_unskipped_processing_across_feedback_and_rate_changes() 
     }
     compare(&mut phaser, &mut reference, &[0.0; 514]);
     compare(&mut phaser, &mut reference, &impulse);
+}
+
+#[test]
+fn phaser_notches_land_in_the_audible_band_not_ultrasonic() {
+    // Freeze the sweep at depth = 0 (stages staggered across 600..2412 Hz) and
+    // measure the dry+wet 50/50 mix response across frequencies: a 6-stage
+    // allpass produces 3 deep cancellation notches inside 500..4000 Hz.
+    let rate = 48_000_u32;
+    let measure_gain = |freq: f64| -> f64 {
+        let mut phaser = Phaser::new(rate);
+        phaser.set_param("depth", 0.0);
+        phaser.set_param("feedback", 0.0);
+        phaser.set_param("mix", 0.5);
+        let frames = 4_096;
+        let mut buf: Vec<f32> = (0..frames)
+            .flat_map(|i| {
+                let s = (2.0 * PI * freq * i as f64 / f64::from(rate)).sin() as f32;
+                [s, s]
+            })
+            .collect();
+        phaser.process(&mut buf, rate);
+        let energy: f64 = buf[frames..]
+            .chunks_exact(2)
+            .map(|f| f64::from(f[0]) * f64::from(f[0]))
+            .sum();
+        (2.0 * energy / (frames as f64 / 2.0)).sqrt()
+    };
+    let mut min_audible = 1.0_f64;
+    let mut f = 400.0;
+    while f <= 4_500.0 {
+        min_audible = min_audible.min(measure_gain(f));
+        f += 25.0;
+    }
+    assert!(
+        min_audible < 0.15,
+        "phaser must place deep cancellation notches in 400..4500 Hz (min gain = {min_audible:.3})"
+    );
+    // Above 20 kHz, the fixed 600..2412 Hz phaser approaches flat unity passband
+    // instead of having inverted notches clustered at 21.6..23.4 kHz.
+    assert!(measure_gain(22_000.0) > 0.7);
 }

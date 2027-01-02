@@ -1543,6 +1543,8 @@ fn a_key_cycle_is_rejected_over_the_union_graph() {
         "@project\n@bus a\n  routes: [b]\n  effects:\n    - compression: sidechain=b\n@bus b\n  routes: [master]\n",
         // A tracked chain keyed by itself.
         "@project\n@track a | instrument: keys/piano\n  effects:\n    - compression: sidechain=a\n",
+        // A downstream sink declared ahead of the cycle edge must not mask the loop.
+        "@project\n@bus sink\n  routes: [master]\n@bus a\n  routes: [sink]\n  effects:\n    - compression: sidechain=b\n@bus b\n  routes: [master]\n  effects:\n    - compression: sidechain=a\n",
     ];
     for source in cases {
         let project = oc_dsl::parse(source).unwrap();
@@ -1559,6 +1561,27 @@ fn a_key_cycle_is_rejected_over_the_union_graph() {
             "{error}"
         );
     }
+
+    // In DSL validation, a sink listed ahead of a key cycle AND a main-only
+    // loop sharing an SCC with a key edge both produce explicit SidechainCycle diagnostics.
+    let mixed_scc = oc_dsl::parse(
+        "@project\n@bus sink\n  routes: [master]\n@bus a\n  routes: [sink, b]\n  effects:\n    - compression: sidechain=c\n@bus b\n  routes: [a, c]\n@bus c\n  routes: [master]\n",
+    )
+    .unwrap();
+    let dsl_errors = oc_dsl::validator::validate(&mixed_scc).expect_err("mixed SCC must fail");
+    assert!(
+        dsl_errors
+            .iter()
+            .any(|err| matches!(err, oc_dsl::error::ValidationError::SidechainCycle { .. })),
+        "expected SidechainCycle alongside RoutingCycle, got: {dsl_errors:?}"
+    );
+    let graph_err = AudioGraph::try_from_project_with_source_latencies(&mixed_scc, 48_000, &[])
+        .err()
+        .expect("engine must also reject mixed SCC");
+    assert!(
+        graph_err.contains("routing cycle") || graph_err.contains("key cycle"),
+        "{graph_err}"
+    );
 
     let self_key = oc_dsl::parse(
         "@project\n@bus a\n  routes: [master]\n  effects:\n    - compression: sidechain=a\n",

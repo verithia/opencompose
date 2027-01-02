@@ -390,7 +390,7 @@ export type ClipEffectAction =
   | { kind: "move"; from: number; to: number }
   | { kind: "set_bypass"; index: number; bypass: boolean }
   | { kind: "set_params"; index: number; params: [string, string][] }
-  | { kind: "apply_device_preset"; index: number; preset_id: string; device: string };
+  | { kind: "apply_device_preset"; index: number; preset_id: string; device: string; lock_mix?: boolean };
 
 export const editClipEffect = (base: ClipBase, target: string, action: ClipEffectAction, output?: Port) =>
   invoke<EditReply>("clip_edit_effect", { request: { base, target, output, action } });

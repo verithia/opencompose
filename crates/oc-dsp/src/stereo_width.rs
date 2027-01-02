@@ -21,18 +21,19 @@ impl StereoWidth {
 }
 
 impl AudioEffect for StereoWidth {
+    fn audition_history(&self) -> Option<u64> {
+        Some(0)
+    }
+
+    fn preserves_channel_equality(&self) -> bool {
+        true
+    }
+
     fn process(&mut self, buffer: &mut [f32], _sample_rate: u32) {
         if (self.width - 1.0).abs() < 1e-12 {
             return;
         }
-        for frame in buffer.as_chunks_mut::<2>().0 {
-            let left = frame[0] as f64;
-            let right = frame[1] as f64;
-            let mid = (left + right) * 0.5;
-            let side = (left - right) * 0.5;
-            frame[0] = (mid + side * self.width) as f32;
-            frame[1] = (mid - side * self.width) as f32;
-        }
+        super::simd::apply_mid_side_width(buffer, self.width);
     }
 
     fn set_param(&mut self, name: &str, value: f64) {

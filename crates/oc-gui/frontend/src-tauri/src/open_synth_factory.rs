@@ -197,12 +197,17 @@ pub(crate) fn list(
     };
     let limit = request.limit.unwrap_or(12);
     let query = request.query.as_deref().unwrap_or("");
-    if !(1..=24).contains(&limit) || query.len() > 128 {
+    let tag = request.tag.as_deref().unwrap_or("");
+    if !(1..=24).contains(&limit) || query.len() > 128 || tag.len() > 64 {
         return Err("Choose a page length of 1 to 24 and a search of at most 128 bytes.".into());
     }
     let query = query.trim().to_lowercase();
+    let tag = tag.trim().to_lowercase();
     let matches = |name: &str, category: &str| {
-        name.to_lowercase().contains(&query) || category.to_lowercase().contains(&query)
+        let query_ok =
+            name.to_lowercase().contains(&query) || category.to_lowercase().contains(&query);
+        let tag_ok = tag.is_empty() || category.eq_ignore_ascii_case(&tag);
+        query_ok && tag_ok
     };
     let mut items = Vec::new();
     if factory {

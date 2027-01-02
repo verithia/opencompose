@@ -153,12 +153,28 @@ pub fn param_value_to_normalized(value: &ParamValue) -> Option<f64> {
 }
 
 /// True when a lane point carries a physical unit instead of a normalized
-/// position (an explicit Hz, s or ct value, or a bare number outside 0..1).
+/// position (an explicit Hz, s, ct or dB value, or a bare number outside 0..1).
 fn lane_param_value_is_physical(value: &ParamValue) -> bool {
     matches!(
         value,
-        ParamValue::Frequency(_) | ParamValue::Time(_) | ParamValue::Cents(_)
+        ParamValue::Frequency(_) | ParamValue::Time(_) | ParamValue::Cents(_) | ParamValue::Db(_)
     ) || matches!(value, ParamValue::Number(v) if !(0.0..=1.0).contains(v))
+}
+
+/// Convert a dimensioned lane value into the target OpenSynth parameter's own
+/// physical unit (e.g. cents -> semitones on `osc.*.semitones`, seconds -> ms
+/// on ms-denominated parameters).
+fn synth_physical_value(name: &str, value: &ParamValue) -> Option<f64> {
+    use oc_dsp::schema::synth::{SynthUnit, find_family_field, find_param};
+    let unit = find_param(name)
+        .map(|spec| spec.unit)
+        .or_else(|| find_family_field(name).map(|(_, field)| field.unit));
+    match (unit, value) {
+        (Some(SynthUnit::Semitones), ParamValue::Cents(cents)) => Some(cents / 100.0),
+        (Some(SynthUnit::Ms), ParamValue::Time(seconds)) => Some(seconds * 1000.0),
+        (_, value) if lane_param_value_is_physical(value) => value.as_f64(),
+        _ => None,
+    }
 }
 
 /// Normalized value a lane point writes to one instrument parameter.
@@ -174,11 +190,7 @@ pub fn lane_param_value_to_normalized(
     if !builtin_synth {
         return param_value_to_normalized(value);
     }
-    let physical = match value {
-        value if lane_param_value_is_physical(value) => value.as_f64(),
-        _ => None,
-    };
-    physical
+    synth_physical_value(name, value)
         .and_then(|physical| oc_synth::synth::physical_param_to_normalized(name, physical))
         .or_else(|| param_value_to_normalized(value))
 }
@@ -209,4 +221,29 @@ pub(super) fn db_to_midi_volume(db: f64) -> u8 {
 /// Convert pan (-100..+100) to MIDI pan CC (0=left, 64=center, 127=right)
 pub(super) fn pan_to_midi(pan: f64) -> u8 {
     ((pan / 100.0 * 63.0) + 64.0).clamp(0.0, 127.0) as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opensynth_lane_converts_cents_to_semitones_and_accepts_physical_db() {
+        for key in ["osc.b.semitones", "tuning.transpose"] {
+            let semi_norm = lane_param_value_to_normalized(key, &ParamValue::Cents(1_200.0), true)
+                .expect("1200 cents normalizes on semitone parameter");
+            let direct_norm = oc_synth::synth::physical_param_to_normalized(key, 12.0)
+                .expect("12 semitones normalizes");
+            assert!(
+                (semi_norm - direct_norm).abs() < 1e-9,
+                "{key}: 1200ct must map to +12 st ({direct_norm}), not raw 1200 ({semi_norm})"
+            );
+        }
+
+        // Physical dB values are recognized as physical rather than normalized-only.
+        assert_eq!(
+            synth_physical_value("output.loudness_trim_db", &ParamValue::Db(-6.0)),
+            Some(-6.0)
+        );
+    }
 }

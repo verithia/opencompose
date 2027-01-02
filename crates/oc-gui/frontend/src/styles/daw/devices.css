@@ -341,6 +341,61 @@
   cursor: default;
 }
 
+.device-preset-btn.active {
+  background: var(--accent-dim);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.device-preset-step {
+  padding: 2px 4px;
+}
+
+.device-preset-filters {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.device-preset-search {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 2px 5px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-size: 9px;
+}
+
+.device-preset-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+}
+
+.device-preset-tag {
+  padding: 1px 4px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 8.5px;
+  cursor: pointer;
+}
+
+.device-preset-tag.active,
+.device-preset-tag:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-dim);
+}
+
+.device-preset-ab-status {
+  font-size: 8.5px;
+  color: var(--accent);
+}
+
 .device-preset-danger:hover:not(:disabled) {
   background: var(--stop-red);
   border-color: var(--stop-red);

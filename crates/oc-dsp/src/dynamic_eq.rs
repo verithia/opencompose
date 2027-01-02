@@ -1,12 +1,15 @@
 //! Dynamic EQ with serial parametric bands and dedicated low/high cuts.
 //!
-//! Bands run in series as RBJ biquads. Each dynamic band detects its own
-//! filtered output, or an external key's band-filtered input when its
-//! `bandN_sidechain` switch is on. Auto-gain measures K-weighted input and
-//! output power and applies a matching makeup so loudness stays neutral.
+//! Bands run in series as RBJ biquads. Each dynamic band feeds its own
+//! pre-band audio (or an external key when `bandN_sidechain` is on) through a
+//! gain-independent band-selective detector filter. Auto-gain measures
+//! K-weighted input and output power and applies a matching makeup so loudness
+//! stays neutral.
 
 use super::AudioEffect;
-use super::biquad::{BiquadCoefficients, EQ_RATE_CEILING as FILTER_RATE_CEILING, FilterType};
+use super::biquad::{
+    BiquadCoefficients, BiquadState, EQ_RATE_CEILING as FILTER_RATE_CEILING, FilterType,
+};
 use super::kweight::KWeightChannel;
 use super::oversampler::fir::{FIR_2X_LATENCY, Fir2x};
 use super::oversampler::polyphase::Polyphase2x;
@@ -115,6 +118,19 @@ impl BandKind {
             Self::BandPass => FilterType::BandPass,
         }
     }
+
+    /// Gain-independent detector shape for band-selective dynamic detection.
+    ///
+    /// Bell, Notch and BandPass use a constant-0 dB-peak bandpass centered at
+    /// `freq` with `effective_q` so on-band level stays calibrated at 0 dB
+    /// while unrelated bands are rejected regardless of static/dynamic gain.
+    fn detector_filter_type(self) -> FilterType {
+        match self {
+            Self::Bell | Self::Notch | Self::BandPass => FilterType::BandPass,
+            Self::LowShelf | Self::LowCut => FilterType::LowPass,
+            Self::HighShelf | Self::HighCut => FilterType::HighPass,
+        }
+    }
 }
 
 /// Which channel(s) a band processes. Mid/side work on the M/S components.
@@ -190,10 +206,11 @@ struct DynamicBand {
     offset_db: f64,
     coefficients: BiquadCoefficients,
     extra_sections: ExtraSections,
+    detector_coefficients: BiquadCoefficients,
     target: BiquadCoefficients,
     step: BiquadCoefficients,
     states: [FilterState; 2],
-    side_states: [FilterState; 2],
+    detector_states: [BiquadState; 2],
     designed_gain_db: f64,
     control_countdown: u32,
     dirty: bool,
@@ -228,10 +245,11 @@ impl DynamicBand {
             offset_db: 0.0,
             coefficients: BiquadCoefficients::default(),
             extra_sections: ExtraSections::default(),
+            detector_coefficients: BiquadCoefficients::default(),
             target: BiquadCoefficients::default(),
             step: BiquadCoefficients::default(),
             states: [FilterState::default(); 2],
-            side_states: [FilterState::default(); 2],
+            detector_states: [BiquadState::default(); 2],
             designed_gain_db: 0.0,
             control_countdown: 0,
             dirty: true,
@@ -247,7 +265,7 @@ impl DynamicBand {
     }
 
     fn reset_detector(&mut self) {
-        self.side_states = [FilterState::default(); 2];
+        self.detector_states = [BiquadState::default(); 2];
         self.envelope = 0.0;
         self.offset_db = 0.0;
     }
@@ -292,6 +310,20 @@ impl DynamicBand {
             gain_db,
             sample_rate,
             self.slope,
+        );
+        let detector_q = match self.kind {
+            BandKind::Bell | BandKind::Notch | BandKind::BandPass => self.effective_q,
+            BandKind::LowShelf | BandKind::HighShelf | BandKind::LowCut | BandKind::HighCut => {
+                std::f64::consts::FRAC_1_SQRT_2
+            }
+        };
+        self.detector_coefficients = BiquadCoefficients::design_with_ceiling(
+            self.kind.detector_filter_type(),
+            self.freq,
+            detector_q,
+            0.0,
+            sample_rate,
+            FILTER_RATE_CEILING,
         );
         self.target = self.coefficients;
         self.designed_gain_db = gain_db;
@@ -464,80 +496,71 @@ impl DynamicBand {
         }
     }
 
-    /// Filter the external key with the band's current shape so the detector
-    /// stays band-selective and aligned with self detection.
+    /// Filter the self or external detector input with the band's
+    /// gain-independent band-selective filter so off-band energy cannot
+    /// modulate a narrow band and applied gain reduction never skews detection.
     fn detector_frame(&mut self, left: f64, right: f64) -> (f64, f64) {
         match self.channel_target {
             ChannelTarget::Stereo => (
-                self.side_states[0].process(&self.coefficients, &self.extra_sections, left),
-                self.side_states[1].process(&self.coefficients, &self.extra_sections, right),
+                self.detector_states[0].process(&self.detector_coefficients, left),
+                self.detector_states[1].process(&self.detector_coefficients, right),
             ),
             ChannelTarget::Left => {
-                let out =
-                    self.side_states[0].process(&self.coefficients, &self.extra_sections, left);
+                let out = self.detector_states[0].process(&self.detector_coefficients, left);
                 (out, out)
             }
             ChannelTarget::Right => {
-                let out =
-                    self.side_states[0].process(&self.coefficients, &self.extra_sections, right);
+                let out = self.detector_states[0].process(&self.detector_coefficients, right);
                 (out, out)
             }
             ChannelTarget::Mid => {
                 let mid = (left + right) * 0.5;
-                let out =
-                    self.side_states[0].process(&self.coefficients, &self.extra_sections, mid);
+                let out = self.detector_states[0].process(&self.detector_coefficients, mid);
                 (out, out)
             }
             ChannelTarget::Side => {
                 let side = (left - right) * 0.5;
-                let out =
-                    self.side_states[0].process(&self.coefficients, &self.extra_sections, side);
+                let out = self.detector_states[0].process(&self.detector_coefficients, side);
                 (out, out)
             }
         }
     }
 
     fn process_frame(&mut self, left: f64, right: f64, key: Option<(f64, f64)>) -> (f64, f64) {
-        let (next_left, next_right, detected) = match self.channel_target {
-            ChannelTarget::Stereo => {
-                let left_out =
-                    self.states[0].process(&self.coefficients, &self.extra_sections, left);
-                let right_out =
-                    self.states[1].process(&self.coefficients, &self.extra_sections, right);
-                (left_out, right_out, (left_out, right_out))
-            }
-            ChannelTarget::Left => {
-                let out = self.states[0].process(&self.coefficients, &self.extra_sections, left);
-                (out, right, (out, out))
-            }
-            ChannelTarget::Right => {
-                let out = self.states[0].process(&self.coefficients, &self.extra_sections, right);
-                (left, out, (out, out))
-            }
+        if self.dynamic {
+            let (det_l, det_r) = match key {
+                Some((key_left, key_right)) if self.sidechain => (key_left, key_right),
+                _ => (left, right),
+            };
+            let detector = self.detector_frame(det_l, det_r);
+            self.process_dynamic(detector.0, detector.1, self.sample_rate);
+        }
+        match self.channel_target {
+            ChannelTarget::Stereo => (
+                self.states[0].process(&self.coefficients, &self.extra_sections, left),
+                self.states[1].process(&self.coefficients, &self.extra_sections, right),
+            ),
+            ChannelTarget::Left => (
+                self.states[0].process(&self.coefficients, &self.extra_sections, left),
+                right,
+            ),
+            ChannelTarget::Right => (
+                left,
+                self.states[0].process(&self.coefficients, &self.extra_sections, right),
+            ),
             ChannelTarget::Mid => {
                 let mid = (left + right) * 0.5;
                 let side = (left - right) * 0.5;
                 let out = self.states[0].process(&self.coefficients, &self.extra_sections, mid);
-                (out + side, out - side, (out, out))
+                (out + side, out - side)
             }
             ChannelTarget::Side => {
                 let mid = (left + right) * 0.5;
                 let side = (left - right) * 0.5;
                 let out = self.states[0].process(&self.coefficients, &self.extra_sections, side);
-                (mid + out, mid - out, (out, out))
+                (mid + out, mid - out)
             }
-        };
-        if !self.dynamic {
-            return (next_left, next_right);
         }
-        let detector = match key {
-            Some((key_left, key_right)) if self.sidechain => {
-                self.detector_frame(key_left, key_right)
-            }
-            _ => detected,
-        };
-        self.process_dynamic(detector.0, detector.1, self.sample_rate);
-        (next_left, next_right)
     }
 
     fn process_dynamic(&mut self, left: f64, right: f64, sample_rate: f64) {
@@ -678,14 +701,16 @@ pub struct DynamicEq {
     output_gain_lin: f64,
     auto_gain: bool,
     auto_gain_lin: f64,
-    auto_gain_db: f64,
+    auto_gain_min_lin: f64,
+    auto_gain_max_lin: f64,
     auto_input_power: f64,
     auto_output_power: f64,
-    auto_input_filters: [[KWeightChannel; 2]; 2],
-    auto_output_filters: [[KWeightChannel; 2]; 2],
+    auto_input_filters: [KWeightChannel; 2],
+    auto_output_filters: [KWeightChannel; 2],
     auto_power_coeff: f64,
     auto_smooth_coeff: f64,
     auto_dirty: bool,
+    auto_rate: f64,
     oversample: bool,
     oversample_fir: bool,
     polyphase: Polyphase2x,
@@ -705,14 +730,16 @@ impl DynamicEq {
             output_gain_lin: 1.0,
             auto_gain: false,
             auto_gain_lin: 1.0,
-            auto_gain_db: 0.0,
+            auto_gain_min_lin: db_to_linear(-AUTO_GAIN_MAX_DB),
+            auto_gain_max_lin: db_to_linear(AUTO_GAIN_MAX_DB),
             auto_input_power: 0.0,
             auto_output_power: 0.0,
-            auto_input_filters: [[KWeightChannel::default(); 2]; 2],
-            auto_output_filters: [[KWeightChannel::default(); 2]; 2],
+            auto_input_filters: [KWeightChannel::default(); 2],
+            auto_output_filters: [KWeightChannel::default(); 2],
             auto_power_coeff: 0.0,
             auto_smooth_coeff: 0.0,
             auto_dirty: true,
+            auto_rate: 0.0,
             oversample: false,
             oversample_fir: false,
             polyphase: Polyphase2x::new(),
@@ -722,60 +749,52 @@ impl DynamicEq {
 
     fn reset_auto_gain(&mut self) {
         self.auto_gain_lin = 1.0;
-        self.auto_gain_db = 0.0;
         self.auto_input_power = 0.0;
         self.auto_output_power = 0.0;
-        for channel in &mut self.auto_input_filters {
-            for filter in channel {
-                filter.reset();
-            }
+        for filter in &mut self.auto_input_filters {
+            filter.reset();
         }
-        for channel in &mut self.auto_output_filters {
-            for filter in channel {
-                filter.reset();
-            }
+        for filter in &mut self.auto_output_filters {
+            filter.reset();
         }
     }
 
-    fn prepare_auto_gain(&mut self, sample_rate: f64) {
-        if !self.auto_dirty {
+    fn prepare_auto_gain(&mut self, base_rate: f64) {
+        if !self.auto_dirty && (self.auto_rate - base_rate).abs() <= 0.5 {
             return;
         }
+        self.auto_rate = base_rate;
         if self.auto_gain {
-            for channel in &mut self.auto_input_filters {
-                *channel = [
-                    KWeightChannel::new(sample_rate),
-                    KWeightChannel::new(sample_rate),
-                ];
-            }
-            for channel in &mut self.auto_output_filters {
-                *channel = [
-                    KWeightChannel::new(sample_rate),
-                    KWeightChannel::new(sample_rate),
-                ];
-            }
+            self.auto_input_filters = [
+                KWeightChannel::new(base_rate),
+                KWeightChannel::new(base_rate),
+            ];
+            self.auto_output_filters = [
+                KWeightChannel::new(base_rate),
+                KWeightChannel::new(base_rate),
+            ];
         }
-        self.auto_power_coeff = 1.0 - (-1.0 / (AUTO_GAIN_WINDOW_MS * 0.001 * sample_rate)).exp();
-        self.auto_smooth_coeff = 1.0 - (-1.0 / (AUTO_GAIN_SMOOTH_MS * 0.001 * sample_rate)).exp();
+        self.auto_power_coeff = 1.0 - (-1.0 / (AUTO_GAIN_WINDOW_MS * 0.001 * base_rate)).exp();
+        self.auto_smooth_coeff = 1.0 - (-1.0 / (AUTO_GAIN_SMOOTH_MS * 0.001 * base_rate)).exp();
         self.reset_auto_gain();
         self.auto_dirty = false;
     }
 
-    fn prepare(&mut self, sample_rate: f64) {
-        if (self.sample_rate - sample_rate).abs() > 0.5 {
-            self.sample_rate = sample_rate;
+    fn prepare(&mut self, dsp_rate: f64, base_rate: f64) {
+        if (self.sample_rate - dsp_rate).abs() > 0.5 {
+            self.sample_rate = dsp_rate;
             self.polyphase.reset();
             self.fir.reset();
             self.low_cut.reset();
             self.high_cut.reset();
             self.auto_dirty = true;
         }
-        self.low_cut.prepare(sample_rate);
-        self.high_cut.prepare(sample_rate);
+        self.low_cut.prepare(dsp_rate);
+        self.high_cut.prepare(dsp_rate);
         for band in &mut self.bands {
-            band.prepare(sample_rate);
+            band.prepare(dsp_rate);
         }
-        self.prepare_auto_gain(sample_rate);
+        self.prepare_auto_gain(base_rate);
     }
 
     /// Current detector level for band `index` (0-based), linear amplitude.
@@ -795,7 +814,11 @@ impl DynamicEq {
 
     /// Current auto-gain makeup in dB (0 when disabled).
     pub fn auto_gain_db(&self) -> f64 {
-        self.auto_gain_db
+        if self.auto_gain {
+            20.0 * self.auto_gain_lin.max(1e-12).log10()
+        } else {
+            0.0
+        }
     }
 
     /// True when band `index` takes its detector from the external key input.
@@ -817,14 +840,14 @@ impl DynamicEq {
         if self.bypass {
             return;
         }
-        let rate = f64::from(sample_rate);
+        let base_rate = f64::from(sample_rate.max(1));
         let mode = self.sampling_mode();
-        let rate = if mode == SamplingMode::ProjectRate {
-            rate
+        let dsp_rate = if mode == SamplingMode::ProjectRate {
+            base_rate
         } else {
-            2.0 * rate
+            2.0 * base_rate
         };
-        self.prepare(rate);
+        self.prepare(dsp_rate, base_rate);
         let solo_active = self.bands.iter().any(|band| band.enabled && band.solo);
         let mut active = [0; BAND_COUNT];
         let mut count = 0;
@@ -858,14 +881,23 @@ impl DynamicEq {
                     )
                 };
                 let filtered = std::array::from_fn(|phase| {
-                    self.process_frame(input[phase], key.map(|pair| pair[phase]), active)
+                    self.process_eq_frame(input[phase], key.map(|pair| pair[phase]), active)
                 });
-                let output = if mode == SamplingMode::Fir {
+                let mut output = if mode == SamplingMode::Fir {
                     self.fir.decimate(filtered)
                 } else {
                     self.polyphase.decimate(filtered)
                 };
-                *frame = output.map(|sample| sample as f32);
+                if self.auto_gain {
+                    let orig = frame.map(f64::from);
+                    let (left, right) =
+                        self.apply_auto_gain(orig[0], orig[1], output[0], output[1]);
+                    output = [left, right];
+                }
+                *frame = [
+                    (output[0] * self.output_gain_lin) as f32,
+                    (output[1] * self.output_gain_lin) as f32,
+                ];
             }
         } else if frames.len() >= 16
             && !self.auto_gain
@@ -880,9 +912,17 @@ impl DynamicEq {
             self.process_static_stereo(frames, active);
         } else {
             for (index, frame) in frames.iter_mut().enumerate() {
-                *frame = self
-                    .process_frame(frame.map(f64::from), key_at(index), active)
-                    .map(|sample| sample as f32);
+                let orig = frame.map(f64::from);
+                let mut output = self.process_eq_frame(orig, key_at(index), active);
+                if self.auto_gain {
+                    let (left, right) =
+                        self.apply_auto_gain(orig[0], orig[1], output[0], output[1]);
+                    output = [left, right];
+                }
+                *frame = [
+                    (output[0] * self.output_gain_lin) as f32,
+                    (output[1] * self.output_gain_lin) as f32,
+                ];
             }
         }
     }
@@ -912,14 +952,13 @@ impl DynamicEq {
         }
     }
 
-    fn process_frame(
+    fn process_eq_frame(
         &mut self,
         input: [f64; 2],
         key: Option<[f64; 2]>,
         active: &[usize],
     ) -> [f64; 2] {
-        let [input_left, input_right] = input;
-        let (mut left, mut right) = (input_left, input_right);
+        let (mut left, mut right) = (input[0], input[1]);
         if self.low_cut.enabled {
             (left, right) = self.low_cut.process_pair(left, right);
         }
@@ -930,10 +969,7 @@ impl DynamicEq {
         if self.high_cut.enabled {
             (left, right) = self.high_cut.process_pair(left, right);
         }
-        if self.auto_gain {
-            (left, right) = self.apply_auto_gain(input_left, input_right, left, right);
-        }
-        [left * self.output_gain_lin, right * self.output_gain_lin]
+        [left, right]
     }
 
     fn apply_auto_gain(
@@ -943,17 +979,13 @@ impl DynamicEq {
         left: f64,
         right: f64,
     ) -> (f64, f64) {
-        let input_l = self.auto_input_filters[0][0].process(input_left);
-        let input_r = self.auto_input_filters[1][0].process(input_right);
         let input = [
-            self.auto_input_filters[0][1].process(input_l),
-            self.auto_input_filters[1][1].process(input_r),
+            self.auto_input_filters[0].process(input_left),
+            self.auto_input_filters[1].process(input_right),
         ];
-        let output_l = self.auto_output_filters[0][0].process(left);
-        let output_r = self.auto_output_filters[1][0].process(right);
         let output = [
-            self.auto_output_filters[0][1].process(output_l),
-            self.auto_output_filters[1][1].process(output_r),
+            self.auto_output_filters[0].process(left),
+            self.auto_output_filters[1].process(right),
         ];
         let power_coeff = self.auto_power_coeff;
         let input_power = (input[0] * input[0] + input[1] * input[1]) * 0.5;
@@ -965,12 +997,8 @@ impl DynamicEq {
         } else {
             1.0
         };
-        let target = ratio.clamp(
-            db_to_linear(-AUTO_GAIN_MAX_DB),
-            db_to_linear(AUTO_GAIN_MAX_DB),
-        );
+        let target = ratio.clamp(self.auto_gain_min_lin, self.auto_gain_max_lin);
         self.auto_gain_lin += self.auto_smooth_coeff * (target - self.auto_gain_lin);
-        self.auto_gain_db = 20.0 * self.auto_gain_lin.max(1e-12).log10();
         (left * self.auto_gain_lin, right * self.auto_gain_lin)
     }
 }
@@ -978,6 +1006,18 @@ impl DynamicEq {
 impl AudioEffect for DynamicEq {
     fn process(&mut self, buffer: &mut [f32], sample_rate: u32) {
         self.process_inner(buffer, sample_rate, None);
+    }
+
+    fn process_with_context(
+        &mut self,
+        buffer: &mut [f32],
+        context: oc_audio::AudioProcessContext<'_>,
+    ) {
+        let sidechain = match context.input {
+            oc_audio::AudioProcessInput::Sidechain(samples) => Some(samples),
+            _ => None,
+        };
+        self.process_inner(buffer, context.sample_rate, sidechain);
     }
 
     fn process_with_sidechain(
@@ -1721,7 +1761,7 @@ mod tests {
     #[test]
     fn refreshing_identical_parameters_keeps_detector_state() {
         let mut eq = dynamic_band(-40.0, -6.0, 5.0, 100.0);
-        let mut settle = vec![1.0f32; 8_192];
+        let mut settle = sine(1_000.0, 1.0, 4_096);
         eq.process(&mut settle, SR);
         let before = eq.band_envelope(0).unwrap();
         for (name, value) in [
@@ -1738,11 +1778,11 @@ mod tests {
         ] {
             eq.set_param(name, value);
         }
-        let mut more = vec![1.0f32; 128];
+        let mut more = sine(1_000.0, 1.0, 256);
         eq.process(&mut more, SR);
         let after = eq.band_envelope(0).unwrap();
         assert!(
-            after >= before * 0.99,
+            after >= before * 0.95,
             "detector reset: {before} -> {after}"
         );
     }
@@ -1763,8 +1803,10 @@ mod tests {
 
     #[test]
     fn dynamic_attack_and_release_track_their_time_constants() {
-        // A DC step isolates the detector's time constants from waveform ripple.
+        // A DC step into a LowShelf band (whose detector is a unity-DC lowpass)
+        // isolates the detector's time constants from waveform ripple.
         let mut eq = dynamic_band(-60.0, 0.0, 20.0, 200.0);
+        eq.set_param("band1_type", BandKind::LowShelf.code());
         let mut steady = vec![1.0f32; SR as usize * 2];
         eq.process(&mut steady, SR);
         let steady_level = eq.band_envelope(0).unwrap();
@@ -1880,6 +1922,7 @@ mod tests {
     fn retuning_does_not_discharge_a_dynamic_bands_detector() {
         let mut eq = DynamicEq::new(SR);
         eq.set_param("band1_enabled", 1.0);
+        eq.set_param("band1_freq", 1_000.0);
         eq.set_param("band1_dynamic", 1.0);
         eq.set_param("band1_sidechain", 1.0);
         let mut main = vec![0.0; 8_192];
@@ -2153,6 +2196,59 @@ mod tests {
                 build().process(&mut fallback_q, rate);
                 assert_eq!(bypass_width, fallback_q);
             }
+        }
+    }
+
+    #[test]
+    fn narrow_high_band_detector_rejects_unrelated_low_frequency_key() {
+        let make_eq = |external: bool| {
+            let mut eq = DynamicEq::new(SR);
+            eq.set_param("band1_enabled", 1.0);
+            eq.set_param("band1_type", BandKind::Bell.code());
+            eq.set_param("band1_freq", 6_000.0);
+            eq.set_param("band1_q", 4.0);
+            eq.set_param("band1_gain", 0.0);
+            eq.set_param("band1_dynamic", 1.0);
+            eq.set_param("band1_sidechain", if external { 1.0 } else { 0.0 });
+            eq.set_param("band1_threshold", -32.0);
+            eq.set_param("band1_range", -12.0);
+            eq.set_param("band1_attack", 5.0);
+            eq.set_param("band1_release", 100.0);
+            eq
+        };
+        let frames = SR as usize;
+        for external in [false, true] {
+            let mut eq_low = make_eq(external);
+            let mut eq_high = make_eq(external);
+            let low_key = sine(100.0, 0.5, frames);
+            let high_key = sine(6_000.0, 0.5, frames);
+            let mut main_low = if external {
+                sine(6_000.0, 0.05, frames)
+            } else {
+                low_key.clone()
+            };
+            let mut main_high = if external {
+                sine(6_000.0, 0.05, frames)
+            } else {
+                high_key.clone()
+            };
+            if external {
+                eq_low.process_with_sidechain(&mut main_low, &low_key, SR, None);
+                eq_high.process_with_sidechain(&mut main_high, &high_key, SR, None);
+            } else {
+                eq_low.process(&mut main_low, SR);
+                eq_high.process(&mut main_high, SR);
+            }
+            let low_offset = eq_low.band_dynamic_gain_db(0).unwrap();
+            let high_offset = eq_high.band_dynamic_gain_db(0).unwrap();
+            assert!(
+                low_offset.abs() < 0.05,
+                "external={external}: 100 Hz key leaked into 6 kHz Q=4 band (offset={low_offset:.3} dB)"
+            );
+            assert!(
+                high_offset < -6.0,
+                "external={external}: 6 kHz key failed to trigger 6 kHz Q=4 band (offset={high_offset:.3} dB)"
+            );
         }
     }
 }

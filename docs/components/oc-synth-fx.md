@@ -32,8 +32,15 @@ the wrap in the original accumulation order.
 
 ## Depends on
 
-`oc-dsp` for every module implementation and for the kernels the rack shares
-with the device chain. It does not depend on the voice engine.
+`oc-dsp` for shared DSP processors (`MultibandCompressor`, `Compander`,
+`Oversampler4x`, `StereoQuadrature`) and shared low-level primitives
+(`BiquadCoefficients`/`BiquadState`, `Fft`, `kernel` half-band/sinc tables,
+`delay_line` fractional tap readers, and `fdn` Walsh-Hadamard / RT60 gain
+helpers). Rack-specific topologies (the 32-line coupled reverb matrix, stereo
+and tape delays, chorus, flanger, phaser, distortion, filter models, 3-band EQ,
+hyper-dimension, and partitioned convolver) live directly in `oc-synth-fx` so
+each module preserves its own f64 frame path, modulation law, and latency
+contract. It does not depend on the voice engine.
 
 ## Rules
 

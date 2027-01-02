@@ -27,7 +27,7 @@ pub fn validate_param(device: &DeviceSchema, id: &str, value: &ParamValue) -> Re
     })?;
     let number = match param.kind {
         ParamKind::Bool => bool_value(value),
-        ParamKind::Enum => enum_value(param, value),
+        ParamKind::Enum => enum_value(device.id, param, value),
         ParamKind::Continuous => param_value_in_unit(param, value),
     }
     .ok_or_else(|| {
@@ -58,37 +58,36 @@ fn bool_value(value: &ParamValue) -> Option<f64> {
     }
 }
 
-fn enum_value(param: &ParamSchema, value: &ParamValue) -> Option<f64> {
+fn enum_value(device_id: &str, param: &ParamSchema, value: &ParamValue) -> Option<f64> {
+    if device_id == "limiter" && param.id == "oversampling" {
+        return match value {
+            ParamValue::Number(number) => match *number {
+                0.0 | 4.0 => Some(0.0),
+                1.0 | 8.0 => Some(1.0),
+                2.0 | 16.0 => Some(2.0),
+                _ => None,
+            },
+            ParamValue::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+                "4x" | "4" => Some(0.0),
+                "8x" | "8" => Some(1.0),
+                "16x" | "16" => Some(2.0),
+                _ => None,
+            },
+            _ => None,
+        };
+    }
     match value {
         ParamValue::Number(number) if number.is_finite() && number.fract() == 0.0 => Some(*number),
         ParamValue::String(text) => {
-            let wanted = normalize_choice(text);
+            let wanted = oc_dsp::schema::normalize_choice(text);
             param
                 .options
                 .iter()
-                .position(|option| normalize_choice(option) == wanted)
+                .position(|option| oc_dsp::schema::normalize_choice(option) == wanted)
                 .map(|index| index as f64)
         }
         _ => None,
     }
-}
-
-fn normalize_choice(text: &str) -> String {
-    let mut normalized = String::new();
-    let mut previous_was_digit = false;
-    for character in text.trim().to_ascii_lowercase().chars() {
-        if character.is_ascii_alphanumeric() {
-            if previous_was_digit && character.is_ascii_alphabetic() {
-                normalized.push('_');
-            }
-            normalized.push(character);
-            previous_was_digit = character.is_ascii_digit();
-        } else {
-            normalized.push('_');
-            previous_was_digit = false;
-        }
-    }
-    normalized
 }
 
 fn param_value_in_unit(param: &ParamSchema, value: &ParamValue) -> Option<f64> {
@@ -115,12 +114,43 @@ fn parse_ratio(text: &str) -> Option<f64> {
         .then_some(numerator / denominator)
 }
 
-/// Validate either a numeric device control or its inline typed asset.
+/// Validate either a numeric device control, an insert slot control
+/// (`slot/wet`, `slot/enabled`), or an inline typed asset.
 pub fn validate_static_value(
     device: &DeviceSchema,
     id: &str,
     value: &ParamValue,
 ) -> Result<(), String> {
+    if let Some(slot_control) = oc_dsp::schema::effect_slot::SlotControl::from_id(id) {
+        return match slot_control {
+            oc_dsp::schema::effect_slot::SlotControl::Wet => {
+                let wet = match value {
+                    ParamValue::Number(n) if n.is_finite() => Some(*n),
+                    ParamValue::Percentage(p) if p.is_finite() => Some(*p / 100.0),
+                    _ => None,
+                };
+                match wet {
+                    Some(v)
+                        if (oc_dsp::schema::effect_slot::SlotControl::WET_MIN
+                            ..=oc_dsp::schema::effect_slot::SlotControl::WET_MAX)
+                            .contains(&v) =>
+                    {
+                        Ok(())
+                    }
+                    _ => Err(
+                        "slot/wet expects a fraction in 0..=1 or percentage in 0%..=100%".into(),
+                    ),
+                }
+            }
+            oc_dsp::schema::effect_slot::SlotControl::Enabled => {
+                if bool_value(value).is_some() {
+                    Ok(())
+                } else {
+                    Err("slot/enabled expects a boolean or 0/1 toggle".into())
+                }
+            }
+        };
+    }
     if device.id == "transfer-shaper" && id == "curve_file" {
         return match value {
             ParamValue::String(path) if !path.trim().is_empty() => Ok(()),
@@ -425,5 +455,27 @@ mod tests {
                 assert!(device.param(&id).is_some(), "missing schema id {id}");
             }
         }
+    }
+
+    #[test]
+    fn slot_controls_limiter_oversampling_and_doubler_detune_validate_consistently() {
+        let limiter = find_device("limiter").unwrap();
+        assert!(validate_static_value(limiter, "slot/wet", &ParamValue::Number(0.5)).is_ok());
+        assert!(validate_static_value(limiter, "slot/wet", &ParamValue::Percentage(50.0)).is_ok());
+        assert!(validate_static_value(limiter, "slot/wet", &ParamValue::Number(1.5)).is_err());
+        assert!(validate_static_value(limiter, "slot/enabled", &ParamValue::Bool(true)).is_ok());
+        assert_eq!(
+            validate_param(limiter, "oversampling", &ParamValue::String("8".into())).unwrap(),
+            1.0
+        );
+        assert_eq!(
+            validate_param(limiter, "oversampling", &ParamValue::Number(16.0)).unwrap(),
+            2.0
+        );
+        let doubler = find_device("doubler").unwrap();
+        assert_eq!(
+            validate_param(doubler, "detune", &ParamValue::Cents(12.5)).unwrap(),
+            12.5
+        );
     }
 }

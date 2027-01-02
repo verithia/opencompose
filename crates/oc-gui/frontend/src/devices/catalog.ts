@@ -146,6 +146,7 @@ function normalizeParam(raw: unknown): DeviceParamDef | null {
     default: kind === "bool" ? (defaultValue >= 0.5 ? 1 : 0) : defaultValue,
     curve: candidate.curve === "log" && min > 0 ? "log" : "linear",
     steps,
+    ...(candidate.static_only === true ? { static_only: true } : {}),
     ...(typeof candidate.description === "string" ? { description: candidate.description } : {}),
     ...(kind === "continuous" ? {} : { kind }),
     ...(options.length > 0 ? { options } : {}),

@@ -54,7 +54,7 @@ impl BiquadCoefficients {
     }
 
     /// Design normalized coefficients at `sample_rate`; frequency clamps to
-    /// 20 Hz..0.45·rate and Q to at least 0.1.
+    /// 20 Hz..0.45·rate and Q to at least 0.05.
     pub fn design(
         filter_type: FilterType,
         freq: f64,
@@ -81,7 +81,7 @@ impl BiquadCoefficients {
         rate_fraction: f64,
     ) -> Self {
         let freq = freq.clamp(20.0, sample_rate * rate_fraction);
-        let q = q.max(0.1);
+        let q = q.max(0.05);
         let w0 = 2.0 * PI * freq / sample_rate;
         let cos_w0 = w0.cos();
         let sin_w0 = w0.sin();
@@ -179,12 +179,22 @@ impl BiquadCoefficients {
         }
     }
 
-    /// Magnitude response at `freq_hz`, in dB.
-    pub fn response_db(&self, freq_hz: f64, sample_rate: f64) -> f64 {
+    /// Precompute `(z^-1_re, z^-1_im, z^-2_re, z^-2_im)` on the unit circle for
+    /// repeated magnitude evaluations at fixed frequencies.
+    #[inline]
+    pub(crate) fn precompute_response_point(
+        freq_hz: f64,
+        sample_rate: f64,
+    ) -> (f64, f64, f64, f64) {
         let w = 2.0 * PI * freq_hz.clamp(0.0, sample_rate * 0.5) / sample_rate;
         let (sin, cos) = w.sin_cos();
-        let (z1r, z1i) = (cos, -sin);
-        let (z2r, z2i) = (cos * cos - sin * sin, -2.0 * sin * cos);
+        (cos, -sin, cos * cos - sin * sin, -2.0 * sin * cos)
+    }
+
+    /// Magnitude response in dB at a precomputed unit-circle point `(z1r, z1i, z2r, z2i)`.
+    #[inline]
+    pub(crate) fn response_db_precomputed(&self, point: (f64, f64, f64, f64)) -> f64 {
+        let (z1r, z1i, z2r, z2i) = point;
         let num_r = self.b0 + self.b1 * z1r + self.b2 * z2r;
         let num_i = self.b1 * z1i + self.b2 * z2i;
         let den_r = 1.0 + self.a1 * z1r + self.a2 * z2r;
@@ -195,6 +205,11 @@ impl BiquadCoefficients {
             return 0.0;
         }
         20.0 * (num / den).log10()
+    }
+
+    /// Magnitude response at `freq_hz`, in dB.
+    pub fn response_db(&self, freq_hz: f64, sample_rate: f64) -> f64 {
+        self.response_db_precomputed(Self::precompute_response_point(freq_hz, sample_rate))
     }
 
     /// Coefficient delta that reaches `target` after `samples` updates.

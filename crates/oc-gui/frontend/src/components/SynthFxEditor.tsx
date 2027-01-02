@@ -109,7 +109,7 @@ function numberFromParam(
   if ("Cents" in value && spec?.unit === "st") {
     return Number.isFinite(value.Cents) ? value.Cents / 100 : fallback;
   }
-  if ("Percentage" in value && spec && spec.unit !== "%") {
+  if ("Percentage" in value && spec && (spec.unit === "fraction" || (spec.unit === "none" && spec.min === 0 && spec.max === 1))) {
     const pct = value.Percentage;
     if (Number.isFinite(pct) && pct >= 0 && pct <= 100) {
       return spec.min + (pct / 100) * (spec.max - spec.min);
@@ -333,11 +333,83 @@ function displayParam(spec: ParamSpec, value: number): string {
   return choice?.label ?? displayValue(spec, value);
 }
 
-function sliderFillPercent(spec: ParamSpec, current: number): string {
+/** Wide-range positive frequency sliders use logarithmic travel so low/mid cutoffs are playable. */
+function usesLogSlider(spec: ParamSpec): boolean {
+  return spec.unit === "Hz" && spec.min > 0 && spec.max / spec.min >= 10;
+}
+
+function sliderRatioFromValue(spec: ParamSpec, current: number): number {
+  const clamped = Math.max(spec.min, Math.min(spec.max, current));
+  if (usesLogSlider(spec)) {
+    return Math.log(clamped / spec.min) / Math.log(spec.max / spec.min);
+  }
   const span = spec.max - spec.min;
-  if (!(span > 0)) return "0%";
-  const ratio = Math.max(0, Math.min(1, (current - spec.min) / span));
+  return span > 0 ? (clamped - spec.min) / span : 0;
+}
+
+function valueFromSliderRatio(spec: ParamSpec, ratio: number): number {
+  const t = Math.max(0, Math.min(1, ratio));
+  if (usesLogSlider(spec)) {
+    const raw = spec.min * Math.pow(spec.max / spec.min, t);
+    return Math.min(spec.max, Math.max(spec.min, Math.round(raw * 10) / 10));
+  }
+  return spec.min + t * (spec.max - spec.min);
+}
+
+function sliderFillPercent(spec: ParamSpec, current: number): string {
+  const ratio = sliderRatioFromValue(spec, current);
   return `${Math.round(ratio * 1000) / 10}%`;
+}
+
+/** Curated single-module FX presets targeting only `fx.<slot>.*` without touching oscillators or sibling slots. */
+const MODULE_PRESETS: Record<string, { id: string; label: string; params: Record<string, number> }[]> = {
+  reverb: [
+    { id: "tight-room", label: "Tight Room", params: { size: 0.28, damp: 0.55, predelay: 0.01, width: 0.75, mix: 0.22 } },
+    { id: "bright-plate", label: "Bright Plate", params: { size: 0.55, damp: 0.25, predelay: 0.028, width: 1.0, mix: 0.26 } },
+    { id: "lush-hall", label: "Lush Hall", params: { size: 0.82, damp: 0.42, predelay: 0.04, width: 1.0, mix: 0.34 } },
+  ],
+  delay: [
+    { id: "slap", label: "Slapback", params: { time: 0.11, feedback: 0.18, tone: 0.45, mix: 0.22 } },
+    { id: "stereo-echo", label: "Stereo Echo", params: { time: 0.375, feedback: 0.42, tone: 0.55, mix: 0.28 } },
+    { id: "dub-wash", label: "Dub Wash", params: { time: 0.5, feedback: 0.68, tone: 0.35, mix: 0.36 } },
+  ],
+  chorus: [
+    { id: "subtle", label: "Subtle Polish", params: { rate: 0.45, depth: 0.22, feedback: 0.08, mix: 0.25 } },
+    { id: "ensemble", label: "Rich Ensemble", params: { rate: 0.9, depth: 0.55, feedback: 0.22, mix: 0.45 } },
+  ],
+  distortion: [
+    { id: "warm-drive", label: "Warm Drive", params: { drive: 0.35, tone: 0.45, mix: 0.7 } },
+    { id: "heavy-fuzz", label: "Heavy Fuzz", params: { drive: 0.82, tone: 0.65, mix: 0.9 } },
+  ],
+  drive: [
+    { id: "gentle", label: "Gentle Saturation", params: { drive: 0.25, tone: 0.6, mix: 0.6 } },
+    { id: "pushed", label: "Pushed Overdrive", params: { drive: 0.72, tone: 0.5, mix: 1.0 } },
+  ],
+  phaser: [
+    { id: "warm-swirl", label: "Warm Swirl", params: { rate: 0.4, depth: 0.6, feedback: 0.35, mix: 0.45 } },
+    { id: "jet", label: "Resonant Jet", params: { rate: 0.85, depth: 0.88, feedback: 0.72, mix: 0.65 } },
+  ],
+  flanger: [
+    { id: "glass", label: "Glassy Motion", params: { rate: 0.3, depth: 0.35, feedback: 0.3, mix: 0.3 } },
+    { id: "jet", label: "Jet Sweep", params: { rate: 0.2, depth: 0.75, feedback: 0.72, mix: 0.5 } },
+  ],
+  filter: [
+    { id: "warm-lp", label: "Warm Low-Pass", params: { cutoff: 1400, resonance: 0.25, mix: 1.0 } },
+    { id: "bright-hp", label: "Clean High-Pass", params: { cutoff: 180, resonance: 0.1, mix: 1.0 } },
+  ],
+};
+
+/** Count active modulation routes targeting `fxmod` destinations in `preset`. */
+function countFxModRoutes(preset: PresetDef): number {
+  let count = 0;
+  for (const [key, value] of preset.params) {
+    if (!/^mod\.\d+\.dest$/.test(key)) continue;
+    const text = paramText(value).toLowerCase();
+    if (text.includes("fx") || text.includes("delay") || text.includes("reverb") || text.includes("filter")) {
+      count += 1;
+    }
+  }
+  return count;
 }
 
 export function SynthFxEditor(props: {
@@ -349,6 +421,7 @@ export function SynthFxEditor(props: {
 }) {
   const [newType, setNewType] = createSignal<FxKind>("drive");
   const [drafts, setDrafts] = createSignal<Record<string, number>>({});
+  const [typeChangeNote, setTypeChangeNote] = createSignal<string | null>(null);
   const draftVersions = new Map<string, number>();
   const touchDraft = (key: string) => {
     const next = (draftVersions.get(key) ?? 0) + 1;
@@ -388,6 +461,27 @@ export function SynthFxEditor(props: {
   const setEnabled = async (module: FxModule, enabled: boolean) => {
     if (rackLocked()) return;
     await props.setParams([[`fx.${module.index}.enabled`, enabled ? "1" : "0"]]);
+  };
+  /** Apply a single-module preset or default reset to `fx.<slot>.*` only, leaving oscillators, sibling slots, splits, and assets untouched. */
+  const applyModulePreset = async (module: FxModule, presetId: string) => {
+    if (rackLocked()) return;
+    const updates: [string, string | null][] = [];
+    if (presetId === "__default__") {
+      for (const spec of catalogSpecs(module.kind)) {
+        updates.push([`fx.${module.index}.${spec.key}`, String(spec.fallback)]);
+      }
+    } else {
+      const choice = (MODULE_PRESETS[module.kind] ?? []).find((entry) => entry.id === presetId);
+      if (!choice) return;
+      for (const [field, val] of Object.entries(choice.params)) {
+        updates.push([`fx.${module.index}.${field}`, String(val)]);
+      }
+    }
+    if (updates.length === 0) return;
+    const error = await props.setParams(updates);
+    if (error) props.onError?.(error);
+    draftVersions.clear();
+    setDrafts({});
   };
   const setParam = async (module: FxModule, key: string, next: number) => {
     if (rackLocked()) return;
@@ -453,6 +547,14 @@ export function SynthFxEditor(props: {
           >{i18n.t("synth.ui.fxAdd")}</button>
         </div>
       </header>
+      <Show when={typeChangeNote()}>
+        {(note) => (
+          <div class="synth-fx-mod-warning" role="status" data-fx-mod-warning>
+            <span>{note()}</span>
+            <button type="button" onClick={() => setTypeChangeNote(null)}>×</button>
+          </div>
+        )}
+      </Show>
 
       <Show
         when={modules().length > 0}
@@ -480,12 +582,41 @@ export function SynthFxEditor(props: {
                     value={module.kind}
                     options={FX_TYPES.map((entry) => ({ value: entry.id, label: synthOptionLabel(entry.label) }))}
                     onSelect={(kind) => {
+                      if (kind !== module.kind) {
+                        const modCount = countFxModRoutes(props.preset);
+                        if (modCount > 0) {
+                          setTypeChangeNote(
+                            `Slot ${position() + 1} changed from ${effectLabel(module.kind)} to ${effectLabel(kind)}; verify ${modCount} modulation route(s) that target FX parameters.`,
+                          );
+                        }
+                      }
                       const next = modules().map((entry, index) =>
                         index === position() ? { ...entry, kind, fields: defaultFields(kind) } : entry
                       );
                       void commitRack(next);
                     }}
                   />
+                  <Show when={(MODULE_PRESETS[module.kind]?.length ?? 0) > 0 || catalogSpecs(module.kind).length > 0}>
+                    <Dropdown
+                      label={`Slot ${position() + 1} preset`}
+                      hideLabel
+                      class="synth-fx-module-preset"
+                      disabled={rackLocked()}
+                      value=""
+                      triggerAttrs={{ "data-fx-module-preset": String(module.index) }}
+                      options={[
+                        { value: "", label: i18n.t("device.presets.section") },
+                        ...(MODULE_PRESETS[module.kind] ?? []).map((entry) => ({
+                          value: entry.id,
+                          label: entry.label,
+                        })),
+                        { value: "__default__", label: "Reset module" },
+                      ]}
+                      onSelect={(presetId) => {
+                        if (presetId) void applyModulePreset(module, String(presetId));
+                      }}
+                    />
+                  </Show>
                   <label class="synth-fx-enable">
                     <input
                       type="checkbox"
@@ -526,6 +657,14 @@ export function SynthFxEditor(props: {
                     >×</button>
                   </div>
                 </header>
+      <Show when={typeChangeNote()}>
+        {(note) => (
+          <div class="synth-fx-mod-warning" role="status" data-fx-mod-warning>
+            <span>{note()}</span>
+            <button type="button" onClick={() => setTypeChangeNote(null)}>×</button>
+          </div>
+        )}
+      </Show>
                 <Show when={catalogSpecs(module.kind).length === 0 && fileSpecs(module.kind).length === 0}>
                   <p class="synth-fx-note">{i18n.t("synth.ui.fxNoControls")}</p>
                 </Show>
@@ -594,13 +733,19 @@ export function SynthFxEditor(props: {
                                       type="range"
                                       disabled={rackLocked()}
                                       aria-label={i18n.t("synth.ui.fxParam", { effect: effectLabel(module.kind), param: spec.label })}
-                                      min={spec.min}
-                                      max={spec.max}
-                                      step={spec.step}
-                                      value={current()}
+                                      min={usesLogSlider(spec) ? 0 : spec.min}
+                                      max={usesLogSlider(spec) ? 1 : spec.max}
+                                      step={usesLogSlider(spec) ? 0.001 : spec.step}
+                                      value={usesLogSlider(spec) ? sliderRatioFromValue(spec, current()) : current()}
                                       style={{ "--slider-fill": sliderFillPercent(spec, current()) }}
-                                      onInput={(event) => setDraft(`fx.${key}`, Number(event.currentTarget.value))}
-                                      onChange={(event) => void setParam(module, spec.key, Number(event.currentTarget.value))}
+                                      onInput={(event) => {
+                                        const raw = Number(event.currentTarget.value);
+                                        setDraft(`fx.${key}`, usesLogSlider(spec) ? valueFromSliderRatio(spec, raw) : raw);
+                                      }}
+                                      onChange={(event) => {
+                                        const raw = Number(event.currentTarget.value);
+                                        void setParam(module, spec.key, usesLogSlider(spec) ? valueFromSliderRatio(spec, raw) : raw);
+                                      }}
                                       onDblClick={() => void setParam(module, spec.key, spec.fallback)}
                                     />
                                   }

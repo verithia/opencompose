@@ -37,8 +37,8 @@ use oc_dsp::compander::SINE_CREST_DB;
 use serde_json::{Value, json};
 
 use oc_synth_core::sampler::{
-    AmpEnvelope, LoopMode, OscillatorSlot, SampleRegion, SamplerPatch, VelocityCurve,
-    patch_from_sfz_file, patch_from_sfz_text, resolve_sample_path,
+    LoopMode, OscillatorSlot, SampleRegion, SamplerPatch, VelocityCurve, patch_from_sfz_file,
+    patch_from_sfz_text, resolve_sample_path,
 };
 use oc_synth_core::synth::NoiseSample;
 use oc_synth_core::synth::filter_id::{mode as filter_mode, model as filter_model};
@@ -2511,34 +2511,13 @@ fn sample_layer_patch(
             );
             Some(SamplerPatch {
                 regions: vec![SampleRegion {
-                    sample,
-                    oscillator_slot: None,
-                    lokey: 0,
-                    hikey: 127,
-                    lovel: 0,
-                    hivel: 127,
-                    pitch_keycenter: root_note,
                     loop_start,
                     loop_end,
-                    loop_crossfade: 0.0,
                     loop_mode,
                     offset,
                     end,
-                    tune_cents: 0.0,
-                    gain: 1.0,
-                    amp_veltrack: 100.0,
-                    amp_keytrack: 0.0,
-                    amp_keycenter: 60.0,
-                    pan: 0.0,
-                    seq_position: None,
-                    seq_length: None,
-                    group: None,
-                    off_by: None,
-                    unison: 1,
-                    unison_detune_cents: 0.0,
-                    unison_width: 0.0,
                     pitch_track,
-                    ampeg: AmpEnvelope::default(),
+                    ..SampleRegion::full_keyboard(sample, root_note)
                 }],
                 sfz: None,
                 ..SamplerPatch::default()
@@ -3970,7 +3949,7 @@ fn load_wavetable(
     match path
         .to_str()
         .ok_or_else(|| "resource path is not UTF-8".to_owned())
-        .and_then(CustomWavetable::load_imported)
+        .and_then(CustomWavetable::load_polyphase_aligned)
     {
         Ok(table) => Some(table),
         Err(error) => {
@@ -4110,6 +4089,8 @@ fn collect_rack_modules(
                 RackFilterCutoff::Native
             },
             filter_slope,
+            filter_peak_response: filter_slope
+                .map(|_| oc_synth_fx::FilterPeakResponse::TptResonant),
         };
         // Splitter counts address the preset modules; skipped children shift the
         // branches, so rewrite the counts in imported units.
@@ -4970,7 +4951,7 @@ fn preset_fx_params(
             // The preset has no lookahead output limiter. Native rack modules
             // keep the limiter enabled by default.
             set("limiter", Some(0.0));
-            set("import_gain_range", Some(1.0));
+            set("extended_gain_range", Some(1.0));
             // Crossovers default to the stored 120 Hz / 2.5 kHz pair; a
             // module that stores its own pair overrides them.
             set(
@@ -5423,7 +5404,7 @@ fn preset_fx_params(
             // stopband leakage by 4x relative to LR2 while keeping exact
             // all-pass unity band summation.
             set("slope", Some(2.0));
-            set("import_gain_range", Some(1.0));
+            set("extended_gain_range", Some(1.0));
             // Each band's thresholds apply to its own crossover output.
             set("detector_link", Some(0.0));
             set(
@@ -8562,7 +8543,7 @@ mod tests {
         assert_eq!(fx.param("band2_gain"), Some(3.5));
         assert_eq!(fx.param("limiter"), Some(0.0));
         assert_eq!(patch.fx[1].param("limiter"), Some(0.0));
-        assert_eq!(fx.param("import_gain_range"), Some(1.0));
+        assert_eq!(fx.param("extended_gain_range"), Some(1.0));
         assert_eq!(patch.fx_latency_samples(48_000), 0);
         let mut explicit = patch.clone();
         explicit.fx[0].set_param("limiter", 1.0);

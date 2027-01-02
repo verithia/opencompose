@@ -17,14 +17,18 @@ use super::AudioEffect;
 
 /// STFT size of the resonance suppressor.
 pub const FFT_SIZE: usize = 2048;
+/// Zero-padded linear-convolution FFT size (2x analysis frame prevents circular wrap pre-echo).
+const CONV_FFT_SIZE: usize = 2 * FFT_SIZE;
 /// Samples between STFT frames.
 pub const HOP: usize = 256;
 /// Reported latency: one analysis frame plus one hop of synthesis margin.
 pub const LATENCY: usize = FFT_SIZE + HOP;
+/// Overlap-add ring size covering the full 4095-sample linear convolution plus one hop margin.
+const OLA_LEN: usize = CONV_FFT_SIZE + HOP;
 
 const BINS: usize = FFT_SIZE / 2 + 1;
-/// Sum of `w^2` over the eight overlapping Hann frames.
-const OLA_SUM: f64 = 3.0;
+/// Exact COLA sum of eight 256-hop overlapping Hann analysis windows (`8 * 0.5 = 4.0`).
+const OLA_SUM: f64 = 4.0;
 const MIN_LEVEL: f64 = 1e-30;
 const MIX_FADE_SECONDS: f64 = 0.005;
 /// Log-spaced analysis bands spanning 40 Hz to 16 kHz, as a band-count proxy.
@@ -77,11 +81,16 @@ pub struct Resonance {
     window: Vec<f64>,
     forward: Arc<dyn Fft<f64>>,
     inverse: Arc<dyn Fft<f64>>,
+    conv_forward: Arc<dyn Fft<f64>>,
+    conv_inverse: Arc<dyn Fft<f64>>,
     scratch: Vec<Complex<f64>>,
     spec_l: Vec<Complex<f64>>,
     spec_r: Vec<Complex<f64>>,
+    conv_l: Vec<Complex<f64>>,
+    conv_r: Vec<Complex<f64>>,
     cepstrum: Vec<Complex<f64>>,
     filter: Vec<Complex<f64>>,
+    conv_filter: Vec<Complex<f64>>,
     real: Vec<f64>,
     power: Vec<f64>,
     prefix: Vec<f64>,
@@ -113,9 +122,13 @@ impl Resonance {
         let mut planner = FftPlanner::<f64>::new();
         let forward = planner.plan_fft_forward(FFT_SIZE);
         let inverse = planner.plan_fft_inverse(FFT_SIZE);
+        let conv_forward = planner.plan_fft_forward(CONV_FFT_SIZE);
+        let conv_inverse = planner.plan_fft_inverse(CONV_FFT_SIZE);
         let scratch_len = forward
             .get_inplace_scratch_len()
-            .max(inverse.get_inplace_scratch_len());
+            .max(inverse.get_inplace_scratch_len())
+            .max(conv_forward.get_inplace_scratch_len())
+            .max(conv_inverse.get_inplace_scratch_len());
         let window: Vec<f64> = (0..FFT_SIZE)
             .map(|index| 0.5 - 0.5 * (TAU * index as f64 / FFT_SIZE as f64).cos())
             .collect();
@@ -138,11 +151,16 @@ impl Resonance {
             window,
             forward,
             inverse,
+            conv_forward,
+            conv_inverse,
             scratch: vec![Complex::new(0.0, 0.0); scratch_len],
             spec_l: vec![Complex::new(0.0, 0.0); FFT_SIZE],
             spec_r: vec![Complex::new(0.0, 0.0); FFT_SIZE],
+            conv_l: vec![Complex::new(0.0, 0.0); CONV_FFT_SIZE],
+            conv_r: vec![Complex::new(0.0, 0.0); CONV_FFT_SIZE],
             cepstrum: vec![Complex::new(0.0, 0.0); FFT_SIZE],
             filter: vec![Complex::new(1.0, 0.0); FFT_SIZE],
+            conv_filter: vec![Complex::new(1.0, 0.0); CONV_FFT_SIZE],
             real: vec![0.0; FFT_SIZE],
             power: vec![0.0; BINS],
             prefix: vec![0.0; BINS + 1],
@@ -152,8 +170,8 @@ impl Resonance {
             in_l: vec![0.0; FFT_SIZE],
             in_r: vec![0.0; FFT_SIZE],
             in_write: 0,
-            ola_l: vec![0.0; LATENCY],
-            ola_r: vec![0.0; LATENCY],
+            ola_l: vec![0.0; OLA_LEN],
+            ola_r: vec![0.0; OLA_LEN],
             dry_l: vec![0.0; LATENCY],
             dry_r: vec![0.0; LATENCY],
             dry_pos: 0,
@@ -204,8 +222,11 @@ impl Resonance {
             + (self.scratch.len()
                 + self.spec_l.len()
                 + self.spec_r.len()
+                + self.conv_l.len()
+                + self.conv_r.len()
                 + self.cepstrum.len()
-                + self.filter.len())
+                + self.filter.len()
+                + self.conv_filter.len())
                 * c
     }
 
@@ -286,8 +307,23 @@ impl Resonance {
             let value = self.cepstrum[index];
             let magnitude = value.re.exp();
             let (sin, cos) = value.im.sin_cos();
-            self.filter[index] = Complex::new(magnitude * cos, magnitude * sin);
+            let freq_response = Complex::new(magnitude * cos, magnitude * sin);
+            self.filter[index] = freq_response;
+            self.cepstrum[index] = freq_response;
         }
+        // Convert the minimum-phase response to its causal 2048-tap impulse
+        // response and zero-pad to 4096 points for wrap-free linear convolution.
+        self.inverse
+            .process_with_scratch(&mut self.cepstrum, &mut self.scratch);
+        let inv_n = 1.0 / FFT_SIZE as f64;
+        for index in 0..FFT_SIZE {
+            self.conv_filter[index] = Complex::new(self.cepstrum[index].re * inv_n, 0.0);
+        }
+        for slot in &mut self.conv_filter[FFT_SIZE..CONV_FFT_SIZE] {
+            *slot = Complex::new(0.0, 0.0);
+        }
+        self.conv_forward
+            .process_with_scratch(&mut self.conv_filter, &mut self.scratch);
     }
 
     fn process_frame(&mut self) {
@@ -295,8 +331,16 @@ impl Resonance {
         for index in 0..FFT_SIZE {
             let source = (start + index) % FFT_SIZE;
             let window = self.window[index];
-            self.spec_l[index] = Complex::new(self.in_l[source] * window, 0.0);
-            self.spec_r[index] = Complex::new(self.in_r[source] * window, 0.0);
+            let wl = Complex::new(self.in_l[source] * window, 0.0);
+            let wr = Complex::new(self.in_r[source] * window, 0.0);
+            self.spec_l[index] = wl;
+            self.spec_r[index] = wr;
+            self.conv_l[index] = wl;
+            self.conv_r[index] = wr;
+        }
+        for index in FFT_SIZE..CONV_FFT_SIZE {
+            self.conv_l[index] = Complex::new(0.0, 0.0);
+            self.conv_r[index] = Complex::new(0.0, 0.0);
         }
         self.forward
             .process_with_scratch(&mut self.spec_l, &mut self.scratch);
@@ -352,22 +396,25 @@ impl Resonance {
         self.peak_gr_db = self.peak_gr_db.max(self.last_gr_db);
 
         self.design_filter();
-        for bin in 0..FFT_SIZE {
-            self.spec_l[bin] *= self.filter[bin];
-            self.spec_r[bin] *= self.filter[bin];
+        self.conv_forward
+            .process_with_scratch(&mut self.conv_l, &mut self.scratch);
+        self.conv_forward
+            .process_with_scratch(&mut self.conv_r, &mut self.scratch);
+        for bin in 0..CONV_FFT_SIZE {
+            self.conv_l[bin] *= self.conv_filter[bin];
+            self.conv_r[bin] *= self.conv_filter[bin];
         }
-        self.inverse
-            .process_with_scratch(&mut self.spec_l, &mut self.scratch);
-        self.inverse
-            .process_with_scratch(&mut self.spec_r, &mut self.scratch);
+        self.conv_inverse
+            .process_with_scratch(&mut self.conv_l, &mut self.scratch);
+        self.conv_inverse
+            .process_with_scratch(&mut self.conv_r, &mut self.scratch);
 
-        let scale = 1.0 / (FFT_SIZE as f64 * OLA_SUM);
+        let scale = 1.0 / (CONV_FFT_SIZE as f64 * OLA_SUM);
         let frame_start = self.total - FFT_SIZE;
-        for index in 0..FFT_SIZE {
-            let slot = (frame_start + index) % LATENCY;
-            let window = self.window[index];
-            self.ola_l[slot] += self.spec_l[index].re * scale * window;
-            self.ola_r[slot] += self.spec_r[index].re * scale * window;
+        for index in 0..CONV_FFT_SIZE {
+            let slot = (frame_start + index) % OLA_LEN;
+            self.ola_l[slot] += self.conv_l[index].re * scale;
+            self.ola_r[slot] += self.conv_r[index].re * scale;
         }
     }
 
@@ -382,7 +429,7 @@ impl Resonance {
         if base >= 0 {
             let base = base as usize;
             for index in 0..HOP {
-                let slot = (base + index) % LATENCY;
+                let slot = (base + index) % OLA_LEN;
                 self.out_l[index] = self.ola_l[slot];
                 self.out_r[index] = self.ola_r[slot];
                 self.ola_l[slot] = 0.0;
@@ -495,7 +542,11 @@ impl AudioEffect for Resonance {
     }
 
     fn tail_samples(&self) -> u32 {
-        (LATENCY + FFT_SIZE) as u32
+        if self.delayed() {
+            (LATENCY + FFT_SIZE) as u32
+        } else {
+            0
+        }
     }
 
     fn gain_reduction_db(&self) -> f64 {
@@ -857,6 +908,51 @@ mod tests {
             assert!(output.iter().all(|value| value.abs() <= 2.0));
             assert!(effect.gain_reduction_db() <= MAX_DEPTH_DB);
         }
+    }
+
+    #[test]
+    fn zero_padded_linear_convolution_eliminates_pre_echo_before_a_transient() {
+        // Engage a deep narrow notch via a priming tone, let the input go silent
+        // while a slow release keeps the notch active, then inject a Dirac
+        // impulse. Circular 2048-pt FFT convolution wraps the notch's causal
+        // post-ring into the frames immediately before `impulse_at + LATENCY`;
+        // 4096-pt zero-padded linear convolution keeps pre-arrival frames silent.
+        let prime_frames = RATE as usize / 2;
+        let gap_frames = LATENCY + FFT_SIZE + HOP * 4;
+        let tail_frames = LATENCY + FFT_SIZE;
+        let impulse_at = prime_frames + gap_frames;
+        let total_frames = impulse_at + tail_frames;
+        let mut input = vec![0.0f32; total_frames * 2];
+        let prime = acceptance_signal(prime_frames);
+        input[..prime.len()].copy_from_slice(&prime);
+        input[impulse_at * 2] = 0.9;
+        input[impulse_at * 2 + 1] = 0.9;
+
+        let mut effect = configured();
+        effect.set_param("depth", 24.0);
+        effect.set_param("threshold", THRESHOLD_DB);
+        effect.set_param("attack", 5.0);
+        effect.set_param("release", 1_000.0);
+        effect.process(&mut input, RATE);
+
+        let onset = impulse_at + LATENCY;
+        // Verify the narrow 3 kHz notch remained deeply engaged when the impulse
+        // arrived while the rest of the spectrum passed cleanly.
+        assert!(effect.gain_reduction_db() > 10.0);
+        let mut max_pre_echo = 0.0_f32;
+        for frame in (onset - 512)..onset {
+            max_pre_echo = max_pre_echo.max(input[frame * 2].abs());
+        }
+        assert!(
+            max_pre_echo < 1e-5,
+            "circular wrap pre-echo detected before transient: {max_pre_echo}"
+        );
+        // Verify the impulse arrived at `onset` with causal energy afterward.
+        assert!(
+            input[onset * 2].abs() > 0.5,
+            "expected sharp onset at {onset}, got {}",
+            input[onset * 2]
+        );
     }
 
     fn measure(depth: f64, threshold: f64, selectivity: f64) -> (f64, f64) {

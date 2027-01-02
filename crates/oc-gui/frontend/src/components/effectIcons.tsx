@@ -62,6 +62,8 @@ const GLYPHS: Record<ListedEffectType, GlyphEntry> = {
   DeEsser: { label: EFFECT_LABELS.DeEsser, glyph: path("M8 3 C6 2 4 3 5 4.8 C6 6.3 8 6.2 7 8 C6.2 9.4 4 9 3.5 8.5") },
   // One stream forking into breath and voice
   BreathSplit: { label: EFFECT_LABELS.BreathSplit, glyph: path("M1.2 6 H2.6 C4.8 6 4.8 1.8 7.4 1.8 H10.4 M2.6 6 C4.8 6 4.8 10.2 7.4 10.2 H10.4") },
+  // Low-end plosive burst damped by a shelf
+  Plosive: { label: EFFECT_LABELS.Plosive, glyph: path("M1 8 H2.8 L4.2 2.5 L5.6 9.5 L7 6 H11 M2.5 2 H6") },
   // Three stacked bands
   Multiband: { label: EFFECT_LABELS.Multiband, glyph: path("M1 3 H11 M1 6 H11 M1 9 H11 M4 2 V4 M8 5 V7 M5.5 8 V10") },
   // Slow level ride over the signal

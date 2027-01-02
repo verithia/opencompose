@@ -86,8 +86,8 @@ impl Iron {
             ceiling_amount: 0.0,
             flux_scale: 0.0,
             output_gain: 1.0,
-            dc_coeff: (-TAU * DC_BLOCK_HZ / sample_rate).exp(),
-            flux_decay: (-TAU * FLUX_LEAK_HZ / sample_rate).exp(),
+            dc_coeff: (-TAU * DC_BLOCK_HZ / (sample_rate * 4.0)).exp(),
+            flux_decay: (-TAU * FLUX_LEAK_HZ / (sample_rate * 4.0)).exp(),
         };
         iron.update_drive();
         iron
@@ -107,30 +107,44 @@ impl Iron {
 
 impl AudioEffect for Iron {
     fn process(&mut self, buffer: &mut [f32], _sample_rate: u32) {
-        let dt = 1.0 / self.sample_rate;
+        let dt_4x = 1.0 / (self.sample_rate * 4.0);
         let bypass = self.k <= 0.0;
+        let (k, bias, biased_tanh, ceiling) = self.shaper_values();
+        let dc_coeff = self.dc_coeff;
+        let flux_decay = self.flux_decay;
+        let flux_scale = self.flux_scale;
         for frame in buffer.as_chunks_mut::<2>().0 {
             let input = [frame[0] as f64, frame[1] as f64];
             let dry = [self.dry[0][self.dry_pos], self.dry[1][self.dry_pos]];
             self.dry[0][self.dry_pos] = input[0];
             self.dry[1][self.dry_pos] = input[1];
-            let (k, bias, biased_tanh, ceiling) = self.shaper_values();
+            let dc_x = &mut self.dc_x;
+            let dc_y = &mut self.dc_y;
+            let flux = &mut self.flux;
             let wet = self.oversampler.process(input, |high_rate| {
-                shape(high_rate, k, bias, biased_tanh, ceiling)
+                let shaped = shape(high_rate, k, bias, biased_tanh, ceiling);
+                if bypass {
+                    return high_rate;
+                }
+                let mut out = [0.0; 2];
+                for channel in 0..2 {
+                    let residual = shaped[channel] - high_rate[channel];
+                    let blocked = residual - dc_x[channel] + dc_coeff * dc_y[channel];
+                    dc_x[channel] = residual;
+                    dc_y[channel] = blocked;
+                    let voltage = high_rate[channel] + blocked;
+                    flux[channel] = flux[channel] * flux_decay + voltage * dt_4x;
+                    let degree = (flux[channel] * flux_scale).tanh();
+                    let core = 1.0 - degree * degree;
+                    out[channel] = voltage * core;
+                }
+                out
             });
             for channel in 0..2 {
-                let residual = wet[channel] - dry[channel];
-                let blocked = residual - self.dc_x[channel] + self.dc_coeff * self.dc_y[channel];
-                self.dc_x[channel] = residual;
-                self.dc_y[channel] = blocked;
-                let voltage = dry[channel] + blocked;
-                self.flux[channel] = self.flux[channel] * self.flux_decay + voltage * dt;
-                let degree = (self.flux[channel] * self.flux_scale).tanh();
-                let core = 1.0 - degree * degree;
                 let residual = if bypass {
                     0.0
                 } else {
-                    voltage * core - dry[channel]
+                    wet[channel] - dry[channel]
                 };
                 let high_passed = self.high_pass.process_sample(channel, residual);
                 let band_limited = self.low_pass.process_sample(channel, high_passed);

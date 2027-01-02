@@ -32,10 +32,19 @@ pub(super) fn mixer_index() -> Value {
         .devices
         .iter()
         .map(|device| {
-            json!({
-                "id": device.id, "dsl_id": device.id.replace('-', "_"), "name": device.name,
-                "category": device.category, "parameter_count": device.params.len(),
-            })
+            let mut row = json!({
+                "id": device.id,
+                "dsl_id": device.id.replace('-', "_"),
+                "name": device.name,
+                "category": device.category,
+                "parameter_count": device.params.len(),
+            });
+            if device.id == "exciter" {
+                row["routing_note"] = json!(
+                    "Wet-only air harmonic generator (amount=0 or drive=0 outputs silence); place on a parallel send return to preserve the dry signal."
+                );
+            }
+            row
         })
         .collect();
     json!({"version":catalog.version, "devices":devices, "assets":catalog.assets})

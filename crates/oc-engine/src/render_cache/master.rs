@@ -234,12 +234,16 @@ impl RenderCache {
                 stamps.insert(path, stamp);
             }
             let params = crate::preset::builtin_track_params_untrimmed(lane_project, preset, track);
-            // Imported patches may read sibling assets outside the declared
-            // document. They still require normal instrument preparation.
+            // Imported or state-backed patches may read sibling assets outside
+            // the declared document. They still require normal preparation.
             if params.iter().any(|(name, _)| {
                 matches!(
-                    name.as_str(),
-                    "open_synth_state_file" | "serum_file" | "serum_root"
+                    oc_dsp::schema::synth::classify_project_asset_key(name),
+                    Some(
+                        oc_dsp::schema::synth::SynthAssetKind::NativeStateDocument
+                            | oc_dsp::schema::synth::SynthAssetKind::LinkedPresetFile
+                            | oc_dsp::schema::synth::SynthAssetKind::LinkedContentDirectory
+                    )
                 )
             }) {
                 sampler_files = None;
@@ -263,11 +267,19 @@ impl RenderCache {
             }
             for (name, value) in &params {
                 let resource = match name.as_str() {
-                    "open_synth_state_file" => "OpenSynth state",
-                    "wavetable.file" => "wavetable",
                     "sampler.sfz_file" => "sampler patch",
                     "sampler.sample_file" => "sampler audio",
-                    _ => continue,
+                    other => match oc_dsp::schema::synth::classify_project_asset_key(other) {
+                        Some(oc_dsp::schema::synth::SynthAssetKind::NativeStateDocument) => {
+                            "OpenSynth state"
+                        }
+                        Some(oc_dsp::schema::synth::SynthAssetKind::LinkedPresetFile) => {
+                            "linked synth preset"
+                        }
+                        Some(oc_dsp::schema::synth::SynthAssetKind::AudioFile) => "synth asset",
+                        Some(oc_dsp::schema::synth::SynthAssetKind::LinkedContentDirectory)
+                        | None => continue,
+                    },
                 };
                 let oc_dsl::ast::ParamValue::String(value) = value else {
                     return Err(format!("{resource} must be a path string").into());

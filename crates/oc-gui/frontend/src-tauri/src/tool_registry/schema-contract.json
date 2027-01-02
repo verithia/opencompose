@@ -6941,35 +6941,39 @@
     "name": "devices_catalog"
   },
   {
-    "description": "List mixer insert presets, or choose device builtin.open_synth for paged factory and profile user patch discovery. For OpenSynth, filter by source and query, then pass a listed factory id to get a portable authored preset declaration. User patches return metadata and desktop loading guidance.",
+    "description": "List mixer insert presets or OpenSynth patches with search, tag/source filtering, and paging. Pass an exact id to inspect full parameters (or an OpenSynth authored declaration); omit id for bounded summaries.",
     "inputSchema": {
       "additionalProperties": false,
-      "description": "List mixer insert presets, or choose device builtin.open_synth for paged factory and profile user patch discovery. For OpenSynth, filter by source and query, then pass a listed factory id to get a portable authored preset declaration. User patches return metadata and desktop loading guidance.",
+      "description": "List mixer insert presets or OpenSynth patches with search, tag/source filtering, and paging. Pass an exact id to inspect full parameters (or an OpenSynth authored declaration); omit id for bounded summaries.",
       "properties": {
         "device": {
-          "description": "Optional device id from devices_catalog; omit to list every device",
+          "description": "Optional device id from devices_catalog or builtin.open_synth; omit to search across all mixer devices",
           "type": "string"
         },
         "id": {
-          "description": "OpenSynth only: exact preset id from a listing",
+          "description": "Exact preset id from a listing to fetch full parameters or source",
           "type": "string"
         },
         "limit": {
-          "description": "OpenSynth page length, 1 to 24 (default 12)",
+          "description": "Page length: 1 to 64 for mixer devices (default 24), 1 to 24 for builtin.open_synth (default 12)",
           "minimum": 0.0,
           "type": "integer"
         },
         "offset": {
-          "description": "OpenSynth listing offset from next_offset",
+          "description": "Listing offset from next_offset",
           "minimum": 0.0,
           "type": "integer"
         },
         "query": {
-          "description": "OpenSynth only: case-insensitive name/category search",
+          "description": "Case-insensitive name, category, tag or intent search",
           "type": "string"
         },
         "source": {
-          "description": "OpenSynth only: factory, user or all (default all)",
+          "description": "Filter by preset origin: factory, user or all (default all)",
+          "type": "string"
+        },
+        "tag": {
+          "description": "Role or character tag filter (e.g. vocal, plate, send, warm)",
           "type": "string"
         }
       },
@@ -6979,10 +6983,10 @@
     "name": "device_presets_list"
   },
   {
-    "description": "Apply a device preset to the effect insert at index on target, as one undo entry. The preset must belong to the device the insert holds: a preset for another device is refused with the same sentence the apply_device_preset command returns. An unknown preset id is refused by name. Use device_presets_list for ids and devices_catalog for the insert's device.",
+    "description": "Apply a device preset to the effect insert at index on target, as one undo entry. The preset must belong to the device the insert holds: a preset for another device is refused with the same sentence the apply_device_preset command returns. Set lock_mix true on 100% wet send returns to keep existing wet/dry controls untouched. An unknown preset id is refused by name. Use device_presets_list for ids and devices_catalog for the insert's device.",
     "inputSchema": {
       "additionalProperties": false,
-      "description": "Apply a device preset to the effect insert at index on target, as one undo entry. The preset must belong to the device the insert holds: a preset for another device is refused with the same sentence the apply_device_preset command returns. An unknown preset id is refused by name. Use device_presets_list for ids and devices_catalog for the insert's device.",
+      "description": "Apply a device preset to the effect insert at index on target, as one undo entry. The preset must belong to the device the insert holds: a preset for another device is refused with the same sentence the apply_device_preset command returns. Set lock_mix true on 100% wet send returns to keep existing wet/dry controls untouched. An unknown preset id is refused by name. Use device_presets_list for ids and devices_catalog for the insert's device.",
       "properties": {
         "device": {
           "description": "Device id the effect insert holds; a preset for another device is refused",
@@ -7000,6 +7004,10 @@
         "id": {
           "description": "Preset id from device_presets_list",
           "type": "string"
+        },
+        "lock_mix": {
+          "description": "When true, preserve existing wet/dry balance (mix, dry_gain, wet_gain) on the insert",
+          "type": "boolean"
         },
         "target": {
           "description": "track:N | bus:name | master | preset:name",

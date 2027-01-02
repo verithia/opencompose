@@ -1,7 +1,7 @@
 //! Coupled passive EQ: one low corner shared by a bell boost and a shelf cut.
 
 use super::AudioEffect;
-use super::biquad::{BiquadFilter, FilterType};
+use super::biquad::{BiquadFilter, EQ_RATE_CEILING, FilterType};
 
 const LOW_BOOST_Q: f64 = 1.0;
 const LOW_CUT_Q: f64 = 0.7;
@@ -55,19 +55,16 @@ pub struct PassiveEq {
 impl PassiveEq {
     /// Prepare the processor at the given sample rate.
     pub fn new(sample_rate: u32) -> Self {
+        let band = |shape, hz, q| {
+            BiquadFilter::with_rate_ceiling(shape, hz, q, 0.0, sample_rate, EQ_RATE_CEILING)
+        };
         Self {
-            low_boost: BiquadFilter::new(FilterType::Peak, 100.0, LOW_BOOST_Q, 0.0, sample_rate),
-            low_cut: BiquadFilter::new(FilterType::LowShelf, 100.0, LOW_CUT_Q, 0.0, sample_rate),
-            high_boost: BiquadFilter::new(FilterType::Peak, 8_000.0, 1.0, 0.0, sample_rate),
-            high_cut: BiquadFilter::new(
-                FilterType::HighShelf,
-                10_000.0,
-                HIGH_CUT_Q,
-                0.0,
-                sample_rate,
-            ),
-            tilt: BiquadFilter::new(FilterType::TiltShelf, TILT_PIVOT_HZ, 1.0, 0.0, sample_rate),
-            air: BiquadFilter::new(FilterType::HighShelf, 10_000.0, AIR_Q, 0.0, sample_rate),
+            low_boost: band(FilterType::Peak, 100.0, LOW_BOOST_Q),
+            low_cut: band(FilterType::LowShelf, 100.0, LOW_CUT_Q),
+            high_boost: band(FilterType::Peak, 8_000.0, 1.0),
+            high_cut: band(FilterType::HighShelf, 10_000.0, HIGH_CUT_Q),
+            tilt: band(FilterType::TiltShelf, TILT_PIVOT_HZ, 1.0),
+            air: band(FilterType::HighShelf, 10_000.0, AIR_Q),
             low_freq: 100.0,
             low_boost_db: 0.0,
             low_cut_db: 0.0,
@@ -390,6 +387,18 @@ mod tests {
             difference == 0.0,
             "block size changed the output by {difference}"
         );
+    }
+
+    #[test]
+    fn high_cut_reaches_20_khz_at_44100_hz() {
+        let mut eq = PassiveEq::new(44_100);
+        eq.set_param("high_cut_freq", 20_000.0);
+        eq.set_param("high_cut", 6.0);
+        assert_eq!(eq.high_cut.params().0, 20_000.0);
+        let mut impulse = [0.0f32; 256];
+        impulse[0] = 1.0;
+        eq.process(&mut impulse, 44_100);
+        assert!(impulse.iter().all(|s| s.is_finite()));
     }
 
     #[test]

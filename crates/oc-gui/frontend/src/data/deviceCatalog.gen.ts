@@ -5891,7 +5891,7 @@ export const DEVICE_CATALOG: DevicesCatalog = {
         {
           "id": "detune",
           "name": "Detune (cents)",
-          "unit": "none",
+          "unit": "ct",
           "min": 0.0,
           "max": 20.0,
           "default": 0.0,

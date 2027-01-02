@@ -14,3 +14,6 @@ mod sampler_release;
 
 #[path = "granular_safety.rs"]
 mod granular_safety;
+
+#[path = "native_isolation.rs"]
+mod native_isolation;

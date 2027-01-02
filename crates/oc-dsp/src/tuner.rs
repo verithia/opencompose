@@ -760,6 +760,7 @@ pub struct Tuner {
     detect_counter: usize,
 
     delay: usize,
+    longest_period: usize,
     period: f64,
     correction: f64,
     ratio: f64,
@@ -796,8 +797,10 @@ impl Tuner {
         let detector_low = YinDetector::new(detector_rate, LOW_WINDOW_S, LOW_MIN_F0);
         let detect_hop = ((sample_rate as f64 * DETECT_HOP_S).round() as usize).max(1);
         let delay = ((sample_rate as f64 * FULL_DELAY_MS * 0.001).round() as usize).max(2);
-        let dry_len = (delay + 2).next_power_of_two();
         let longest_period = (sample_rate as f64 / 75.0).ceil() as usize + 2;
+        // Grain reads reach up to `delay + radius` (plus anchor snap back) into
+        // the dry ring, so reserve room for two full lowest-f0 periods past `delay`.
+        let dry_len = (delay + 2 * longest_period + 8).next_power_of_two();
         let smooth_len = (2 * longest_period + 8).next_power_of_two();
         let acc_len = (delay + longest_period + 8).next_power_of_two();
         let voiced_coeff = 1.0 - (-1.0 / (VOICED_TAU_S * sample_rate as f64)).exp();
@@ -820,6 +823,7 @@ impl Tuner {
             detect_hop,
             detect_counter: 0,
             delay,
+            longest_period,
             period: 0.0,
             correction: 0.0,
             ratio: 1.0,
@@ -1248,6 +1252,14 @@ impl AudioEffect for Tuner {
     fn latency_samples(&self) -> u32 {
         if self.latency_reserved || self.active() {
             self.delay as u32
+        } else {
+            0
+        }
+    }
+
+    fn tail_samples(&self) -> u32 {
+        if self.latency_reserved || self.active() {
+            (self.delay + self.longest_period) as u32
         } else {
             0
         }
@@ -2131,5 +2143,40 @@ mod tests {
                 (period.round() as usize).max(2)
             );
         }
+    }
+
+    #[test]
+    fn low_85_hz_pitch_does_not_overwrite_its_own_dry_grain_ring() {
+        let mut tuner = Tuner::new(RATE);
+        tuner.set_param("amount", 1.0);
+        tuner.set_param("retune", 5.0);
+        // Reserve room for at least `delay + 2 * longest_period` so an 80-110 Hz
+        // voice never wraps around the dry ring when scheduling grains.
+        assert!(
+            tuner.dry_l.len() >= tuner.delay + 2 * tuner.longest_period,
+            "dry ring {} too short for delay {} + 2*period {}",
+            tuner.dry_l.len(),
+            tuner.delay,
+            tuner.longest_period
+        );
+        assert!(tuner.tail_samples() >= tuner.latency_samples());
+        // 85.0 Hz is 46 cents flat of F2 (~87.31 Hz); tuner must track and
+        // resynthesize cleanly without NaN, spikes, or ring-wrap corruption.
+        let mono = tone(85.0, 0.3, 1.5, RATE);
+        let mut stereo: Vec<f32> = mono.iter().flat_map(|&s| [s as f32, s as f32]).collect();
+        tuner.process(&mut stereo, RATE);
+        assert!(stereo.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+        let tail_mono: Vec<f64> = stereo[RATE as usize..]
+            .chunks_exact(2)
+            .map(|f| f64::from(f[0]))
+            .collect();
+        let track = detect_track(&tail_mono, RATE);
+        assert!(!track.is_empty());
+        let median_f0 = track[track.len() / 2].0;
+        let f2_hz = 87.307_058;
+        assert!(
+            cents(median_f0, f2_hz).abs() < 20.0,
+            "expected 85 Hz input pulled near F2 ({f2_hz:.2} Hz), got {median_f0:.2} Hz"
+        );
     }
 }

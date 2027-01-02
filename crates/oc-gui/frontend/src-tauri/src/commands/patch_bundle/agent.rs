@@ -194,7 +194,7 @@ pub(crate) fn import_bundle_for_agent(
             name,
             Some(&imported.name),
             params,
-            imported.effects,
+            Some(imported.effects),
         )?;
         oc_dsl::validate(&candidate)
             .map_err(|errors| super::super::shared::validation_text(&errors))?;

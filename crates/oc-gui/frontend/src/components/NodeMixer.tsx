@@ -134,6 +134,8 @@ export function NodeMixer(props: { nodeId: string }) {
     if (target === null) return;
     event.preventDefault();
     stopFaderDrag?.();
+    const initialDb = volumeDb();
+    const owner = store.parameterRequestOwner();
     beginUndoGesture("mixer_levels");
 
     const dbAt = (clientY: number) => {
@@ -157,11 +159,20 @@ export function NodeMixer(props: { nodeId: string }) {
       queue = queue.then(() => api.updateMixerTouch(target, db)).catch(() => undefined);
     };
     const onMove = (moveEvent: MouseEvent) => {
+      if (!owner()) { finish(true); return; }
       pending = dbAt(moveEvent.clientY);
       setFaderDraft(pending);
       if (frame === null) frame = requestAnimationFrame(flush);
     };
-    const finish = () => {
+    const onKeyDown = (keyEvent: KeyboardEvent) => {
+      if (keyEvent.key === "Escape") {
+        keyEvent.preventDefault();
+        finish(true);
+      }
+    };
+    const onUp = () => finish(false);
+    const onCancel = () => finish(true);
+    const finish = (canceled: boolean) => {
       if (finished) return;
       finished = true;
       if (frame !== null) {
@@ -169,15 +180,21 @@ export function NodeMixer(props: { nodeId: string }) {
         frame = null;
       }
       document.removeEventListener("mousemove", onMove);
-      document.removeEventListener("mouseup", finish);
-      window.removeEventListener("blur", finish);
-      document.removeEventListener("pointercancel", finish);
+      document.removeEventListener("mouseup", onUp);
+      window.removeEventListener("blur", onCancel);
+      document.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("keydown", onKeyDown, true);
       stopFaderDrag = null;
       const db = pending;
+      const commit = !canceled && owner();
       void queue
         .then(async () => {
-          if (target === "master") await store.updateMasterVolume(db);
-          else if (index !== null) await store.updateTrackMix(index, db, undefined);
+          if (commit) {
+            if (target === "master") await store.updateMasterVolume(db);
+            else if (index !== null) await store.updateTrackMix(index, db, undefined);
+          } else {
+            await api.updateMixerTouch(target, initialDb).catch(() => undefined);
+          }
         })
         .finally(() => {
           setFaderDraft(null);
@@ -185,11 +202,12 @@ export function NodeMixer(props: { nodeId: string }) {
         });
     };
 
-    stopFaderDrag = finish;
+    stopFaderDrag = () => finish(true);
     document.addEventListener("mousemove", onMove);
-    document.addEventListener("mouseup", finish);
-    window.addEventListener("blur", finish);
-    document.addEventListener("pointercancel", finish);
+    document.addEventListener("mouseup", onUp);
+    window.addEventListener("blur", onCancel);
+    document.addEventListener("pointercancel", onCancel);
+    window.addEventListener("keydown", onKeyDown, true);
   };
 
   // The readout is planned per selected track, so a stale response never wins.
