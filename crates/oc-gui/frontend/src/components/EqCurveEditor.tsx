@@ -10,7 +10,7 @@ import { findParam } from "../devices/catalog";
 import { readEffectParam, toParamString } from "../devices/params";
 import { store } from "../stores/project";
 import { i18n } from "../stores/i18n";
-import { withParameterTarget, type ParameterRequestOwner } from "../stores/parameterAdmission";
+import type { ParameterRequestOwner } from "../stores/parameterAdmission";
 
 const VIEW_WIDTH = 280;
 const VIEW_HEIGHT = 110;
@@ -59,12 +59,11 @@ export function EqCurveEditor(props: {
   let cancelDrag: (() => void) | null = null;
   onCleanup(() => { disposed = true; cancelDrag?.(); });
   function captureTarget(): ParameterRequestOwner {
-    const owner = store.parameterRequestOwner();
     const target = props.target;
     const index = props.index;
     const device = props.device.id;
     const effect = JSON.stringify(props.effect.effect_type);
-    return withParameterTarget(owner, () => !disposed && props.target === target && props.index === index
+    return store.effectRequestOwner(() => !disposed && props.target === target && props.index === index
       && props.device.id === device && JSON.stringify(props.effect.effect_type) === effect);
   }
   const [draft, setDraft] = createSignal<BandDraft | null>(null);

@@ -97,6 +97,19 @@ pub(super) fn bind(key: &mut String) -> bool {
     true
 }
 
+/// Resolve any explicit `fx.count` cap declared on an OpenSynth preset.
+pub(super) fn resolve_fx_count(params: &[(ParameterIdentity, Value)]) -> Option<usize> {
+    params
+        .iter()
+        .rev()
+        .find(|(parameter, _)| parameter.canonical_text() == "fx.count")
+        .and_then(|(_, value)| {
+            let control = SynthControl::new("fx.count")?;
+            control.native(value)
+        })
+        .map(|n| (n.round().max(0.0) as usize).min(16))
+}
+
 /// Resolve the active FX module type declared on each rack slot `fx.1..=16.type`.
 pub(super) fn resolve_fx_slot_types(
     params: &[(ParameterIdentity, Value)],
@@ -195,19 +208,23 @@ impl SynthControl {
 
     /// Validate `fx.<slot>.<field>` assignments that `for_preset_param` does
     /// not cover directly (string fields like `ir_file`, unknown fields on an
-    /// inline-typed slot, or deferred fields on a state/file-backed preset).
-    /// Returns `Some(expected)` when the assignment is invalid.
+    /// inline-typed slot, untyped inline slots, or deferred fields on a
+    /// state/file-backed preset). Returns `Some(expected)` when invalid.
     pub fn invalid_fx_assignment(
         key: &str,
         value: &Value,
         fx_slots: &[Option<&'static synth::FxTypeSpec>; 16],
+        fx_count: Option<usize>,
         declares_synth_patch: bool,
     ) -> Option<String> {
         let (slot, field) = synth::parse_fx_key(key)?;
-        if matches!(field, "type" | "enabled") || synth::is_raw_imported_fx_field(field) {
+        if matches!(field, "type" | "enabled") {
             return None;
         }
         if let Some(fx_type) = fx_slots.get(slot.checked_sub(1)?).copied().flatten() {
+            if synth::is_raw_imported_fx_field(field) {
+                return None;
+            }
             let Some(spec) = synth::find_fx_param(fx_type.id, field) else {
                 return Some(format!("a parameter defined on FX type '{}'", fx_type.id));
             };
@@ -217,11 +234,19 @@ impl SynthControl {
             return None;
         }
         if declares_synth_patch {
+            if synth::is_raw_imported_fx_field(field) {
+                return None;
+            }
             match Self::accepts_deferred_fx_assignment(key, value, fx_slots) {
                 Some(true) => return None,
                 Some(false) => return Some(Self::deferred_fx_expectation(key)),
                 None => return Some("a known OpenSynth FX parameter".to_owned()),
             }
+        }
+        // On inline-only presets (no external patch state), an override within
+        // the active rack must have a matching `fx.<slot>.type` declaration.
+        if slot <= fx_count.unwrap_or(16) {
+            return Some(format!("an active FX module declared via fx.{slot}.type"));
         }
         None
     }
@@ -353,23 +378,7 @@ impl SynthControl {
                     {
                         return Some(fx.index as f64);
                     }
-                    let mut exact = self
-                        .options
-                        .iter()
-                        .filter(|o| o.label.eq_ignore_ascii_case(label));
-                    if let Some(first) = exact.next() {
-                        return exact.next().is_none().then_some(first.id as f64);
-                    }
-                    let normalize = |text: &str| {
-                        text.chars()
-                            .filter(|ch| !matches!(ch, ' ' | '_' | '-'))
-                            .map(|ch| ch.to_ascii_lowercase())
-                            .collect::<String>()
-                    };
-                    let needle = normalize(label);
-                    let mut fuzzy = self.options.iter().filter(|o| normalize(o.label) == needle);
-                    let first = fuzzy.next()?;
-                    fuzzy.next().is_none().then_some(first.id as f64)
+                    synth::match_enum_label(self.options, label).map(|id| id as f64)
                 })?
             }
             (SynthUnit::Percent, Value::Level(Level::Percent(n))) => *n,

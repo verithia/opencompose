@@ -1,5 +1,5 @@
 import { createParameterGesture } from "../utils/parameterGesture";
-import { withParameterTarget, type ParameterRequestOwner } from "../stores/parameterAdmission";
+import type { ParameterRequestOwner } from "../stores/parameterAdmission";
 /**
  * Generic, schema-driven device panel with special EQ, dynamics, and time
  * views layered on top. Every edit goes through the shared effect-param store.
@@ -354,7 +354,9 @@ function DevicePresetRow(props: {
     setFailure(null);
     try {
       const snap = await store.applyDevicePreset(id, props.target, props.index, deviceId());
-      const effect = ownerEffects(snap.project, props.target)?.[props.index];
+      const effect = store.authored()
+        ? props.effect
+        : ownerEffects(snap.project, props.target)?.[props.index];
       setApplied(effect ? paramKey(effect.params) : null);
       setSelected(id);
     } catch (error) {
@@ -559,19 +561,13 @@ function ParamControl(props: {
     const type = JSON.stringify(props.effect.effect_type);
     const sameTarget = () => !disposed && props.target === target && props.index === index
       && props.param.id === parameter && JSON.stringify(props.effect.effect_type) === type;
-    if (store.authored()) {
-      const generation = store.documentIdentity().generation;
-      const owns = () => Boolean(store.authored())
-        && store.documentIdentity().generation === generation
-        && sameTarget();
-      return Object.assign(owns, {
-        expectedStamp: null,
-        requireStamp: () => { throw new Error(i18n.t("synth.ui.ownerChanged")); },
-      });
-    }
-    const ownsDocument = store.parameterRequestOwner();
-    return withParameterTarget(ownsDocument, sameTarget);
+    return store.effectRequestOwner(sameTarget);
   }
+  createEffect(on(
+    () => [props.target, props.index, props.param.id, JSON.stringify(props.effect.effect_type), store.documentIdentity().generation],
+    () => setDraft(null),
+    { defer: true },
+  ));
 
   /** Bar numerator a sampled quarter is read against. */
   const writeNumerator = () => Math.max(1, store.project.properties.time_signature.numerator);
@@ -1499,18 +1495,7 @@ function TimeViz(props: {
     const sameMixTarget = () => !disposed
       && props.target === target && props.index === index && props.device.id === device
       && JSON.stringify(props.effect.effect_type) === type;
-    const owner: ParameterRequestOwner = store.authored()
-      ? (() => {
-          const generation = store.documentIdentity().generation;
-          const owns = () => Boolean(store.authored())
-            && store.documentIdentity().generation === generation
-            && sameMixTarget();
-          return Object.assign(owns, {
-            expectedStamp: null,
-            requireStamp: () => { throw new Error(i18n.t("synth.ui.ownerChanged")); },
-          });
-        })()
-      : withParameterTarget(store.parameterRequestOwner(), sameMixTarget);
+    const owner = store.effectRequestOwner(sameMixTarget);
     latestMixOwner = owner;
     return (next: number) => {
       if (!definition || !owner()) {
@@ -1531,6 +1516,11 @@ function TimeViz(props: {
     quarter: () => store.transport().position_beats,
   });
   onCleanup(() => { disposed = true; mixGesture.dispose(); });
+  createEffect(on(
+    () => [props.target, props.index, props.device.id, JSON.stringify(props.effect.effect_type), store.documentIdentity().generation],
+    () => setMixDraft(null),
+    { defer: true },
+  ));
   const mixKeyDown = (event: KeyboardEvent) => {
     if (event.key === "Escape") { mixGesture.interrupt(); return; }
     const current = shownMix();

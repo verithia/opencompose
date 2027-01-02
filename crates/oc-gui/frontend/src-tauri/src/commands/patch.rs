@@ -7,7 +7,7 @@
 //! name) and is never used for resolution.
 
 use oc_dsl::ast;
-use oc_engine::preset::library::{PresetPreferences, sort_for_browser, unix_now};
+use oc_engine::preset::library::{LibraryScan, PresetPreferences, sort_for_browser, unix_now};
 use oc_engine::preset::{LibraryEntry, PresetCategory, PresetLibrary, SaveOutcome, SoundPreset};
 use serde::Serialize;
 use tauri::{Manager, State};
@@ -103,12 +103,14 @@ pub(crate) fn rename_preset_inner(
     Ok(snapshot(inner))
 }
 
-/// List user-library presets.
+/// List user-library presets without blocking the main thread or holding
+/// `AppState` across disk scans.
 #[tauri::command]
-pub fn list_library_patches(state: State<AppState>) -> Result<LibraryListing, String> {
-    let mut inner = state.lock_inner();
-    inner.presets.reload_library();
-    Ok(listing(false))
+pub async fn list_library_patches(state: State<'_, AppState>) -> Result<LibraryListing, String> {
+    let scan = run_blocking(|| Ok(preset_library().scan())).await?;
+    let result = listing_from_scan(&scan, false);
+    state.lock_inner().presets.apply_library_scan(scan);
+    Ok(result)
 }
 
 /// Save a project preset into the user library.
@@ -144,25 +146,31 @@ pub async fn save_patch_to_library(
             root.as_deref(),
             overwrite.unwrap_or(false),
         )?;
+        let scan = preset_library().scan();
+        let result = listing_from_scan(&scan, outcome == SaveOutcome::Replaced);
         let state = app.state::<AppState>();
-        state.lock_inner().presets.reload_library();
-        Ok(listing(outcome == SaveOutcome::Replaced))
+        state.lock_inner().presets.apply_library_scan(scan);
+        Ok(result)
     })
     .await
 }
 
-/// Remove a user-library preset.
+/// Remove a user-library preset off the main thread and off `AppState`.
 #[tauri::command]
-pub fn remove_library_patch(
+pub async fn remove_library_patch(
     name: String,
-    state: State<AppState>,
+    state: State<'_, AppState>,
 ) -> Result<LibraryListing, String> {
-    let mut inner = state.lock_inner();
-    if !preset_library().remove(&name)? {
-        return Err(format!("Library patch '{name}' not found"));
-    }
-    inner.presets.reload_library();
-    Ok(listing(false))
+    let scan = run_blocking(move || {
+        if !preset_library().remove(&name)? {
+            return Err(format!("Library patch '{name}' not found"));
+        }
+        Ok(preset_library().scan())
+    })
+    .await?;
+    let result = listing_from_scan(&scan, false);
+    state.lock_inner().presets.apply_library_scan(scan);
+    Ok(result)
 }
 
 /// Create `new_name` as an independent copy of `name`. With `reassign`, every
@@ -375,17 +383,16 @@ fn sound_preset(
     })
 }
 
-fn listing(replaced: bool) -> LibraryListing {
-    let scan = preset_library().scan();
+fn listing_from_scan(scan: &LibraryScan, replaced: bool) -> LibraryListing {
     let mut patches: Vec<LibraryEntry> = scan
         .presets
         .iter()
-        .map(|preset| LibraryEntry::from_scan(preset, &scan))
+        .map(|preset| LibraryEntry::from_scan(preset, scan))
         .collect();
     sort_for_browser(&mut patches);
     LibraryListing {
         patches,
-        warnings: scan.warnings,
+        warnings: scan.warnings.clone(),
         replaced,
     }
 }
@@ -421,25 +428,28 @@ pub(crate) fn preset_preferences() -> PresetPreferences {
 /// Factory patches have no file of their own; their favourite and last-used
 /// stamps live in `~/.opencompose/preferences.json` keyed by `factory:<name>`.
 #[tauri::command]
-pub fn list_patch_preferences() -> PresetPreferences {
-    preset_preferences().load()
+pub async fn list_patch_preferences() -> Result<PresetPreferences, String> {
+    run_blocking(|| Ok(preset_preferences().load())).await
 }
 
 /// Toggle one row's favourite flag. `tier` is `user` for library files and
 /// anything else for factory rows. Returns whether the row still exists.
 #[tauri::command]
-pub fn set_patch_favorite(
+pub async fn set_patch_favorite(
     name: String,
     tier: Option<String>,
     favorite: bool,
 ) -> Result<bool, String> {
-    if tier.as_deref() == Some("user") {
-        return preset_library().set_favorite(name.trim(), favorite);
-    }
-    let mut preferences = preset_preferences().load();
-    preferences.set_factory_favorite(name.trim(), favorite);
-    preferences.save()?;
-    Ok(true)
+    run_blocking(move || {
+        if tier.as_deref() == Some("user") {
+            return preset_library().set_favorite(name.trim(), favorite);
+        }
+        let mut preferences = preset_preferences().load();
+        preferences.set_factory_favorite(name.trim(), favorite);
+        preferences.save()?;
+        Ok(true)
+    })
+    .await
 }
 
 /// Record that a patch was actually loaded. Auditioning never reaches this.

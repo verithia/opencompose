@@ -703,5 +703,86 @@ describe("authored OpenSynth parameter edits", () => {
     expect(kickGain && "Db" in kickGain ? kickGain.Db : NaN).toBeCloseTo(20 * Math.log10(0.5), 4);
     expect(kit.params).toContainEqual(["pad.kick.decay", { Time: 0.25 }]);
     expect(kit.params).toContainEqual(["pad.ghost.gain", { Db: -120 }]);
+
+    // Implicit `source: builtin` without `plugin:` defaults to OpenSynth, and
+    // `Semitones` values convert cleanly to `Cents` (* 100).
+    const implicit = authoredPresetToDef({
+      name: "Implicit",
+      source: { Device: { kind: "Builtin", plugin: null } },
+      params: [[{ SchemaPath: ["osc", "a", "detune"] }, { Semitones: 0.5 }]],
+      effects: [],
+    });
+    expect(implicit.plugin).toBe("builtin.open_synth");
+    expect(implicit.params).toContainEqual(["osc.a.detune", { Cents: 50 }]);
+  });
+
+  it("defers inherited FX inspection to the FX tab, skips re-inspect on scalar edits/undo, and honors sparse slots and fx.count", async () => {
+    const baseImpl = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === "inspect_synth_fx_rack") {
+        return [
+          { index: 1, kind: "delay", enabled: true, params: [["time", { Number: 0.25 }], ["feedback", { Number: 0.45 }]] },
+          { index: 3, kind: "reverb", enabled: true, params: [["mix", { Number: 0.3 }]] },
+        ];
+      }
+      return baseImpl(command, args);
+    });
+
+    authoredSnapshot = makeAuthoredPreset([
+      ["open_synth_state_file", { String: "delay.json" }],
+      ["fx.3.type", { String: "verb" }],
+    ]);
+    await store.initProject();
+    mountAuthored();
+
+    // 1. On SOUND tab, no FX rack inspection is issued.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(calls("inspect_synth_fx_rack")).toHaveLength(0);
+
+    // 2. Switching to FX tab inspects once and maps sparse slot index 3 to `fx.3.*`.
+    fireEvent.click(screen.getByRole("button", { name: "FX" }));
+    await vi.waitFor(() => expect(calls("inspect_synth_fx_rack")).toHaveLength(1));
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-param="fx.1.time"] output')?.textContent).toContain("0.25");
+      expect(document.querySelector('[data-param="fx.3.mix"] output')?.textContent).toContain("30");
+    });
+
+    // 3. Scalar edit on `fx.1.time` updates display immediately with 0 extra inspections,
+    //    and undoing reverts to the base 0.25 s with 0 extra inspections.
+    const nextSnapshot = applyAuthoredParams([["fx.1.time", "0.375s"]]);
+    store.applyAiSnapshot(nextSnapshot);
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-param="fx.1.time"] output')?.textContent).toContain("0.375");
+    });
+    expect(calls("inspect_synth_fx_rack")).toHaveLength(1);
+
+    const undoneSnapshot = applyAuthoredParams([["fx.1.time", null]]);
+    store.applyAiSnapshot(undoneSnapshot);
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-param="fx.1.time"] output')?.textContent).toContain("0.25");
+    });
+    expect(calls("inspect_synth_fx_rack")).toHaveLength(1);
+  });
+
+  it("honors fx.count: 0 and resolves FX type aliases and numeric strings", async () => {
+    authoredSnapshot = makeAuthoredPreset([
+      ["fx.count", { Number: 0 }],
+      ["fx.1.mix", { Percentage: 50 }],
+    ]);
+    await store.initProject();
+    mountAuthored();
+    fireEvent.click(screen.getByRole("button", { name: "FX" }));
+    expect(document.querySelectorAll(".synth-fx-module")).toHaveLength(0);
+
+    // Updating to alias/numeric `fx.1.type: "echo"` and `fx.2.type: "4"` renders both slots.
+    const updated = applyAuthoredParams([
+      ["fx.count", "2"],
+      ["fx.1.type", "\"echo\""],
+      ["fx.2.type", "\"4\""],
+    ]);
+    store.applyAiSnapshot(updated);
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll(".synth-fx-module")).toHaveLength(2);
+    });
   });
 });

@@ -14,14 +14,37 @@ const MAX_TRACES = 8;
 const MAX_POINTS = 256;
 const TAU = Math.PI * 2;
 
-/** Every stored patch value with live slider drafts layered on top. */
+/** Parameters that never affect isolated oscillator waveform preview. */
+function isIgnoredPreviewKey(key: string): boolean {
+  return key === "fx.count"
+    || key.startsWith("fx.")
+    || key.startsWith("fxmod.")
+    || key.startsWith("filter.")
+    || key.startsWith("filter2.")
+    || key.startsWith("filter_env.")
+    || key.startsWith("amp.")
+    || key.startsWith("sub.")
+    || key.startsWith("noise.")
+    || key.startsWith("ring.")
+    || key.startsWith("output.")
+    || key.startsWith("mpe.")
+    || key === "voice.glide"
+    || key === "tuning.transpose"
+    || key === "tuning.fine";
+}
+
+/** Stored oscillator-relevant patch values with live slider drafts layered on top. */
 export function previewParams(
   preset: PresetDef,
   drafts: Record<string, number>,
 ): [string, string | null][] {
   const merged = new Map<string, string | null>();
-  for (const [key, value] of preset.params) merged.set(key, paramValueToRawString(value));
-  for (const [key, value] of Object.entries(drafts)) merged.set(key, String(value));
+  for (const [key, value] of preset.params) {
+    if (!isIgnoredPreviewKey(key)) merged.set(key, paramValueToRawString(value));
+  }
+  for (const [key, value] of Object.entries(drafts)) {
+    if (!isIgnoredPreviewKey(key)) merged.set(key, String(value));
+  }
   return [...merged];
 }
 
@@ -145,6 +168,9 @@ export function SynthWaveDisplay(props: {
 
   createEffect(() => {
     key();
+    // Invalidate any in-flight preview reply immediately so an earlier request
+    // cannot render stale samples or flash static after parameters changed.
+    generation += 1;
     if (disposed) return;
     if (timer !== undefined) window.clearTimeout(timer);
     timer = window.setTimeout(() => {

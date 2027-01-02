@@ -79,10 +79,26 @@ pub fn anchor_project_patch_assets(
 ) -> Result<(), String> {
     let mut anchored = Vec::new();
     let mut targets: Vec<(usize, &str)> = Vec::new();
+    let has_serum_file = params.iter().any(|(name, _)| name == "serum_file");
     for key in PROJECT_ASSET_KEYS {
+        // Match `load_patch_assets`: ignore orphan `serum_root` when no
+        // `serum_file` is present, and resolve `wavetable.file` /
+        // `osc.a.wavetable_file` as one combined last-assignment slot.
+        if matches!(key, "wavetable.file" | "osc.a.wavetable_file") {
+            continue;
+        }
+        if key == "serum_root" && !has_serum_file {
+            continue;
+        }
         if let Some(index) = params.iter().rposition(|(name, _)| name == key) {
             targets.push((index, key));
         }
+    }
+    if let Some(index) = params
+        .iter()
+        .rposition(|(name, _)| matches!(name.as_str(), "wavetable.file" | "osc.a.wavetable_file"))
+    {
+        targets.push((index, "osc.a.wavetable_file"));
     }
     for slot in 0..oc_synth_core::synth::fx::MAX_SYNTH_FX {
         if let Some(index) = params
@@ -121,12 +137,30 @@ pub fn anchor_project_patch_assets(
 
 /// A legacy library patch can lack the project directory for one of its paths.
 pub fn has_relative_project_patch_assets(params: &[(String, ParamValue)]) -> bool {
+    let has_serum_file = params.iter().any(|(name, _)| name == "serum_file");
+    let is_relative = |value: &ParamValue| matches!(value, ParamValue::String(path) if std::path::Path::new(path).is_relative());
     let static_relative = PROJECT_ASSET_KEYS.into_iter().any(|key| {
-        params.iter().rev().find(|(name, _)| name == key).is_some_and(|(_, value)| {
-            matches!(value, ParamValue::String(path) if std::path::Path::new(path).is_relative())
-        })
+        if matches!(key, "wavetable.file" | "osc.a.wavetable_file") {
+            return false;
+        }
+        if key == "serum_root" && !has_serum_file {
+            return false;
+        }
+        params
+            .iter()
+            .rev()
+            .find(|(name, _)| name == key)
+            .is_some_and(|(_, value)| is_relative(value))
     });
     if static_relative {
+        return true;
+    }
+    if params
+        .iter()
+        .rev()
+        .find(|(name, _)| matches!(name.as_str(), "wavetable.file" | "osc.a.wavetable_file"))
+        .is_some_and(|(_, value)| is_relative(value))
+    {
         return true;
     }
     (0..oc_synth_core::synth::fx::MAX_SYNTH_FX).any(|slot| {
@@ -134,9 +168,7 @@ pub fn has_relative_project_patch_assets(params: &[(String, ParamValue)]) -> boo
             .iter()
             .rev()
             .find(|(name, _)| parse_fx_ir_slot(name) == Some(slot))
-            .is_some_and(|(_, value)| {
-                matches!(value, ParamValue::String(path) if std::path::Path::new(path).is_relative())
-            })
+            .is_some_and(|(_, value)| is_relative(value))
     })
 }
 
@@ -206,6 +238,24 @@ pub fn load_project_patch(
     root: Option<&std::path::Path>,
 ) -> Result<SynthPatch, String> {
     apply_project_patch_params(load_project_patch_assets(params, root)?, params)
+}
+
+/// Build a patch and also return the resolved FX rack (including pre-compaction
+/// 1-based source slots) so GUI inspection and capture match playback 1:1.
+pub fn load_project_patch_with_fx_rack(
+    params: &[(String, ParamValue)],
+    root: Option<&std::path::Path>,
+) -> Result<(SynthPatch, Option<oc_synth_core::synth::ResolvedFxRack>), String> {
+    let base = load_project_patch_assets(params, root)?;
+    let overrides: Vec<_> = params
+        .iter()
+        .filter(|(key, _)| !PROJECT_ASSET_KEYS.contains(&key.as_str()))
+        .cloned()
+        .collect();
+    let rack = base.resolve_fx_params(&overrides)?;
+    let mut patch = base;
+    patch.try_apply_project_params(&overrides)?;
+    Ok((patch, rack))
 }
 
 /// Resolve a patch's asset layer once so multiple lanes can share its media.
@@ -332,13 +382,15 @@ fn load_patch_assets(
 }
 
 /// Apply the exact lane overrides on top of the resolved asset layer.
+/// Keeps `fx.<slot>.ir_file` entries so `resolve_fx_params` refuses impulse
+/// files targeting non-Conv or unpopulated slots.
 pub fn apply_project_patch_params(
     mut patch: SynthPatch,
     params: &[(String, ParamValue)],
 ) -> Result<SynthPatch, String> {
     let numeric: Vec<_> = params
         .iter()
-        .filter(|(key, _)| !is_project_asset_key(key))
+        .filter(|(key, _)| !PROJECT_ASSET_KEYS.contains(&key.as_str()))
         .cloned()
         .collect();
     patch.try_apply_project_params(&numeric)?;

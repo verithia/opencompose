@@ -83,17 +83,21 @@ pub(crate) fn macro_learn_preset_params(
     let mut inherited_active = [false; MAX_MOD_ROUTES];
     if preset.declares_synth_patch()
         && let Ok(playback_params) = preset.playback_parameters()
-        && let Ok(loaded) = crate::live_synth::patch(&playback_params, root)
     {
-        for (index, route) in loaded.mod_routes.iter().enumerate().take(MAX_MOD_ROUTES) {
-            if route.amount.abs() >= 0.0001 {
-                inherited_active[index] = true;
-                if !routes[index].has_params {
-                    routes[index].source = Some(usize::from(mod_source_value(route.source)));
-                    routes[index].destination =
-                        mod_destination_value(route.destination).map(usize::from);
-                    routes[index].amount = Some(route.amount);
-                    routes[index].has_params = true;
+        // Strip unrelated media assets (wavetables, samples, convolution IRs)
+        // so reading inherited `mod_routes` never decodes audio files.
+        let route_params = crate::commands::synth::mod_route_inspection_params(&playback_params);
+        if let Ok(loaded) = crate::live_synth::patch(&route_params, root) {
+            for (index, route) in loaded.mod_routes.iter().enumerate().take(MAX_MOD_ROUTES) {
+                if route.amount.abs() >= 0.0001 {
+                    inherited_active[index] = true;
+                    if !routes[index].has_params {
+                        routes[index].source = Some(usize::from(mod_source_value(route.source)));
+                        routes[index].destination =
+                            mod_destination_value(route.destination).map(usize::from);
+                        routes[index].amount = Some(route.amount);
+                        routes[index].has_params = true;
+                    }
                 }
             }
         }

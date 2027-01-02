@@ -618,7 +618,11 @@ pub(crate) async fn apply(state: &AppState, request: Request) -> Result<EditRepl
     )
     .await?;
     if let Some(patch_label) = patch_label_to_record {
-        super::patch::record_patch_use(&patch_label);
+        let _ = crate::commands::shared::run_blocking(move || {
+            super::patch::record_patch_use(&patch_label);
+            Ok(())
+        })
+        .await;
     }
     Ok(reply)
 }
@@ -1323,7 +1327,10 @@ mod tests {
             .expect("install fixture");
         }
 
-        // 1. Inspecting the inherited rack resolves Delay with the 375ms override + 0.45 feedback.
+        // 1. Inspecting the inherited rack returns the pure base inherited slot
+        //    (without baking scalar overrides so edits/undos overlay client-side
+        //    without re-reading external state), and preserves pre-compaction
+        //    source slot indices for sparse racks.
         {
             let inner = state.lock_inner();
             let slots = crate::commands::inspect_synth_fx_rack_inner(&inner, "Lead")
@@ -1335,7 +1342,7 @@ mod tests {
                 slots[0]
                     .params
                     .iter()
-                    .any(|(k, v)| k == "time" && v.as_f64() == Some(0.375))
+                    .any(|(k, v)| k == "time" && v.as_f64() == Some(0.25))
             );
             assert!(
                 slots[0]
@@ -1343,6 +1350,34 @@ mod tests {
                     .iter()
                     .any(|(k, v)| k == "feedback" && v.as_f64() == Some(0.45))
             );
+        }
+        let sparse_source = r#"@ocp "0.1.0"
+@project "Sparse FX Inspect"
+@preset Lead | source: builtin, plugin: "builtin.open_synth"
+  params: {open_synth_state_file: "delay.json", fx.3.type: reverb}
+@clip c
+  - v | preset: Lead
+    @0 C4 q
+@track T1
+  clip: c [1:1 - 2:1]
+"#;
+        {
+            let sparse_state = AppState::new();
+            let mut inner = sparse_state.lock_inner();
+            crate::commands::install_clip_project(
+                &mut inner,
+                dir.path().join("sparse.ocp"),
+                Candidate::parse(sparse_source.into()).expect("parse sparse fixture"),
+                true,
+            )
+            .expect("install sparse fixture");
+            let slots = crate::commands::inspect_synth_fx_rack_inner(&inner, "Lead")
+                .expect("inspect sparse inherited FX rack");
+            assert_eq!(slots.len(), 2);
+            assert_eq!(slots[0].index, 1);
+            assert_eq!(slots[0].kind, "delay");
+            assert_eq!(slots[1].index, 3);
+            assert_eq!(slots[1].kind, "reverb");
         }
 
         // 2. Macro learn on an inherited Macro1->FilterCutoff route mutes it explicitly (mod.1.amount = 0).

@@ -1,5 +1,5 @@
 import { installSourceEdit } from "../utils/sourcePublication";
-import { captureParameterAdmission, type ParameterRequestOwner } from "./parameterAdmission";
+import { captureParameterAdmission, withParameterTarget, type ParameterRequestOwner } from "./parameterAdmission";
 /**
  * Global project store — SolidJS signals wrapping the project state.
  */
@@ -2284,6 +2284,25 @@ function parameterRequestOwner(): ParameterRequestOwner {
   return captureParameterAdmission(stamp, () => document() && parameterTargetStamp() === stamp);
 }
 
+/**
+ * Shared target-ownership guard for effect/device controls in both authored
+ * clip mode and legacy score mode.
+ */
+function effectRequestOwner(isCurrent: () => boolean): ParameterRequestOwner {
+  if (authored()) {
+    const generation = documentIdentity().generation;
+    const owns = () => Boolean(authored())
+      && documentLoadPending === null
+      && documentIdentity().generation === generation
+      && isCurrent();
+    return Object.assign(owns, {
+      expectedStamp: null,
+      requireStamp: () => { throw new Error(i18n.t("synth.ui.ownerChanged")); },
+    });
+  }
+  return withParameterTarget(parameterRequestOwner(), isCurrent);
+}
+
 /** Parameter-only transactions retain the interaction's original admission. */
 async function withParameterGesture<T>(owner: ParameterRequestOwner, token: api.UndoGestureToken | undefined,
   mutate: (token: api.UndoGestureToken) => Promise<T>): Promise<T> {
@@ -2387,16 +2406,19 @@ async function macroLearn(
   }
 }
 
-function applyLibraryListing(listing: LibraryListing | null | undefined) {
-  if (!listing || !Array.isArray(listing.patches)) return;
+let librarySeq = 0;
+
+function applyLibraryListing(listing: LibraryListing | null | undefined, seq: number) {
+  if (seq !== librarySeq || !listing || !Array.isArray(listing.patches)) return;
   setLibraryPatches(listing.patches);
   setLibraryWarnings(Array.isArray(listing.warnings) ? listing.warnings : []);
 }
 
 /** Re-read the user patch library; a corrupt file only shows up as a warning. */
 async function refreshLibrary(): Promise<string | null> {
+  const seq = ++librarySeq;
   try {
-    applyLibraryListing(await api.listLibraryPatches());
+    applyLibraryListing(await api.listLibraryPatches(), seq);
     return null;
   } catch (e) {
     const message = String(e);
@@ -2560,8 +2582,9 @@ async function savePatchToLibrary(
   overwrite = true,
   tags: string[] = [],
 ): Promise<string | null> {
+  const seq = ++librarySeq;
   try {
-    applyLibraryListing(await api.savePatchToLibrary(presetName, name, category, tags, overwrite));
+    applyLibraryListing(await api.savePatchToLibrary(presetName, name, category, tags, overwrite), seq);
     return null;
   } catch (e) {
     const message = String(e);
@@ -2571,8 +2594,9 @@ async function savePatchToLibrary(
 }
 
 async function removeLibraryPatch(name: string): Promise<string | null> {
+  const seq = ++librarySeq;
   try {
-    applyLibraryListing(await api.removeLibraryPatch(name));
+    applyLibraryListing(await api.removeLibraryPatch(name), seq);
     return null;
   } catch (e) {
     const message = String(e);
@@ -3073,6 +3097,7 @@ export const store = {
   filePath,
   documentIdentity,
   parameterRequestOwner,
+  effectRequestOwner,
   parameterTargetStamp,
   get documentLoadPending() { return loadingDocument(); },
   get projectRevision() { return appliedRevision; },

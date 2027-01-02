@@ -112,7 +112,7 @@ function paramValueToNumber(value: ParamValue, def: DeviceParamDef): number | nu
   if ("Db" in value) return value.Db;
   if ("Percentage" in value) return def.unit === "fraction" ? value.Percentage / 100 : value.Percentage;
   if ("Frequency" in value) return value.Frequency;
-  if ("Cents" in value) return value.Cents;
+  if ("Cents" in value) return def.unit === "st" ? value.Cents / 100 : value.Cents;
   if ("Time" in value) return def.unit === "ms" ? value.Time * 1000 : value.Time;
   if ("Bool" in value) return value.Bool ? 1 : 0;
   if ("String" in value) {

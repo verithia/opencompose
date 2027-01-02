@@ -567,6 +567,14 @@ fn authored_fx_type_labels_unknown_fields_and_implicit_builtin_opensynth() {
     );
     one(&unknown_deferred, "authored.invalid_value", "bad", "1");
 
+    // Inline untyped FX slots without a backing state file are rejected at validate time.
+    let untyped_field = format!("@preset bad | source: {SYNTH}\n  params: {{fx.1.time: 375ms}}");
+    one(&untyped_field, "authored.invalid_value", "bad", "375ms");
+
+    let untyped_enabled =
+        format!("@preset bad | source: {SYNTH}\n  params: {{fx.1.enabled: false}}");
+    one(&untyped_enabled, "authored.invalid_value", "bad", "false");
+
     // Implicit `source: builtin` without an explicit `plugin:` lowers as OpenSynth.
     let implicit = r#"@preset p | source: builtin
   params: {osc.a.waveform: saw, filter.cutoff: 1200Hz}

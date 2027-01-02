@@ -8628,6 +8628,33 @@ pub fn parse_fx_key(key: &str) -> Option<(usize, &str)> {
     (1..=16).contains(&slot).then_some((slot, field))
 }
 
+/// Match an enum option by case-insensitive exact label first, then by
+/// separator-insensitive (`_`, `-`, space) unique normalized label.
+pub fn match_enum_label(options: &[SynthEnumOption], label: &str) -> Option<usize> {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut exact = options
+        .iter()
+        .filter(|option| option.label.eq_ignore_ascii_case(trimmed));
+    if let Some(first) = exact.next() {
+        return exact.next().is_none().then_some(first.id);
+    }
+    let normalize = |text: &str| {
+        text.chars()
+            .filter(|ch| !matches!(ch, ' ' | '_' | '-'))
+            .map(|ch| ch.to_ascii_lowercase())
+            .collect::<String>()
+    };
+    let needle = normalize(trimmed);
+    let mut fuzzy = options
+        .iter()
+        .filter(|option| normalize(option.label) == needle);
+    let first = fuzzy.next()?;
+    fuzzy.next().is_none().then_some(first.id)
+}
+
 /// Resolve an FX module specification by id, label, common alias, or numeric index string.
 pub fn find_fx_type(id: &str) -> Option<&'static FxTypeSpec> {
     let trimmed = id.trim();

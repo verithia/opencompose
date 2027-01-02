@@ -4195,6 +4195,10 @@ impl AudioState {
         }
     }
 
+    pub(crate) fn live_synth_active_for(&self, preset: &str) -> bool {
+        self.live_synth.as_deref() == Some(preset)
+    }
+
     pub(crate) fn live_synth_note_on(
         &mut self,
         preset: &str,

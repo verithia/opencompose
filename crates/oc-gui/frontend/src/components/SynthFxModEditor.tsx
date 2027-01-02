@@ -120,6 +120,12 @@ export function SynthFxModEditor(props: {
   modules?: readonly FxModule[];
 }) {
   const [drafts, setDrafts] = createSignal<Record<number, number>>({});
+  const draftVersions = new Map<number, number>();
+  const touchDraft = (slot: number) => {
+    const next = (draftVersions.get(slot) ?? 0) + 1;
+    draftVersions.set(slot, next);
+    return next;
+  };
   const modules = createMemo(() => props.modules ?? readModules(props.preset));
   const routes = createMemo(() => readFxModRoutes(props.preset));
 
@@ -186,7 +192,9 @@ export function SynthFxModEditor(props: {
   };
 
   const commitAmount = async (slot: number, amount: number) => {
+    const version = touchDraft(slot);
     await props.setParams([[`fxmod.${slot}.amount`, String(amount)]]);
+    if (draftVersions.get(slot) !== version) return;
     setDrafts((current) => {
       if (!(slot in current)) return current;
       const copy = { ...current };

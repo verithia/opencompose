@@ -46,12 +46,16 @@ pub(crate) fn export_bundle_for_agent(
         .metadata()
         .map_err(|error| error.to_string())?
         .len();
-    let inner = state.lock_inner();
-    inner.refuse_in_transaction()?;
-    version.verify(&inner, None)?;
-    if version.project_root()? != root
-        || folder.canonicalize().ok().as_deref() != Some(folder.as_path())
-    {
+    let revision = {
+        let inner = state.lock_inner();
+        inner.refuse_in_transaction()?;
+        version.verify(&inner, None)?;
+        if version.project_root()? != root {
+            return Err("The project handoff folder moved during preset export.".into());
+        }
+        inner.revision
+    };
+    if folder.canonicalize().ok().as_deref() != Some(folder.as_path()) {
         return Err("The project handoff folder moved during preset export.".into());
     }
     for suffix in 1..=1000 {
@@ -66,7 +70,7 @@ pub(crate) fn export_bundle_for_agent(
                     path: format!("handoff/{filename}"),
                     name: name.into(),
                     bytes,
-                    revision: inner.revision,
+                    revision,
                 });
             }
             Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -198,11 +202,14 @@ pub(crate) fn import_bundle_for_agent(
         inner.audio.invalidate_live_synth(name);
         resync_with_undo(&mut inner, old, edit)?;
     }
-    inner.presets.reload_library();
+    let revision = inner.revision;
+    drop(inner);
+    let scan = preset_library().scan();
+    state.lock_inner().presets.apply_library_scan(scan);
     Ok(BundleImport {
         name: name.into(),
         library_name: imported.name,
-        revision: inner.revision,
+        revision,
     })
 }
 

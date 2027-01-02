@@ -12915,3 +12915,55 @@ fn schema_aware_params_decode_enum_labels_and_percentages() {
     assert_eq!(symbolic.filter_routing, FilterRouting::SerialReverse);
     assert_eq!(symbolic.filter_routing, numeric.filter_routing);
 }
+
+#[test]
+fn lfo_curve_and_explicit_shape_precedence_are_lane_scoped() {
+    // Authoring `lfo2.curve.0` must not corrupt LFO 1's waveform/shape selection,
+    // and explicit `lfo2.shape: 0` must win over a later `lfo2.waveform: 6`.
+    let mut patch = SynthPatch::default();
+    patch
+        .try_apply_project_params(&[
+            ("lfo.waveform".into(), ParamValue::Number(6.0)),
+            ("lfo2.curve.0".into(), ParamValue::Number(0.5)),
+            ("lfo2.shape".into(), ParamValue::Number(0.0)),
+            ("lfo2.waveform".into(), ParamValue::Number(6.0)),
+        ])
+        .expect("lane-scoped LFO params must apply");
+    assert_eq!(patch.lfo_shape_type, LfoShapeType::Path);
+    assert_eq!(patch.extra_lfos[0].shape_type, LfoShapeType::Curve);
+
+    // Fuzzy FX enum labels resolve while fractional enum and out-of-range bool fail.
+    let mut fx_patch = SynthPatch::default();
+    fx_patch
+        .try_apply_project_params(&[
+            ("fx.1.type".into(), ParamValue::String("multiband".into())),
+            (
+                "fx.1.band_count".into(),
+                ParamValue::String("3_bands".into()),
+            ),
+        ])
+        .expect("fuzzy FX enum label must resolve");
+    assert_eq!(fx_patch.fx[0].param("band_count"), Some(1.0));
+
+    // Deferred overrides on inherited slots enforce enum integer options and 0/1 bools.
+    let mut inherited_dist = SynthPatch::default();
+    inherited_dist
+        .fx
+        .push(SynthFx::new(SynthFxType::Distortion));
+    assert!(
+        inherited_dist
+            .try_apply_project_params(&[("fx.1.mode".into(), ParamValue::Number(1.5))])
+            .is_err(),
+        "fractional FX enum on inherited slot must be rejected"
+    );
+    let mut inherited_comp = SynthPatch::default();
+    inherited_comp
+        .fx
+        .push(SynthFx::new(SynthFxType::Compressor));
+    assert!(
+        inherited_comp
+            .try_apply_project_params(&[("fx.1.limiter".into(), ParamValue::Number(2.0))])
+            .is_err(),
+        "out-of-range numeric FX bool on inherited slot must be rejected"
+    );
+}

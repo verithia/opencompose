@@ -72,7 +72,7 @@ export function authoredValueToParamValue(value: unknown): ParamValue | undefine
   if (typeof v.Hertz === "number") return { Frequency: v.Hertz };
   if (typeof v.Kilohertz === "number") return { Frequency: v.Kilohertz * 1000 };
   if (typeof v.Cents === "number") return { Cents: v.Cents };
-  if (typeof v.Semitones === "number") return { Number: v.Semitones };
+  if (typeof v.Semitones === "number") return { Cents: v.Semitones * 100 };
   if (typeof v.TruePeak === "number") return { Db: v.TruePeak };
   if (typeof v.Symbol === "string") return { String: v.Symbol };
   if (typeof v.Text === "string") return { String: v.Text };
@@ -161,7 +161,7 @@ export function authoredPresetToDef(preset: AuthoredPresetRaw): PresetDef {
   if (preset.source.Device) {
     const d = preset.source.Device;
     source = d.kind.toLowerCase();
-    plugin = d.plugin ?? null;
+    plugin = d.plugin ?? (source === "builtin" ? "builtin.open_synth" : null);
     program = d.program ?? null;
     file = d.file ?? null;
     root_note = d.root_note ?? null;
@@ -207,7 +207,7 @@ export function authoredPresetToDef(preset: AuthoredPresetRaw): PresetDef {
 
   const mainGroup = (preset.effects ?? []).find(
     (g) => g.selector === "Main" || (typeof g.selector === "object" && "Output" in g.selector && g.selector.Output === 1),
-  ) ?? preset.effects?.[0];
+  );
   const effects = (mainGroup?.chain ?? []).map(authoredEffectToUiEffect);
 
   return {

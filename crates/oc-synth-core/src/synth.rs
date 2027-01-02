@@ -2819,8 +2819,9 @@ impl SynthPatch {
                 }
             }
         }
-        if let Some(chain) = next_fx {
-            self.fx = chain;
+        if let Some(rack) = next_fx {
+            self.fx = rack.into_modules();
+            self.fx_slot_impulses = [const { None }; fx::MAX_SYNTH_FX];
         }
         self.apply_non_fx_params(params);
         Ok(())
@@ -2854,16 +2855,20 @@ impl SynthPatch {
         let mut shape_arrays_authored = [false; 10];
         let mut curve_samples_authored = [false; 10];
         let mut explicit_shape_type = [false; 10];
+        let mut explicit_shape_value: [Option<LfoShapeType>; 10] = [None; 10];
         let mut explicit_points: [Option<usize>; 10] = [None; 10];
         for (name, value) in params {
             if let Some((lane, _)) = lfo_shape_field(name)
                 && matches!(value, ParamValue::Array(_))
             {
                 shape_arrays_authored[lane] = true;
-            } else if lfo_curve_index(name).is_some() {
-                curve_samples_authored[0] = true;
+            } else if let Some((lane, _)) = lfo_curve_index(name) {
+                curve_samples_authored[lane] = true;
             } else if name == "lfo.shape" {
                 explicit_shape_type[0] = true;
+                if let Some(n) = param_as_f64_for_schema(name, value) {
+                    explicit_shape_value[0] = Some(LfoShapeType::from_value(n));
+                }
             } else if name == "lfo.shape.points" {
                 if let Some(n) = param_as_f64_for_schema(name, value) {
                     explicit_points[0] = Some(schema_discrete_index(name, n));
@@ -2872,6 +2877,9 @@ impl SynthPatch {
                 let lane = extra + 1;
                 if field == "shape" {
                     explicit_shape_type[lane] = true;
+                    if let Some(n) = param_as_f64_for_schema(name, value) {
+                        explicit_shape_value[lane] = Some(LfoShapeType::from_value(n));
+                    }
                 } else if field == "shape.points" {
                     if let Some(n) = param_as_f64_for_schema(name, value) {
                         explicit_points[lane] = Some(schema_discrete_index(name, n));
@@ -2890,25 +2898,48 @@ impl SynthPatch {
             let Some(value) = param_as_f64_for_schema(name, value) else {
                 continue;
             };
-            if name == "lfo.waveform" {
+            let waveform_lane = if name == "lfo.waveform" {
+                Some(0)
+            } else {
+                extra_lfo_param(name)
+                    .filter(|(_, field)| *field == "waveform")
+                    .map(|(extra, _)| extra + 1)
+            };
+            if let Some(lane) = waveform_lane {
                 let wf = LfoWaveform::from_value(value);
                 if matches!(
                     wf,
                     LfoWaveform::Curve | LfoWaveform::Smooth | LfoWaveform::Stepped
-                ) && shape_arrays_authored[0]
-                    && !curve_samples_authored[0]
+                ) && shape_arrays_authored[lane]
+                    && !curve_samples_authored[lane]
                 {
-                    if !explicit_shape_type[0] {
-                        self.lfo_shape_type = if wf == LfoWaveform::Smooth {
+                    if !explicit_shape_type[lane] {
+                        let target_type = if wf == LfoWaveform::Smooth {
                             LfoShapeType::Path
                         } else {
                             LfoShapeType::Curve
                         };
+                        if lane == 0 {
+                            self.lfo_shape_type = target_type;
+                        } else {
+                            self.extra_lfos[lane - 1].shape_type = target_type;
+                        }
                     }
                     continue;
                 }
             }
             self.set_signal_param(name, value);
+        }
+        // Explicit `lfo*.shape` always takes precedence over a competing
+        // `lfo*.waveform` regardless of parameter ordering.
+        for (lane, shape_type) in explicit_shape_value.into_iter().enumerate() {
+            if let Some(target_type) = shape_type {
+                if lane == 0 {
+                    self.lfo_shape_type = target_type;
+                } else {
+                    self.extra_lfos[lane - 1].shape_type = target_type;
+                }
+            }
         }
         self.apply_lfo_shape_params(params, &explicit_points, &explicit_shape_type);
         self.normalize_shapes();
@@ -3076,14 +3107,13 @@ impl SynthPatch {
     }
 
     /// Resolve `fx.count` / `fx.N.*` parameters into a replacement rack without
-    /// mutating `self`. Inherited slots loaded from an external state file are
-    /// preserved whenever a slot omits `fx.N.type`, while explicit `fx.count: 0`
-    /// clears the rack. Both bare and dimensioned overrides enforce the same
-    /// slot-presence and schema-field constraints.
-    fn resolve_fx_params(
+    /// mutating `self`, returning each resolved module together with its 1-based
+    /// pre-compaction source slot so playback, library capture, and GUI
+    /// inspection share one authoritative rack contract.
+    pub fn resolve_fx_params(
         &self,
         params: &[(String, ParamValue)],
-    ) -> Result<Option<Vec<SynthFx>>, String> {
+    ) -> Result<Option<ResolvedFxRack>, String> {
         let mut present = false;
         let declared_count = params
             .iter()
@@ -3138,7 +3168,7 @@ impl SynthPatch {
             return Ok(None);
         }
         if declared_count == Some(0) {
-            return Ok(Some(Vec::new()));
+            return Ok(Some(ResolvedFxRack { slots: Vec::new() }));
         }
 
         let apply_slot = |index: usize,
@@ -3199,7 +3229,16 @@ impl SynthPatch {
                 }
                 apply_slot(index, module, slot_values, true)?;
             }
-            return Ok(Some(chain));
+            let slots = chain
+                .into_iter()
+                .enumerate()
+                .map(|(index, module)| ResolvedFxSlot {
+                    source_slot: index + 1,
+                    inherited: true,
+                    module,
+                })
+                .collect();
+            return Ok(Some(ResolvedFxRack { slots }));
         }
 
         let target_count = match declared_count {
@@ -3232,7 +3271,7 @@ impl SynthPatch {
             }
         }
 
-        let mut chain = Vec::with_capacity(target_count);
+        let mut slots = Vec::with_capacity(target_count);
         for (index, slot_values) in values.iter().enumerate().take(target_count) {
             let (mut module, inherited_slot) = if let Some(fx_type) = types[index] {
                 let mut module = SynthFx::new(fx_type);
@@ -3268,16 +3307,23 @@ impl SynthPatch {
                 ));
             };
             apply_slot(index, &mut module, slot_values, inherited_slot)?;
-            chain.push(module);
+            slots.push(ResolvedFxSlot {
+                source_slot: index + 1,
+                inherited: inherited_slot,
+                module,
+            });
         }
-        Ok(Some(chain))
+        Ok(Some(ResolvedFxRack { slots }))
     }
 
     /// Rebuild or override the rack from `fx.N.*` project parameters.
     /// Called only on load/edit paths.
     fn apply_fx_params(&mut self, params: &[(String, ParamValue)]) {
         match self.resolve_fx_params(params) {
-            Ok(Some(chain)) => self.fx = chain,
+            Ok(Some(rack)) => {
+                self.fx = rack.into_modules();
+                self.fx_slot_impulses = [const { None }; fx::MAX_SYNTH_FX];
+            }
             Ok(None) => {}
             Err(error) => log::warn!("OpenSynth ignored invalid FX parameter override: {error}"),
         }
@@ -14823,6 +14869,39 @@ fn is_dimensioned_param(value: &ParamValue) -> bool {
     )
 }
 
+/// One resolved rack module paired with its 1-based pre-compaction slot.
+#[derive(Debug, Clone)]
+pub struct ResolvedFxSlot {
+    /// 1-based `fx.<slot>.*` index this module originated from (`1..=fx::MAX_SYNTH_FX`).
+    pub source_slot: usize,
+    /// True when the module type came from the loaded base rack rather than an inline `fx.<slot>.type`.
+    pub inherited: bool,
+    pub module: SynthFx,
+}
+
+/// Complete resolved FX rack produced by applying `fx.count` / `fx.N.*` parameters.
+#[derive(Debug, Clone)]
+pub struct ResolvedFxRack {
+    pub slots: Vec<ResolvedFxSlot>,
+}
+
+impl ResolvedFxRack {
+    pub fn into_modules(self) -> Vec<SynthFx> {
+        self.slots.into_iter().map(|slot| slot.module).collect()
+    }
+
+    /// True when any resolved module carries non-parameter state (embedded Conv
+    /// impulse or rack filter cutoff/slope metadata) that must stay in the
+    /// frozen base patch state alongside parameter overrides.
+    pub fn requires_base_fx_preservation(&self) -> bool {
+        self.slots.iter().any(|slot| {
+            slot.module.impulse.is_some()
+                || slot.module.filter_slope.is_some()
+                || slot.module.filter_cutoff != fx::RackFilterCutoff::Native
+        })
+    }
+}
+
 /// Convert one `ParamValue` against a concrete FX module's schema in
 /// `oc-device-schema`. Inherited slot overrides enforce the same schema field
 /// constraints for bare and dimensioned values; raw imported `kParam*` keys
@@ -14866,14 +14945,10 @@ fn resolve_fx_param_value(
         }
         (_, ParamValue::String(label)) if !spec.options.is_empty() => {
             let label = label.trim();
-            label.parse::<f64>().ok().or_else(|| {
-                let mut matching = spec
-                    .options
-                    .iter()
-                    .filter(|o| o.label.eq_ignore_ascii_case(label));
-                let first = matching.next()?;
-                matching.next().is_none().then_some(first.id as f64)
-            })
+            label
+                .parse::<f64>()
+                .ok()
+                .or_else(|| match_synth_enum_label(spec.options, label))
         }
         (_, ParamValue::String(text)) => text.trim().parse::<f64>().ok(),
         (SynthUnit::Percent, ParamValue::Percentage(p)) if p.is_finite() => Some(*p),
@@ -14908,6 +14983,21 @@ fn resolve_fx_param_value(
             fx_type.label()
         ));
     }
+    if enforce_range && spec.kind == SynthValueKind::Bool && value != 0.0 && value != 1.0 {
+        return Err(format!(
+            "fx.{slot}.{field}: expected boolean or 0/1 toggle for FX type '{}'",
+            fx_type.label()
+        ));
+    }
+    if enforce_range
+        && spec.kind == SynthValueKind::Enum
+        && (value.fract() != 0.0 || !spec.options.iter().any(|o| o.id as f64 == value))
+    {
+        return Err(format!(
+            "fx.{slot}.{field}: invalid enum option {value} for FX type '{}'",
+            fx_type.label()
+        ));
+    }
     Ok(Some(value))
 }
 
@@ -14918,28 +15008,7 @@ fn match_synth_enum_label(
     options: &[oc_dsp::schema::synth::SynthEnumOption],
     label: &str,
 ) -> Option<f64> {
-    let trimmed = label.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let mut exact = options
-        .iter()
-        .filter(|option| option.label.eq_ignore_ascii_case(trimmed));
-    if let Some(first) = exact.next() {
-        return exact.next().is_none().then_some(first.id as f64);
-    }
-    let normalize = |text: &str| {
-        text.chars()
-            .filter(|ch| !matches!(ch, ' ' | '_' | '-'))
-            .map(|ch| ch.to_ascii_lowercase())
-            .collect::<String>()
-    };
-    let needle = normalize(trimmed);
-    let mut fuzzy = options
-        .iter()
-        .filter(|option| normalize(option.label) == needle);
-    let first = fuzzy.next()?;
-    fuzzy.next().is_none().then_some(first.id as f64)
+    oc_dsp::schema::synth::match_enum_label(options, label).map(|id| id as f64)
 }
 
 fn param_as_f64_for_schema(name: &str, value: &ParamValue) -> Option<f64> {

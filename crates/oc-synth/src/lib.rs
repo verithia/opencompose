@@ -17,7 +17,8 @@ pub mod synth {
         PROJECT_ASSET_KEYS, ProjectPatchAssets, anchor_project_patch_assets,
         apply_project_patch_params, has_relative_project_patch_assets, is_project_asset_key,
         load_project_patch, load_project_patch_assets, load_project_patch_assets_with_evidence,
-        project_patch_asset_paths, project_patch_assets, validate_project_mpe_params,
+        load_project_patch_with_fx_rack, project_patch_asset_paths, project_patch_assets,
+        validate_project_mpe_params,
     };
 
     pub mod foreign_preset {

@@ -141,7 +141,12 @@ function numberFromParam(
 function kindFromParam(value: ParamValue | undefined): FxKind {
   if (!value) return "drive";
   if ("String" in value) {
-    const normalized = value.String.trim().toLowerCase().replaceAll(/[ _-]/g, "");
+    const trimmed = value.String.trim();
+    const numeric = Number(trimmed);
+    if (trimmed !== "" && Number.isInteger(numeric) && SYNTH_CATALOG.fxTypes[numeric]) {
+      return SYNTH_CATALOG.fxTypes[numeric].id;
+    }
+    const normalized = trimmed.toLowerCase().replaceAll(/[ _-]/g, "");
     const named = FX_TYPES.find((entry) =>
       entry.id === normalized || entry.label.toLowerCase().replaceAll(/[ _-]/g, "") === normalized
     );
@@ -150,6 +155,11 @@ function kindFromParam(value: ParamValue | undefined): FxKind {
     if (normalized === "comp") return "compressor";
     if (normalized === "overdrive") return "drive";
     if (normalized === "dist" || normalized === "saturation" || normalized === "saturator") return "distortion";
+    if (normalized === "echo") return "delay";
+    if (normalized === "verb") return "reverb";
+    if (normalized === "dimension") return "hyperd";
+    if (normalized === "convolution" || normalized === "ir") return "conv";
+    if (normalized === "mbcomp" || normalized === "multibandcomp") return "multiband";
     return "drive";
   }
   const index = Math.round(numberFromParam(value, 0));
@@ -240,13 +250,18 @@ export function resolveFxModules(
 }
 
 export function readModules(preset: PresetDef): FxModule[] {
+  const countEntry = preset.params.findLast(([key]) => key === "fx.count");
+  const declaredCount = countEntry
+    ? Math.max(0, Math.min(16, Math.round(numberFromParam(countEntry[1], 16))))
+    : 16;
+  if (declaredCount === 0) return [];
   const slots = new Map<number, { type?: ParamValue; enabled?: ParamValue; fields: Map<string, string> }>();
   for (const [key, value] of preset.params) {
     const match = /^fx\.(\d+)\.(.+)$/.exec(key);
     if (!match) continue;
     const index = Number(match[1]);
     const field = match[2];
-    if (!Number.isInteger(index) || index < 1 || !field) continue;
+    if (!Number.isInteger(index) || index < 1 || index > declaredCount || !field) continue;
     let slot = slots.get(index);
     if (!slot) {
       slot = { fields: new Map() };
@@ -257,6 +272,7 @@ export function readModules(preset: PresetDef): FxModule[] {
     else slot.fields.set(field, rackFieldText(value));
   }
   return [...slots.entries()]
+    .filter(([, slot]) => slot.type !== undefined)
     .sort(([left], [right]) => left - right)
     .map(([index, slot]) => ({
       index,
@@ -333,6 +349,12 @@ export function SynthFxEditor(props: {
 }) {
   const [newType, setNewType] = createSignal<FxKind>("drive");
   const [drafts, setDrafts] = createSignal<Record<string, number>>({});
+  const draftVersions = new Map<string, number>();
+  const touchDraft = (key: string) => {
+    const next = (draftVersions.get(key) ?? 0) + 1;
+    draftVersions.set(key, next);
+    return next;
+  };
   const rackLocked = () => props.rackState === "loading" || props.rackState === "error";
   const modules = createMemo(() => resolveFxModules(props.preset, props.resolvedRack));
   const rawValues = createMemo(() => {
@@ -345,7 +367,9 @@ export function SynthFxEditor(props: {
       }
     }
     for (const [key, value] of props.preset.params) {
-      if (key.startsWith("fx.")) map.set(key, value);
+      const match = /^fx\.0*(\d+)\.(.+)$/.exec(key);
+      if (match) map.set(`fx.${Number(match[1])}.${match[2]}`, value);
+      else if (key.startsWith("fx.")) map.set(key, value);
     }
     return map;
   });
@@ -358,20 +382,28 @@ export function SynthFxEditor(props: {
   const commitRack = async (next: FxModule[]) => {
     if (rackLocked()) return;
     await props.setParams(rackParams(modules(), next, props.preset));
+    draftVersions.clear();
     setDrafts({});
   };
   const setEnabled = async (module: FxModule, enabled: boolean) => {
+    if (rackLocked()) return;
     await props.setParams([[`fx.${module.index}.enabled`, enabled ? "1" : "0"]]);
   };
   const setParam = async (module: FxModule, key: string, next: number) => {
-    await props.setParams([[`fx.${module.index}.${key}`, String(next)]]);
+    if (rackLocked()) return;
+    const fullKey = `fx.${module.index}.${key}`;
+    const version = touchDraft(fullKey);
+    await props.setParams([[fullKey, String(next)]]);
+    if (draftVersions.get(fullKey) !== version) return;
     setDrafts((current) => {
+      if (!(fullKey in current)) return current;
       const copy = { ...current };
-      delete copy[`fx.${module.index}.${key}`];
+      delete copy[fullKey];
       return copy;
     });
   };
   const browseFile = async (module: FxModule, field: string) => {
+    if (rackLocked()) return;
     try {
       const { open } = await import("@tauri-apps/plugin-dialog");
       const path = await open({
@@ -386,11 +418,14 @@ export function SynthFxEditor(props: {
     }
   };
   const clearFile = async (module: FxModule, field: string) => {
+    if (rackLocked()) return;
     const error = await props.setParams([[`fx.${module.index}.${field}`, null]]);
     if (error) props.onError?.(error, "synth.ui.irFailure");
   };
-  const setDraft = (key: string, next: number) =>
+  const setDraft = (key: string, next: number) => {
+    touchDraft(key);
     setDrafts((current) => ({ ...current, [key]: next }));
+  };
 
   return (
     <section class="synth-fx-rack" aria-label={i18n.t("synth.ui.fxRack")}>
@@ -425,7 +460,9 @@ export function SynthFxEditor(props: {
           <div class="synth-fx-empty">
             {props.rackState === "loading"
               ? i18n.t("synth.ui.loading")
-              : i18n.t("synth.ui.fxEmpty")}
+              : props.rackState === "error"
+                ? i18n.t("synth.ui.patchFailure")
+                : i18n.t("synth.ui.fxEmpty")}
           </div>
         }
       >
@@ -453,6 +490,7 @@ export function SynthFxEditor(props: {
                     <input
                       type="checkbox"
                       checked={module.enabled}
+                      disabled={rackLocked()}
                       aria-label={i18n.t("synth.ui.fxEnable", { name: effectLabel(module.kind) })}
                       onChange={(event) => void setEnabled(module, event.currentTarget.checked)}
                     />
@@ -504,6 +542,7 @@ export function SynthFxEditor(props: {
                             <button
                               type="button"
                               class="synth-fx-file-browse"
+                              disabled={rackLocked()}
                               aria-label={i18n.t("synth.ui.fxParam", { effect: effectLabel(module.kind), param: spec.label })}
                               onClick={() => void browseFile(module, spec.key)}
                             >
@@ -516,6 +555,7 @@ export function SynthFxEditor(props: {
                               <button
                                 type="button"
                                 class="synth-fx-file-clear"
+                                disabled={rackLocked()}
                                 aria-label={i18n.t("synth.ui.clearIr")}
                                 onClick={() => void clearFile(module, spec.key)}
                               >×</button>
@@ -552,6 +592,7 @@ export function SynthFxEditor(props: {
                                   fallback={
                                     <input
                                       type="range"
+                                      disabled={rackLocked()}
                                       aria-label={i18n.t("synth.ui.fxParam", { effect: effectLabel(module.kind), param: spec.label })}
                                       min={spec.min}
                                       max={spec.max}
@@ -568,6 +609,7 @@ export function SynthFxEditor(props: {
                                     label={i18n.t("synth.ui.fxParam", { effect: effectLabel(module.kind), param: spec.label })}
                                     hideLabel
                                     class="synth-fx-select"
+                                    disabled={rackLocked()}
                                     value={Math.round(current())}
                                     options={(spec.choices ?? []).map((choice) => ({ value: choice.value, label: choice.label }))}
                                     onSelect={(next) => void setParam(module, spec.key, next)}
@@ -579,6 +621,7 @@ export function SynthFxEditor(props: {
                             <label class="synth-fx-toggle">
                               <input
                                 type="checkbox"
+                                disabled={rackLocked()}
                                 aria-label={i18n.t("synth.ui.fxParam", { effect: effectLabel(module.kind), param: spec.label })}
                                 checked={current() >= 0.5}
                                 onChange={(event) => void setParam(module, spec.key, event.currentTarget.checked ? 1 : 0)}

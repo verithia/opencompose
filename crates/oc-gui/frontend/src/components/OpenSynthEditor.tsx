@@ -138,8 +138,8 @@ const PARAM_SYNONYMS = (() => {
   return groups;
 })();
 const normalizeSlotParamKey = (key: string) => {
-  const match = /^mod\.0*(\d+)\.(.+)$/.exec(key);
-  return match ? `mod.${Number(match[1])}.${match[2]}` : key;
+  const match = /^(mod|macro|step|fxmod|fx)\.0*(\d+)(.*)$/.exec(key);
+  return match ? `${match[1]}.${Number(match[2])}${match[3]}` : key;
 };
 const LFO_SHAPES = enumOptions("lfoShape").map((option) => option.label);
 const LFO_COUNT = 10;
@@ -252,7 +252,13 @@ function storedArray(preset: PresetDef, name: string): number[] {
   if (!found) return [];
   if ("Array" in found) return found.Array;
   if ("String" in found) {
-    return found.String.split(",").map(Number).filter(Number.isFinite);
+    return found.String
+      .replace(/^\s*\[|\]\s*$/g, "")
+      .split(",")
+      .map((item) => item.trim())
+      .filter(Boolean)
+      .map(Number)
+      .filter(Number.isFinite);
   }
   return [];
 }
@@ -746,34 +752,60 @@ export function OpenSynthEditor(props: {
   const [resolvedFxRack, setResolvedFxRack] = createSignal<ResolvedSynthFxSlot[] | null>(null);
   const [fxRackState, setFxRackState] = createSignal<"ready" | "loading" | "error">("ready");
   let fxInspectSeq = 0;
+  let lastInspectedKey: string | null = null;
   const needsFxInspection = createMemo(() =>
     hasInheritedSynthState(props.preset) && !hasExplicitFxRack(props.preset),
   );
+  // Only structural rack keys and external patch provenance invalidate the base
+  // inherited rack inspection; scalar `fx.<slot>.<field>` edits and undos are
+  // overlaid purely client-side by `resolveFxModules` without re-reading disk.
   const fxInspectionKey = createMemo(() => {
     if (!needsFxInspection()) return null;
     const relevant = props.preset.params.filter(([key]) =>
-      key === "open_synth_state_file" || key === "serum_file" || key === "fx.count" || key.startsWith("fx."),
+      key === "open_synth_state_file"
+      || key === "serum_file"
+      || key === "serum_root"
+      || key === "fx.count"
+      || /^fx\.\d+\.type$/.test(key),
     );
-    return JSON.stringify([props.preset.name, props.preset.state ?? null, props.preset.create_from ?? null, relevant]);
+    return JSON.stringify([
+      props.preset.name,
+      store.filePath() ?? null,
+      props.preset.state ?? null,
+      props.preset.create_from ?? null,
+      relevant,
+    ]);
   });
   createEffect(() => {
     const key = fxInspectionKey();
-    const seq = ++fxInspectSeq;
+    const onFxTab = view() === "fx";
     if (!key) {
+      fxInspectSeq += 1;
+      lastInspectedKey = null;
       setResolvedFxRack(null);
       setFxRackState("ready");
       return;
     }
+    if (key !== lastInspectedKey) {
+      setResolvedFxRack(null);
+    }
+    // Defer backend I/O until the FX tab is opened; reuse cached slots when
+    // switching away and back with an unchanged structural key.
+    if (!onFxTab) return;
+    if (key === lastInspectedKey && fxRackState() === "ready") return;
+    const seq = ++fxInspectSeq;
     const presetName = props.preset.name;
     setFxRackState("loading");
     void inspectSynthFxRack(presetName)
       .then((slots) => {
         if (disposed || seq !== fxInspectSeq) return;
+        lastInspectedKey = key;
         setResolvedFxRack(Array.isArray(slots) ? slots : []);
         setFxRackState("ready");
       })
       .catch(() => {
         if (disposed || seq !== fxInspectSeq) return;
+        lastInspectedKey = null;
         setResolvedFxRack(null);
         setFxRackState("error");
       });

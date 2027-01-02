@@ -18,7 +18,10 @@ mod owned_gestures;
 pub use owned_gestures::*;
 
 use super::plugin_host::{plugin_automation_lane_name, upsert_plugin_lane_point};
-use super::shared::{ProjectSnapshot, parse_param_value, resync_with_undo, run_blocking, snapshot};
+use super::shared::{
+    DocumentBase, ProjectMedia, ProjectSnapshot, parse_param_value, resync_with_undo, run_blocking,
+    snapshot,
+};
 
 /// Preview renders share one FX rack so a slider drag does not rebuild it.
 static WAVEFORM_PREVIEWER: Mutex<Option<WaveformPreviewer>> = Mutex::new(None);
@@ -40,17 +43,27 @@ pub struct ResolvedSynthFxSlot {
     pub params: Vec<(String, ast::ParamValue)>,
 }
 
-/// Inspect the effective OpenSynth FX rack for `preset_name` using the same
-/// patch loader as playback. Read-only and non-mutating.
+/// Inspect the base inherited OpenSynth FX rack for `preset_name` using the
+/// same patch loader as playback, off the main thread and without holding
+/// `AppState` across file I/O. Scalar `fx.N.<field>` overrides are overlaid
+/// client-side so dragging FX sliders never stalls or re-reads external state.
 #[tauri::command]
-pub fn inspect_synth_fx_rack(
+pub async fn inspect_synth_fx_rack(
     preset_name: String,
-    state: State<AppState>,
+    state: State<'_, AppState>,
 ) -> Result<Vec<ResolvedSynthFxSlot>, String> {
-    let inner = state.lock_inner();
-    inspect_synth_fx_rack_inner(&inner, &preset_name)
+    let (preset, media) = {
+        let inner = state.lock_inner();
+        let preset = resolve_audition_preset(&inner, &preset_name)?;
+        if preset.plugin.as_deref() != Some(oc_synth::synth::PLUGIN_ID) {
+            return Err(format!("Preset '{preset_name}' is not OpenSynth"));
+        }
+        (preset, ProjectMedia::capture(&inner))
+    };
+    run_blocking(move || inspect_synth_fx_rack_from_preset(&preset, media.root())).await
 }
 
+#[cfg(test)]
 pub(crate) fn inspect_synth_fx_rack_inner(
     inner: &crate::state::AppStateInner,
     preset_name: &str,
@@ -59,27 +72,57 @@ pub(crate) fn inspect_synth_fx_rack_inner(
     if preset.plugin.as_deref() != Some(oc_synth::synth::PLUGIN_ID) {
         return Err(format!("Preset '{preset_name}' is not OpenSynth"));
     }
-    let root = inner.file_path.as_deref().and_then(std::path::Path::parent);
-    let patch = crate::live_synth::patch(&preset.params, root)?;
-    Ok(patch
-        .fx
+    let media = ProjectMedia::capture(inner);
+    inspect_synth_fx_rack_from_preset(&preset, media.root())
+}
+
+fn inspect_synth_fx_rack_from_preset(
+    preset: &ast::PresetDef,
+    root: Option<&std::path::Path>,
+) -> Result<Vec<ResolvedSynthFxSlot>, String> {
+    // Load only external patch provenance plus structural rack keys (`fx.count`
+    // and `fx.<slot>.type`) so inspection never decodes unrelated wavetables,
+    // samples, or convolution IR WAVs and returns the pure base inherited rack
+    // (allowing live scalar edits and undos to overlay cleanly without re-I/O).
+    let structural_params: Vec<(String, ast::ParamValue)> = preset
+        .params
         .iter()
-        .enumerate()
-        .map(|(position, module)| {
-            let index = position + 1;
-            let mut params: Vec<(String, ast::ParamValue)> = module
+        .filter(|(key, _)| {
+            matches!(
+                key.as_str(),
+                "open_synth_state_file" | "serum_file" | "serum_root" | "fx.count"
+            ) || matches!(
+                oc_engine::dsp::schema::synth::parse_fx_key(key),
+                Some((_, "type"))
+            )
+        })
+        .cloned()
+        .collect();
+    let (patch, resolved_rack) =
+        oc_synth::synth::load_project_patch_with_fx_rack(&structural_params, root)?;
+    let slots: Vec<(usize, &oc_synth::synth::SynthFx)> = match &resolved_rack {
+        Some(rack) => rack
+            .slots
+            .iter()
+            .map(|slot| (slot.source_slot, &slot.module))
+            .collect(),
+        None => patch
+            .fx
+            .iter()
+            .enumerate()
+            .map(|(position, module)| (position + 1, module))
+            .collect(),
+    };
+    Ok(slots
+        .into_iter()
+        .map(|(source_slot, module)| {
+            let params: Vec<(String, ast::ParamValue)> = module
                 .params
                 .iter()
                 .map(|(key, value)| (key.clone(), ast::ParamValue::Number(*value)))
                 .collect();
-            let ir_key = format!("fx.{index}.ir_file");
-            if module.fx_type == oc_synth::synth::SynthFxType::Conv
-                && let Some((_, ir_value)) = preset.params.iter().rev().find(|(k, _)| k == &ir_key)
-            {
-                params.push(("ir_file".to_owned(), ir_value.clone()));
-            }
             ResolvedSynthFxSlot {
-                index,
+                index: source_slot,
                 kind: module.fx_type.label().to_owned(),
                 enabled: module.enabled,
                 params,
@@ -88,56 +131,55 @@ pub(crate) fn inspect_synth_fx_rack_inner(
         .collect())
 }
 
-/// Render one oscillator's real waveform for the patch editor. This is an
-/// offline call; the trace comes from the same synth the instrument plays.
+/// Render one oscillator's real waveform for the patch editor. Runs off the
+/// main thread without holding `AppState` across file I/O or DSP rendering.
 #[tauri::command]
-pub fn synth_waveform_preview(
+pub async fn synth_waveform_preview(
     params: Vec<(String, Option<String>)>,
     oscillator: u8,
     samples: Option<usize>,
-    state: State<AppState>,
+    state: State<'_, AppState>,
 ) -> Result<WaveformPreview, String> {
     if oscillator > 2 {
         return Err(format!("Oscillator {oscillator} out of range (0..=2)"));
     }
-    let mut parsed = Vec::with_capacity(params.len());
-    for (name, value) in params {
-        let key = name.trim();
-        // The fixed-note trace isolates oscillator synthesis (WaveformPreviewer
-        // clears FX immediately), so skip provenance files, MPE, and FX keys
-        // whose inherited slots aren't loaded without the provenance state file.
-        if key.is_empty()
-            || is_provenance_file(key)
-            || MpeConfig::is_parameter(key)
-            || key == "fx.count"
-            || key.starts_with("fx.")
-            || key.starts_with("fxmod.")
-        {
-            continue;
-        }
-        if let Some(value) = value.filter(|value| !value.trim().is_empty()) {
-            parsed.push((key.to_owned(), parse_param_value(&value)?));
-        }
-    }
-    let root = {
+    let media = {
         let inner = state.lock_inner();
-        inner
-            .file_path
-            .as_deref()
-            .and_then(std::path::Path::parent)
-            .map(std::path::Path::to_path_buf)
+        ProjectMedia::capture(&inner)
     };
-    let patch = crate::live_synth::patch(&parsed, root.as_deref())?;
-    let mut renderer = WAVEFORM_PREVIEWER
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let renderer = renderer.get_or_insert_with(WaveformPreviewer::new);
-    Ok(renderer.render(
-        &patch,
-        usize::from(oscillator),
-        samples.unwrap_or(DEFAULT_PREVIEW_SAMPLES),
-        PREVIEW_SAMPLE_RATE,
-    ))
+    run_blocking(move || {
+        let mut parsed = Vec::with_capacity(params.len());
+        for (name, value) in params {
+            let key = name.trim();
+            // The fixed-note trace isolates oscillator synthesis (WaveformPreviewer
+            // clears FX immediately), so skip provenance files, MPE, and FX keys
+            // whose inherited slots aren't loaded without the provenance state file.
+            if key.is_empty()
+                || is_provenance_file(key)
+                || MpeConfig::is_parameter(key)
+                || key == "fx.count"
+                || key.starts_with("fx.")
+                || key.starts_with("fxmod.")
+            {
+                continue;
+            }
+            if let Some(value) = value.filter(|value| !value.trim().is_empty()) {
+                parsed.push((key.to_owned(), parse_param_value(&value)?));
+            }
+        }
+        let patch = crate::live_synth::patch(&parsed, media.root())?;
+        let mut renderer = WAVEFORM_PREVIEWER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let renderer = renderer.get_or_insert_with(WaveformPreviewer::new);
+        Ok(renderer.render(
+            &patch,
+            usize::from(oscillator),
+            samples.unwrap_or(DEFAULT_PREVIEW_SAMPLES),
+            PREVIEW_SAMPLE_RATE,
+        ))
+    })
+    .await
 }
 
 crate::commands::score_ipc::score_command! {[]
@@ -501,15 +543,35 @@ crate::commands::score_ipc::desktop_score_envelope!(MacroLearnResponse { snapsho
 
 crate::commands::score_ipc::score_command! {[]
 /// Learn (or unlearn) a macro route from a control click, as one undo step.
-pub fn synth_macro_learn(
+pub async fn synth_macro_learn(
     name: String,
     macro_index: usize,
     control: String,
-    state: State<AppState>,
+    app: tauri::AppHandle,
 ) -> Result<MacroLearnResponse, String> {
-    let mut inner = state.lock_inner();
-    owned_gestures::apply_macro_learn(&mut inner, &name, macro_index, &control)
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        owned_gestures::apply_macro_learn_off_lock(&state, &name, macro_index, &control, None)
+    })
+    .await
 }
+}
+
+/// Filter preset parameters to only state provenance plus modulation keys so
+/// macro-learn inspection never decodes unrelated wavetables, samples, or IRs.
+pub(crate) fn mod_route_inspection_params(
+    params: &[(String, ast::ParamValue)],
+) -> Vec<(String, ast::ParamValue)> {
+    params
+        .iter()
+        .filter(|(key, _)| {
+            matches!(
+                key.as_str(),
+                "open_synth_state_file" | "serum_file" | "serum_root"
+            ) || key.starts_with("mod.")
+        })
+        .cloned()
+        .collect()
 }
 
 /// Toggle one macro route for `control`: an existing route from the same macro
@@ -542,14 +604,16 @@ pub(crate) fn macro_learn_inner(
     let destination_route = oc_synth::synth::mod_destination_from_value(destination as f64);
 
     // Resolve inherited routes first: an inherited route is learned/unlearned
-    // the same way an explicit one is.
+    // the same way an explicit one is. Strip unrelated media assets (wavetables,
+    // samples, convolution IRs) so macro learn never decodes audio files.
     let resolved = oc_dsl::preset::resolve(project)?;
     let preset = resolved
         .presets
         .iter()
         .find(|preset| preset.name == name)
         .ok_or_else(|| format!("Preset '{name}' not found"))?;
-    let patch = crate::live_synth::patch(&preset.params, root)?;
+    let route_params = mod_route_inspection_params(&preset.params);
+    let patch = crate::live_synth::patch(&route_params, root)?;
 
     let mut cleared = Vec::new();
     for (index, route) in patch.mod_routes.iter().enumerate() {
@@ -726,8 +790,14 @@ fn apply_preset_params_with_mpe_check(
         for (key, parsed) in &parsed_params {
             match parsed {
                 Some(value) => {
-                    if let Some(pos) = staged.iter().position(|(k, _)| k == key) {
-                        staged[pos].1 = value.clone();
+                    if let Some(idx) = staged.iter().rposition(|(k, _)| k == key) {
+                        staged[idx].1 = value.clone();
+                        let mut i = 0;
+                        staged.retain(|(k, _)| {
+                            let keep = k != key || i == idx;
+                            i += 1;
+                            keep
+                        });
                     } else {
                         staged.push((key.clone(), value.clone()));
                     }
@@ -982,52 +1052,87 @@ pub async fn warm_open_synth_keyboard(
 }
 
 /// Play a note on an OpenSynth preset without starting the transport.
+/// Cold patch loading and audio-device opening run off the main thread without
+/// holding `AppState` across file I/O or DSP preparation.
 #[tauri::command]
-pub fn open_synth_note_on(
+pub async fn open_synth_note_on(
     preset_name: String,
     note: u8,
     velocity: u8,
-    state: State<AppState>,
+    app: tauri::AppHandle,
 ) -> Result<Option<crate::audio::TransportSnapshot>, String> {
-    let mut inner = state.lock_inner();
-    inner
-        .audio
-        .refuse_during_take("starting a synth audition")?;
-    let preset = resolve_keyboard_preset(&inner, &preset_name)?;
-    if preset.plugin.as_deref() != Some(oc_synth::synth::PLUGIN_ID) {
-        // A hosted VST3 preset is audible through the instance its editor owns.
-        if preset.source.as_deref() == Some("vst3") {
-            let keepalive = inner
-                .vst3_editor_keepalives
-                .get(&preset_name)
-                .ok_or_else(|| "Open the plugin editor to audition this preset".to_string())?;
-            if !keepalive.note_on(note, velocity) {
-                return Err("Plugin preview queue is full".into());
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let (preset, media, base) = {
+            let mut inner = state.lock_inner();
+            inner
+                .audio
+                .refuse_during_take("starting a synth audition")?;
+            let preset = resolve_keyboard_preset(&inner, &preset_name)?;
+            if preset.plugin.as_deref() != Some(oc_synth::synth::PLUGIN_ID) {
+                // A hosted VST3 preset is audible through the instance its editor owns.
+                if preset.source.as_deref() == Some("vst3") {
+                    let keepalive =
+                        inner
+                            .vst3_editor_keepalives
+                            .get(&preset_name)
+                            .ok_or_else(|| {
+                                "Open the plugin editor to audition this preset".to_string()
+                            })?;
+                    if !keepalive.note_on(note, velocity) {
+                        return Err("Plugin preview queue is full".into());
+                    }
+                    return Ok(None);
+                }
+                return Err("Selected preset is not OpenSynth".into());
             }
-            return Ok(None);
+            // Fast path: live synth is already warm for this preset; push immediately.
+            if inner.audio.live_synth_active_for(&preset_name) {
+                let tempo = inner.project.properties.tempo;
+                inner.audio.live_synth_note_on(
+                    &preset_name,
+                    || unreachable!("warm live synth must not reload"),
+                    tempo,
+                    note,
+                    velocity,
+                )?;
+                return Ok(None);
+            }
+            (
+                preset,
+                ProjectMedia::capture(&inner),
+                DocumentBase::capture(&inner),
+            )
+        };
+        // Cold path: load files & prepare DSP off `AppState`.
+        let prepared = crate::live_synth::prepare_keyboard_patch(&preset, media.root())?;
+        let mut prepared = Some(prepared);
+        let mut inner = state.lock_inner();
+        inner
+            .audio
+            .refuse_during_take("starting a synth audition")?;
+        if !base.matches(&inner) {
+            return Err(
+                "The project changed while preparing the preset. Play the note again.".into(),
+            );
         }
-        return Err("Selected preset is not OpenSynth".into());
-    }
-    let root = inner
-        .file_path
-        .as_deref()
-        .and_then(std::path::Path::parent)
-        .map(std::path::Path::to_path_buf);
-    let clock = oc_dsl::timing::ProjectClock::new(&inner.project.properties)?;
-    let tempo = inner.project.properties.tempo;
-    let opened = inner.audio.live_synth_note_on(
-        &preset_name,
-        || crate::live_synth::prepare_keyboard_patch(&preset, root.as_deref()),
-        tempo,
-        note,
-        velocity,
-    )?;
-    if opened {
-        state.audition.cancel_all();
-        Ok(Some(inner.audio.transport_snapshot(&clock)?))
-    } else {
-        Ok(None)
-    }
+        let clock = oc_dsl::timing::ProjectClock::new(&inner.project.properties)?;
+        let tempo = inner.project.properties.tempo;
+        let opened = inner.audio.live_synth_note_on(
+            &preset_name,
+            || Ok(prepared.take().expect("prepared keyboard patch")),
+            tempo,
+            note,
+            velocity,
+        )?;
+        if opened {
+            state.audition.cancel_all();
+            Ok(Some(inner.audio.transport_snapshot(&clock)?))
+        } else {
+            Ok(None)
+        }
+    })
+    .await
 }
 
 /// Release a note on an open synth.

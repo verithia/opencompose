@@ -59,12 +59,7 @@ fn validate_fx_spec_value(
             trimmed
                 .parse::<f64>()
                 .ok()
-                .or_else(|| {
-                    spec.options
-                        .iter()
-                        .find(|option| option.label.eq_ignore_ascii_case(trimmed))
-                        .map(|option| option.id as f64)
-                })
+                .or_else(|| synth::match_enum_label(spec.options, trimmed).map(|id| id as f64))
                 .ok_or_else(error)?
         }
         _ => physical_number(value, spec.unit, spec.kind).ok_or_else(error)?,
@@ -132,17 +127,14 @@ pub fn validate_synth_value_in_context(
 ) -> Result<(), String> {
     if let Some((slot, field)) = synth::parse_fx_key(key)
         && !matches!(field, "type" | "enabled")
-    {
-        let type_key = format!("fx.{slot}.type");
-        if let Some((_, type_value)) = effective_params
+        && let Some((_, type_value)) = effective_params
             .iter()
             .rev()
-            .find(|(name, _)| name == &type_key)
-            && let Some(fx_spec) = resolve_fx_type_value(type_value)
-        {
-            validate_fx_param(fx_spec, field, value).map(|_| ())?;
-            return Ok(());
-        }
+            .find(|(name, _)| synth::parse_fx_key(name) == Some((slot, "type")))
+        && let Some(fx_spec) = resolve_fx_type_value(type_value)
+    {
+        validate_fx_param(fx_spec, field, value).map(|_| ())?;
+        return Ok(());
     }
     validate_synth_value(key, value)
 }
@@ -269,6 +261,7 @@ pub(super) fn physical_number(
         | (SynthUnit::Seconds, Time(n))
         | (SynthUnit::Percent, Percentage(n)) => Some(*n),
         (SynthUnit::Ms, Time(seconds)) => Some(*seconds * 1000.0),
+        (SynthUnit::Semitones, Cents(cents)) if cents.is_finite() => Some(*cents / 100.0),
         (_, Bool(flag)) if kind == SynthValueKind::Bool => Some(f64::from(u8::from(*flag))),
         // `SynthUnit::Fraction` stays unitless linear; `%` is rejected there.
         _ => None,

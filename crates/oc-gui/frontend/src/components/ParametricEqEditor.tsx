@@ -5,7 +5,7 @@ import { For, Show, createEffect, createMemo, createSignal, createUniqueId, onCl
 import type { Effect } from "../types/project";
 import type { DeviceDef, DeviceParamDef } from "../types/devices";
 import { findParam } from "../devices/catalog";
-import { withParameterTarget, type ParameterRequestOwner } from "../stores/parameterAdmission";
+import type { ParameterRequestOwner } from "../stores/parameterAdmission";
 import { clampParam, readEffectParam, toParamString } from "../devices/params";
 import {
   CHANNEL_VIEWS,
@@ -73,12 +73,11 @@ export function ParametricEqEditor(props: {
   let disposed = false;
   let cancelDrag: (() => void) | null = null;
   function captureTarget(): ParameterRequestOwner {
-    const owner = store.parameterRequestOwner();
     const target = props.target;
     const index = props.index;
     const device = props.device.id;
     const effect = JSON.stringify(props.effect.effect_type);
-    return withParameterTarget(owner, () => !disposed && props.target === target && props.index === index
+    return store.effectRequestOwner(() => !disposed && props.target === target && props.index === index
       && props.device.id === device && JSON.stringify(props.effect.effect_type) === effect);
   }
   const controlOwners = new WeakMap<Element, ParameterRequestOwner>();

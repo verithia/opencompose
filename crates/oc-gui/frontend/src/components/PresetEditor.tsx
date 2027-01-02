@@ -107,6 +107,8 @@ function libraryPatchInfos(): FactoryPatchInfo[] {
     tier: "user" as const,
     params: patch.params,
     effects: patch.effects,
+    favorite: patch.favorite ?? false,
+    lastUsedAt: patch.last_used_at ?? null,
   }));
 }
 

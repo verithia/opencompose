@@ -367,6 +367,7 @@ impl<'a> Context<'a> {
             _ => None,
         };
         let fx_slots = synth_preset.map(|p| synth_control::resolve_fx_slot_types(&p.params));
+        let fx_count = synth_preset.and_then(|p| synth_control::resolve_fx_count(&p.params));
         let mut seen = HashSet::new();
         let mut spans = None;
         for (i, (parameter, value)) in params.iter().enumerate() {
@@ -380,6 +381,17 @@ impl<'a> Context<'a> {
                     {
                         if !control.accepts_assignment(value) {
                             Some((ValueDomain::Synth, control.expectation(), key.clone()))
+                        } else if !preset.declares_synth_patch()
+                            && let Some((slot, "enabled")) =
+                                oc_device_schema::synth::parse_fx_key(key)
+                            && slot <= fx_count.unwrap_or(16)
+                            && slots.get(slot - 1).copied().flatten().is_none()
+                        {
+                            Some((
+                                ValueDomain::Synth,
+                                format!("an active FX module declared via fx.{slot}.type"),
+                                key.clone(),
+                            ))
                         } else {
                             advisory = control
                                 .advisory(value, preset.declares_source_for(key, value))
@@ -391,6 +403,7 @@ impl<'a> Context<'a> {
                             key,
                             value,
                             slots,
+                            fx_count,
                             preset.declares_synth_patch(),
                         )
                         .map(|expected| (ValueDomain::Synth, expected, key.clone()))

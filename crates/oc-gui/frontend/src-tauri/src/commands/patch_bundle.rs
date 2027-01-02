@@ -60,10 +60,11 @@ pub async fn import_patch_bundle(
 ) -> Result<LibraryEntry, String> {
     run_blocking(move || {
         let imported = import(Path::new(&path), &preset_library())?;
+        let scan = preset_library().scan();
         app.state::<AppState>()
             .lock_inner()
             .presets
-            .reload_library();
+            .apply_library_scan(scan);
         Ok(imported)
     })
     .await
