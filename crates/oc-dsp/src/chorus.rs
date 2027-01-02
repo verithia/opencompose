@@ -2,6 +2,7 @@
 
 use super::AudioEffect;
 use super::audition::phase_at;
+use super::delay_line::read_linear_f32;
 use std::f64::consts::PI;
 
 const CENTER_MS: f64 = 7.0;
@@ -50,14 +51,6 @@ impl Chorus {
         let centre = (CENTER_MS * samples_per_ms).max(depth + 1.0);
         (centre, depth)
     }
-
-    fn read_interpolated(buf: &[f32], pos: f64) -> f32 {
-        let len = buf.len();
-        let idx = pos.floor() as usize % len;
-        let frac = pos.fract() as f32;
-        let next = (idx + 1) % len;
-        buf[idx] * (1.0 - frac) + buf[next] * frac
-    }
 }
 
 impl AudioEffect for Chorus {
@@ -98,8 +91,8 @@ impl AudioEffect for Chorus {
             let read_l = self.write_pos as f64 + buf_len - delay_l;
             let read_r = self.write_pos as f64 + buf_len - delay_r;
 
-            let chorus_l = Self::read_interpolated(&self.buf_l, read_l);
-            let chorus_r = Self::read_interpolated(&self.buf_r, read_r);
+            let chorus_l = read_linear_f32(&self.buf_l, read_l);
+            let chorus_r = read_linear_f32(&self.buf_r, read_r);
 
             buffer[i] = in_l * dry + chorus_l * wet;
             buffer[i + 1] = in_r * dry + chorus_r * wet;

@@ -61,27 +61,57 @@ impl KWeightFilter {
     }
 }
 
-/// Per-channel K-weighting pair (shelf then high pass).
+/// Per-channel BS.1770 K-weighting pair (high shelf then high pass).
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct KWeightChannel {
+pub struct KWeightChannel {
     shelf: KWeightFilter,
     high_pass: KWeightFilter,
 }
 
 impl KWeightChannel {
-    pub(crate) fn new(sample_rate: f64) -> Self {
+    /// Prepare one K-weighting pair at `sample_rate` Hz.
+    pub fn new(sample_rate: f64) -> Self {
         Self {
             shelf: KWeightFilter::high_shelf(sample_rate),
             high_pass: KWeightFilter::high_pass(sample_rate),
         }
     }
 
-    pub(crate) fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.shelf.reset();
         self.high_pass.reset();
     }
 
-    pub(crate) fn process(&mut self, input: f64) -> f64 {
+    #[inline]
+    pub fn process(&mut self, input: f64) -> f64 {
         self.high_pass.process(self.shelf.process(input))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_pair_matches_bs1770_frequency_response_at_48khz() {
+        let sr = 48_000.0;
+        let measure = |freq: f64| -> f64 {
+            let mut ch = KWeightChannel::new(sr);
+            let mut sq = 0.0;
+            let total = 96_000;
+            let skip = 48_000;
+            for i in 0..total {
+                let x = (std::f64::consts::TAU * freq * i as f64 / sr).sin();
+                let y = ch.process(x);
+                if i >= skip {
+                    sq += y * y;
+                }
+            }
+            let rms = (sq / (total - skip) as f64).sqrt();
+            20.0 * (rms * std::f64::consts::SQRT_2).log10()
+        };
+        assert!((measure(50.0) - (-3.977)).abs() < 0.02);
+        assert!((measure(1_000.0) - 0.654).abs() < 0.02);
+        assert!((measure(10_000.0) - 3.999).abs() < 0.02);
     }
 }

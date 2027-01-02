@@ -21,6 +21,7 @@ mod section;
 mod tests;
 
 use self::articulation::*;
+pub(crate) use self::automation::pitch_lanes::snap_to_grid;
 use self::automation::*;
 use self::gliss::*;
 use self::mapping::*;

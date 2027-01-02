@@ -77,7 +77,7 @@ fn eval_segment(from: &SamplePoint, to: &SamplePoint, sample: u64) -> f64 {
 }
 
 #[inline]
-fn snap_to_grid(raw_mid: u64, a: u64, b: u64, grid: u64) -> u64 {
+pub(crate) fn snap_to_grid(raw_mid: u64, a: u64, b: u64, grid: u64) -> u64 {
     if grid <= 1 {
         return raw_mid;
     }

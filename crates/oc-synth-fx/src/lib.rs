@@ -15,15 +15,19 @@
 use oc_dsp::AudioEffect;
 use oc_dsp::biquad::{BiquadCoefficients, BiquadState};
 use oc_dsp::compander::{Compander, lookahead_samples};
+use oc_dsp::delay_line::{
+    SINC_INTERP_PHASES, SINC_INTERP_TAPS, read_hermite_f64 as hermite_read,
+    read_sinc_f64 as sinc_read, sinc_interp_table,
+};
+use oc_dsp::fdn::{hadamard_normalized_f64, rt60_loop_gain};
 use oc_dsp::fft::{Complex, Fft};
 use oc_dsp::frequency_shift::{QUADRATURE_LATENCY, StereoQuadrature};
-use oc_dsp::kernel::{
-    HALF_BAND_CENTER, HALF_BAND_TAPS, half_band_kernel, kaiser, sinc, true_half_band_kernel,
-};
+use oc_dsp::kernel::{HALF_BAND_CENTER, HALF_BAND_TAPS, half_band_kernel, true_half_band_kernel};
 use oc_dsp::multiband::MultibandCompressor;
 use oc_dsp::oversampler::{LATENCY as DRIVE_LATENCY, Oversampler4x};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::{LN_2, PI, SQRT_2, TAU};
+use std::sync::OnceLock;
 
 /// Largest number of modules one synth rack can hold.
 pub const MAX_SYNTH_FX: usize = 16;
@@ -42,7 +46,7 @@ pub const MAX_DELAY_SECONDS: f64 = oc_dsp::schema::delay::SYNTH_MAX_SECONDS;
 const MAX_DELAY_SAMPLES: usize = 115_204; // 1.2 s at 96 kHz
 /// Cover the highest export rate without allocating when the rate changes.
 const DELAY_MAX_RATE: usize = 192_000;
-const DELAY_INTERP_TAPS: usize = 8;
+const DELAY_INTERP_TAPS: usize = SINC_INTERP_TAPS;
 const DELAY_QUARTERS_SLOT: usize = 5;
 const DELAY_RIGHT_TIME_SLOT: usize = 6;
 const DELAY_RIGHT_QUARTERS_SLOT: usize = 7;
@@ -68,7 +72,6 @@ const CONV_DECAY_SLOT: usize = 8;
 const DEFAULT_DELAY_TEMPO: f64 = 120.0;
 const DELAY_LINE_SAMPLES: usize =
     (MAX_DELAY_SECONDS * DELAY_MAX_RATE as f64) as usize + DELAY_INTERP_TAPS;
-const DELAY_INTERP_PHASES: usize = 256;
 const MAX_PREDELAY_SAMPLES: usize = 19_204; // 0.2 s at 96 kHz
 const MAX_CHORUS_SAMPLES: usize = 5_764; // 60 ms at 96 kHz
 const MAX_FLANGER_SAMPLES: usize = 1_536; // 16 ms at 96 kHz
@@ -976,31 +979,6 @@ fn fast_sin_turns(turns: f64) -> f64 {
     let x = TAU * u;
     let x2 = x * x;
     x * (1.0 + x2 * (-1.0 / 6.0 + x2 * (1.0 / 120.0 + x2 * (-1.0 / 5_040.0 + x2 / 362_880.0))))
-}
-
-/// 4-point Catmull-Rom cubic Hermite fractional delay read (Smith 2010 §4.2).
-/// Exact at integer delays and eliminates high-frequency linear-interpolation droop.
-#[inline]
-fn hermite_read(buffer: &[f64], write: usize, delay: f64) -> f64 {
-    let len = buffer.len();
-    let wrapped = (write as f64 - delay).rem_euclid(len as f64);
-    let i1 = wrapped.floor() as usize;
-    let t = wrapped - i1 as f64;
-    if t == 0.0 {
-        return buffer[i1];
-    }
-    let i0 = if i1 == 0 { len - 1 } else { i1 - 1 };
-    let i2 = if i1 + 1 == len { 0 } else { i1 + 1 };
-    let i3 = if i2 + 1 == len { 0 } else { i2 + 1 };
-    let y0 = buffer[i0];
-    let y1 = buffer[i1];
-    let y2 = buffer[i2];
-    let y3 = buffer[i3];
-    let c0 = y1;
-    let c1 = 0.5 * (y2 - y0);
-    let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
-    let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
-    ((c3 * t + c2) * t + c1) * t + c0
 }
 
 /// Flush IEEE-754 subnormals and non-finite values to exact zero so decaying
@@ -3654,50 +3632,6 @@ impl ZdfDamping {
     }
 }
 
-/// 8-tap, 256-phase windowed-sinc table. Phase 0 is the centre tap.
-fn delay_interpolation_taps() -> [[f64; DELAY_INTERP_TAPS]; DELAY_INTERP_PHASES] {
-    let mut table = [[0.0; DELAY_INTERP_TAPS]; DELAY_INTERP_PHASES];
-    for (phase, row) in table.iter_mut().enumerate() {
-        let fraction = phase as f64 / DELAY_INTERP_PHASES as f64;
-        let mut sum = 0.0;
-        for (tap, coefficient) in row.iter_mut().enumerate() {
-            let offset = fraction - (tap as f64 - 3.0);
-            *coefficient = sinc(offset) * kaiser(tap, DELAY_INTERP_TAPS, 8.0);
-            sum += *coefficient;
-        }
-        for coefficient in row.iter_mut() {
-            *coefficient /= sum;
-        }
-    }
-    table
-}
-
-/// Fractional read of `buffer` at `position`, wrapped into the buffer.
-fn sinc_read(
-    buffer: &[f64],
-    position: f64,
-    taps: &[[f64; DELAY_INTERP_TAPS]; DELAY_INTERP_PHASES],
-) -> f64 {
-    let len = buffer.len();
-    let wrapped = position.rem_euclid(len as f64);
-    // Tiny negative positions can round up to `len as f64` in IEEE-754 rem_euclid.
-    let base = (wrapped.floor() as usize) % len;
-    let phase = ((wrapped - wrapped.floor()) * DELAY_INTERP_PHASES as f64).round() as usize;
-    if phase == 0 {
-        return buffer[base];
-    }
-    if phase >= DELAY_INTERP_PHASES {
-        return buffer[(base + 1) % len];
-    }
-    let row = &taps[phase];
-    let mut sum = 0.0;
-    for (tap, coefficient) in row.iter().enumerate() {
-        let index = (base + len + tap - 3) % len;
-        sum += coefficient * buffer[index];
-    }
-    sum
-}
-
 /// Transparent C1 soft guard above +/-2.0 (asymptotic ceiling +/-4.0) so linear
 /// feedback loops remain exact while high or inverted feedback stays finite.
 #[inline]
@@ -3732,7 +3666,7 @@ struct DelayState {
     damping_right: ZdfDamping,
     time_smooth: [ParamSmoother; 2],
     mix_smooth: LinearSmoother,
-    taps: Option<Box<[[f64; DELAY_INTERP_TAPS]; DELAY_INTERP_PHASES]>>,
+    taps: Option<&'static [[f64; SINC_INTERP_TAPS]; SINC_INTERP_PHASES]>,
     staging: PowerSplit,
 }
 
@@ -3780,7 +3714,7 @@ impl DelayState {
         self.sample_rate = sr;
         self.staging.prepare(sr);
         if self.left.is_empty() {
-            self.taps = Some(Box::new(delay_interpolation_taps()));
+            self.taps = Some(sinc_interp_table());
             self.left = vec![0.0; DELAY_LINE_SAMPLES].into_boxed_slice();
             self.right = vec![0.0; DELAY_LINE_SAMPLES].into_boxed_slice();
         }
@@ -3804,7 +3738,7 @@ impl DelayState {
         let [target_left, target_right] = module.delay_samples(sr);
         let time_left = self.time_smooth[0].next(target_left, SMOOTH_DELAY_S, sr);
         let time_right = self.time_smooth[1].next(target_right, SMOOTH_DELAY_S, sr);
-        let taps = self.taps.as_deref().expect("prepared delay table");
+        let taps = self.taps.expect("prepared delay table");
         let delayed_left = sinc_read(&self.left, self.write as f64 - time_left, taps);
         let delayed_right = sinc_read(&self.right, self.write as f64 - time_right, taps);
 
@@ -3989,7 +3923,7 @@ fn reverb_rt60_mid(size: f64) -> f64 {
 /// Amplitude lost per line loop so a band reaches -60 dB in `rt60` seconds.
 fn reverb_band_gain(rt60: f64, line_delay: f64) -> f64 {
     let decay = (rt60 * REVERB_DECAY_CALIBRATION).max(1e-3);
-    (10f64.powf(-3.0 * line_delay / decay)).min(REVERB_MAX_GAIN)
+    rt60_loop_gain(line_delay, decay).min(REVERB_MAX_GAIN)
 }
 
 fn reverb_feedback_scale(feedback: f64) -> f64 {
@@ -3998,38 +3932,6 @@ fn reverb_feedback_scale(feedback: f64) -> f64 {
 
 fn reverb_tail_seconds(size: f64, predelay: f64, feedback: f64) -> f64 {
     reverb_rt60_mid(size) * reverb_feedback_scale(feedback) * REVERB_LOW_RATIO + predelay
-}
-
-fn hadamard8(values: &mut [f64; REVERB_LINES]) {
-    let mut stride = 1;
-    while stride < REVERB_LINES {
-        let mut base = 0;
-        while base < REVERB_LINES {
-            for offset in 0..stride {
-                let a = values[base + offset];
-                let b = values[base + offset + stride];
-                values[base + offset] = a + b;
-                values[base + offset + stride] = a - b;
-            }
-            base += stride * 2;
-        }
-        stride *= 2;
-    }
-    let scale = 1.0 / (REVERB_LINES as f64).sqrt();
-    for value in values.iter_mut() {
-        *value *= scale;
-    }
-}
-
-fn hadamard4(values: &mut [f64; REVERB_TANKS]) {
-    let a = values[0];
-    let b = values[1];
-    let c = values[2];
-    let d = values[3];
-    values[0] = (a + b + c + d) * 0.5;
-    values[1] = (a - b + c - d) * 0.5;
-    values[2] = (a + b - c - d) * 0.5;
-    values[3] = (a - b - c + d) * 0.5;
 }
 
 /// Low-rate incommensurate tank modulation rates (Hz) across 8 lines (2 per
@@ -4347,7 +4249,7 @@ impl ReverbState {
         wet_right *= wet_scale;
 
         for tank in taps.iter_mut() {
-            hadamard8(tank);
+            hadamard_normalized_f64(tank);
         }
         let [row0, row1, row2, row3] = &mut taps;
         for (((r0, r1), r2), r3) in row0
@@ -4357,7 +4259,7 @@ impl ReverbState {
             .zip(row3.iter_mut())
         {
             let mut column = [*r0, *r1, *r2, *r3];
-            hadamard4(&mut column);
+            hadamard_normalized_f64(&mut column);
             *r0 = column[0];
             *r1 = column[1];
             *r2 = column[2];
@@ -4731,9 +4633,15 @@ fn interpolate_impulse(source: &[f32], position: f64, step: f64) -> f64 {
         .sum()
 }
 
+/// Shared read-only 256-point radix-2 FFT plan for all `ConvState` instances.
+fn conv_fft_plan() -> &'static Fft {
+    static PLAN: OnceLock<Fft> = OnceLock::new();
+    PLAN.get_or_init(|| Fft::new(2 * CONV_BLOCK))
+}
+
 /// Conv: true-stereo partitioned convolution of generated or supplied IR channels.
 struct ConvState {
-    fft: Fft,
+    fft: &'static Fft,
     left: ConvolutionChannel,
     right: ConvolutionChannel,
     predelay_left: Box<[f64]>,
@@ -4765,7 +4673,7 @@ impl ConvState {
     /// nothing for it.
     fn new() -> Self {
         Self {
-            fft: Fft::new(2 * CONV_BLOCK),
+            fft: conv_fft_plan(),
             left: ConvolutionChannel::new(),
             right: ConvolutionChannel::new(),
             predelay_left: vec![0.0; MAX_PREDELAY_SAMPLES].into_boxed_slice(),
@@ -4899,8 +4807,8 @@ impl ConvState {
             self.left.ir_samples = active_end.max(1);
             self.right.ir_samples = active_end.max(1);
         }
-        self.left.load(&self.fft);
-        self.right.load(&self.fft);
+        self.left.load(self.fft);
+        self.right.load(self.fft);
         self.reset();
     }
 
@@ -4934,8 +4842,8 @@ impl ConvState {
         let pre_right = self.predelay_right[read];
         self.predelay_write = (self.predelay_write + 1) % len;
 
-        let wet_left = self.left.push(&self.fft, pre_left);
-        let wet_right = self.right.push(&self.fft, pre_right);
+        let wet_left = self.left.push(self.fft, pre_left);
+        let wet_right = self.right.push(self.fft, pre_right);
         let damping = values[1].clamp(0.0, 1.0);
         if damping > 0.0 {
             if self.cached_damping != damping || self.cached_damping_sr != sr {

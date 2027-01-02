@@ -14,6 +14,7 @@ use rustfft::num_complex::Complex;
 use super::AudioEffect;
 use super::biquad::{BiquadFilter, FilterType};
 use super::detector::{db_to_linear, linear_to_db};
+use super::monotonic_window::MonotonicMaxWindow;
 
 const MAX_LOOKAHEAD_MS: f64 = 15.0;
 const LOOKAHEAD_MS: f64 = 15.0;
@@ -586,8 +587,7 @@ pub struct DeEsser {
     lookahead_knob: usize,
     sidechain: [BiquadFilter; 5],
     peak_hold_len: usize,
-    peak_hold: [Vec<f64>; 2],
-    peak_hold_pos: usize,
+    peak_hold: [MonotonicMaxWindow; 2],
     ballistic: [[f64; BALLISTIC_POLES]; 2],
     attack_coeff: f64,
     release_coeff: f64,
@@ -658,8 +658,10 @@ impl DeEsser {
                 ),
             ],
             peak_hold_len,
-            peak_hold: [vec![0.0; peak_hold_len], vec![0.0; peak_hold_len]],
-            peak_hold_pos: 0,
+            peak_hold: [
+                MonotonicMaxWindow::with_capacity(peak_hold_len + 1),
+                MonotonicMaxWindow::with_capacity(peak_hold_len + 1),
+            ],
             ballistic: [[0.0; BALLISTIC_POLES]; 2],
             attack_coeff: 0.0,
             release_coeff: 0.0,
@@ -910,8 +912,7 @@ impl DeEsser {
     }
 
     fn hold_peak(&mut self, channel: usize, value: f64) -> f64 {
-        self.peak_hold[channel][self.peak_hold_pos] = value;
-        self.peak_hold[channel].iter().copied().fold(0.0, f64::max)
+        self.peak_hold[channel].push(value, self.peak_hold_len - 1)
     }
 
     fn smooth_gr(&mut self, channel: usize, target: f64) -> f64 {
@@ -1103,7 +1104,6 @@ impl AudioEffect for DeEsser {
             };
             buffer[frame] = output_l as f32;
             buffer[frame + 1] = output_r as f32;
-            self.peak_hold_pos = (self.peak_hold_pos + 1) % self.peak_hold_len;
             frame += 2;
         }
     }
@@ -1215,9 +1215,8 @@ impl AudioEffect for DeEsser {
         for filter in &mut self.sidechain {
             filter.reset();
         }
-        self.peak_hold[0].fill(0.0);
-        self.peak_hold[1].fill(0.0);
-        self.peak_hold_pos = 0;
+        self.peak_hold[0].clear();
+        self.peak_hold[1].clear();
         self.ballistic = [[0.0; BALLISTIC_POLES]; 2];
         self.program = 0.0;
         self.delay_l.fill(0.0);

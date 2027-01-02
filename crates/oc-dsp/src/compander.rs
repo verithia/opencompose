@@ -5,6 +5,7 @@
 
 use super::crossover::{MAX_BANDS, MultibandCrossover, PhaseMode, Slope};
 use super::detector::db_to_linear;
+use super::monotonic_window::MonotonicMinWindow;
 
 /// Number of compander bands.
 pub const BANDS: usize = 3;
@@ -133,8 +134,7 @@ struct LookaheadLimiter {
     delay_right: Vec<f64>,
     active_length: usize,
     position: usize,
-    frame: u64,
-    window: std::collections::VecDeque<(u64, f64)>,
+    window: MonotonicMinWindow,
     gain: f64,
     release_coefficient: f64,
     ceiling: f64,
@@ -149,8 +149,7 @@ impl LookaheadLimiter {
             delay_right: vec![0.0; max_len],
             active_length,
             position: 0,
-            frame: 0,
-            window: std::collections::VecDeque::with_capacity(max_len + 1),
+            window: MonotonicMinWindow::with_capacity(max_len + 1),
             gain: 1.0,
             release_coefficient: time_coefficient(LIMITER_RELEASE_MS, sample_rate as f64),
             ceiling: db_to_linear(LIMITER_CEILING_DB),
@@ -168,7 +167,6 @@ impl LookaheadLimiter {
         self.delay_left.fill(0.0);
         self.delay_right.fill(0.0);
         self.position = 0;
-        self.frame = 0;
         self.window.clear();
         self.gain = 1.0;
     }
@@ -190,24 +188,7 @@ impl LookaheadLimiter {
         } else {
             1.0
         };
-        let oldest = self.frame.saturating_sub(length as u64);
-        while self
-            .window
-            .front()
-            .is_some_and(|(frame, _)| *frame < oldest)
-        {
-            self.window.pop_front();
-        }
-        while self
-            .window
-            .back()
-            .is_some_and(|(_, value)| *value >= target)
-        {
-            self.window.pop_back();
-        }
-        self.window.push_back((self.frame, target));
-        self.frame += 1;
-        let required = self.window.front().map_or(1.0, |(_, value)| *value);
+        let required = self.window.push(target, length);
 
         let released = 1.0 - (1.0 - self.gain) * self.release_coefficient;
         self.gain = required.min(released);

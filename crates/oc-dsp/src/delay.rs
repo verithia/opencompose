@@ -11,6 +11,7 @@ use oc_device_schema::delay::{
 use super::AudioEffect;
 use crate::audition::{RESIDUAL, settling_steps};
 use crate::biquad::{BiquadCoefficients, BiquadState, FilterType};
+use crate::delay_line::read_tap_backward_f32;
 
 const MAX_FEEDBACK: f64 = 0.95;
 
@@ -91,17 +92,7 @@ impl StereoDelay {
     }
 
     fn tap(buffer: &[f32], index: usize, fraction: f32) -> f32 {
-        let near = buffer[index];
-        if fraction != 0.0 {
-            let far = buffer[if index == 0 {
-                buffer.len() - 1
-            } else {
-                index - 1
-            }];
-            near + (far - near) * fraction
-        } else {
-            near
-        }
+        read_tap_backward_f32(buffer, index, fraction)
     }
 
     fn read_position(&self, delay: f64) -> (usize, f32) {

@@ -297,10 +297,10 @@ fn delay_fractional_read_tracks_pitch_within_one_cent() {
     for (index, sample) in line.iter_mut().enumerate() {
         *sample = (TAU * 1_000.0 * index as f64 / sr).sin();
     }
-    let taps = delay_interpolation_taps();
+    let taps = oc_dsp::delay_line::sinc_interp_table();
     let mut output = Vec::with_capacity(40_000);
     for step in 0..40_000 {
-        output.push(sinc_read(&line, 1_000.0 + 1.5 * step as f64, &taps));
+        output.push(sinc_read(&line, 1_000.0 + 1.5 * step as f64, taps));
     }
     let mut crossings = Vec::new();
     for pair in output.windows(2).enumerate() {
@@ -3109,7 +3109,7 @@ fn reset_keeps_prepared_storage_and_convolution_ir() {
         convolution.left.spectra_re.as_ptr(),
         convolution.left.history_re.as_ptr(),
         chain.delays[0].left.as_ptr(),
-        chain.delays[0].taps.as_deref().unwrap().as_ptr(),
+        chain.delays[0].taps.unwrap().as_ptr(),
         chain.multibands[2].compressor.as_deref().unwrap() as *const MultibandCompressor,
         chain.compressors[3].compander.as_deref().unwrap() as *const Compander,
     );
@@ -3122,7 +3122,7 @@ fn reset_keeps_prepared_storage_and_convolution_ir() {
             convolution.left.spectra_re.as_ptr(),
             convolution.left.history_re.as_ptr(),
             chain.delays[0].left.as_ptr(),
-            chain.delays[0].taps.as_deref().unwrap().as_ptr(),
+            chain.delays[0].taps.unwrap().as_ptr(),
             chain.multibands[2].compressor.as_deref().unwrap() as *const MultibandCompressor,
             chain.compressors[3].compander.as_deref().unwrap() as *const Compander,
         )

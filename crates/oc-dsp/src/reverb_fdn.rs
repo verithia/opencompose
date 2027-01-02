@@ -7,6 +7,7 @@
 
 use super::AudioEffect;
 use super::biquad::{BiquadCoefficients, BiquadState, FilterType};
+use super::fdn::{hadamard_f32, rt60_loop_gain};
 
 const MAX_PREDELAY_MS: f64 = 500.0;
 const MAX_DECAY_RATE_PERCENT: f64 = 200.0;
@@ -809,7 +810,7 @@ impl FdnLine {
 
     fn recompute(&mut self, delay_seconds: f64, band_t60: &[f64; TILT_BANDS], sample_rate: f64) {
         let t60_mid = band_t60[1];
-        self.gain = 10.0f64.powf(-3.0 * delay_seconds / t60_mid) as f32;
+        self.gain = rt60_loop_gain(delay_seconds, t60_mid) as f32;
         // Input injection is weaker than the loop gain at short T60; the
         // exponent is calibrated to the measured short-Space RT60.
         self.input_gain = self.gain.powf(0.8);
@@ -865,23 +866,6 @@ impl FdnLine {
     }
 }
 
-fn hadamard<const N: usize>(values: &mut [f32; N]) {
-    let mut half = 1;
-    while half < N {
-        let mut base = 0;
-        while base < N {
-            for index in base..base + half {
-                let a = values[index];
-                let b = values[index + half];
-                values[index] = a + b;
-                values[index + half] = a - b;
-            }
-            base += half * 2;
-        }
-        half *= 2;
-    }
-}
-
 struct Tank<const N: usize> {
     lines: [FdnLine; N],
     scale: f32,
@@ -921,7 +905,7 @@ impl<const N: usize> Tank<N> {
             *output = line.line.read_oldest();
             *feedback = line.process(*output);
         }
-        hadamard(&mut feedback);
+        hadamard_f32(&mut feedback);
         for value in &mut feedback {
             *value *= self.scale;
         }

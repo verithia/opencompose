@@ -4,6 +4,7 @@ use std::f64::consts::TAU;
 
 use super::AudioEffect;
 use super::biquad::{BiquadFilter, FilterType};
+use super::delay_line::read_linear_f32_as_f64;
 
 const MAX_VOICES: usize = 4;
 const MIN_VOICES: usize = 2;
@@ -134,12 +135,10 @@ impl Doubler {
     }
 
     fn read(&self, delay_samples: f64) -> f64 {
-        let len = self.buffer.len();
-        let pos = (self.write_pos as f64 + len as f64 - delay_samples) % len as f64;
-        let index = pos.floor() as usize;
-        let frac = pos - index as f64;
-        let next = (index + 1) % len;
-        self.buffer[index] as f64 * (1.0 - frac) + self.buffer[next] as f64 * frac
+        read_linear_f32_as_f64(
+            &self.buffer,
+            self.write_pos as f64 + self.buffer.len() as f64 - delay_samples,
+        )
     }
 }
 

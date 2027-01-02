@@ -21,8 +21,8 @@
 
 use super::AudioEffect;
 use super::audition::{RESIDUAL, settling_steps};
+use super::monotonic_window::MonotonicMaxWindow;
 use oc_audio::AuditionHistory;
-use std::collections::VecDeque;
 use std::sync::OnceLock;
 
 const MAX_LOOKAHEAD_MS: f64 = 20.0;
@@ -271,43 +271,10 @@ struct Release {
     program: ProgramCoefficients,
 }
 
-/// Monotonic maximum over the newest sample and the preceding samples.
-struct PeakWindow {
-    peaks: VecDeque<(u64, f64)>,
-    frame_index: u64,
-}
-
-impl PeakWindow {
-    fn with_capacity(capacity: usize) -> Self {
-        Self {
-            peaks: VecDeque::with_capacity(capacity),
-            frame_index: 0,
-        }
-    }
-
-    fn clear(&mut self) {
-        self.peaks.clear();
-        self.frame_index = 0;
-    }
-
-    fn push(&mut self, incoming: f64, lookahead: usize) -> f64 {
-        let oldest = self.frame_index.saturating_sub(lookahead as u64);
-        while self.peaks.front().is_some_and(|(frame, _)| *frame < oldest) {
-            self.peaks.pop_front();
-        }
-        while self.peaks.back().is_some_and(|(_, peak)| *peak <= incoming) {
-            self.peaks.pop_back();
-        }
-        self.peaks.push_back((self.frame_index, incoming));
-        self.frame_index += 1;
-        self.peaks.front().unwrap().1
-    }
-}
-
 /// One detector chain: the lookahead peak window and the release programme
 /// memory of one signal, either the linked sum or a single channel.
 struct Detector {
-    window: PeakWindow,
+    window: MonotonicMaxWindow,
     envelope: f64,
     program_depth: f64,
     program_memory: f64,
@@ -317,7 +284,7 @@ struct Detector {
 impl Detector {
     fn with_capacity(capacity: usize) -> Self {
         Self {
-            window: PeakWindow::with_capacity(capacity),
+            window: MonotonicMaxWindow::with_capacity(capacity),
             envelope: 0.0,
             program_depth: 0.0,
             program_memory: 0.0,
@@ -529,7 +496,7 @@ struct OutputPeakGuard {
     kernels: &'static [OutputPeakKernel; 2],
     history: [[f64; 2]; 2 * OUTPUT_PEAK_TAPS],
     program_gains: [[f64; 2]; OUTPUT_PEAK_TAPS],
-    sample_max: PeakWindow,
+    sample_max: MonotonicMaxWindow,
     position: usize,
     release_coeff: f64,
     linked: Detector,
@@ -542,7 +509,7 @@ impl OutputPeakGuard {
             kernels: output_peak_kernels(),
             history: [[0.0; 2]; 2 * OUTPUT_PEAK_TAPS],
             program_gains: [[1.0; 2]; OUTPUT_PEAK_TAPS],
-            sample_max: PeakWindow::with_capacity(OUTPUT_PEAK_TAPS),
+            sample_max: MonotonicMaxWindow::with_capacity(OUTPUT_PEAK_TAPS),
             position: 0,
             release_coeff: (-1.0 / (OUTPUT_PEAK_RELEASE_MS * 0.001 * f64::from(sample_rate))).exp(),
             linked: Detector::with_capacity(OUTPUT_PEAK_TAPS),
@@ -1127,7 +1094,7 @@ mod tests {
 
     #[test]
     fn output_guard_window_matches_scan_without_allocating() {
-        let mut window = PeakWindow::with_capacity(OUTPUT_PEAK_TAPS);
+        let mut window = MonotonicMaxWindow::with_capacity(OUTPUT_PEAK_TAPS);
         let mut history = [[0.0_f64; 2]; OUTPUT_PEAK_TAPS];
         let operations = oc_test_support::operations(|| {
             for pass in 0..2 {

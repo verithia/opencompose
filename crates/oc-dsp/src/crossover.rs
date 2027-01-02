@@ -535,7 +535,7 @@ pub struct MultibandCrossover {
     dynamic_stages: [[DynamicStage; MAX_BANDS]; MAX_BANDS - 1],
     transient: TransientControl,
     iir_motion: IirFrequencyMotion,
-    linear: LinearSplitter,
+    linear: Option<Box<LinearSplitter>>,
     mix_position: Option<u32>,
     mix_transition_frames: u32,
     last_active_mix: f64,
@@ -648,7 +648,7 @@ impl MultibandCrossover {
             dynamic_stages: [[DynamicStage::default(); MAX_BANDS]; MAX_BANDS - 1],
             transient: TransientControl::default(),
             iir_motion: IirFrequencyMotion::new(sr, freqs),
-            linear: LinearSplitter::new(sample_rate),
+            linear: None,
             mix_position: None,
             mix_transition_frames: (sr * 0.003).round().max(1.0) as u32,
             last_active_mix: 0.0,
@@ -694,9 +694,12 @@ impl MultibandCrossover {
         self.mix_position = None;
         self.transient.reset();
         if phase.is_linear() {
-            self.linear.configure(self.bands, self.freqs, self.slope);
-        } else {
-            self.linear.reset_state();
+            let sr = self.sample_rate.round().max(1.0) as u32;
+            self.linear
+                .get_or_insert_with(|| Box::new(LinearSplitter::new(sr)))
+                .configure(self.bands, self.freqs, self.slope);
+        } else if let Some(linear) = &mut self.linear {
+            linear.reset_state();
         }
     }
 
@@ -727,6 +730,9 @@ impl MultibandCrossover {
                 stage.reset();
             }
         }
+        if let Some(linear) = &mut self.linear {
+            linear.set_sample_rate_rt(sr, self.freqs);
+        }
         self.mix_position = None;
     }
 
@@ -738,7 +744,9 @@ impl MultibandCrossover {
         self.freqs = sorted;
         if changed {
             if self.phase.is_linear() {
-                self.linear.set_frequencies(sorted);
+                if let Some(linear) = &mut self.linear {
+                    linear.set_frequencies(sorted);
+                }
             } else {
                 self.iir_motion.retuned |= self.iir_motion.started;
                 self.iir_motion.pending = true;
@@ -846,18 +854,23 @@ impl MultibandCrossover {
     /// Prepare the initial response once the preset is complete.
     pub(crate) fn prepare_linear(&mut self) {
         if self.phase.is_linear() {
-            self.linear.prepare();
+            let sr = self.sample_rate.round().max(1.0) as u32;
+            self.linear
+                .get_or_insert_with(|| Box::new(LinearSplitter::new(sr)))
+                .prepare();
         }
     }
 
     /// Maximum input span sharing the current linear crossover targets.
     pub(crate) fn linear_frames_until_update(&self) -> usize {
-        self.linear.frames_until_update()
+        self.linear
+            .as_deref()
+            .map_or(linear::CONTROL_FRAMES, LinearSplitter::frames_until_update)
     }
 
     pub(crate) fn linear_parameter_clock(&self) -> (u32, u32) {
         (
-            self.linear.frames_until_update() as u32,
+            self.linear_frames_until_update() as u32,
             linear::CONTROL_FRAMES as u32,
         )
     }
@@ -865,13 +878,18 @@ impl MultibandCrossover {
     /// Split one block for `Linear` mode. `out` uses a
     /// `[band][channel][LINEAR_MAX_BLOCK]` layout.
     pub fn linear_split(&mut self, left: &[f64], right: &[f64], out: &mut [f64], frames: usize) {
-        self.linear.split(left, right, out, frames);
+        let sr = self.sample_rate.round().max(1.0) as u32;
+        self.linear
+            .get_or_insert_with(|| Box::new(LinearSplitter::new(sr)))
+            .split(left, right, out, frames);
     }
 
     /// Reported latency in samples, zero unless the phase mode is linear.
     pub fn latency_samples(&self) -> u32 {
         if self.phase.is_linear() {
-            self.linear.latency_samples()
+            self.linear
+                .as_deref()
+                .map_or(LINEAR_DELAY as u32, LinearSplitter::latency_samples)
         } else {
             0
         }
@@ -885,7 +903,8 @@ impl MultibandCrossover {
             let history = (LINEAR_TAPS - 1).checked_sub(self.latency_samples() as usize)?;
             return self
                 .linear
-                .static_audition()
+                .as_deref()
+                .is_none_or(LinearSplitter::static_audition)
                 .then_some([history as u64; MAX_BANDS]);
         }
         if self.iir_motion.retuned || (self.phase == PhaseMode::Dynamic && self.bands > 2) {
@@ -948,7 +967,9 @@ impl MultibandCrossover {
         }
         self.mix_position = None;
         self.transient.reset();
-        self.linear.reset_state();
+        if let Some(linear) = &mut self.linear {
+            linear.reset_state();
+        }
     }
 
     /// Configured band count.
@@ -1392,7 +1413,10 @@ mod tests {
                     let frames = size.min(LINEAR_MAX_BLOCK - pos);
                     split.linear_split(&left[pos..], &right[pos..], &mut chunk, frames);
                     if pos < 1_400 {
-                        assert_eq!(split.linear.pending, (pos + frames) % DIRECT_FRAMES);
+                        assert_eq!(
+                            split.linear.as_deref().expect("linear splitter").pending,
+                            (pos + frames) % DIRECT_FRAMES
+                        );
                     }
                     for lane in 0..MAX_BANDS * 2 {
                         let offset = lane * LINEAR_MAX_BLOCK;
@@ -1455,5 +1479,92 @@ mod tests {
                 "block-size dependence at frame {frame}"
             );
         }
+    }
+
+    #[test]
+    fn linear_splitter_allocates_lazily_and_retunes_without_allocating_on_sample_rate_change() {
+        let mut crossover = MultibandCrossover::new(48_000);
+        assert!(
+            crossover.linear.is_none(),
+            "minimum-phase crossover must not allocate linear FIR state eagerly"
+        );
+        crossover.configure(
+            2,
+            [1_000.0; MAX_BANDS - 1],
+            Slope::Oct24,
+            PhaseMode::Minimum,
+        );
+        assert!(crossover.linear.is_none());
+
+        crossover.configure(2, [1_000.0; MAX_BANDS - 1], Slope::Oct24, PhaseMode::Linear);
+        assert!(crossover.linear.is_some());
+
+        let mut buffer = vec![0.0; MAX_BANDS * 2 * LINEAR_MAX_BLOCK];
+        let sr_high = 96_000_u32;
+        let tone_hz = 1_500.0;
+        let frames = 4_096;
+        let input: Vec<f64> = (0..frames)
+            .map(|i| (2.0 * PI * tone_hz * i as f64 / f64::from(sr_high)).sin())
+            .collect();
+
+        let allocs = oc_test_support::operations(|| {
+            crossover.set_sample_rate_rt(sr_high);
+            let mut offset = 0;
+            while offset < frames {
+                let block = (frames - offset).min(LINEAR_MAX_BLOCK);
+                crossover.linear_split(
+                    &input[offset..offset + block],
+                    &input[offset..offset + block],
+                    &mut buffer,
+                    block,
+                );
+                offset += block;
+            }
+        });
+        assert_eq!(allocs, 0, "linear rate update must stay allocation-free");
+
+        // Compare against a freshly constructed 96 kHz linear splitter on the same 1.5 kHz tone:
+        // band 1 (high band above 1 kHz) must carry the majority of energy, not be mistuned to 2 kHz.
+        let mut fresh = MultibandCrossover::new(sr_high);
+        fresh.configure(2, [1_000.0; MAX_BANDS - 1], Slope::Oct24, PhaseMode::Linear);
+        let mut fresh_buf = vec![0.0; MAX_BANDS * 2 * LINEAR_MAX_BLOCK];
+        let mut low_energy = 0.0;
+        let mut high_energy = 0.0;
+        let mut offset = 0;
+        crossover.reset();
+        while offset < frames {
+            let block = (frames - offset).min(LINEAR_MAX_BLOCK);
+            crossover.linear_split(
+                &input[offset..offset + block],
+                &input[offset..offset + block],
+                &mut buffer,
+                block,
+            );
+            fresh.linear_split(
+                &input[offset..offset + block],
+                &input[offset..offset + block],
+                &mut fresh_buf,
+                block,
+            );
+            for i in 0..block {
+                let frame_idx = offset + i;
+                if frame_idx >= LINEAR_DELAY + 512 {
+                    let lo = buffer[i];
+                    let hi = buffer[2 * LINEAR_MAX_BLOCK + i];
+                    low_energy += lo * lo;
+                    high_energy += hi * hi;
+                    assert!(
+                        (lo - fresh_buf[i]).abs() < 1e-9
+                            && (hi - fresh_buf[2 * LINEAR_MAX_BLOCK + i]).abs() < 1e-9,
+                        "retuned linear splitter diverged from fresh 96 kHz splitter at frame {frame_idx}"
+                    );
+                }
+            }
+            offset += block;
+        }
+        assert!(
+            high_energy > low_energy * 4.0,
+            "1.5 kHz tone above 1 kHz split at 96 kHz should dominate high band (high={high_energy}, low={low_energy})"
+        );
     }
 }
