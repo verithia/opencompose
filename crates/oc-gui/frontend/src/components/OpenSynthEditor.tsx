@@ -8,11 +8,17 @@ import { EffectsRack } from "./EffectsRack";
 import { FactoryPatchBrowser, type FactoryPatchInfo } from "./FactoryPatchBrowser";
 import { PatchActionDialog } from "./PatchActionDialog";
 import { FACTORY_PRESETS, factoryParams } from "../data/factoryPresets";
-import { SynthFxEditor } from "./SynthFxEditor";
+import {
+  SynthFxEditor,
+  hasExplicitFxRack,
+  hasInheritedSynthState,
+  resolveFxModules,
+} from "./SynthFxEditor";
+import { SynthFxModEditor } from "./SynthFxModEditor";
 import { SynthWaveDisplay } from "./synth/SynthWaveDisplay";
 import { SynthParameterButton } from "./synth/SynthParameterButton";
 import { parameterFromPosition, parameterKeyValue, parameterPosition, parameterValue } from "./synth/numericRange";
-import { SYNTH_CATALOG, enumOptions, paramLabel, specForConcreteKey } from "../data/synthCatalog";
+import { SYNTH_CATALOG, enumOptions, filterModelHasVariation, paramLabel, paramSpec, specForConcreteKey } from "../data/synthCatalog";
 import { openContextMenu, type ContextMenuItem } from "./ContextMenu";
 import {
   automationLabel,
@@ -27,8 +33,17 @@ import {
   watchAutomation,
 } from "../stores/automationReadout";
 import { store, type AbCandidateInput } from "../stores/project";
-import { importExternalPreset } from "../stores/api";
-import { beginParameterGesture, endOwnedUndoGesture, exportPatchBundle, importPatchBundle, type AbSnapshot, type UndoGestureToken } from "../stores/api";
+import { importExternalPreset, type ExternalPresetImport } from "../stores/api";
+import {
+  beginParameterGesture,
+  endOwnedUndoGesture,
+  exportPatchBundle,
+  importPatchBundle,
+  inspectSynthFxRack,
+  type AbSnapshot,
+  type ResolvedSynthFxSlot,
+  type UndoGestureToken,
+} from "../stores/api";
 import { isSecondaryClick } from "../stores/gesture";
 import { paramValueToRawString as paramText } from "../utils/authoredAdapters";
 import {
@@ -71,22 +86,61 @@ type LearnMessage = { key: I18nKey; values?: Record<string, string | number> };
 
 // Every list below is generated from the parameter catalog, so an engine
 // enum id cannot exist without a matching dropdown entry.
-const WAVEFORMS = SYNTH_CATALOG.waveforms.options
-  .filter((option) => option.status === "working")
-  .map((option) => option.label);
+const WAVEFORMS = enumOptions("waveform").map((option) => option.label);
 // Every oscillator can stack up to sixteen voices; the engine clamps to the same.
 const UNISON_VOICES = Array.from({ length: 16 }, (_, index) => [index + 1, `${index + 1}v`] as [number, string]);
 // No-op warp ids stay visible and carry a status suffix instead of vanishing.
 const WARP_MODES = enumOptions("warpMode", true).map((option) => option.label);
 const FILTER_MODES = enumOptions("filterMode").map((option) => option.label);
+const FILTER_ROUTINGS = enumOptions("filterRouting").map(
+  (option) => [option.value, option.label] as [number, string],
+);
+const ALL_PASS_FILTER = enumOptions("filterModel").find((option) => option.label === "All-pass")?.value;
 const FILTER_MODELS = enumOptions("filterModel").map((option) => option.label);
 const MOD_SOURCES = enumOptions("modSource").map((option) => option.label);
 const MOD_DESTINATIONS = enumOptions("modDestination").map((option) => option.label);
+const PITCH_RANGE_DESTINATIONS = new Set(
+  SYNTH_CATALOG.modDestinations.options.filter((option) => option.usesPitchRange).map((option) => option.id),
+);
 const MOD_AUX = enumOptions("modAux").map((option) => option.label);
 /** Control → destination pairs are generated from the Rust catalog. */
 const MOD_DESTINATION_BY_CONTROL = new Map(
   SYNTH_CATALOG.modLearnTargets.map((target) => [target.control, target.destination]),
 );
+const MOD_ALIASES_BY_CONTROL = new Map(SYNTH_CATALOG.modLearnTargets.flatMap(({ control }) => {
+  const spec = paramSpec(control);
+  return spec?.ids[0] === control && spec.aliases.length ? [[control, spec.aliases] as const] : [];
+}));
+const MOD_CONTROL_BY_ALIAS = new Map(
+  [...MOD_ALIASES_BY_CONTROL].flatMap(([key, aliases]) => aliases.map(alias => [alias, key] as const)),
+);
+const learnTargetKey = (key: string) => MOD_CONTROL_BY_ALIAS.get(key) ?? key;
+/**
+ * Concrete parameter synonyms matching Rust `synth_control::bind`: `spec.ids[0]`
+ * with `spec.aliases`, plus Oscillator A's shared unison descriptors where
+ * multiple `spec.ids` refer to the same voice control. Distinct sibling controls
+ * that only share a range descriptor (such as `osc.a/b/c.pitch_track`) stay separate.
+ */
+const SHARED_UNISON_CANONICAL = new Set(["osc.a.unison", "osc.a.detune", "osc.a.width"]);
+const PARAM_SYNONYMS = (() => {
+  const groups = new Map<string, readonly string[]>();
+  for (const spec of SYNTH_CATALOG.params) {
+    const canonical = spec.ids[0];
+    if (!canonical || canonical.includes("{")) continue;
+    const members = [
+      ...(SHARED_UNISON_CANONICAL.has(canonical) ? spec.ids : [canonical]),
+      ...spec.aliases,
+    ].filter((id) => !id.includes("{"));
+    if (members.length < 2) continue;
+    const unique = [...new Set(members)];
+    for (const id of unique) groups.set(id, unique);
+  }
+  return groups;
+})();
+const normalizeSlotParamKey = (key: string) => {
+  const match = /^(mod|macro|step|fxmod|fx)\.0*(\d+)(.*)$/.exec(key);
+  return match ? `${match[1]}.${Number(match[2])}${match[3]}` : key;
+};
 const LFO_SHAPES = enumOptions("lfoShape").map((option) => option.label);
 const LFO_COUNT = 10;
 const MATRIX_SLOTS = 64;
@@ -149,10 +203,47 @@ function factoryPatchInfos(library: FactoryPatchInfo[]): FactoryPatchInfo[] {
   return [...FACTORY_PATCH_INFO.values(), ...library];
 }
 
+function storedParameter(preset: PresetDef, name: string) {
+  const canonical = normalizeSlotParamKey(learnTargetKey(name));
+  const synonyms = PARAM_SYNONYMS.get(canonical);
+  if (synonyms) {
+    return preset.params.findLast(([key]) => synonyms.includes(normalizeSlotParamKey(key)));
+  }
+  return preset.params.findLast(([key]) => normalizeSlotParamKey(key) === canonical);
+}
+
 function storedValue(preset: PresetDef, name: string, fallback: number): number {
-  const found = preset.params.find(([key]) => key === name);
-  if (found && "Bool" in found[1]) return found[1].Bool ? 1 : 0;
-  const value = found ? Number.parseFloat(paramText(found[1])) : Number.NaN;
+  const found = storedParameter(preset, name);
+  if (!found) return fallback;
+  const raw = found[1];
+  if ("Bool" in raw) return raw.Bool ? 1 : 0;
+  const spec = specForConcreteKey(name);
+  if ("Time" in raw && spec?.unit === "ms") {
+    return Number.isFinite(raw.Time) ? raw.Time * 1000 : fallback;
+  }
+  if ("Cents" in raw && spec?.unit === "st") {
+    return Number.isFinite(raw.Cents) ? raw.Cents / 100 : fallback;
+  }
+  if ("Percentage" in raw && spec && spec.unit !== "%") {
+    const pct = raw.Percentage;
+    if (Number.isFinite(pct) && pct >= 0 && pct <= 100) {
+      return spec.min + (pct / 100) * (spec.max - spec.min);
+    }
+  }
+  if ("String" in raw) {
+    const numeric = Number.parseFloat(raw.String);
+    if (Number.isFinite(numeric)) return numeric;
+    const options = spec?.enumId ? enumOptions(spec.enumId) : undefined;
+    const trimmed = raw.String.trim().toLowerCase();
+    const exact = options?.find((option) => option.label.toLowerCase() === trimmed);
+    if (exact) return exact.value;
+    const normalize = (text: string) => text.trim().toLowerCase().replaceAll(/[\s_-]+/g, "");
+    const needle = normalize(raw.String);
+    const fuzzy = options?.find((option) => normalize(option.label) === needle);
+    if (fuzzy) return fuzzy.value;
+    return fallback;
+  }
+  const value = Number.parseFloat(paramText(raw));
   return Number.isFinite(value) ? value : fallback;
 }
 
@@ -161,14 +252,25 @@ function storedArray(preset: PresetDef, name: string): number[] {
   if (!found) return [];
   if ("Array" in found) return found.Array;
   if ("String" in found) {
-    return found.String.split(",").map(Number).filter(Number.isFinite);
+    return found.String
+      .replace(/^\s*\[|\]\s*$/g, "")
+      .split(",")
+      .map((item) => item.trim())
+      .filter(Boolean)
+      .map(Number)
+      .filter(Number.isFinite);
   }
   return [];
 }
 
 function storedString(preset: PresetDef, name: string): string | null {
-  const found = preset.params.find(([key]) => key === name)?.[1];
-  return found && "String" in found ? found.String : null;
+  const found = preset.params.findLast(([key]) => key === name)?.[1];
+  return found && "String" in found && found.String.trim() ? found.String : null;
+}
+
+function storedLastString(preset: PresetDef, names: readonly string[]): string | null {
+  const found = preset.params.findLast(([key]) => names.includes(key))?.[1];
+  return found && "String" in found && found.String.trim() ? found.String : null;
 }
 
 function EnvelopeDisplay(props: { attack: number; decay: number; sustain: number; release: number; curve: number; label: string }) {
@@ -182,26 +284,83 @@ function EnvelopeDisplay(props: { attack: number; decay: number; sustain: number
     return `M0 46 Q${attackX * 0.5} ${27 + curveOffset} ${attackX} 8 Q${(attackX + decayX) * 0.5} ${sustainY - curveOffset} ${decayX} ${sustainY} L${releaseX} ${sustainY} Q${(releaseX + 100) * 0.5} ${27 + curveOffset} 100 46`;
   });
   return (
-    <svg class="synth-envelope-display" viewBox="0 0 100 52" role="img" aria-label={i18n.t("synth.ui.envelopeDisplay", { name: props.label })}>
+    <svg class="synth-envelope-display" viewBox="0 0 100 52" preserveAspectRatio="none" role="img" aria-label={i18n.t("synth.ui.envelopeDisplay", { name: props.label })}>
       <path class="synth-graph-grid" d="M0 46H100 M25 0V52 M50 0V52 M75 0V52" />
+      <path class="synth-graph-fill" d={`${points()} L100 46 L0 46 Z`} />
       <path class="synth-graph-line" d={points()} />
     </svg>
   );
 }
 
+const PHASE_FILTER_PREVIEWS = new Map<number, { stages: number; subtract: boolean }>([
+  [12, { stages: 4, subtract: false }],
+  [13, { stages: 4, subtract: true }],
+  [14, { stages: 6, subtract: false }],
+  [15, { stages: 6, subtract: true }],
+  [16, { stages: 8, subtract: false }],
+  [17, { stages: 8, subtract: true }],
+]);
+
+const COMB_FILTER_POLARITY = new Map([
+  [18, 1], [19, -1], [20, 1], [21, -1], [23, 1], [24, -1], [25, 1], [26, -1],
+]);
+
 function FilterDisplay(props: { cutoff: number; resonance: number; mode: number; model?: number; label?: string }) {
+  const phaseModel = () => PHASE_FILTER_PREVIEWS.get(props.model ?? 0);
+  const combPolarity = () => COMB_FILTER_POLARITY.get(props.model ?? 0);
   const path = createMemo(() => {
+    if (props.model === ALL_PASS_FILTER) return "M0 26H100";
+    const comb = combPolarity();
+    if (comb) {
+      // Show the first teeth with linear frequency spacing so the pattern
+      // stays readable even when the complete spectrum has many more teeth.
+      return Array.from({ length: 101 }, (_, x) => {
+        const amplitude = comb * Math.cos(2 * Math.PI * (x / 25));
+        const y = (26 - 18 * props.resonance * amplitude).toFixed(2);
+        return `${x === 0 ? "M" : "L"}${x} ${y}`;
+      }).join(" ");
+    }
+    const phase = phaseModel();
+    if (phase) {
+      // Approximate the magnitude of the dry signal mixed with the all-pass
+      // cascade. Its pole frequency is an octave below the cutoff control.
+      const pole = props.cutoff / 2;
+      const feedback = Math.min(0.95, props.resonance);
+      const sign = phase.subtract ? -1 : 1;
+      return Array.from({ length: 101 }, (_, x) => {
+        const frequency = 20 * 1000 ** (x / 100);
+        const halfPhase = phase.stages * Math.atan(frequency / pole);
+        const dryWet = Math.abs(phase.subtract ? Math.sin(halfPhase) : Math.cos(halfPhase));
+        const loop = Math.sqrt(1 + feedback ** 2 - 2 * feedback * sign * Math.cos(2 * halfPhase));
+        const magnitude = dryWet / ((1 + feedback) * loop);
+        const y = Math.max(2, 44 - 34 * magnitude).toFixed(2);
+        return `${x === 0 ? "M" : "L"}${x} ${y}`;
+      }).join(" ");
+    }
     const x = Math.max(5, Math.min(94, Math.log(props.cutoff / 20) / Math.log(1000) * 100));
     const bump = 4 + props.resonance * 18;
-    if ((props.model ?? 0) > 0) return `M0 10 L${Math.max(0, x - 20)} 10 Q${x - 3} ${10 - bump} ${x + 4} 16 L100 46`;
+    const model = props.model ?? 0;
+    if (props.mode === 4 && [0, 5, 6, 7].includes(model)) {
+      if (model === 5) return "M0 26H100";
+      const center = 26 - Math.min(1, 4 * props.resonance - 1) * 7;
+      return `M0 26 C${x - 14} 26 ${x - 9} ${center} ${x} ${center} S${x + 10} 26 100 26`;
+    }
+    if (model > 0) return `M0 10 L${Math.max(0, x - 20)} 10 Q${x - 3} ${10 - bump} ${x + 4} 16 L100 46`;
     if (props.mode === 1) return `M0 44 Q${x - 12} 42 ${x} ${10 - bump} Q${x + 12} 42 100 44`;
     if (props.mode === 2) return `M0 44 Q${Math.max(0, x - 8)} 38 ${x} 10 L100 10`;
     if (props.mode === 3) return `M0 10 L${Math.max(0, x - 11)} 10 Q${x} ${44 + bump * 0.25} ${Math.min(100, x + 11)} 10 L100 10`;
     return `M0 10 L${Math.max(0, x - 14)} 10 Q${x - 3} ${10 - bump} ${x} 10 Q${x + 8} 38 100 44`;
   });
+  const responseLabel = () => {
+    const name = props.label ?? "";
+    const model = synthOptionLabel(FILTER_MODELS[props.model ?? 0] ?? FILTER_MODELS[0]);
+    const mode = synthOptionLabel(FILTER_MODES[props.mode] ?? FILTER_MODES[0]);
+    return i18n.t((phaseModel() || combPolarity() || props.model === ALL_PASS_FILTER) ? "synth.ui.modelFilterResponse" : "synth.ui.filterResponse", { name, model, mode }).trim();
+  };
   return (
-    <svg class="synth-filter-display" viewBox="0 0 100 52" role="img" aria-label={i18n.t("synth.ui.filterResponse", { name: props.label ?? "", model: synthOptionLabel(FILTER_MODELS[props.model ?? 0] ?? FILTER_MODELS[0]), mode: synthOptionLabel(FILTER_MODES[props.mode] ?? FILTER_MODES[0]) }).trim()}>
+    <svg class="synth-filter-display" viewBox="0 0 100 52" preserveAspectRatio="none" role="img" aria-label={responseLabel()}>
       <path class="synth-graph-grid" d="M0 10H100 M0 26H100 M0 44H100 M25 0V52 M50 0V52 M75 0V52" />
+      <path class="synth-graph-fill" d={`${path()} L100 50 L0 50 Z`} />
       <path class="synth-graph-line" d={path()} />
     </svg>
   );
@@ -262,7 +421,15 @@ function LfoCurveDisplay(props: {
     }
     const xs = props.xVals;
     const ys = props.yVals;
-    if (xs.length < 2 || ys.length < 2) return "0,46 100,46";
+    if (xs.length < 2 || ys.length < 2) {
+      // Match the engine's default triangle curve when no custom points are authored yet.
+      for (let index = 0; index <= 120; index += 1) {
+        const phase = index / 120;
+        const y = 1 - 2 * Math.abs(phase - 0.5);
+        values.push(`${phase * 100},${46 - y * 36}`);
+      }
+      return values.join(" ");
+    }
     for (let index = 0; index <= 120; index += 1) {
       const phase = index / 120;
       const y = lfoCurveAt(xs, ys, props.curveVals, props.points, phase);
@@ -271,9 +438,10 @@ function LfoCurveDisplay(props: {
     return values.join(" ");
   });
   return (
-    <svg class="synth-lfo-display" viewBox="0 0 100 52" role="img"
+    <svg class="synth-lfo-display" viewBox="0 0 100 52" preserveAspectRatio="none" role="img"
       aria-label={i18n.t("synth.ui.lfoShapeDisplay", { name: props.label, shape: synthOptionLabel(LFO_SHAPES[props.shapeType] ?? LFO_SHAPES[0]) })}>
       <path class="synth-graph-grid" d="M0 46H100 M25 0V52 M50 0V52 M75 0V52" />
+      <polygon class="synth-graph-fill" points={`0,46 ${points()} 100,46`} />
       <polyline class="synth-graph-line" points={points()} />
     </svg>
   );
@@ -291,7 +459,7 @@ const SOURCE_KIND = (index: number): "lfo" | "env" | "macro" | "perf" => {
 const DEST_KIND = (index: number): "osc" | "filter" | "mix" => {
   const name = MOD_DESTINATIONS[index] ?? "";
   if (/Filter|Resonance/.test(name)) return "filter";
-  if (/Pitch|Pulse|Wavetable|Oscillator|Warp|Source/.test(name)) return "osc";
+  if (/Pitch|Fine Tune|Pulse|Wavetable|Oscillator|Warp|Source/.test(name)) return "osc";
   return "mix";
 };
 const DEST_ORDER = { osc: 0, filter: 1, mix: 2 } as const;
@@ -512,7 +680,7 @@ export function OpenSynthEditor(props: {
     name: string,
     patchLabel: string | null,
     params: [string, string | null][],
-    effects: Effect[],
+    effects: Effect[] | undefined,
     token?: UndoGestureToken,
   ) => Promise<string | null>;
   noteOn: (note: number) => Promise<void>;
@@ -569,13 +737,82 @@ export function OpenSynthEditor(props: {
   const [chosenPatch, setChosenPatch] = createSignal<string | null>(null);
   const [loading, setLoading] = createSignal(false);
   const [importing, setImporting] = createSignal(false);
+  const [importReview, setImportReview] = createSignal<{
+    imported: ExternalPresetImport;
+    confirm: () => Promise<string | null>;
+  } | null>(null);
+  let importTrigger: HTMLButtonElement | undefined;
   /** Any whole-patch write is in flight; both affordances wait for it. */
   const [exporting, setExporting] = createSignal(false);
-  const busy = () => loading() || importing() || exporting();
+  const busy = () => loading() || importing() || exporting() || importReview() !== null;
   const [activeNotes, setActiveNotes] = createSignal<Set<number>>(new Set());
   const [matrixPage, setMatrixPage] = createSignal(0);
   const [selectedRoute, setSelectedRoute] = createSignal<number | null>(null);
   const [lfoIndex, setLfoIndex] = createSignal(1);
+  const [resolvedFxRack, setResolvedFxRack] = createSignal<ResolvedSynthFxSlot[] | null>(null);
+  const [fxRackState, setFxRackState] = createSignal<"ready" | "loading" | "error">("ready");
+  let fxInspectSeq = 0;
+  let lastInspectedKey: string | null = null;
+  const needsFxInspection = createMemo(() =>
+    hasInheritedSynthState(props.preset) && !hasExplicitFxRack(props.preset),
+  );
+  // Only structural rack keys and external patch provenance invalidate the base
+  // inherited rack inspection; scalar `fx.<slot>.<field>` edits and undos are
+  // overlaid purely client-side by `resolveFxModules` without re-reading disk.
+  const fxInspectionKey = createMemo(() => {
+    if (!needsFxInspection()) return null;
+    const relevant = props.preset.params.filter(([key]) =>
+      key === "open_synth_state_file"
+      || key === "serum_file"
+      || key === "serum_root"
+      || key === "fx.count"
+      || /^fx\.\d+\.type$/.test(key),
+    );
+    return JSON.stringify([
+      props.preset.name,
+      store.filePath() ?? null,
+      props.preset.state ?? null,
+      props.preset.create_from ?? null,
+      relevant,
+    ]);
+  });
+  createEffect(() => {
+    const key = fxInspectionKey();
+    const onFxTab = view() === "fx";
+    if (!key) {
+      fxInspectSeq += 1;
+      lastInspectedKey = null;
+      setResolvedFxRack(null);
+      setFxRackState("ready");
+      return;
+    }
+    if (key !== lastInspectedKey) {
+      setResolvedFxRack(null);
+    }
+    // Defer backend I/O until the FX tab is opened; reuse cached slots when
+    // switching away and back with an unchanged structural key.
+    if (!onFxTab) return;
+    if (key === lastInspectedKey && fxRackState() === "ready") return;
+    const seq = ++fxInspectSeq;
+    const presetName = props.preset.name;
+    setFxRackState("loading");
+    void inspectSynthFxRack(presetName)
+      .then((slots) => {
+        if (disposed || seq !== fxInspectSeq) return;
+        lastInspectedKey = key;
+        setResolvedFxRack(Array.isArray(slots) ? slots : []);
+        setFxRackState("ready");
+      })
+      .catch(() => {
+        if (disposed || seq !== fxInspectSeq) return;
+        lastInspectedKey = null;
+        setResolvedFxRack(null);
+        setFxRackState("error");
+      });
+  });
+  const effectiveFxModules = createMemo(() =>
+    resolveFxModules(props.preset, resolvedFxRack()),
+  );
   /** Macro learn: which macro receives the click, and whether clicks are armed. */
   const [learnMacro, setLearnMacro] = createSignal(1);
   const [learnArmed, setLearnArmed] = createSignal(false);
@@ -619,7 +856,7 @@ export function OpenSynthEditor(props: {
     return pending;
   };
   const mutateOwned = async (
-    action: (token: UndoGestureToken) => Promise<string | null>,
+    action: (token?: UndoGestureToken) => Promise<string | null>,
     admitted: () => boolean = () => true,
     owner: ParameterRequestOwner = store.parameterRequestOwner(),
   ): Promise<string | null> => {
@@ -627,7 +864,13 @@ export function OpenSynthEditor(props: {
     try {
       return await mutate(async () => {
         await written;
-        if (!ownsCurrentPreset() || !owner() || !admitted()) return null;
+        if (!ownsCurrentPreset() || !admitted()) return null;
+        // Authored clip projects commit through scoped clip IPCs with their own
+        // atomic undo step; `begin_parameter_gesture` is a score-only command.
+        if (store.authored()) {
+          return await action(undefined);
+        }
+        if (!owner()) return null;
         const token = await beginParameterGesture("preset", owner.requireStamp());
         try {
           if (!ownsCurrentPreset() || !owner() || !admitted()) return null;
@@ -666,7 +909,8 @@ export function OpenSynthEditor(props: {
     if (busy() || !ownsCurrentPreset()) return false;
     const version = touchDraft(name);
     try {
-      const error = await mutateOwned((token) => props.setParam(name, String(next), token), () => true, owner);
+      const key = storedParameter(props.preset, name)?.[0] ?? name;
+      const error = await mutateOwned((token) => props.setParam(key, String(next), token), () => true, owner);
       if (!ownsCurrentPreset() || draftVersions.get(name) !== version) return false;
       setPatchError(error ?? "");
       clearDraft(name);
@@ -814,6 +1058,7 @@ export function OpenSynthEditor(props: {
 
   /** One write surface for a patch parameter; null when it cannot be written. */
   const writeSurface = (key: string, owner = store.parameterRequestOwner()): AutomationWriteSurface | null => {
+    if (store.authored()) return null;
     const target = automationTarget(key);
     const trackIndex = automationTrack();
     if (!target.available || trackIndex < 0) return null;
@@ -858,7 +1103,7 @@ export function OpenSynthEditor(props: {
         return next => commit(key, next, owner);
       },
       capturePreview: () => {
-        if (!key.startsWith("macro.") || !ownsCurrentPreset()) return null;
+        if (store.authored() || !key.startsWith("macro.") || !ownsCurrentPreset()) return null;
         const source = store.project.properties.control_links?.find(({ source }) =>
           source.kind === "preset_macro"
           && source.preset === props.preset.name && `macro.${source.index}` === key,
@@ -910,6 +1155,7 @@ export function OpenSynthEditor(props: {
   };
 
   const openAutomationMenu = (event: MouseEvent, key: string, physical: number) => {
+    if (store.authored()) return;
     const target = automationTarget(key);
     const label = automationLabel(key);
     const trackIndex = automationTrack();
@@ -947,6 +1193,10 @@ export function OpenSynthEditor(props: {
 
   /** One floating "A" affordance, positioned next to the hovered control. */
   const trackAutomationAffordance = (event: PointerEvent) => {
+    if (store.authored()) {
+      if (affordance()) setAffordance(null);
+      return;
+    }
     if (event.target instanceof Element && event.target.closest(".synth-automate-affordance")) return;
     const key = automationKeyFrom(event.target);
     if (!key) {
@@ -1019,7 +1269,7 @@ export function OpenSynthEditor(props: {
   const destinationLabel = (destination: number) =>
     synthOptionLabel(MOD_DESTINATIONS[destination] ?? String(destination));
   /** Controls the catalog can learn, with the destination each one drives. */
-  const controlDestination = (key: string) => MOD_DESTINATION_BY_CONTROL.get(key);
+  const controlDestination = (key: string) => MOD_DESTINATION_BY_CONTROL.get(learnTargetKey(key));
   const inboundRoutes = (destination: number) =>
     activeRoutes().filter((route) => route.destination === destination);
   const modulationTooltip = (key: string) => {
@@ -1046,7 +1296,7 @@ export function OpenSynthEditor(props: {
   /** Tooltip + hover highlight for a control with an inbound route. */
   const modulationProps = (key: string) => {
     const destination = controlDestination(key);
-    const attachment = modulationAttachments.get(key);
+    const attachment = modulationAttachments.get(learnTargetKey(key));
     if (destination === undefined || !attachment) return null;
     const active = () => inboundRoutes(destination).length > 0;
     return {
@@ -1088,7 +1338,11 @@ export function OpenSynthEditor(props: {
       const written = endAutomationWrite();
       const learned = await mutate(async () => {
         await written;
-        if (!ownsCurrentPreset() || !owner()) return undefined;
+        if (!ownsCurrentPreset()) return undefined;
+        if (store.authored()) {
+          return await props.macroLearn(macro, key, undefined);
+        }
+        if (!owner()) return undefined;
         const token = await beginParameterGesture("preset", owner.requireStamp());
         try {
           if (!ownsCurrentPreset() || !owner()) return undefined;
@@ -1446,7 +1700,11 @@ export function OpenSynthEditor(props: {
       default: return props.patchActions.saveToLibrary(newName, provenanceCategory());
     }
   };
-  const browseWavetable = async () => {
+  const oscWavetableFile = (slot: "a" | "b" | "c") =>
+    slot === "a"
+      ? storedLastString(props.preset, ["wavetable.file", "osc.a.wavetable_file"])
+      : storedString(props.preset, `osc.${slot}.wavetable_file`);
+  const browseOscWavetable = async (slot: "a" | "b" | "c") => {
     const owner = store.parameterRequestOwner();
     try {
       const { open } = await import("@tauri-apps/plugin-dialog");
@@ -1455,12 +1713,40 @@ export function OpenSynthEditor(props: {
         filters: [{ name: i18n.t("synth.ui.wavetableWav"), extensions: ["wav"] }],
       });
       if (!path || Array.isArray(path)) return;
-      const error = await setBatch([["wavetable.file", path], ["osc.a.waveform", "4"]], false, owner);
+      const updates: [string, string | null][] = slot === "a"
+        ? [["wavetable.file", null], ["osc.a.wavetable_file", JSON.stringify(path)], ["osc.a.waveform", "4"]]
+        : [[`osc.${slot}.wavetable_file`, JSON.stringify(path)], [`osc.${slot}.waveform`, "4"]];
+      const error = await setBatch(updates, false, owner);
       setPatchError(error ?? "", "synth.ui.wavetableFailure");
     } catch (error) {
       setPatchError(String(error), "synth.ui.wavetableFailure");
     }
   };
+  const clearOscWavetable = async (slot: "a" | "b" | "c") => {
+    const updates: [string, string | null][] = slot === "a"
+      ? [["wavetable.file", null], ["osc.a.wavetable_file", null]]
+      : [[`osc.${slot}.wavetable_file`, null]];
+    await setBatch(updates);
+  };
+  const browseOscSample = async (slot: "a" | "b" | "c", mode: "granular" | "spectral") => {
+    const owner = store.parameterRequestOwner();
+    try {
+      const { open } = await import("@tauri-apps/plugin-dialog");
+      const path = await open({
+        multiple: false,
+        filters: [{ name: i18n.t("synth.ui.audioFiles"), extensions: ["wav", "flac", "aiff", "aif", "ogg", "mp3"] }],
+      });
+      if (!path || Array.isArray(path)) return;
+      const error = await setBatch([[`osc.${slot}.${mode}.sample`, JSON.stringify(path)]], false, owner);
+      setPatchError(error ?? "", "synth.ui.sampleFailure");
+    } catch (error) {
+      setPatchError(String(error), "synth.ui.sampleFailure");
+    }
+  };
+  const clearOscSample = async (slot: "a" | "b" | "c", mode: "granular" | "spectral") => {
+    await setBatch([[`osc.${slot}.${mode}.sample`, null]]);
+  };
+  const browseWavetable = () => browseOscWavetable("a");
   const sharePatch = async () => {
     if (busy()) return;
     const presetName = props.preset.name;
@@ -1490,42 +1776,53 @@ export function OpenSynthEditor(props: {
   };
 
   const importPresetAt = async (path: string, owner = store.parameterRequestOwner()) => {
-    if (busy() || !owner()) return;
+    if (busy() || (!store.authored() && !owner())) return;
     const presetName = props.preset.name;
-    const generation = store.documentIdentity().generation;
+    const sameDocument = store.captureDocumentAuthority();
+    const canApply = () => ownsCurrentPreset() && (store.authored() || owner()) && sameDocument();
     setImporting(true);
     setPatchError("");
     try {
       if (/\.ocppatch$/i.test(path)) {
         const imported = await importPatchBundle(path);
         await props.refreshLibrary();
-        if (ownsCurrentPreset() && owner() && store.documentIdentity().generation === generation && props.preset.name === presetName) {
+        if (canApply()) {
           await loadPatch({ ...imported, tier: "user" }, owner);
         }
         return;
       }
       const imported = await importExternalPreset(path);
-      if (!ownsCurrentPreset() || !owner() || store.documentIdentity().generation !== generation || props.preset.name !== presetName) return;
-      log.info(
-        "synth",
-        `Imported ${imported.name || imported.label}`
-          + `${imported.author ? ` by ${imported.author}` : ""} from ${imported.label}`,
-      );
-      if (imported.warnings.length > 0) {
-        log.warn("synth", `${imported.label}: ${imported.warnings.join("; ")}`);
+      if (!canApply()) return;
+      const confirm = async () => {
+        if (!canApply()) return i18n.t("synth.ui.ownerChanged");
+        let applied = false;
+        const error = await mutateOwned(async (token) => {
+          void props.stopAudition();
+          const result = await props.loadPatch(presetName, imported.label, imported.params, undefined, token);
+          applied = result === null;
+          return result;
+        }, canApply, owner);
+        if (error) return error;
+        if (!applied) return i18n.t("synth.ui.ownerChanged");
+        if (ownsCurrentPreset()) {
+          setBrowserOpen(false);
+          releaseAudition();
+          setDrafts({});
+        }
+        log.info("synth", `Imported ${imported.name || imported.label}`
+          + `${imported.author ? ` by ${imported.author}` : ""} from ${imported.label}`);
+        return null;
+      };
+      if (imported.diagnostics.warnings.length || imported.diagnostics.omitted) {
+        setBrowserOpen(false);
+        setImportReview({ imported, confirm });
+        return;
       }
-      // The same whole-patch load the browser uses: parameters and the effect
-      // chain are replaced, and the file name becomes the provenance label.
-      void props.stopAudition();
-      const error = await mutateOwned((token) => props.loadPatch(presetName, imported.label, imported.params, [], token), () => true, owner);
+      const error = await confirm();
       if (!ownsCurrentPreset()) return;
       if (error) {
         setPatchError(error, "synth.ui.importFailure");
-        return;
       }
-      setBrowserOpen(false);
-      releaseAudition();
-      setDrafts({});
     } catch (error) {
       setPatchError(String(error), "synth.ui.importFailure");
     } finally {
@@ -1733,8 +2030,8 @@ export function OpenSynthEditor(props: {
 
   /** Discrete controls write one lane point per choice. */
   const commitDiscrete = async (name: string, next: number, owner: ParameterRequestOwner) => {
-    if (!ownsCurrentPreset() || !owner()) return;
-    if (writeArmed()) {
+    if (!ownsCurrentPreset() || (!store.authored() && !owner())) return;
+    if (!store.authored() && writeArmed()) {
       const surface = writeSurface(name, owner);
       if (surface) {
         const handle = writeAutomationOnce(surface, next, store.transport().position_beats);
@@ -1846,7 +2143,7 @@ export function OpenSynthEditor(props: {
             const restore = () => {
               if (version === interactionVersion) input.checked = value(control.name, control.fallback) >= 0.5;
             };
-            if (canceled || !owner() || !ownsCurrentPreset()) { canceled = false; restore(); return; }
+            if (canceled || (!store.authored() && !owner()) || !ownsCurrentPreset()) { canceled = false; restore(); return; }
             void commitDiscrete(control.name, next, owner).finally(restore);
           }}
         />
@@ -1864,10 +2161,15 @@ export function OpenSynthEditor(props: {
   };
 
   /** Catalog-driven slider: one loop covers every new control. */
-  const CatalogRange = (key: string) => {
+  const CatalogRange = (key: string, labelOverride?: string) => {
     const spec = specForConcreteKey(key);
     if (!spec || spec.control !== "slider") return null;
-    return Range({ name: key, label: paramLabel(key).toUpperCase() });
+    return Range({ name: key, label: labelOverride ?? paramLabel(key) });
+  };
+  const CatalogToggle = (key: string) => {
+    const spec = specForConcreteKey(key);
+    if (!spec || spec.control !== "toggle") return null;
+    return Toggle({ name: key, label: paramLabel(key), fallback: spec.default });
   };
   /** Catalog-driven enum select, including the no-op status suffix. */
   const CatalogSelect = (key: string) => {
@@ -1875,11 +2177,143 @@ export function OpenSynthEditor(props: {
     if (!spec || spec.control !== "select" || !spec.enumId) return null;
     return Select({
       name: key,
-      label: paramLabel(key).toUpperCase(),
+      label: paramLabel(key),
       options: enumOptions(spec.enumId, true).map((option) => option.label),
       fallback: spec.default,
       compact: true,
     });
+  };
+
+  /** Contextual sample/wavetable file strip and Granular/Spectral controls per oscillator. */
+  const OscModeExtras = (slot: "a" | "b" | "c", waveform: () => number) => {
+    const prefix = `osc.${slot}`;
+    const wtFile = () => oscWavetableFile(slot);
+    const granFile = () => storedString(props.preset, `${prefix}.granular.sample`);
+    const specFile = () => storedString(props.preset, `${prefix}.spectral.sample`);
+    const wtTip = useTooltip(() => wtFile() ?? i18n.t("synth.ui.internalWavetable"));
+    const granTip = useTooltip(() => granFile() ?? i18n.t("synth.ui.sampleRequiredHint"));
+    const specTip = useTooltip(() => specFile() ?? i18n.t("synth.ui.sampleRequiredHint"));
+    return (
+      <>
+        <Show when={waveform() === 4}>
+          <div class="synth-osc-asset-bar" data-param={`${prefix}.wavetable_file`}>
+            <button type="button" onClick={() => void browseOscWavetable(slot)}>
+              {i18n.t("synth.ui.loadWavetable")}
+            </button>
+            <span class="synth-osc-asset-name" classList={{ empty: !wtFile() }} {...wtTip}>
+              {wtFile()?.split(/[\\/]/).pop() ?? i18n.t("synth.ui.internalBank")}
+            </span>
+            <Show when={wtFile()}>
+              <button
+                type="button"
+                class="synth-osc-asset-clear"
+                aria-label={i18n.t("synth.ui.clearWavetable")}
+                onClick={() => void clearOscWavetable(slot)}
+              >×</button>
+            </Show>
+          </div>
+        </Show>
+
+        <Show when={waveform() === 5}>
+          <div class="synth-osc-mode-panel" data-osc-mode="granular">
+            <div class="synth-osc-asset-bar" classList={{ missing: !granFile() }} data-param={`${prefix}.granular.sample`}>
+              <button type="button" onClick={() => void browseOscSample(slot, "granular")}>
+                {i18n.t("synth.ui.loadSample")}
+              </button>
+              <span class="synth-osc-asset-name" classList={{ empty: !granFile() }} {...granTip}>
+                {granFile()?.split(/[\\/]/).pop() ?? i18n.t("synth.ui.noSampleLoaded")}
+              </span>
+              <Show when={granFile()}>
+                <button
+                  type="button"
+                  class="synth-osc-asset-clear"
+                  aria-label={i18n.t("synth.ui.clearSample")}
+                  onClick={() => void clearOscSample(slot, "granular")}
+                >×</button>
+              </Show>
+            </div>
+            <div class="synth-param-row">
+              {CatalogRange(`${prefix}.granular.position`)}
+              {CatalogRange(`${prefix}.granular.density`)}
+              {CatalogRange(`${prefix}.granular.grain_length`)}
+              {CatalogRange(`${prefix}.granular.scan_rate`)}
+              {CatalogRange(`${prefix}.granular.root_note`)}
+              {CatalogSelect(`${prefix}.granular.window`)}
+              {CatalogToggle(`${prefix}.granular.pitch_track`)}
+              {CatalogToggle(`${prefix}.granular.loop_grains`)}
+              {CatalogToggle(`${prefix}.granular.reverse`)}
+              {CatalogToggle(`${prefix}.granular.ping_pong`)}
+            </div>
+            <details class="synth-osc-advanced">
+              <summary>{i18n.t("synth.ui.advanced")}</summary>
+              <div class="synth-param-row">
+                {CatalogRange(`${prefix}.granular.loop_start`)}
+                {CatalogRange(`${prefix}.granular.loop_end`)}
+                {CatalogRange(`${prefix}.granular.window_param`)}
+                {CatalogRange(`${prefix}.granular.window_skew`)}
+                {CatalogSelect(`${prefix}.granular.channel_mode`)}
+                {CatalogSelect(`${prefix}.granular.pitch_mode`)}
+                {CatalogSelect(`${prefix}.granular.read_mode`)}
+                {CatalogRange(`${prefix}.granular.random_offset`)}
+                {CatalogRange(`${prefix}.granular.random_length`)}
+                {CatalogRange(`${prefix}.granular.random_pitch`)}
+                {CatalogRange(`${prefix}.granular.random_direction`)}
+                {CatalogRange(`${prefix}.granular.random_pan`)}
+                {CatalogRange(`${prefix}.granular.random_gain`)}
+              </div>
+            </details>
+          </div>
+        </Show>
+
+        <Show when={waveform() === 6}>
+          <div class="synth-osc-mode-panel" data-osc-mode="spectral">
+            <div class="synth-osc-asset-bar" classList={{ missing: !specFile() }} data-param={`${prefix}.spectral.sample`}>
+              <button type="button" onClick={() => void browseOscSample(slot, "spectral")}>
+                {i18n.t("synth.ui.loadSample")}
+              </button>
+              <span class="synth-osc-asset-name" classList={{ empty: !specFile() }} {...specTip}>
+                {specFile()?.split(/[\\/]/).pop() ?? i18n.t("synth.ui.noSampleLoaded")}
+              </span>
+              <Show when={specFile()}>
+                <button
+                  type="button"
+                  class="synth-osc-asset-clear"
+                  aria-label={i18n.t("synth.ui.clearSample")}
+                  onClick={() => void clearOscSample(slot, "spectral")}
+                >×</button>
+              </Show>
+            </div>
+            <div class="synth-param-row">
+              {CatalogRange(`${prefix}.spectral.position`)}
+              {CatalogRange(`${prefix}.spectral.scan_rate`)}
+              {CatalogRange(`${prefix}.spectral.root_note`)}
+              {CatalogSelect(`${prefix}.spectral.warp`)}
+              {CatalogRange(`${prefix}.spectral.morph`)}
+              {CatalogRange(`${prefix}.spectral.warp_var`)}
+              {CatalogRange(`${prefix}.spectral.bend`)}
+              {CatalogRange(`${prefix}.spectral.filter_mix`)}
+              {CatalogRange(`${prefix}.spectral.low_hz`)}
+              {CatalogRange(`${prefix}.spectral.high_hz`)}
+              {CatalogToggle(`${prefix}.spectral.pitch_track`)}
+            </div>
+            <details class="synth-osc-advanced">
+              <summary>{i18n.t("synth.ui.advanced")}</summary>
+              <div class="synth-param-row">
+                {CatalogRange(`${prefix}.spectral.loop_start`)}
+                {CatalogRange(`${prefix}.spectral.loop_end`)}
+                {CatalogToggle(`${prefix}.spectral.ping_pong`)}
+                {CatalogSelect(`${prefix}.spectral.warp2`)}
+                {CatalogRange(`${prefix}.spectral.morph2`)}
+                {CatalogRange(`${prefix}.spectral.warp2_var`)}
+                {CatalogRange(`${prefix}.spectral.phase_lock`)}
+                {CatalogToggle(`${prefix}.spectral.transients`)}
+                {CatalogToggle(`${prefix}.spectral.band_smooth`)}
+              </div>
+            </details>
+          </div>
+        </Show>
+      </>
+    );
   };
 
   const amp = () => ({
@@ -1935,6 +2369,7 @@ export function OpenSynthEditor(props: {
           </button>
           <button
             class="synth-load-button"
+            ref={(element) => { importTrigger = element; }}
             aria-label={i18n.t("synth.loadExternal")}
             disabled={busy()}
             onClick={() => void importPreset()}
@@ -2029,6 +2464,48 @@ export function OpenSynthEditor(props: {
               }}
             />
           </Show>
+          <Show when={importReview()} keyed>
+            {(review) => (
+              <PatchActionDialog
+                title={i18n.t("synth.import.review")}
+                confirmLabel={i18n.t("synth.import.replace")}
+                onConfirm={review.confirm}
+                onClose={() => {
+                  setImportReview(null);
+                  importTrigger?.focus({ preventScroll: true });
+                }}
+              >
+                <p class="synth-import-summary">
+                  {i18n.t("synth.import.replacement", {
+                    file: review.imported.label,
+                    preset: ownerName,
+                  })}
+                </p>
+                <ul class="synth-import-findings" tabIndex={0} aria-label={i18n.t("synth.import.findings")}>
+                  <For each={review.imported.diagnostics.warnings}>
+                    {(warning) => (
+                      <li>
+                        <strong>
+                          {[
+                            i18n.t(`synth.import.kind.${warning.kind}`),
+                            i18n.t(`synth.import.activity.${warning.activity}`),
+                            i18n.t(`synth.import.scope.${warning.scope}`),
+                          ].join(" · ")}
+                        </strong>
+                        <div>{warning.count === 1 ? warning.message
+                          : i18n.t("synth.import.repeated", { message: warning.message, count: warning.count })}</div>
+                      </li>
+                    )}
+                  </For>
+                </ul>
+                <Show when={review.imported.diagnostics.omitted}>
+                  <p class="synth-import-summary">
+                    {i18n.t("synth.import.omitted", { count: review.imported.diagnostics.omitted })}
+                  </p>
+                </Show>
+              </PatchActionDialog>
+            )}
+          </Show>
         </div>
         <Show when={props.libraryWarnings().length > 0}>
           <p class="synth-library-warning selectable" role="status">
@@ -2068,6 +2545,7 @@ export function OpenSynthEditor(props: {
       </header>
 
       <div class="synth-performance-toolbar">
+        <Show when={!store.authored()}>
         <div class="synth-automation-bar">
           <button
             type="button"
@@ -2090,6 +2568,7 @@ export function OpenSynthEditor(props: {
         </div>
 
         <ControlLinkEditor />
+        </Show>
 
         <Show when={expanded()}>
         <div class="synth-learn-bar" data-learn-ui>
@@ -2145,7 +2624,7 @@ export function OpenSynthEditor(props: {
             waveform={value("osc.a.waveform", 1)} label={i18n.t("synth.ui.oscillator", { osc: "A" })} />
           <div><b>{synthOptionLabel(WAVEFORMS[Math.round(value("osc.a.waveform", 1))] ?? WAVEFORMS[0])}</b><small>{i18n.t("synth.ui.oscillator", { osc: "A" })}</small></div>
           <div><b>{Math.round(value("filter.cutoff", 12000))} Hz</b><small>{i18n.t("synth.ui.filter")}</small></div>
-          <div><b>{Math.round(value("unison.detune", 7))} ct</b><small>{i18n.t("synth.ui.detune")}</small></div>
+          <div><b>{Math.round(value("osc.a.detune", 7))} ct</b><small>{i18n.t("synth.ui.detune")}</small></div>
         </div>
       }>
         <Show when={view() === "sound"}>
@@ -2166,8 +2645,11 @@ export function OpenSynthEditor(props: {
           <div class="synth-sound-page" data-page={soundPage()}>
             <Show when={soundPage() === "osc"}>
               <div class="synth-osc-grid">
-                <article class="synth-osc-module" data-osc="a">
-                  <header><span>{i18n.t("synth.ui.oscillator", { osc: "A" })}</span></header>
+                <article class="synth-osc-module" data-osc="a" data-active={value("osc.a.level", 0.78) > 0.0001 ? "on" : "off"}>
+                  <header>
+                    <span><i class="synth-osc-led" aria-hidden="true" />{i18n.t("synth.ui.oscillator", { osc: "A" })}</span>
+                    <i>{synthOptionLabel(WAVEFORMS[Math.round(value("osc.a.waveform", 1))] ?? WAVEFORMS[0])}</i>
+                  </header>
                   <div class="synth-osc-top">
                     <SynthWaveDisplay preset={props.preset} drafts={drafts()} oscillator={0}
                       waveform={value("osc.a.waveform", 1)} label={i18n.t("synth.ui.oscillator", { osc: "A" })} />
@@ -2177,23 +2659,35 @@ export function OpenSynthEditor(props: {
                   <div class="synth-osc-controls">
                     <div class="synth-param-row">
                       {Range({ name: "osc.a.level", label: paramLabel("osc.a.level") })}
-                      {Range({ name: "unison.detune", label: paramLabel("unison.detune") })}
-                      {Range({ name: "osc.a.pulse_width", label: paramLabel("osc.a.pulse_width") })}
-                      {Range({ name: "osc.a.wavetable_position", label: paramLabel("osc.a.wavetable_position") })}
-                      <Select name="osc.a.warp_mode" label={paramLabel("osc.a.warp_mode")} options={WARP_MODES} fallback={0} compact={true} />
-                      {Range({ name: "osc.a.warp_amount", label: paramLabel("osc.a.warp_amount") })}
-                    </div>
-                    <div class="synth-param-row">
-                      {CatalogRange("osc.a.warp_var")}
+                      {CatalogRange("osc.a.semitones")}
+                      {Range({ name: "osc.a.detune", label: paramLabel("osc.a.detune") })}
                       {CatalogRange("osc.a.pan")}
-                      {CatalogSelect("osc.a.warp2_mode")}
-                      {CatalogRange("osc.a.warp2_amount")}
-                      {CatalogRange("osc.a.warp2_var")}
+                      <Show when={Math.round(value("osc.a.waveform", 1)) < 5}>
+                        {Range({ name: "osc.a.pulse_width", label: paramLabel("osc.a.pulse_width") })}
+                        {Range({ name: "osc.a.wavetable_position", label: paramLabel("osc.a.wavetable_position") })}
+                        <Select name="osc.a.warp_mode" label={paramLabel("osc.a.warp_mode")} options={WARP_MODES} fallback={0} compact={true} />
+                        {Range({ name: "osc.a.warp_amount", label: paramLabel("osc.a.warp_amount") })}
+                      </Show>
                     </div>
+                    <Show when={Math.round(value("osc.a.waveform", 1)) < 5}>
+                      <div class="synth-param-row">
+                        {CatalogRange("osc.a.warp_var")}
+                        {CatalogSelect("osc.a.warp2_mode")}
+                        {CatalogRange("osc.a.warp2_amount")}
+                        {CatalogRange("osc.a.warp2_var")}
+                        <Show when={Math.round(value("osc.a.waveform", 1)) === 4}>
+                          {CatalogToggle("osc.a.pitch_track")}
+                        </Show>
+                      </div>
+                    </Show>
                   </div>
+                  {OscModeExtras("a", () => Math.round(value("osc.a.waveform", 1)))}
                 </article>
-                <article class="synth-osc-module" data-osc="b">
-                  <header><span>{i18n.t("synth.ui.oscillator", { osc: "B" })}</span></header>
+                <article class="synth-osc-module" data-osc="b" data-active={value("osc.b.level", 0) > 0.0001 ? "on" : "off"}>
+                  <header>
+                    <span><i class="synth-osc-led" aria-hidden="true" />{i18n.t("synth.ui.oscillator", { osc: "B" })}</span>
+                    <i>{synthOptionLabel(WAVEFORMS[Math.round(value("osc.b.waveform", 2))] ?? WAVEFORMS[0])}</i>
+                  </header>
                   <div class="synth-osc-top">
                     <SynthWaveDisplay preset={props.preset} drafts={drafts()} oscillator={1}
                       waveform={value("osc.b.waveform", 2)} label={i18n.t("synth.ui.oscillator", { osc: "B" })} />
@@ -2207,25 +2701,36 @@ export function OpenSynthEditor(props: {
                       {Range({ name: "osc.b.detune", label: paramLabel("osc.b.detune") })}
                       {Range({ name: "osc.b.width", label: paramLabel("osc.b.width") })}
                       {Range({ name: "osc.b.pan", label: paramLabel("osc.b.pan") })}
-                      {Range({ name: "osc.b.pulse_width", label: paramLabel("osc.b.pulse_width") })}
-                      {Range({ name: "osc.b.wavetable_position", label: paramLabel("osc.b.wavetable_position") })}
-                      <Select name="osc.b.warp_mode" label={paramLabel("osc.b.warp_mode")} options={WARP_MODES} fallback={0} compact={true} />
-                      {Range({ name: "osc.b.warp_amount", label: paramLabel("osc.b.warp_amount") })}
+                      <Show when={Math.round(value("osc.b.waveform", 2)) < 5}>
+                        {Range({ name: "osc.b.pulse_width", label: paramLabel("osc.b.pulse_width") })}
+                        {Range({ name: "osc.b.wavetable_position", label: paramLabel("osc.b.wavetable_position") })}
+                        <Select name="osc.b.warp_mode" label={paramLabel("osc.b.warp_mode")} options={WARP_MODES} fallback={0} compact={true} />
+                        {Range({ name: "osc.b.warp_amount", label: paramLabel("osc.b.warp_amount") })}
+                      </Show>
                     </div>
-                    <div class="synth-param-row">
-                      {CatalogRange("osc.b.warp_var")}
-                      {CatalogSelect("osc.b.warp2_mode")}
-                      {CatalogRange("osc.b.warp2_amount")}
-                      {CatalogRange("osc.b.warp2_var")}
-                    </div>
+                    <Show when={Math.round(value("osc.b.waveform", 2)) < 5}>
+                      <div class="synth-param-row">
+                        {CatalogRange("osc.b.warp_var")}
+                        {CatalogSelect("osc.b.warp2_mode")}
+                        {CatalogRange("osc.b.warp2_amount")}
+                        {CatalogRange("osc.b.warp2_var")}
+                        <Show when={Math.round(value("osc.b.waveform", 2)) === 4}>
+                          {CatalogToggle("osc.b.pitch_track")}
+                        </Show>
+                      </div>
+                    </Show>
                   </div>
+                  {OscModeExtras("b", () => Math.round(value("osc.b.waveform", 2)))}
                 </article>
-                <article class="synth-osc-module" data-osc="c">
-                  <header><span>{i18n.t("synth.ui.oscillator", { osc: "C" })}</span></header>
+                <article class="synth-osc-module" data-osc="c" data-active={value("osc.c.level", 0) > 0.0001 ? "on" : "off"}>
+                  <header>
+                    <span><i class="synth-osc-led" aria-hidden="true" />{i18n.t("synth.ui.oscillator", { osc: "C" })}</span>
+                    <i>{synthOptionLabel(WAVEFORMS[Math.round(value("osc.c.waveform", 0))] ?? WAVEFORMS[0])}</i>
+                  </header>
                   <div class="synth-osc-top">
                     <SynthWaveDisplay preset={props.preset} drafts={drafts()} oscillator={2}
-                      waveform={value("osc.c.waveform", 1)} label={i18n.t("synth.ui.oscillator", { osc: "C" })} />
-                    <Select name="osc.c.waveform" label={paramLabel("osc.c.waveform")} options={WAVEFORMS} fallback={1} />
+                      waveform={value("osc.c.waveform", 0)} label={i18n.t("synth.ui.oscillator", { osc: "C" })} />
+                    <Select name="osc.c.waveform" label={paramLabel("osc.c.waveform")} options={WAVEFORMS} fallback={0} />
                     <ValueSelect name="osc.c.unison" label={paramLabel("osc.c.unison")} options={UNISON_VOICES} fallback={1} />
                   </div>
                   <div class="synth-osc-controls">
@@ -2235,28 +2740,36 @@ export function OpenSynthEditor(props: {
                       {Range({ name: "osc.c.detune", label: paramLabel("osc.c.detune") })}
                       {Range({ name: "osc.c.width", label: paramLabel("osc.c.width") })}
                       {Range({ name: "osc.c.pan", label: paramLabel("osc.c.pan") })}
-                      {Range({ name: "osc.c.pulse_width", label: paramLabel("osc.c.pulse_width") })}
-                      {Range({ name: "osc.c.wavetable_position", label: paramLabel("osc.c.wavetable_position") })}
-                      <Select name="osc.c.warp_mode" label={paramLabel("osc.c.warp_mode")} options={WARP_MODES} fallback={0} compact={true} />
-                      {Range({ name: "osc.c.warp_amount", label: paramLabel("osc.c.warp_amount") })}
+                      <Show when={Math.round(value("osc.c.waveform", 0)) < 5}>
+                        {Range({ name: "osc.c.pulse_width", label: paramLabel("osc.c.pulse_width") })}
+                        {Range({ name: "osc.c.wavetable_position", label: paramLabel("osc.c.wavetable_position") })}
+                        <Select name="osc.c.warp_mode" label={paramLabel("osc.c.warp_mode")} options={WARP_MODES} fallback={0} compact={true} />
+                        {Range({ name: "osc.c.warp_amount", label: paramLabel("osc.c.warp_amount") })}
+                      </Show>
                     </div>
-                    <div class="synth-param-row">
-                      {CatalogRange("osc.c.warp_var")}
-                      {CatalogSelect("osc.c.warp2_mode")}
-                      {CatalogRange("osc.c.warp2_amount")}
-                      {CatalogRange("osc.c.warp2_var")}
-                    </div>
+                    <Show when={Math.round(value("osc.c.waveform", 0)) < 5}>
+                      <div class="synth-param-row">
+                        {CatalogRange("osc.c.warp_var")}
+                        {CatalogSelect("osc.c.warp2_mode")}
+                        {CatalogRange("osc.c.warp2_amount")}
+                        {CatalogRange("osc.c.warp2_var")}
+                        <Show when={Math.round(value("osc.c.waveform", 0)) === 4}>
+                          {CatalogToggle("osc.c.pitch_track")}
+                        </Show>
+                      </div>
+                    </Show>
                   </div>
+                  {OscModeExtras("c", () => Math.round(value("osc.c.waveform", 0)))}
                 </article>
               </div>
               <div class="synth-sample-strip">
                 <div class="synth-file-control">
                   <button onClick={() => void browseWavetable()}>{i18n.t("synth.ui.loadWavetable").toUpperCase()}</button>
-                  <span {...useTooltip(() => storedString(props.preset, "wavetable.file") ?? i18n.t("synth.ui.internalWavetable"))}>
-                    {storedString(props.preset, "wavetable.file")?.split(/[\\/]/).pop() ?? i18n.t("synth.ui.internalBank")}
+                  <span {...useTooltip(() => oscWavetableFile("a") ?? i18n.t("synth.ui.internalWavetable"))}>
+                    {oscWavetableFile("a")?.split(/[\\/]/).pop() ?? i18n.t("synth.ui.internalBank")}
                   </span>
-                  <Show when={storedString(props.preset, "wavetable.file")}>
-                    <button aria-label={i18n.t("synth.ui.clearWavetable")} onClick={() => void setBatch([["wavetable.file", null]])}>×</button>
+                  <Show when={oscWavetableFile("a")}>
+                    <button aria-label={i18n.t("synth.ui.clearWavetable")} onClick={() => void clearOscWavetable("a")}>×</button>
                   </Show>
                 </div>
                 <div class="synth-file-control">
@@ -2288,25 +2801,36 @@ export function OpenSynthEditor(props: {
                     {Range({ name: "filter.cutoff", label: paramLabel("filter.cutoff") })}
                     {Range({ name: "filter.resonance", label: paramLabel("filter.resonance") })}
                     {Range({ name: "filter.drive", label: paramLabel("filter.drive") })}
+                    <Show when={filterModelHasVariation(Math.round(value("filter.model", 0)))}>
+                      {CatalogRange("filter.variation")}
+                    </Show>
                     {Range({ name: "filter.keytrack", label: paramLabel("filter.keytrack") })}
                     {CatalogRange("filter.wet")}
+                    {CatalogRange("filter.level_out")}
                     {Range({ name: "filter.env.amount", label: paramLabel("filter.env.amount") })}
                   </div>
                 </article>
                 <article class="synth-filter-module" data-enabled={value("filter2.enabled", 0) >= 0.5 ? "on" : "off"}>
-                  <header><span>{i18n.t("synth.ui.secondFilter").toUpperCase()}</span><i>{i18n.t(value("filter.routing", 0) >= 0.5 ? "synth.ui.parallel" : "synth.ui.serial")}</i></header>
+                  <header>
+                    <span>{i18n.t("synth.ui.secondFilter").toUpperCase()}</span>
+                    <i>{synthOptionLabel(FILTER_ROUTINGS[Math.round(value("filter.routing", 0))]?.[1] ?? "Serial")}</i>
+                  </header>
                   <FilterDisplay cutoff={value("filter2.cutoff", 12000)} resonance={value("filter2.resonance", 0)} mode={Math.round(value("filter2.mode", 0))} model={Math.round(value("filter2.model", 0))} label={i18n.t("synth.ui.secondFilter")} />
                   <div class="synth-compact-selects">
                     <Select name="filter2.model" label={paramLabel("filter2.model")} options={FILTER_MODELS} fallback={0} />
                     <Select name="filter2.mode" label={paramLabel("filter2.mode")} options={FILTER_MODES} fallback={0} />
+                    <ValueSelect name="filter.routing" label={paramLabel("filter.routing")} options={FILTER_ROUTINGS} fallback={0} />
                   </div>
                   <div class="synth-param-row">
                     {Range({ name: "filter2.cutoff", label: paramLabel("filter2.cutoff") })}
                     {Range({ name: "filter2.resonance", label: paramLabel("filter2.resonance") })}
                     {Range({ name: "filter2.drive", label: paramLabel("filter2.drive") })}
+                    <Show when={filterModelHasVariation(Math.round(value("filter2.model", 0)))}>
+                      {CatalogRange("filter2.variation")}
+                    </Show>
                     {CatalogRange("filter2.wet")}
+                    {CatalogRange("filter2.level_out")}
                     {Toggle({ name: "filter2.enabled", label: paramLabel("filter2.enabled"), fallback: 0 })}
-                    <ValueSelect name="filter.routing" label={paramLabel("filter.routing")} options={[[0, "Serial"], [1, "Parallel"]]} fallback={0} compact={true} />
                   </div>
                 </article>
               </div>
@@ -2316,10 +2840,31 @@ export function OpenSynthEditor(props: {
               <div class="synth-amp-grid">
                 <article class="synth-amp-module">
                   <header><span>{i18n.t("synth.ui.sourceMix")}</span></header>
-                  <div class="synth-source-meter"><span style={{ width: `${value("osc.a.level", 0.78) * 100}%` }} /></div>
+                  <div class="synth-source-meters" aria-hidden="true">
+                    <For each={[
+                      ["A", value("osc.a.level", 0.78)],
+                      ["B", value("osc.b.level", 0)],
+                      ["C", value("osc.c.level", 0)],
+                      ["S", value("sub.level", 0)],
+                      ["N", value("noise.level", 0)],
+                    ] as const}>
+                      {([tag, level]) => (
+                        <div class="synth-source-meter-item">
+                          <span class="synth-source-meter-tag">{tag}</span>
+                          <span class="synth-source-meter"><i style={{ width: `${Math.max(0, Math.min(1, level)) * 100}%` }} /></span>
+                        </div>
+                      )}
+                    </For>
+                  </div>
                   <div class="synth-param-row">
                     {Range({ name: "sub.level", label: paramLabel("sub.level") })}
+                    {CatalogSelect("sub.waveform")}
+                    {CatalogRange("sub.semitones")}
+                    {CatalogRange("sub.fine")}
+                    {CatalogRange("sub.pan")}
                     {Range({ name: "noise.level", label: paramLabel("noise.level") })}
+                    {CatalogRange("noise.color", i18n.t("synth.ui.noiseColor"))}
+                    {CatalogRange("noise.pan")}
                     {Range({ name: "ring.level", label: paramLabel("ring.level") })}
                     {Range({ name: "output.gain", label: paramLabel("output.gain") })}
                   </div>
@@ -2573,20 +3118,22 @@ export function OpenSynthEditor(props: {
                       points={Math.round(value(lfoParamName(selected, "shape.points"), 3))}
                       label={`LFO ${selected}`}
                     />
-                    {Range({ name: lfoParamName(selected, "rate"), label: paramLabel(lfoParamName(selected, "rate")) })}
-                    <Show when={selected === 1}>
-                      {Range({ name: "lfo.pitch", label: paramLabel("lfo.pitch") })}
-                    </Show>
-                    <Select name={lfoParamName(selected, "shape")} label={paramLabel(lfoParamName(selected, "shape"))} options={LFO_SHAPES} fallback={0} />
-                    {Range({ name: lfoParamName(selected, "phase"), label: paramLabel(lfoParamName(selected, "phase")) })}
-                    {Range({ name: lfoParamName(selected, "smooth"), label: paramLabel(lfoParamName(selected, "smooth")) })}
-                    {Range({ name: lfoParamName(selected, "rise"), label: paramLabel(lfoParamName(selected, "rise")) })}
-                    {Range({ name: lfoParamName(selected, "delay"), label: paramLabel(lfoParamName(selected, "delay")) })}
-                    <div class="synth-inline-options">
+                    <div class="synth-param-row">
+                      {Range({ name: lfoParamName(selected, "rate"), label: paramLabel(lfoParamName(selected, "rate")) })}
+                      {Range({ name: lfoParamName(selected, "phase"), label: paramLabel(lfoParamName(selected, "phase")) })}
+                      {Range({ name: lfoParamName(selected, "smooth"), label: paramLabel(lfoParamName(selected, "smooth")) })}
+                      {Range({ name: lfoParamName(selected, "rise"), label: paramLabel(lfoParamName(selected, "rise")) })}
+                      {Range({ name: lfoParamName(selected, "delay"), label: paramLabel(lfoParamName(selected, "delay")) })}
+                      <Show when={selected === 1}>
+                        {Range({ name: "lfo.pitch", label: paramLabel("lfo.pitch") })}
+                      </Show>
+                      <Select name={lfoParamName(selected, "shape")} label={paramLabel(lfoParamName(selected, "shape"))} options={LFO_SHAPES} fallback={0} compact={true} />
+                      <Select name={lfoParamName(selected, "sync_div")} label={paramLabel(lfoParamName(selected, "sync_div"))} options={LFO_DIVISIONS} fallback={22} compact={true} />
+                    </div>
+                    <div class="synth-toggle-row">
                       {Toggle({ name: lfoParamName(selected, "sync"), label: paramLabel(lfoParamName(selected, "sync")), fallback: 0 })}
                       {Toggle({ name: lfoParamName(selected, "retrigger"), label: paramLabel(lfoParamName(selected, "retrigger")), fallback: 0 })}
-                      {Toggle({ name: lfoParamName(selected, "rate_x10"), label: "Rate ×10", fallback: 0 })}
-                      <Select name={lfoParamName(selected, "sync_div")} label={paramLabel(lfoParamName(selected, "sync_div"))} options={LFO_DIVISIONS} fallback={22} />
+                      {Toggle({ name: lfoParamName(selected, "rate_x10"), label: paramLabel(lfoParamName(selected, "rate_x10")), fallback: 0 })}
                     </div>
                   </article>
                 )}
@@ -2635,7 +3182,7 @@ export function OpenSynthEditor(props: {
                           ? i18n.t("synth.attr.auxInvertDisabled")
                           : i18n.t("synth.attr.auxInvertHint"),
                     })}
-                    <Show when={Math.round(value(`mod.${slot()}.destination`, 0)) === 1}>
+                    <Show when={PITCH_RANGE_DESTINATIONS.has(Math.round(value(`mod.${slot()}.destination`, 0)))}>
                       {Range({
                         name: `mod.${slot()}.pitch_range`,
                         label: i18n.t("synth.attr.pitchRange"),
@@ -2698,12 +3245,26 @@ export function OpenSynthEditor(props: {
 
         <Show when={view() === "fx"}>
           <div class="synth-fx-view">
-
-            <SynthFxEditor preset={props.preset} setParams={async (params, replaceSynth) => {
-              const error = await setBatch(params, replaceSynth);
-              setPatchError(error ?? "");
-              return error;
-            }} />
+            <SynthFxEditor
+              preset={props.preset}
+              resolvedRack={resolvedFxRack()}
+              rackState={fxRackState()}
+              setParams={async (params, replaceSynth) => {
+                const error = await setBatch(params, replaceSynth);
+                setPatchError(error ?? "");
+                return error;
+              }}
+              onError={(message, key) => setPatchError(message, key)}
+            />
+            <SynthFxModEditor
+              preset={props.preset}
+              modules={effectiveFxModules()}
+              setParams={async (params, replaceSynth) => {
+                const error = await setBatch(params, replaceSynth);
+                setPatchError(error ?? "");
+                return error;
+              }}
+            />
             <div class="synth-view-intro"><b>{i18n.t("synth.ui.presetInserts")}</b></div>
             <EffectsRack
               target={`preset:${props.preset.name}`}
@@ -2718,25 +3279,37 @@ export function OpenSynthEditor(props: {
 
         <Show when={view() === "voice"}>
           <div class="synth-voice-view">
-            <div class="synth-voice-readout"><strong>{value("voice.polyphony", 16)}</strong><span>{i18n.t("synth.ui.voicePolyphony").toUpperCase()}</span></div>
-            <div class="synth-voice-controls">
-              {Toggle({ name: "voice.mono", label: paramLabel("voice.mono"), fallback: 0 })}
-              <ValueSelect name="voice.polyphony" label={paramLabel("voice.polyphony")} options={[1, 2, 4, 8, 16, 24, 32].map(n => [n, i18n.t(n === 1 ? "synth.ui.voiceOne" : "synth.ui.voiceMany", { n })])} fallback={16} />
-              {Toggle({ name: "voice.legato", label: paramLabel("voice.legato"), fallback: 1 })}
-              {Range({ name: "voice.glide", label: paramLabel("voice.glide") })}
-              <Select name="quality.oversampling" label={paramLabel("quality.oversampling")} options={["Eco · 1×", "Studio · 2×", "Ultra · 4×"]} fallback={1} />
-              <ValueSelect name="unison.voices" label={paramLabel("unison.voices")} options={Array.from({ length: 16 }, (_, index) => [index + 1, i18n.t(index === 0 ? "synth.ui.unisonOne" : "synth.ui.unisonMany", { n: index + 1 })] as [number, string])} fallback={2} />
-              {Range({ name: "unison.detune", label: paramLabel("unison.detune") })}
-              {Range({ name: "unison.width", label: paramLabel("unison.width") })}
-              {Range({ name: "osc.start_phase", label: paramLabel("osc.start_phase") })}
-              {Range({ name: "osc.random_phase", label: paramLabel("osc.random_phase") })}
-              {Range({ name: "tuning.reference_hz", label: paramLabel("tuning.reference_hz") })}
-              {Range({ name: "tuning.transpose", label: paramLabel("tuning.transpose") })}
-              {Range({ name: "tuning.fine", label: paramLabel("tuning.fine") })}
-              {Range({ name: "filter.keytrack", label: paramLabel("filter.keytrack") })}
-              {Range({ name: "output.gain", label: paramLabel("output.gain") })}
+            <div class="synth-voice-readout">
+              <strong>{value("voice.polyphony", 16)}</strong>
+              <span>{i18n.t("synth.ui.voicePolyphony").toUpperCase()}</span>
+              <small>
+                {value("voice.mono", 0) >= 0.5 ? paramLabel("voice.mono") : i18n.t("synth.ui.polyMode")}
+                {" · "}
+                {["1×", "2×", "4×"][Math.round(value("quality.oversampling", 1))] ?? "2×"}
+              </small>
             </div>
-
+            <div class="synth-voice-controls">
+              <div class="synth-voice-options">
+                {Toggle({ name: "voice.mono", label: paramLabel("voice.mono"), fallback: 0 })}
+                {Toggle({ name: "voice.legato", label: paramLabel("voice.legato"), fallback: 1 })}
+                <ValueSelect name="voice.polyphony" label={paramLabel("voice.polyphony")} options={[1, 2, 4, 8, 16, 24, 32].map(n => [n, i18n.t(n === 1 ? "synth.ui.voiceOne" : "synth.ui.voiceMany", { n })])} fallback={16} />
+                <Select name="quality.oversampling" label={paramLabel("quality.oversampling")} options={["Eco · 1×", "Studio · 2×", "Ultra · 4×"]} fallback={1} />
+                <ValueSelect name="unison.voices" label={paramLabel("unison.voices")} options={Array.from({ length: 16 }, (_, index) => [index + 1, i18n.t(index === 0 ? "synth.ui.unisonOne" : "synth.ui.unisonMany", { n: index + 1 })] as [number, string])} fallback={2} />
+              </div>
+              <div class="synth-param-row">
+                {Range({ name: "voice.glide", label: paramLabel("voice.glide") })}
+                {Range({ name: "osc.a.detune", label: paramLabel("osc.a.detune") })}
+                {Range({ name: "unison.width", label: paramLabel("unison.width") })}
+                {Range({ name: "osc.start_phase", label: paramLabel("osc.start_phase") })}
+                {Range({ name: "osc.random_phase", label: paramLabel("osc.random_phase") })}
+                {Range({ name: "tuning.reference_hz", label: paramLabel("tuning.reference_hz") })}
+                {Range({ name: "tuning.transpose", label: paramLabel("tuning.transpose") })}
+                {Range({ name: "tuning.fine", label: paramLabel("tuning.fine") })}
+                {Range({ name: "filter.keytrack", label: paramLabel("filter.keytrack") })}
+                {CatalogRange("voice.amp")}
+                {Range({ name: "output.gain", label: paramLabel("output.gain") })}
+              </div>
+            </div>
           </div>
         </Show>
       </Show>

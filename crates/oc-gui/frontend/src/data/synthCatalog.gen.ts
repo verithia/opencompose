@@ -51,6 +51,7 @@ export interface FamilyField {
   control: SynthControl;
   status: SupportStatus;
   enumId?: string;
+  note?: string;
 }
 
 export interface SynthFamily {
@@ -69,6 +70,7 @@ export interface SynthEnumOption {
   status: SupportStatus;
   note?: string;
   requiresSource?: boolean;
+  usesPitchRange?: boolean;
 }
 
 export interface SynthEnum {
@@ -93,6 +95,7 @@ export interface FxParamSpec {
   kind: SynthValueKind;
   control: SynthControl;
   options: SynthEnumOption[];
+  note?: string;
 }
 
 export interface FxTypeSpec {
@@ -128,15 +131,24 @@ export interface SynthCatalog {
   waveforms: SynthEnum;
   subShapes: SynthEnum;
   lfoShapes: SynthEnum;
+  lfoWaveforms: SynthEnum;
+  syncDivisions: SynthEnum;
+  lfoSyncDivisions: SynthEnum;
   qualityModes: SynthEnum;
+  grainWindows: SynthEnum;
+  sourceChannelModes: SynthEnum;
+  pitchModes: SynthEnum;
+  readModes: SynthEnum;
+  spectralWarps: SynthEnum;
   fxParamKinds: SynthEnum;
+  fxTypeEnum: SynthEnum;
   fxTypes: FxTypeSpec[];
   modLearnTargets: ModLearnTarget[];
   unmappedModDestinations: SynthEnumOption[];
 }
 
 export const SYNTH_CATALOG: SynthCatalog = {
-  "version": 5,
+  "version": 7,
   "units": [
     {
       "id": "none",
@@ -557,6 +569,105 @@ export const SYNTH_CATALOG: SynthCatalog = {
     },
     {
       "ids": [
+        "osc.a.pitch_track",
+        "osc.b.pitch_track",
+        "osc.c.pitch_track"
+      ],
+      "label": "synth.param.keytrack",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 1.0,
+      "default": 1.0,
+      "curve": "linear",
+      "kind": "bool",
+      "control": "toggle",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.velocity_min",
+        "osc.b.velocity_min",
+        "osc.c.velocity_min"
+      ],
+      "label": "synth.param.velocity_min",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 127.0,
+      "step": 1.0,
+      "default": 0.0,
+      "curve": "linear",
+      "kind": "continuous",
+      "control": "none",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.velocity_max",
+        "osc.b.velocity_max",
+        "osc.c.velocity_max"
+      ],
+      "label": "synth.param.velocity_max",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 127.0,
+      "step": 1.0,
+      "default": 127.0,
+      "curve": "linear",
+      "kind": "continuous",
+      "control": "none",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.key_min",
+        "osc.b.key_min",
+        "osc.c.key_min",
+        "noise.key_min",
+        "sub.key_min"
+      ],
+      "label": "synth.param.key_min",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 127.0,
+      "step": 1.0,
+      "default": 0.0,
+      "curve": "linear",
+      "kind": "continuous",
+      "control": "none",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.key_max",
+        "osc.b.key_max",
+        "osc.c.key_max",
+        "noise.key_max",
+        "sub.key_max"
+      ],
+      "label": "synth.param.key_max",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 127.0,
+      "step": 1.0,
+      "default": 127.0,
+      "curve": "linear",
+      "kind": "continuous",
+      "control": "none",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
         "osc.a.semitones"
       ],
       "label": "synth.param.semitones",
@@ -580,8 +691,8 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "label": "synth.param.semitones",
       "group": "osc",
       "unit": "st",
-      "min": -24.0,
-      "max": 24.0,
+      "min": -48.0,
+      "max": 48.0,
       "step": 1.0,
       "default": 0.0,
       "curve": "linear",
@@ -629,9 +740,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
     },
     {
       "ids": [
-        "osc.a.detune",
-        "unison.detune",
-        "detune"
+        "osc.a.detune"
       ],
       "label": "synth.param.detune",
       "group": "osc",
@@ -645,7 +754,10 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "kind": "continuous",
       "control": "slider",
       "status": "working",
-      "aliases": []
+      "aliases": [
+        "unison.detune",
+        "detune"
+      ]
     },
     {
       "ids": [
@@ -868,6 +980,61 @@ export const SYNTH_CATALOG: SynthCatalog = {
     },
     {
       "ids": [
+        "noise.pan"
+      ],
+      "label": "synth.param.pan",
+      "group": "amp",
+      "unit": "none",
+      "min": -1.0,
+      "max": 1.0,
+      "step": 0.01,
+      "default": 0.0,
+      "curve": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "noise.color"
+      ],
+      "label": "synth.param.tone",
+      "group": "amp",
+      "unit": "fraction",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "default": 0.5,
+      "curve": "linear",
+      "dspNormalization": "identity",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "note": "Procedural noise spectral tilt (0 = dark, 0.5 = flat, 1 = bright) and noise-sample pitch shift.",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "voice.amp"
+      ],
+      "label": "synth.param.voice_amp",
+      "group": "amp",
+      "unit": "fraction",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "default": 0.5,
+      "curve": "linear",
+      "dspNormalization": "identity",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "note": "Per-voice amplitude before the effects rack. 0.5 is unity. Modulation adds to this control.",
+      "aliases": []
+    },
+    {
+      "ids": [
         "output.gain"
       ],
       "label": "synth.param.gain",
@@ -882,10 +1049,28 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "kind": "continuous",
       "control": "slider",
       "status": "working",
-      "note": "Authored patch gain is linear. Automatic loudness trim can offset gain changes. Use track volume for a mix-level change or pin output.loudness_trim_db to a bare number in dB.",
+      "note": "Authored patch gain is linear. Automatic loudness trim can offset gain changes. Use track volume for a mix-level change or pin output.loudness_trim_db in dB (bare number or dB suffix).",
       "aliases": [
         "gain"
       ]
+    },
+    {
+      "ids": [
+        "output.loudness_trim_db"
+      ],
+      "label": "synth.param.loudness_trim_db",
+      "group": "amp",
+      "unit": "dB",
+      "min": -60.0,
+      "max": 24.0,
+      "step": 0.1,
+      "default": 0.0,
+      "curve": "linear",
+      "kind": "continuous",
+      "control": "none",
+      "status": "working",
+      "note": "Pins per-patch loudness trim in dB and disables automatic loudness normalization. Omit to use automatic loudness trim.",
+      "aliases": []
     },
     {
       "ids": [
@@ -927,13 +1112,31 @@ export const SYNTH_CATALOG: SynthCatalog = {
     },
     {
       "ids": [
+        "amp.hold"
+      ],
+      "label": "synth.param.hold",
+      "group": "amp",
+      "unit": "s",
+      "min": 0.0,
+      "max": 10.0,
+      "step": 0.001,
+      "default": 0.0,
+      "curve": "time",
+      "dspNormalization": "cubic",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
         "amp.decay"
       ],
       "label": "synth.param.decay",
       "group": "amp",
       "unit": "s",
       "min": 0.0,
-      "max": 10.0,
+      "max": 32.0,
       "step": 0.001,
       "default": 0.16,
       "curve": "time",
@@ -1041,13 +1244,31 @@ export const SYNTH_CATALOG: SynthCatalog = {
     },
     {
       "ids": [
+        "filter_env.hold"
+      ],
+      "label": "synth.param.hold",
+      "group": "env",
+      "unit": "s",
+      "min": 0.0,
+      "max": 10.0,
+      "step": 0.001,
+      "default": 0.0,
+      "curve": "time",
+      "dspNormalization": "cubic",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
         "filter_env.decay"
       ],
       "label": "synth.param.decay",
       "group": "env",
       "unit": "s",
       "min": 0.0,
-      "max": 10.0,
+      "max": 32.0,
       "step": 0.001,
       "default": 0.2,
       "curve": "time",
@@ -1132,6 +1353,25 @@ export const SYNTH_CATALOG: SynthCatalog = {
     },
     {
       "ids": [
+        "env3.hold",
+        "env4.hold"
+      ],
+      "label": "synth.param.hold",
+      "group": "env",
+      "unit": "s",
+      "min": 0.0,
+      "max": 10.0,
+      "step": 0.001,
+      "default": 0.0,
+      "curve": "time",
+      "dspNormalization": "cubic",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
         "env3.decay",
         "env4.decay"
       ],
@@ -1139,7 +1379,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "group": "env",
       "unit": "s",
       "min": 0.0,
-      "max": 10.0,
+      "max": 32.0,
       "step": 0.001,
       "default": 0.16,
       "curve": "time",
@@ -1268,6 +1508,41 @@ export const SYNTH_CATALOG: SynthCatalog = {
     },
     {
       "ids": [
+        "filter.variation"
+      ],
+      "label": "synth.param.filter_variation",
+      "group": "filter",
+      "unit": "fraction",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "default": 0.5,
+      "curve": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "filter.level_out"
+      ],
+      "label": "synth.param.level_out",
+      "group": "filter",
+      "unit": "ratio",
+      "min": 0.0,
+      "max": 2.0,
+      "step": 0.01,
+      "default": 1.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
         "filter.wet"
       ],
       "label": "synth.param.wet",
@@ -1291,10 +1566,11 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "group": "filter",
       "unit": "none",
       "min": 0.0,
-      "max": 3.0,
+      "max": 13.0,
       "step": 1.0,
       "default": 0.0,
       "curve": "linear",
+      "dspNormalization": "linear",
       "kind": "enum",
       "control": "select",
       "status": "working",
@@ -1309,7 +1585,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "group": "filter",
       "unit": "none",
       "min": 0.0,
-      "max": 11.0,
+      "max": 28.0,
       "step": 1.0,
       "default": 0.0,
       "curve": "linear",
@@ -1446,6 +1722,41 @@ export const SYNTH_CATALOG: SynthCatalog = {
     },
     {
       "ids": [
+        "filter2.variation"
+      ],
+      "label": "synth.param.filter_variation",
+      "group": "filter",
+      "unit": "fraction",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "default": 0.5,
+      "curve": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "filter2.level_out"
+      ],
+      "label": "synth.param.level_out",
+      "group": "filter",
+      "unit": "ratio",
+      "min": 0.0,
+      "max": 2.0,
+      "step": 0.01,
+      "default": 1.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
         "filter2.wet"
       ],
       "label": "synth.param.wet",
@@ -1469,10 +1780,11 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "group": "filter",
       "unit": "none",
       "min": 0.0,
-      "max": 3.0,
+      "max": 13.0,
       "step": 1.0,
       "default": 0.0,
       "curve": "linear",
+      "dspNormalization": "linear",
       "kind": "enum",
       "control": "select",
       "status": "working",
@@ -1487,7 +1799,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "group": "filter",
       "unit": "none",
       "min": 0.0,
-      "max": 11.0,
+      "max": 28.0,
       "step": 1.0,
       "default": 0.0,
       "curve": "linear",
@@ -1499,13 +1811,30 @@ export const SYNTH_CATALOG: SynthCatalog = {
     },
     {
       "ids": [
+        "filter2.keytrack"
+      ],
+      "label": "synth.param.keytrack",
+      "group": "filter",
+      "unit": "fraction",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "default": 0.0,
+      "curve": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
         "filter.routing"
       ],
       "label": "synth.param.routing",
       "group": "filter",
       "unit": "none",
       "min": 0.0,
-      "max": 1.0,
+      "max": 2.0,
       "step": 1.0,
       "default": 0.0,
       "curve": "linear",
@@ -1566,7 +1895,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "kind": "enum",
       "control": "select",
       "status": "partial",
-      "enumId": "waveform",
+      "enumId": "lfoWaveform",
       "note": "Selects an LFO shape, including the curve defined by lfo.curve.N.",
       "aliases": []
     },
@@ -1651,9 +1980,10 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "step": 1.0,
       "default": 2.0,
       "curve": "linear",
-      "kind": "continuous",
+      "kind": "enum",
       "control": "select",
       "status": "working",
+      "enumId": "syncDivision",
       "aliases": []
     },
     {
@@ -1668,9 +1998,10 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "step": 1.0,
       "default": 22.0,
       "curve": "linear",
-      "kind": "continuous",
+      "kind": "enum",
       "control": "select",
       "status": "working",
+      "enumId": "lfoSyncDiv",
       "aliases": []
     },
     {
@@ -1849,7 +2180,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "kind": "enum",
       "control": "select",
       "status": "partial",
-      "enumId": "waveform",
+      "enumId": "lfoWaveform",
       "note": "Selects a built-in shape for this LFO.",
       "aliases": []
     },
@@ -1974,9 +2305,10 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "step": 1.0,
       "default": 2.0,
       "curve": "linear",
-      "kind": "continuous",
+      "kind": "enum",
       "control": "select",
       "status": "working",
+      "enumId": "syncDivision",
       "aliases": []
     },
     {
@@ -1999,9 +2331,10 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "step": 1.0,
       "default": 22.0,
       "curve": "linear",
-      "kind": "continuous",
+      "kind": "enum",
       "control": "select",
       "status": "working",
+      "enumId": "lfoSyncDiv",
       "aliases": []
     },
     {
@@ -2206,9 +2539,10 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "step": 1.0,
       "default": 0.0,
       "curve": "linear",
-      "kind": "continuous",
+      "kind": "enum",
       "control": "select",
       "status": "working",
+      "enumId": "syncDivision",
       "aliases": []
     },
     {
@@ -2591,6 +2925,924 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "control": "none",
       "status": "working",
       "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.wavetable_file",
+        "osc.b.wavetable_file",
+        "osc.c.wavetable_file"
+      ],
+      "label": "synth.param.wavetable_file",
+      "group": "file",
+      "unit": "none",
+      "min": 0.0,
+      "max": 0.0,
+      "step": 0.0,
+      "default": 0.0,
+      "curve": "linear",
+      "kind": "string",
+      "control": "none",
+      "status": "working",
+      "note": "Project-relative or absolute path to a wavetable audio file for this oscillator.",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.sample",
+        "osc.b.granular.sample",
+        "osc.c.granular.sample"
+      ],
+      "label": "synth.param.granular_sample",
+      "group": "file",
+      "unit": "none",
+      "min": 0.0,
+      "max": 0.0,
+      "step": 0.0,
+      "default": 0.0,
+      "curve": "linear",
+      "kind": "string",
+      "control": "none",
+      "status": "working",
+      "note": "Project-relative or absolute audio sample path used when this oscillator's waveform is Granular (5).",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.root_note",
+        "osc.b.granular.root_note",
+        "osc.c.granular.root_note"
+      ],
+      "label": "synth.param.root_note",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 127.0,
+      "step": 1.0,
+      "default": 60.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.density",
+        "osc.b.granular.density",
+        "osc.c.granular.density"
+      ],
+      "label": "synth.param.grain_density",
+      "group": "osc",
+      "unit": "Hz",
+      "min": 0.0,
+      "max": 4096.0,
+      "step": 0.1,
+      "default": 20.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.grain_length",
+        "osc.b.granular.grain_length",
+        "osc.c.granular.grain_length"
+      ],
+      "label": "synth.param.grain_length",
+      "group": "osc",
+      "unit": "s",
+      "min": 0.002,
+      "max": 10.0,
+      "step": 0.001,
+      "default": 0.1,
+      "curve": "log",
+      "dspNormalization": "log",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.position",
+        "osc.b.granular.position",
+        "osc.c.granular.position"
+      ],
+      "label": "synth.param.source_position",
+      "group": "osc",
+      "unit": "s",
+      "min": 0.0,
+      "max": 86400.0,
+      "step": 0.001,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.loop_start",
+        "osc.b.granular.loop_start",
+        "osc.c.granular.loop_start"
+      ],
+      "label": "synth.param.loop_start",
+      "group": "osc",
+      "unit": "s",
+      "min": 0.0,
+      "max": 86400.0,
+      "step": 0.001,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.loop_end",
+        "osc.b.granular.loop_end",
+        "osc.c.granular.loop_end"
+      ],
+      "label": "synth.param.loop_end",
+      "group": "osc",
+      "unit": "s",
+      "min": 0.0,
+      "max": 86400.0,
+      "step": 0.001,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.ping_pong",
+        "osc.b.granular.ping_pong",
+        "osc.c.granular.ping_pong"
+      ],
+      "label": "synth.param.ping_pong",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 1.0,
+      "default": 0.0,
+      "curve": "linear",
+      "kind": "bool",
+      "control": "toggle",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.loop_grains",
+        "osc.b.granular.loop_grains",
+        "osc.c.granular.loop_grains"
+      ],
+      "label": "synth.param.loop_grains",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 1.0,
+      "default": 0.0,
+      "curve": "linear",
+      "kind": "bool",
+      "control": "toggle",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.scan_rate",
+        "osc.b.granular.scan_rate",
+        "osc.c.granular.scan_rate"
+      ],
+      "label": "synth.param.scan_rate",
+      "group": "osc",
+      "unit": "none",
+      "min": -4096.0,
+      "max": 4096.0,
+      "step": 0.01,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.window",
+        "osc.b.granular.window",
+        "osc.c.granular.window"
+      ],
+      "label": "synth.param.grain_window",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 5.0,
+      "step": 1.0,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "enum",
+      "control": "select",
+      "status": "working",
+      "enumId": "grainWindow",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.window_param",
+        "osc.b.granular.window_param",
+        "osc.c.granular.window_param"
+      ],
+      "label": "synth.param.window_param",
+      "group": "osc",
+      "unit": "fraction",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "default": 0.5,
+      "curve": "linear",
+      "dspNormalization": "identity",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.window_skew",
+        "osc.b.granular.window_skew",
+        "osc.c.granular.window_skew"
+      ],
+      "label": "synth.param.window_skew",
+      "group": "osc",
+      "unit": "none",
+      "min": -1.0,
+      "max": 1.0,
+      "step": 0.01,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.random_offset",
+        "osc.b.granular.random_offset",
+        "osc.c.granular.random_offset"
+      ],
+      "label": "synth.param.random_offset",
+      "group": "osc",
+      "unit": "fraction",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "identity",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.random_length",
+        "osc.b.granular.random_length",
+        "osc.c.granular.random_length"
+      ],
+      "label": "synth.param.random_length",
+      "group": "osc",
+      "unit": "fraction",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "identity",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.random_pitch",
+        "osc.b.granular.random_pitch",
+        "osc.c.granular.random_pitch"
+      ],
+      "label": "synth.param.random_pitch",
+      "group": "osc",
+      "unit": "st",
+      "min": 0.0,
+      "max": 48.0,
+      "step": 0.01,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.random_direction",
+        "osc.b.granular.random_direction",
+        "osc.c.granular.random_direction"
+      ],
+      "label": "synth.param.random_direction",
+      "group": "osc",
+      "unit": "fraction",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "identity",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.random_pan",
+        "osc.b.granular.random_pan",
+        "osc.c.granular.random_pan"
+      ],
+      "label": "synth.param.random_pan",
+      "group": "osc",
+      "unit": "none",
+      "min": -1.0,
+      "max": 1.0,
+      "step": 0.01,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.random_gain",
+        "osc.b.granular.random_gain",
+        "osc.c.granular.random_gain"
+      ],
+      "label": "synth.param.random_gain",
+      "group": "osc",
+      "unit": "fraction",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "identity",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.reverse",
+        "osc.b.granular.reverse",
+        "osc.c.granular.reverse"
+      ],
+      "label": "synth.param.reverse",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 1.0,
+      "default": 0.0,
+      "curve": "linear",
+      "kind": "bool",
+      "control": "toggle",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.pitch_track",
+        "osc.b.granular.pitch_track",
+        "osc.c.granular.pitch_track"
+      ],
+      "label": "synth.param.keytrack",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 1.0,
+      "default": 1.0,
+      "curve": "linear",
+      "kind": "bool",
+      "control": "toggle",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.channel_mode",
+        "osc.b.granular.channel_mode",
+        "osc.c.granular.channel_mode"
+      ],
+      "label": "synth.param.channel_mode",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 1.0,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "enum",
+      "control": "select",
+      "status": "working",
+      "enumId": "sourceChannelMode",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.pitch_mode",
+        "osc.b.granular.pitch_mode",
+        "osc.c.granular.pitch_mode"
+      ],
+      "label": "synth.param.pitch_mode",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 1.0,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "enum",
+      "control": "select",
+      "status": "working",
+      "enumId": "pitchMode",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.granular.read_mode",
+        "osc.b.granular.read_mode",
+        "osc.c.granular.read_mode"
+      ],
+      "label": "synth.param.read_mode",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 1.0,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "enum",
+      "control": "select",
+      "status": "working",
+      "enumId": "readMode",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.sample",
+        "osc.b.spectral.sample",
+        "osc.c.spectral.sample"
+      ],
+      "label": "synth.param.spectral_sample",
+      "group": "file",
+      "unit": "none",
+      "min": 0.0,
+      "max": 0.0,
+      "step": 0.0,
+      "default": 0.0,
+      "curve": "linear",
+      "kind": "string",
+      "control": "none",
+      "status": "working",
+      "note": "Project-relative or absolute audio sample path used when this oscillator's waveform is Spectral (6).",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.root_note",
+        "osc.b.spectral.root_note",
+        "osc.c.spectral.root_note"
+      ],
+      "label": "synth.param.root_note",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 127.0,
+      "step": 1.0,
+      "default": 60.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.position",
+        "osc.b.spectral.position",
+        "osc.c.spectral.position"
+      ],
+      "label": "synth.param.source_position",
+      "group": "osc",
+      "unit": "s",
+      "min": 0.0,
+      "max": 86400.0,
+      "step": 0.001,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.loop_start",
+        "osc.b.spectral.loop_start",
+        "osc.c.spectral.loop_start"
+      ],
+      "label": "synth.param.loop_start",
+      "group": "osc",
+      "unit": "s",
+      "min": 0.0,
+      "max": 86400.0,
+      "step": 0.001,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.loop_end",
+        "osc.b.spectral.loop_end",
+        "osc.c.spectral.loop_end"
+      ],
+      "label": "synth.param.loop_end",
+      "group": "osc",
+      "unit": "s",
+      "min": 0.0,
+      "max": 86400.0,
+      "step": 0.001,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.ping_pong",
+        "osc.b.spectral.ping_pong",
+        "osc.c.spectral.ping_pong"
+      ],
+      "label": "synth.param.ping_pong",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 1.0,
+      "default": 0.0,
+      "curve": "linear",
+      "kind": "bool",
+      "control": "toggle",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.scan_rate",
+        "osc.b.spectral.scan_rate",
+        "osc.c.spectral.scan_rate"
+      ],
+      "label": "synth.param.scan_rate",
+      "group": "osc",
+      "unit": "none",
+      "min": -4096.0,
+      "max": 4096.0,
+      "step": 0.01,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.pitch_track",
+        "osc.b.spectral.pitch_track",
+        "osc.c.spectral.pitch_track"
+      ],
+      "label": "synth.param.keytrack",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 1.0,
+      "default": 1.0,
+      "curve": "linear",
+      "kind": "bool",
+      "control": "toggle",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.warp",
+        "osc.b.spectral.warp",
+        "osc.c.spectral.warp"
+      ],
+      "label": "synth.param.warp_mode",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 15.0,
+      "step": 1.0,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "enum",
+      "control": "select",
+      "status": "working",
+      "enumId": "spectralWarp",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.morph",
+        "osc.b.spectral.morph",
+        "osc.c.spectral.morph"
+      ],
+      "label": "synth.param.spectral_morph",
+      "group": "osc",
+      "unit": "fraction",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "identity",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.warp_var",
+        "osc.b.spectral.warp_var",
+        "osc.c.spectral.warp_var"
+      ],
+      "label": "synth.param.warp_var",
+      "group": "osc",
+      "unit": "fraction",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "identity",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.warp2",
+        "osc.b.spectral.warp2",
+        "osc.c.spectral.warp2"
+      ],
+      "label": "synth.param.warp2_mode",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 15.0,
+      "step": 1.0,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "enum",
+      "control": "select",
+      "status": "working",
+      "enumId": "spectralWarp",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.morph2",
+        "osc.b.spectral.morph2",
+        "osc.c.spectral.morph2"
+      ],
+      "label": "synth.param.spectral_morph2",
+      "group": "osc",
+      "unit": "fraction",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "identity",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.warp2_var",
+        "osc.b.spectral.warp2_var",
+        "osc.c.spectral.warp2_var"
+      ],
+      "label": "synth.param.warp2_var",
+      "group": "osc",
+      "unit": "fraction",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "identity",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.bend",
+        "osc.b.spectral.bend",
+        "osc.c.spectral.bend"
+      ],
+      "label": "synth.param.spectral_bend",
+      "group": "osc",
+      "unit": "st",
+      "min": -24.0,
+      "max": 24.0,
+      "step": 0.1,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.filter_mix",
+        "osc.b.spectral.filter_mix",
+        "osc.c.spectral.filter_mix"
+      ],
+      "label": "synth.param.spectral_filter_mix",
+      "group": "osc",
+      "unit": "fraction",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "default": 1.0,
+      "curve": "linear",
+      "dspNormalization": "identity",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.phase_lock",
+        "osc.b.spectral.phase_lock",
+        "osc.c.spectral.phase_lock"
+      ],
+      "label": "synth.param.phase_lock",
+      "group": "osc",
+      "unit": "fraction",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "identity",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.transients",
+        "osc.b.spectral.transients",
+        "osc.c.spectral.transients"
+      ],
+      "label": "synth.param.transients",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 1.0,
+      "default": 0.0,
+      "curve": "linear",
+      "kind": "bool",
+      "control": "toggle",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.low_hz",
+        "osc.b.spectral.low_hz",
+        "osc.c.spectral.low_hz"
+      ],
+      "label": "synth.param.low_freq",
+      "group": "osc",
+      "unit": "Hz",
+      "min": 0.0,
+      "max": 20000.0,
+      "step": 1.0,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.high_hz",
+        "osc.b.spectral.high_hz",
+        "osc.c.spectral.high_hz"
+      ],
+      "label": "synth.param.high_freq",
+      "group": "osc",
+      "unit": "Hz",
+      "min": 0.0,
+      "max": 20000.0,
+      "step": 1.0,
+      "default": 0.0,
+      "curve": "linear",
+      "dspNormalization": "linear",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "aliases": []
+    },
+    {
+      "ids": [
+        "osc.a.spectral.band_smooth",
+        "osc.b.spectral.band_smooth",
+        "osc.c.spectral.band_smooth"
+      ],
+      "label": "synth.param.band_smooth",
+      "group": "osc",
+      "unit": "none",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 1.0,
+      "default": 0.0,
+      "curve": "linear",
+      "kind": "bool",
+      "control": "toggle",
+      "status": "working",
+      "aliases": []
     }
   ],
   "primary": [
@@ -2675,7 +3927,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "label": "synth.param.mod_source",
           "unit": "none",
           "min": 0.0,
-          "max": 28.0,
+          "max": 44.0,
           "step": 1.0,
           "default": 0.0,
           "curve": "linear",
@@ -2689,10 +3941,11 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "label": "synth.param.mod_destination",
           "unit": "none",
           "min": 0.0,
-          "max": 39.0,
+          "max": 124.0,
           "step": 1.0,
           "default": 0.0,
           "curve": "linear",
+          "dspNormalization": "linear",
           "kind": "enum",
           "control": "select",
           "status": "working",
@@ -2772,14 +4025,15 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "label": "synth.param.mod_aux",
           "unit": "none",
           "min": 0.0,
-          "max": 29.0,
+          "max": 45.0,
           "step": 1.0,
           "default": 0.0,
           "curve": "linear",
           "kind": "enum",
           "control": "select",
           "status": "working",
-          "enumId": "modAux"
+          "enumId": "modAux",
+          "note": "Offset by +1 from modSource: 0 = None, 1 = LFO 1 (modSource 0), 2 = Filter Env (modSource 1), ..."
         },
         {
           "suffix": "aux_invert",
@@ -2823,7 +4077,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "label": "synth.param.fxmod_source",
           "unit": "none",
           "min": 0.0,
-          "max": 28.0,
+          "max": 44.0,
           "step": 1.0,
           "default": 0.0,
           "curve": "linear",
@@ -2843,14 +4097,15 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "curve": "linear",
           "kind": "continuous",
           "control": "select",
-          "status": "working"
+          "status": "working",
+          "note": "Zero-based index into the FX rack (0 targets fx.1, 1 targets fx.2, ...)."
         },
         {
           "suffix": "parameter",
           "label": "synth.param.fxmod_parameter",
           "unit": "none",
           "min": 0.0,
-          "max": 26.0,
+          "max": 49.0,
           "step": 1.0,
           "default": 0.0,
           "curve": "linear",
@@ -2907,7 +4162,8 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "curve": "linear",
           "kind": "enum",
           "control": "select",
-          "status": "working"
+          "status": "working",
+          "enumId": "fxType"
         },
         {
           "suffix": "enabled",
@@ -3146,6 +4402,86 @@ export const SYNTH_CATALOG: SynthCatalog = {
         "id": 28,
         "label": "Timbre",
         "status": "working"
+      },
+      {
+        "id": 29,
+        "label": "LFO 1 Y",
+        "status": "working"
+      },
+      {
+        "id": 30,
+        "label": "LFO 2 Y",
+        "status": "working"
+      },
+      {
+        "id": 31,
+        "label": "LFO 3 Y",
+        "status": "working"
+      },
+      {
+        "id": 32,
+        "label": "LFO 4 Y",
+        "status": "working"
+      },
+      {
+        "id": 33,
+        "label": "LFO 5 Y",
+        "status": "working"
+      },
+      {
+        "id": 34,
+        "label": "LFO 6 Y",
+        "status": "working"
+      },
+      {
+        "id": 35,
+        "label": "LFO 7 Y",
+        "status": "working"
+      },
+      {
+        "id": 36,
+        "label": "LFO 8 Y",
+        "status": "working"
+      },
+      {
+        "id": 37,
+        "label": "LFO 9 Y",
+        "status": "working"
+      },
+      {
+        "id": 38,
+        "label": "LFO 10 Y",
+        "status": "working"
+      },
+      {
+        "id": 39,
+        "label": "Note Random 1",
+        "status": "working"
+      },
+      {
+        "id": 40,
+        "label": "Note Random 2",
+        "status": "working"
+      },
+      {
+        "id": 41,
+        "label": "Alternate 1",
+        "status": "working"
+      },
+      {
+        "id": 42,
+        "label": "Alternate 2",
+        "status": "working"
+      },
+      {
+        "id": 43,
+        "label": "Constant",
+        "status": "working"
+      },
+      {
+        "id": 44,
+        "label": "Note Number",
+        "status": "working"
       }
     ]
   },
@@ -3161,7 +4497,8 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 1,
         "label": "Pitch",
-        "status": "working"
+        "status": "working",
+        "usesPitchRange": true
       },
       {
         "id": 2,
@@ -3352,6 +4689,435 @@ export const SYNTH_CATALOG: SynthCatalog = {
         "id": 39,
         "label": "Filter 2 Wet",
         "status": "working"
+      },
+      {
+        "id": 40,
+        "label": "Oscillator A Pitch",
+        "status": "working",
+        "usesPitchRange": true
+      },
+      {
+        "id": 41,
+        "label": "Oscillator B Pitch",
+        "status": "working",
+        "usesPitchRange": true
+      },
+      {
+        "id": 42,
+        "label": "Oscillator C Pitch",
+        "status": "working",
+        "usesPitchRange": true
+      },
+      {
+        "id": 43,
+        "label": "Oscillator A Fine Tune",
+        "status": "working"
+      },
+      {
+        "id": 44,
+        "label": "Oscillator B Fine Tune",
+        "status": "working"
+      },
+      {
+        "id": 45,
+        "label": "Oscillator C Fine Tune",
+        "status": "working"
+      },
+      {
+        "id": 46,
+        "label": "Oscillator A Pan",
+        "status": "working"
+      },
+      {
+        "id": 47,
+        "label": "Oscillator B Pan",
+        "status": "working"
+      },
+      {
+        "id": 48,
+        "label": "Oscillator C Pan",
+        "status": "working"
+      },
+      {
+        "id": 49,
+        "label": "Env 1 Attack",
+        "status": "working"
+      },
+      {
+        "id": 50,
+        "label": "Env 1 Decay",
+        "status": "working"
+      },
+      {
+        "id": 51,
+        "label": "Env 1 Sustain",
+        "status": "working"
+      },
+      {
+        "id": 52,
+        "label": "Env 1 Release",
+        "status": "working"
+      },
+      {
+        "id": 53,
+        "label": "Env 2 Attack",
+        "status": "working"
+      },
+      {
+        "id": 54,
+        "label": "Env 2 Decay",
+        "status": "working"
+      },
+      {
+        "id": 55,
+        "label": "Env 2 Sustain",
+        "status": "working"
+      },
+      {
+        "id": 56,
+        "label": "Env 2 Release",
+        "status": "working"
+      },
+      {
+        "id": 57,
+        "label": "Env 3 Attack",
+        "status": "working"
+      },
+      {
+        "id": 58,
+        "label": "Env 3 Decay",
+        "status": "working"
+      },
+      {
+        "id": 59,
+        "label": "Env 3 Sustain",
+        "status": "working"
+      },
+      {
+        "id": 60,
+        "label": "Env 3 Release",
+        "status": "working"
+      },
+      {
+        "id": 61,
+        "label": "Env 4 Attack",
+        "status": "working"
+      },
+      {
+        "id": 62,
+        "label": "Env 4 Decay",
+        "status": "working"
+      },
+      {
+        "id": 63,
+        "label": "Env 4 Sustain",
+        "status": "working"
+      },
+      {
+        "id": 64,
+        "label": "Env 4 Release",
+        "status": "working"
+      },
+      {
+        "id": 65,
+        "label": "Oscillator A Detune",
+        "status": "working"
+      },
+      {
+        "id": 66,
+        "label": "Oscillator B Detune",
+        "status": "working"
+      },
+      {
+        "id": 67,
+        "label": "Oscillator C Detune",
+        "status": "working"
+      },
+      {
+        "id": 68,
+        "label": "Sub Pitch",
+        "status": "working",
+        "usesPitchRange": true
+      },
+      {
+        "id": 69,
+        "label": "Sub Fine Tune",
+        "status": "working"
+      },
+      {
+        "id": 70,
+        "label": "LFO 1 Rate",
+        "status": "working"
+      },
+      {
+        "id": 71,
+        "label": "LFO 2 Rate",
+        "status": "working"
+      },
+      {
+        "id": 72,
+        "label": "LFO 3 Rate",
+        "status": "working"
+      },
+      {
+        "id": 73,
+        "label": "LFO 4 Rate",
+        "status": "working"
+      },
+      {
+        "id": 74,
+        "label": "LFO 5 Rate",
+        "status": "working"
+      },
+      {
+        "id": 75,
+        "label": "LFO 6 Rate",
+        "status": "working"
+      },
+      {
+        "id": 76,
+        "label": "LFO 7 Rate",
+        "status": "working"
+      },
+      {
+        "id": 77,
+        "label": "LFO 8 Rate",
+        "status": "working"
+      },
+      {
+        "id": 78,
+        "label": "LFO 9 Rate",
+        "status": "working"
+      },
+      {
+        "id": 79,
+        "label": "LFO 10 Rate",
+        "status": "working"
+      },
+      {
+        "id": 80,
+        "label": "Filter 1 Output Level",
+        "status": "working"
+      },
+      {
+        "id": 81,
+        "label": "Filter 2 Output Level",
+        "status": "working"
+      },
+      {
+        "id": 82,
+        "label": "Macro 1 Value",
+        "status": "working"
+      },
+      {
+        "id": 83,
+        "label": "Macro 2 Value",
+        "status": "working"
+      },
+      {
+        "id": 84,
+        "label": "Macro 3 Value",
+        "status": "working"
+      },
+      {
+        "id": 85,
+        "label": "Macro 4 Value",
+        "status": "working"
+      },
+      {
+        "id": 86,
+        "label": "Macro 5 Value",
+        "status": "working"
+      },
+      {
+        "id": 87,
+        "label": "Macro 6 Value",
+        "status": "working"
+      },
+      {
+        "id": 88,
+        "label": "Macro 7 Value",
+        "status": "working"
+      },
+      {
+        "id": 89,
+        "label": "Macro 8 Value",
+        "status": "working"
+      },
+      {
+        "id": 90,
+        "label": "Filter 1 Variation",
+        "status": "working"
+      },
+      {
+        "id": 91,
+        "label": "Filter 2 Variation",
+        "status": "working"
+      },
+      {
+        "id": 92,
+        "label": "Sub Pan",
+        "status": "working"
+      },
+      {
+        "id": 93,
+        "label": "Noise Pan",
+        "status": "working"
+      },
+      {
+        "id": 94,
+        "label": "Noise Color",
+        "status": "working"
+      },
+      {
+        "id": 95,
+        "label": "LFO 1 Phase",
+        "status": "working"
+      },
+      {
+        "id": 96,
+        "label": "LFO 2 Phase",
+        "status": "working"
+      },
+      {
+        "id": 97,
+        "label": "LFO 3 Phase",
+        "status": "working"
+      },
+      {
+        "id": 98,
+        "label": "LFO 4 Phase",
+        "status": "working"
+      },
+      {
+        "id": 99,
+        "label": "LFO 5 Phase",
+        "status": "working"
+      },
+      {
+        "id": 100,
+        "label": "LFO 6 Phase",
+        "status": "working"
+      },
+      {
+        "id": 101,
+        "label": "LFO 7 Phase",
+        "status": "working"
+      },
+      {
+        "id": 102,
+        "label": "LFO 8 Phase",
+        "status": "working"
+      },
+      {
+        "id": 103,
+        "label": "LFO 9 Phase",
+        "status": "working"
+      },
+      {
+        "id": 104,
+        "label": "LFO 10 Phase",
+        "status": "working"
+      },
+      {
+        "id": 105,
+        "label": "LFO 1 Smooth",
+        "status": "working"
+      },
+      {
+        "id": 106,
+        "label": "LFO 2 Smooth",
+        "status": "working"
+      },
+      {
+        "id": 107,
+        "label": "LFO 3 Smooth",
+        "status": "working"
+      },
+      {
+        "id": 108,
+        "label": "LFO 4 Smooth",
+        "status": "working"
+      },
+      {
+        "id": 109,
+        "label": "LFO 5 Smooth",
+        "status": "working"
+      },
+      {
+        "id": 110,
+        "label": "LFO 6 Smooth",
+        "status": "working"
+      },
+      {
+        "id": 111,
+        "label": "LFO 7 Smooth",
+        "status": "working"
+      },
+      {
+        "id": 112,
+        "label": "LFO 8 Smooth",
+        "status": "working"
+      },
+      {
+        "id": 113,
+        "label": "LFO 9 Smooth",
+        "status": "working"
+      },
+      {
+        "id": 114,
+        "label": "LFO 10 Smooth",
+        "status": "working"
+      },
+      {
+        "id": 115,
+        "label": "LFO 1 Delay",
+        "status": "working"
+      },
+      {
+        "id": 116,
+        "label": "LFO 2 Delay",
+        "status": "working"
+      },
+      {
+        "id": 117,
+        "label": "LFO 3 Delay",
+        "status": "working"
+      },
+      {
+        "id": 118,
+        "label": "LFO 4 Delay",
+        "status": "working"
+      },
+      {
+        "id": 119,
+        "label": "LFO 5 Delay",
+        "status": "working"
+      },
+      {
+        "id": 120,
+        "label": "LFO 6 Delay",
+        "status": "working"
+      },
+      {
+        "id": 121,
+        "label": "LFO 7 Delay",
+        "status": "working"
+      },
+      {
+        "id": 122,
+        "label": "LFO 8 Delay",
+        "status": "working"
+      },
+      {
+        "id": 123,
+        "label": "LFO 9 Delay",
+        "status": "working"
+      },
+      {
+        "id": 124,
+        "label": "LFO 10 Delay",
+        "status": "working"
       }
     ]
   },
@@ -3508,6 +5274,86 @@ export const SYNTH_CATALOG: SynthCatalog = {
         "id": 29,
         "label": "Timbre",
         "status": "working"
+      },
+      {
+        "id": 30,
+        "label": "LFO 1 Y",
+        "status": "working"
+      },
+      {
+        "id": 31,
+        "label": "LFO 2 Y",
+        "status": "working"
+      },
+      {
+        "id": 32,
+        "label": "LFO 3 Y",
+        "status": "working"
+      },
+      {
+        "id": 33,
+        "label": "LFO 4 Y",
+        "status": "working"
+      },
+      {
+        "id": 34,
+        "label": "LFO 5 Y",
+        "status": "working"
+      },
+      {
+        "id": 35,
+        "label": "LFO 6 Y",
+        "status": "working"
+      },
+      {
+        "id": 36,
+        "label": "LFO 7 Y",
+        "status": "working"
+      },
+      {
+        "id": 37,
+        "label": "LFO 8 Y",
+        "status": "working"
+      },
+      {
+        "id": 38,
+        "label": "LFO 9 Y",
+        "status": "working"
+      },
+      {
+        "id": 39,
+        "label": "LFO 10 Y",
+        "status": "working"
+      },
+      {
+        "id": 40,
+        "label": "Note Random 1",
+        "status": "working"
+      },
+      {
+        "id": 41,
+        "label": "Note Random 2",
+        "status": "working"
+      },
+      {
+        "id": 42,
+        "label": "Alternate 1",
+        "status": "working"
+      },
+      {
+        "id": 43,
+        "label": "Alternate 2",
+        "status": "working"
+      },
+      {
+        "id": 44,
+        "label": "Constant",
+        "status": "working"
+      },
+      {
+        "id": 45,
+        "label": "Note Number",
+        "status": "working"
       }
     ]
   },
@@ -3574,6 +5420,91 @@ export const SYNTH_CATALOG: SynthCatalog = {
         "id": 11,
         "label": "Moog 24 dB",
         "status": "working"
+      },
+      {
+        "id": 12,
+        "label": "Phaser 4-stage +",
+        "status": "working"
+      },
+      {
+        "id": 13,
+        "label": "Phaser 4-stage -",
+        "status": "working"
+      },
+      {
+        "id": 14,
+        "label": "Phaser 6-stage +",
+        "status": "working"
+      },
+      {
+        "id": 15,
+        "label": "Phaser 6-stage -",
+        "status": "working"
+      },
+      {
+        "id": 16,
+        "label": "Phaser 8-stage +",
+        "status": "working"
+      },
+      {
+        "id": 17,
+        "label": "Phaser 8-stage -",
+        "status": "working"
+      },
+      {
+        "id": 18,
+        "label": "Comb +",
+        "status": "working"
+      },
+      {
+        "id": 19,
+        "label": "Comb -",
+        "status": "working"
+      },
+      {
+        "id": 20,
+        "label": "Damped Comb +",
+        "status": "working"
+      },
+      {
+        "id": 21,
+        "label": "Damped Comb -",
+        "status": "working"
+      },
+      {
+        "id": 22,
+        "label": "All-pass",
+        "status": "working"
+      },
+      {
+        "id": 23,
+        "label": "HP Comb +",
+        "status": "working"
+      },
+      {
+        "id": 24,
+        "label": "HP Comb -",
+        "status": "working"
+      },
+      {
+        "id": 25,
+        "label": "LP Comb +",
+        "status": "working"
+      },
+      {
+        "id": 26,
+        "label": "LP Comb -",
+        "status": "working"
+      },
+      {
+        "id": 27,
+        "label": "Scream",
+        "status": "working"
+      },
+      {
+        "id": 28,
+        "label": "Wasp",
+        "status": "working"
       }
     ]
   },
@@ -3600,6 +5531,56 @@ export const SYNTH_CATALOG: SynthCatalog = {
         "id": 3,
         "label": "Notch",
         "status": "working"
+      },
+      {
+        "id": 4,
+        "label": "Peak",
+        "status": "working"
+      },
+      {
+        "id": 5,
+        "label": "Formant",
+        "status": "working"
+      },
+      {
+        "id": 6,
+        "label": "Morph LP-HP",
+        "status": "working"
+      },
+      {
+        "id": 7,
+        "label": "Morph LP-BP-HP",
+        "status": "working"
+      },
+      {
+        "id": 8,
+        "label": "Morph LP-Notch-HP",
+        "status": "working"
+      },
+      {
+        "id": 9,
+        "label": "Morph LP-Peak-HP",
+        "status": "working"
+      },
+      {
+        "id": 10,
+        "label": "Morph BP-Peak-Notch",
+        "status": "working"
+      },
+      {
+        "id": 11,
+        "label": "High-pass + Peak",
+        "status": "working"
+      },
+      {
+        "id": 12,
+        "label": "DJ Mixer",
+        "status": "working"
+      },
+      {
+        "id": 13,
+        "label": "Band-reject",
+        "status": "working"
       }
     ]
   },
@@ -3615,6 +5596,11 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 1,
         "label": "Parallel",
+        "status": "working"
+      },
+      {
+        "id": 2,
+        "label": "Reverse serial",
         "status": "working"
       }
     ]
@@ -3681,8 +5667,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 11,
         "label": "Remap 1",
-        "status": "noOp",
-        "note": "One cycle preserves the input phase."
+        "status": "working"
       },
       {
         "id": 12,
@@ -3712,14 +5697,12 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 17,
         "label": "LPF",
-        "status": "noOp",
-        "note": "Coefficient law unresolved; behaves as Off."
+        "status": "working"
       },
       {
         "id": 18,
         "label": "HPF",
-        "status": "noOp",
-        "note": "Coefficient law unresolved; behaves as Off."
+        "status": "working"
       },
       {
         "id": 19,
@@ -3794,146 +5777,146 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 33,
         "label": "FM OSC",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Through-zero linear FM from the first other oscillator's previous-frame mono signal."
       },
       {
         "id": 34,
         "label": "FM OSC2",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Through-zero linear FM from the second other oscillator's previous-frame mono signal."
       },
       {
         "id": 35,
         "label": "FM Noise",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Through-zero linear FM from the noise source's previous-frame mono signal."
       },
       {
         "id": 36,
         "label": "FM Sub",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Through-zero linear FM from the sub oscillator's previous-frame signal."
       },
       {
         "id": 37,
         "label": "FM Filt1",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Through-zero linear FM from Filter 1's previous-frame mono output."
       },
       {
         "id": 38,
         "label": "FM Filt2",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Through-zero linear FM from Filter 2's previous-frame mono output."
       },
       {
         "id": 39,
         "label": "FMX OSC",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Exponential octave-domain FM from the first other oscillator's previous-frame mono signal."
       },
       {
         "id": 40,
         "label": "FMX OSC2",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Exponential octave-domain FM from the second other oscillator's previous-frame mono signal."
       },
       {
         "id": 41,
         "label": "FMX Noise",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Exponential octave-domain FM from the noise source's previous-frame mono signal."
       },
       {
         "id": 42,
         "label": "FMX Sub",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Exponential octave-domain FM from the sub oscillator's previous-frame signal."
       },
       {
         "id": 43,
         "label": "FMX Filt1",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Exponential octave-domain FM from Filter 1's previous-frame mono output."
       },
       {
         "id": 44,
         "label": "FMX Filt2",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Exponential octave-domain FM from Filter 2's previous-frame mono output."
       },
       {
         "id": 45,
         "label": "FMP OSC",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Phase-aligned FM from the first other oscillator's previous-frame mono signal."
       },
       {
         "id": 46,
         "label": "FMP OSC2",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Phase-aligned FM from the second other oscillator's previous-frame mono signal."
       },
       {
         "id": 47,
         "label": "FMP Noise",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Phase-aligned FM from the noise source's previous-frame mono signal."
       },
       {
         "id": 48,
         "label": "FMP Sub",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Phase-aligned FM from the sub oscillator's previous-frame signal."
       },
       {
         "id": 49,
         "label": "FMP Filt1",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Phase-aligned FM from Filter 1's previous-frame mono output."
       },
       {
         "id": 50,
         "label": "FMP Filt2",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Phase-aligned FM from Filter 2's previous-frame mono output."
       },
       {
         "id": 51,
         "label": "PD OSC",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Uses the selected oscillator's previous-frame mono signal before its output level."
       },
       {
         "id": 52,
         "label": "PD OSC2",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Uses the selected oscillator's previous-frame mono signal before its output level."
       },
       {
         "id": 53,
         "label": "PD Noise",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Uses the noise source's previous-frame mono signal before its output level."
       },
       {
         "id": 54,
         "label": "PD Sub",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Uses the sub oscillator's previous-frame signal before its output level."
       },
       {
         "id": 55,
         "label": "PD Filt1",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Uses Filter 1's previous-frame mono output."
       },
       {
         "id": 56,
         "label": "PD Filt2",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Uses Filter 2's previous-frame mono output."
       },
       {
         "id": 57,
@@ -3943,74 +5926,74 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 58,
         "label": "AM OSC",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Uses the selected oscillator's previous-frame mono signal before its output level."
       },
       {
         "id": 59,
         "label": "AM OSC2",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Uses the selected oscillator's previous-frame mono signal before its output level."
       },
       {
         "id": 60,
         "label": "AM Noise",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Uses the noise source's previous-frame mono signal before its output level."
       },
       {
         "id": 61,
         "label": "AM Sub",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Uses the sub oscillator's previous-frame signal before its output level."
       },
       {
         "id": 62,
         "label": "AM Filt1",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Uses Filter 1's previous-frame mono output."
       },
       {
         "id": 63,
         "label": "AM Filt2",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Uses Filter 2's previous-frame mono output."
       },
       {
         "id": 64,
         "label": "RM OSC",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Uses the selected oscillator's previous-frame mono signal before its output level."
       },
       {
         "id": 65,
         "label": "RM OSC2",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Uses the selected oscillator's previous-frame mono signal before its output level."
       },
       {
         "id": 66,
         "label": "RM Noise",
         "status": "partial",
-        "note": "Applies a fixed gain of 1 - amount. No modulator is connected."
+        "note": "Uses the noise source's previous-frame mono signal before its output level."
       },
       {
         "id": 67,
         "label": "RM Sub",
         "status": "partial",
-        "note": "Applies a fixed gain of 1 - amount. No modulator is connected."
+        "note": "Uses the sub oscillator's previous-frame signal before its output level."
       },
       {
         "id": 68,
         "label": "RM Filt1",
         "status": "partial",
-        "note": "Applies a fixed gain of 1 - amount. No modulator is connected."
+        "note": "Uses Filter 1's previous-frame mono output."
       },
       {
         "id": 69,
         "label": "RM Filt2",
         "status": "partial",
-        "note": "Applies a fixed gain of 1 - amount. No modulator is connected."
+        "note": "Uses Filter 2's previous-frame mono output."
       }
     ]
   },
@@ -4047,14 +6030,14 @@ export const SYNTH_CATALOG: SynthCatalog = {
         "id": 5,
         "label": "Granular",
         "status": "partial",
-        "note": "Needs a granular source patch; a bare waveform id plays nothing useful.",
+        "note": "Set osc.<slot>.granular.sample (or load a source patch) so the granular engine has audio to play.",
         "requiresSource": true
       },
       {
         "id": 6,
         "label": "Spectral",
         "status": "partial",
-        "note": "Needs a spectral source patch; a bare waveform id plays nothing useful.",
+        "note": "Set osc.<slot>.spectral.sample (or load a source patch) so the spectral engine has audio to play.",
         "requiresSource": true
       }
     ]
@@ -4126,6 +6109,304 @@ export const SYNTH_CATALOG: SynthCatalog = {
       }
     ]
   },
+  "lfoWaveforms": {
+    "id": "lfoWaveform",
+    "label": "LFO waveform",
+    "options": [
+      {
+        "id": 0,
+        "label": "Sine",
+        "status": "working"
+      },
+      {
+        "id": 1,
+        "label": "Triangle",
+        "status": "working"
+      },
+      {
+        "id": 2,
+        "label": "Saw",
+        "status": "working"
+      },
+      {
+        "id": 3,
+        "label": "Square",
+        "status": "working"
+      },
+      {
+        "id": 4,
+        "label": "Sample & Hold",
+        "status": "working"
+      },
+      {
+        "id": 5,
+        "label": "Curve",
+        "status": "working"
+      },
+      {
+        "id": 6,
+        "label": "Smooth",
+        "status": "working"
+      }
+    ]
+  },
+  "syncDivisions": {
+    "id": "syncDivision",
+    "label": "Sync division",
+    "options": [
+      {
+        "id": 0,
+        "label": "1/16",
+        "status": "working"
+      },
+      {
+        "id": 1,
+        "label": "1/8",
+        "status": "working"
+      },
+      {
+        "id": 2,
+        "label": "1/4",
+        "status": "working"
+      },
+      {
+        "id": 3,
+        "label": "1/2",
+        "status": "working"
+      },
+      {
+        "id": 4,
+        "label": "1 bar",
+        "status": "working"
+      },
+      {
+        "id": 5,
+        "label": "2 bars",
+        "status": "working"
+      }
+    ]
+  },
+  "lfoSyncDivisions": {
+    "id": "lfoSyncDiv",
+    "label": "LFO sync division",
+    "options": [
+      {
+        "id": 0,
+        "label": "32 bars dotted",
+        "status": "working"
+      },
+      {
+        "id": 1,
+        "label": "32 bars",
+        "status": "working"
+      },
+      {
+        "id": 2,
+        "label": "16 bars dotted",
+        "status": "working"
+      },
+      {
+        "id": 3,
+        "label": "32 bars triplet",
+        "status": "working"
+      },
+      {
+        "id": 4,
+        "label": "16 bars",
+        "status": "working"
+      },
+      {
+        "id": 5,
+        "label": "8 bars dotted",
+        "status": "working"
+      },
+      {
+        "id": 6,
+        "label": "16 bars triplet",
+        "status": "working"
+      },
+      {
+        "id": 7,
+        "label": "8 bars",
+        "status": "working"
+      },
+      {
+        "id": 8,
+        "label": "4 bars dotted",
+        "status": "working"
+      },
+      {
+        "id": 9,
+        "label": "8 bars triplet",
+        "status": "working"
+      },
+      {
+        "id": 10,
+        "label": "4 bars",
+        "status": "working"
+      },
+      {
+        "id": 11,
+        "label": "2 bars dotted",
+        "status": "working"
+      },
+      {
+        "id": 12,
+        "label": "4 bars triplet",
+        "status": "working"
+      },
+      {
+        "id": 13,
+        "label": "2 bars",
+        "status": "working"
+      },
+      {
+        "id": 14,
+        "label": "1 bar dotted",
+        "status": "working"
+      },
+      {
+        "id": 15,
+        "label": "2 bars triplet",
+        "status": "working"
+      },
+      {
+        "id": 16,
+        "label": "1 bar",
+        "status": "working"
+      },
+      {
+        "id": 17,
+        "label": "1/2 dotted",
+        "status": "working"
+      },
+      {
+        "id": 18,
+        "label": "1 bar triplet",
+        "status": "working"
+      },
+      {
+        "id": 19,
+        "label": "1/2",
+        "status": "working"
+      },
+      {
+        "id": 20,
+        "label": "1/4 dotted",
+        "status": "working"
+      },
+      {
+        "id": 21,
+        "label": "1/2 triplet",
+        "status": "working"
+      },
+      {
+        "id": 22,
+        "label": "1/4",
+        "status": "working"
+      },
+      {
+        "id": 23,
+        "label": "1/8 dotted",
+        "status": "working"
+      },
+      {
+        "id": 24,
+        "label": "1/4 triplet",
+        "status": "working"
+      },
+      {
+        "id": 25,
+        "label": "1/8",
+        "status": "working"
+      },
+      {
+        "id": 26,
+        "label": "1/16 dotted",
+        "status": "working"
+      },
+      {
+        "id": 27,
+        "label": "1/8 triplet",
+        "status": "working"
+      },
+      {
+        "id": 28,
+        "label": "1/16",
+        "status": "working"
+      },
+      {
+        "id": 29,
+        "label": "1/32 dotted",
+        "status": "working"
+      },
+      {
+        "id": 30,
+        "label": "1/16 triplet",
+        "status": "working"
+      },
+      {
+        "id": 31,
+        "label": "1/32",
+        "status": "working"
+      },
+      {
+        "id": 32,
+        "label": "1/64 dotted",
+        "status": "working"
+      },
+      {
+        "id": 33,
+        "label": "1/32 triplet",
+        "status": "working"
+      },
+      {
+        "id": 34,
+        "label": "1/64",
+        "status": "working"
+      },
+      {
+        "id": 35,
+        "label": "1/128 dotted",
+        "status": "working"
+      },
+      {
+        "id": 36,
+        "label": "1/64 triplet",
+        "status": "working"
+      },
+      {
+        "id": 37,
+        "label": "1/128",
+        "status": "working"
+      },
+      {
+        "id": 38,
+        "label": "1/256 dotted",
+        "status": "working"
+      },
+      {
+        "id": 39,
+        "label": "1/128 triplet",
+        "status": "working"
+      },
+      {
+        "id": 40,
+        "label": "1/256",
+        "status": "working"
+      },
+      {
+        "id": 41,
+        "label": "1/256 triplet",
+        "status": "working"
+      },
+      {
+        "id": 42,
+        "label": "1/512",
+        "status": "working"
+      }
+    ]
+  },
   "qualityModes": {
     "id": "qualityMode",
     "label": "Oscillator quality",
@@ -4143,6 +6424,176 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 2,
         "label": "Ultra · 4×",
+        "status": "working"
+      }
+    ]
+  },
+  "grainWindows": {
+    "id": "grainWindow",
+    "label": "Grain window",
+    "options": [
+      {
+        "id": 0,
+        "label": "Tukey",
+        "status": "working"
+      },
+      {
+        "id": 1,
+        "label": "ExpDec",
+        "status": "working"
+      },
+      {
+        "id": 2,
+        "label": "Triangle",
+        "status": "working"
+      },
+      {
+        "id": 3,
+        "label": "Blackman-Harris",
+        "status": "working"
+      },
+      {
+        "id": 4,
+        "label": "Gaussian",
+        "status": "working"
+      },
+      {
+        "id": 5,
+        "label": "Hann",
+        "status": "working"
+      }
+    ]
+  },
+  "sourceChannelModes": {
+    "id": "sourceChannelMode",
+    "label": "Source channel mode",
+    "options": [
+      {
+        "id": 0,
+        "label": "Mono",
+        "status": "working"
+      },
+      {
+        "id": 1,
+        "label": "Stereo",
+        "status": "working"
+      }
+    ]
+  },
+  "pitchModes": {
+    "id": "pitchMode",
+    "label": "Grain pitch mode",
+    "options": [
+      {
+        "id": 0,
+        "label": "Spawn",
+        "status": "working"
+      },
+      {
+        "id": 1,
+        "label": "Follow",
+        "status": "working"
+      }
+    ]
+  },
+  "readModes": {
+    "id": "readMode",
+    "label": "Source read mode",
+    "options": [
+      {
+        "id": 0,
+        "label": "Linear",
+        "status": "working"
+      },
+      {
+        "id": 1,
+        "label": "Bandlimited",
+        "status": "working"
+      }
+    ]
+  },
+  "spectralWarps": {
+    "id": "spectralWarp",
+    "label": "Spectral warp mode",
+    "options": [
+      {
+        "id": 0,
+        "label": "Off",
+        "status": "working"
+      },
+      {
+        "id": 1,
+        "label": "Comb",
+        "status": "working"
+      },
+      {
+        "id": 2,
+        "label": "Gate",
+        "status": "working"
+      },
+      {
+        "id": 3,
+        "label": "Smear",
+        "status": "working"
+      },
+      {
+        "id": 4,
+        "label": "Spread",
+        "status": "working"
+      },
+      {
+        "id": 5,
+        "label": "Detune",
+        "status": "working"
+      },
+      {
+        "id": 6,
+        "label": "Pitch Shift",
+        "status": "working"
+      },
+      {
+        "id": 7,
+        "label": "Add Harmonics",
+        "status": "working"
+      },
+      {
+        "id": 8,
+        "label": "Add Subharmonics",
+        "status": "working"
+      },
+      {
+        "id": 9,
+        "label": "Shepard",
+        "status": "working"
+      },
+      {
+        "id": 10,
+        "label": "Peak Shift",
+        "status": "working"
+      },
+      {
+        "id": 11,
+        "label": "Mirror",
+        "status": "working"
+      },
+      {
+        "id": 12,
+        "label": "Phase Twist",
+        "status": "working"
+      },
+      {
+        "id": 13,
+        "label": "Filter LPF",
+        "status": "working"
+      },
+      {
+        "id": 14,
+        "label": "Filter HPF",
+        "status": "working"
+      },
+      {
+        "id": 15,
+        "label": "Self PD",
         "status": "working"
       }
     ]
@@ -4169,12 +6620,14 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 3,
         "label": "Low Gain",
-        "status": "working"
+        "status": "working",
+        "note": "EQ3 low band gain in dB (use Reverb Low [44] for Reverb low-cut damping)."
       },
       {
         "id": 4,
         "label": "High Gain",
-        "status": "working"
+        "status": "working",
+        "note": "EQ3 high band gain in dB (use Reverb High [45] for Reverb high-cut damping)."
       },
       {
         "id": 5,
@@ -4285,6 +6738,224 @@ export const SYNTH_CATALOG: SynthCatalog = {
         "id": 26,
         "label": "Delay Time",
         "status": "working"
+      },
+      {
+        "id": 27,
+        "label": "Reverb Size",
+        "status": "working"
+      },
+      {
+        "id": 28,
+        "label": "Band 1 Makeup",
+        "status": "working"
+      },
+      {
+        "id": 29,
+        "label": "Band 2 Makeup",
+        "status": "working"
+      },
+      {
+        "id": 30,
+        "label": "Band 3 Makeup",
+        "status": "working"
+      },
+      {
+        "id": 31,
+        "label": "Multiband Threshold",
+        "status": "working"
+      },
+      {
+        "id": 32,
+        "label": "Variation",
+        "status": "working"
+      },
+      {
+        "id": 33,
+        "label": "Filter Shape",
+        "status": "working"
+      },
+      {
+        "id": 34,
+        "label": "Dimension Size",
+        "status": "working"
+      },
+      {
+        "id": 35,
+        "label": "Dimension Wet",
+        "status": "working"
+      },
+      {
+        "id": 36,
+        "label": "Delay Quarters",
+        "status": "working"
+      },
+      {
+        "id": 37,
+        "label": "Secondary Depth",
+        "status": "working"
+      },
+      {
+        "id": 38,
+        "label": "Blur",
+        "status": "working"
+      },
+      {
+        "id": 39,
+        "label": "Branch 1 Gain",
+        "status": "working"
+      },
+      {
+        "id": 40,
+        "label": "Branch 2 Gain",
+        "status": "working"
+      },
+      {
+        "id": 41,
+        "label": "Branch 3 Gain",
+        "status": "working"
+      },
+      {
+        "id": 42,
+        "label": "Predelay",
+        "status": "working"
+      },
+      {
+        "id": 43,
+        "label": "Damping",
+        "status": "working"
+      },
+      {
+        "id": 44,
+        "label": "Reverb Low",
+        "status": "working",
+        "note": "Reverb low-cut damping fraction (use Low Gain [3] for EQ3)."
+      },
+      {
+        "id": 45,
+        "label": "Reverb High",
+        "status": "working",
+        "note": "Reverb high-cut damping fraction (use High Gain [4] for EQ3)."
+      },
+      {
+        "id": 46,
+        "label": "Compressor Threshold",
+        "status": "working"
+      },
+      {
+        "id": 47,
+        "label": "Spread",
+        "status": "working"
+      },
+      {
+        "id": 48,
+        "label": "Level",
+        "status": "working"
+      },
+      {
+        "id": 49,
+        "label": "Split Frequency",
+        "status": "working"
+      }
+    ]
+  },
+  "fxTypeEnum": {
+    "id": "fxType",
+    "label": "FX module type",
+    "options": [
+      {
+        "id": 0,
+        "label": "Drive",
+        "status": "working"
+      },
+      {
+        "id": 1,
+        "label": "Compressor",
+        "status": "working"
+      },
+      {
+        "id": 2,
+        "label": "EQ3",
+        "status": "working"
+      },
+      {
+        "id": 3,
+        "label": "Delay",
+        "status": "working"
+      },
+      {
+        "id": 4,
+        "label": "Reverb",
+        "status": "working"
+      },
+      {
+        "id": 5,
+        "label": "Chorus",
+        "status": "working"
+      },
+      {
+        "id": 6,
+        "label": "Distortion",
+        "status": "working"
+      },
+      {
+        "id": 7,
+        "label": "Phaser",
+        "status": "working"
+      },
+      {
+        "id": 8,
+        "label": "Flanger",
+        "status": "working"
+      },
+      {
+        "id": 9,
+        "label": "Filter",
+        "status": "working"
+      },
+      {
+        "id": 10,
+        "label": "Utils",
+        "status": "working"
+      },
+      {
+        "id": 11,
+        "label": "Split",
+        "status": "working"
+      },
+      {
+        "id": 12,
+        "label": "Split 3",
+        "status": "working"
+      },
+      {
+        "id": 13,
+        "label": "Split MS",
+        "status": "working"
+      },
+      {
+        "id": 14,
+        "label": "Bode",
+        "status": "working"
+      },
+      {
+        "id": 15,
+        "label": "Parallel Rack",
+        "status": "working"
+      },
+      {
+        "id": 16,
+        "label": "Hyper D",
+        "status": "working"
+      },
+      {
+        "id": 17,
+        "label": "Conv",
+        "status": "working"
+      },
+      {
+        "id": 18,
+        "label": "Multiband",
+        "status": "working"
       }
     ]
   },
@@ -4348,7 +7019,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "label": "synth.param.level_out",
           "unit": "fraction",
           "min": 0.0,
-          "max": 2.0,
+          "max": 4.0,
           "step": 0.01,
           "default": 1.0,
           "kind": "continuous",
@@ -4364,11 +7035,35 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "status": "working",
       "params": [
         {
+          "key": "crossover_low",
+          "label": "synth.param.low_freq",
+          "unit": "Hz",
+          "min": 20.0,
+          "max": 20000.0,
+          "step": 1.0,
+          "default": 120.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "crossover_high",
+          "label": "synth.param.high_freq",
+          "unit": "Hz",
+          "min": 20.0,
+          "max": 20000.0,
+          "step": 1.0,
+          "default": 2500.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
           "key": "threshold",
           "label": "synth.param.threshold",
           "unit": "dB",
           "min": -60.0,
-          "max": 0.0,
+          "max": 20.0,
           "step": 0.5,
           "default": -18.0,
           "kind": "continuous",
@@ -4380,9 +7075,33 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "label": "synth.param.ratio",
           "unit": "ratio",
           "min": 1.0,
-          "max": 20.0,
+          "max": 1000.0,
           "step": 0.1,
           "default": 4.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "threshold_below",
+          "label": "synth.param.threshold_below",
+          "unit": "dB",
+          "min": -60.0,
+          "max": 20.0,
+          "step": 0.5,
+          "default": -30.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "ratio_below",
+          "label": "synth.param.ratio_below",
+          "unit": "ratio",
+          "min": 1.0,
+          "max": 1000.0,
+          "step": 0.1,
+          "default": 1.0,
           "kind": "continuous",
           "control": "slider",
           "options": []
@@ -4406,16 +7125,16 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "min": 5.0,
           "max": 2000.0,
           "step": 1.0,
-          "default": 150.0,
+          "default": 100.0,
           "kind": "continuous",
           "control": "slider",
           "options": []
         },
         {
-          "key": "makeup",
-          "label": "synth.param.makeup",
+          "key": "band1_gain",
+          "label": "synth.param.band1_gain",
           "unit": "dB",
-          "min": 0.0,
+          "min": -24.0,
           "max": 24.0,
           "step": 0.1,
           "default": 0.0,
@@ -4424,16 +7143,89 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "options": []
         },
         {
+          "key": "band2_gain",
+          "label": "synth.param.band2_gain",
+          "unit": "dB",
+          "min": -24.0,
+          "max": 24.0,
+          "step": 0.1,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "band3_gain",
+          "label": "synth.param.band3_gain",
+          "unit": "dB",
+          "min": -24.0,
+          "max": 24.0,
+          "step": 0.1,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "makeup",
+          "label": "synth.param.makeup",
+          "unit": "dB",
+          "min": -24.0,
+          "max": 24.0,
+          "step": 0.1,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "mix",
+          "label": "synth.param.mix",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01,
+          "default": 1.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "limiter",
+          "label": "synth.param.limiter",
+          "unit": "none",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 1.0,
+          "default": 1.0,
+          "kind": "bool",
+          "control": "toggle",
+          "options": []
+        },
+        {
           "key": "level_out",
           "label": "synth.param.level_out",
           "unit": "fraction",
           "min": 0.0,
-          "max": 2.0,
+          "max": 4.0,
           "step": 0.01,
           "default": 1.0,
           "kind": "continuous",
           "control": "none",
           "options": []
+        },
+        {
+          "key": "import_gain_range",
+          "label": "synth.param.import_gain_range",
+          "unit": "none",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 1.0,
+          "default": 0.0,
+          "kind": "bool",
+          "control": "none",
+          "options": [],
+          "note": "Enables +/-24 dB band and makeup trim range for imported patches."
         }
       ]
     },
@@ -4447,8 +7239,8 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "key": "low",
           "label": "synth.param.low",
           "unit": "dB",
-          "min": -18.0,
-          "max": 18.0,
+          "min": -24.0,
+          "max": 24.0,
           "step": 0.1,
           "default": 0.0,
           "kind": "continuous",
@@ -4459,8 +7251,8 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "key": "mid",
           "label": "synth.param.mid",
           "unit": "dB",
-          "min": -18.0,
-          "max": 18.0,
+          "min": -24.0,
+          "max": 24.0,
           "step": 0.1,
           "default": 0.0,
           "kind": "continuous",
@@ -4471,8 +7263,8 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "key": "high",
           "label": "synth.param.high",
           "unit": "dB",
-          "min": -18.0,
-          "max": 18.0,
+          "min": -24.0,
+          "max": 24.0,
           "step": 0.1,
           "default": 0.0,
           "kind": "continuous",
@@ -4484,7 +7276,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "label": "synth.param.low_freq",
           "unit": "Hz",
           "min": 20.0,
-          "max": 1000.0,
+          "max": 20000.0,
           "step": 1.0,
           "default": 250.0,
           "kind": "continuous",
@@ -4495,10 +7287,60 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "key": "high_freq",
           "label": "synth.param.high_freq",
           "unit": "Hz",
-          "min": 500.0,
+          "min": 20.0,
           "max": 20000.0,
           "step": 10.0,
           "default": 4000.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "type1",
+          "label": "synth.param.low_band_type",
+          "unit": "none",
+          "min": -1.0,
+          "max": 2.0,
+          "step": 1.0,
+          "default": -1.0,
+          "kind": "continuous",
+          "control": "none",
+          "options": [],
+          "note": "-1 = Legacy 1-pole, 0 = Low Shelf, 1 = Bell, 2 = High Cut"
+        },
+        {
+          "key": "type2",
+          "label": "synth.param.high_band_type",
+          "unit": "none",
+          "min": -1.0,
+          "max": 2.0,
+          "step": 1.0,
+          "default": -1.0,
+          "kind": "continuous",
+          "control": "none",
+          "options": [],
+          "note": "-1 = Legacy 1-pole, 0 = High Shelf, 1 = Bell, 2 = Low Cut"
+        },
+        {
+          "key": "reso1",
+          "label": "synth.param.reso1",
+          "unit": "%",
+          "min": 0.0,
+          "max": 100.0,
+          "step": 0.5,
+          "default": 60.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "reso2",
+          "label": "synth.param.reso2",
+          "unit": "%",
+          "min": 0.0,
+          "max": 100.0,
+          "step": 0.5,
+          "default": 60.0,
           "kind": "continuous",
           "control": "slider",
           "options": []
@@ -4508,7 +7350,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "label": "synth.param.level_out",
           "unit": "fraction",
           "min": 0.0,
-          "max": 2.0,
+          "max": 4.0,
           "step": 0.01,
           "default": 1.0,
           "kind": "continuous",
@@ -4524,10 +7366,22 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "status": "working",
       "params": [
         {
+          "key": "quarters",
+          "label": "synth.param.sync_div",
+          "unit": "none",
+          "min": 0.0,
+          "max": 4.0,
+          "step": 0.001,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
           "key": "time",
           "label": "synth.param.time",
           "unit": "s",
-          "min": 0.01,
+          "min": 0.001,
           "max": 1.2,
           "step": 0.001,
           "default": 0.25,
@@ -4540,7 +7394,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "label": "synth.param.feedback",
           "unit": "fraction",
           "min": 0.0,
-          "max": 0.95,
+          "max": 1.0,
           "step": 0.01,
           "default": 0.35,
           "kind": "continuous",
@@ -4576,11 +7430,95 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "label": "synth.param.level_out",
           "unit": "fraction",
           "min": 0.0,
-          "max": 2.0,
+          "max": 4.0,
           "step": 0.01,
           "default": 1.0,
           "kind": "continuous",
           "control": "none",
+          "options": []
+        },
+        {
+          "key": "time_right",
+          "label": "synth.param.time",
+          "unit": "s",
+          "min": 0.0,
+          "max": 1.2,
+          "step": 0.001,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "none",
+          "options": []
+        },
+        {
+          "key": "quarters_right",
+          "label": "synth.param.sync_div",
+          "unit": "none",
+          "min": 0.0,
+          "max": 4.0,
+          "step": 0.001,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "none",
+          "options": []
+        },
+        {
+          "key": "time_scale",
+          "label": "synth.param.time",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 3.0,
+          "step": 0.01,
+          "default": 1.0,
+          "kind": "continuous",
+          "control": "none",
+          "options": []
+        },
+        {
+          "key": "time_scale_right",
+          "label": "synth.param.time",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 3.0,
+          "step": 0.01,
+          "default": 1.0,
+          "kind": "continuous",
+          "control": "none",
+          "options": []
+        },
+        {
+          "key": "ping_pong",
+          "label": "synth.param.ping_pong",
+          "unit": "none",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 1.0,
+          "default": 0.0,
+          "kind": "bool",
+          "control": "none",
+          "options": []
+        },
+        {
+          "key": "bw",
+          "label": "synth.param.bandwidth",
+          "unit": "oct",
+          "min": 0.0,
+          "max": 8.0,
+          "step": 0.1,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "link",
+          "label": "synth.param.link",
+          "unit": "none",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 1.0,
+          "default": 0.0,
+          "kind": "bool",
+          "control": "toggle",
           "options": []
         }
       ]
@@ -4608,7 +7546,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "label": "synth.param.damp",
           "unit": "fraction",
           "min": 0.0,
-          "max": 0.95,
+          "max": 1.0,
           "step": 0.01,
           "default": 0.4,
           "kind": "continuous",
@@ -4652,15 +7590,127 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "options": []
         },
         {
+          "key": "low",
+          "label": "synth.param.low",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01,
+          "default": 0.5,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "high",
+          "label": "synth.param.high",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01,
+          "default": 0.5,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
           "key": "level_out",
           "label": "synth.param.level_out",
           "unit": "fraction",
           "min": 0.0,
-          "max": 2.0,
+          "max": 4.0,
           "step": 0.01,
           "default": 1.0,
           "kind": "continuous",
           "control": "none",
+          "options": []
+        },
+        {
+          "key": "predelay_quarters",
+          "label": "synth.param.predelay_quarters",
+          "unit": "none",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "none",
+          "options": []
+        },
+        {
+          "key": "low_freq",
+          "label": "synth.param.low_freq",
+          "unit": "Hz",
+          "min": 20.0,
+          "max": 2000.0,
+          "step": 1.0,
+          "default": 250.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "high_freq",
+          "label": "synth.param.high_freq",
+          "unit": "Hz",
+          "min": 1000.0,
+          "max": 20000.0,
+          "step": 10.0,
+          "default": 4000.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "feedback",
+          "label": "synth.param.feedback",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01,
+          "default": 0.5,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "mode",
+          "label": "synth.param.mode",
+          "unit": "none",
+          "min": 0.0,
+          "max": 2.0,
+          "step": 1.0,
+          "default": 0.0,
+          "kind": "enum",
+          "control": "select",
+          "options": [
+            {
+              "id": 0,
+              "label": "Hall",
+              "status": "working"
+            },
+            {
+              "id": 1,
+              "label": "Plate",
+              "status": "working"
+            },
+            {
+              "id": 2,
+              "label": "Vintage",
+              "status": "working"
+            }
+          ]
+        },
+        {
+          "key": "vintage",
+          "label": "synth.param.vintage",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
           "options": []
         }
       ]
@@ -4675,8 +7725,8 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "key": "rate",
           "label": "synth.param.rate",
           "unit": "Hz",
-          "min": 0.05,
-          "max": 8.0,
+          "min": 0.01,
+          "max": 10.0,
           "step": 0.01,
           "default": 0.6,
           "kind": "continuous",
@@ -4724,11 +7774,47 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "label": "synth.param.level_out",
           "unit": "fraction",
           "min": 0.0,
-          "max": 2.0,
+          "max": 4.0,
           "step": 0.01,
           "default": 1.0,
           "kind": "continuous",
           "control": "none",
+          "options": []
+        },
+        {
+          "key": "delay",
+          "label": "synth.param.delay",
+          "unit": "ms",
+          "min": 0.5,
+          "max": 40.0,
+          "step": 0.1,
+          "default": 7.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "delay2",
+          "label": "synth.param.delay2",
+          "unit": "ms",
+          "min": 0.5,
+          "max": 40.0,
+          "step": 0.1,
+          "default": 13.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "lpf",
+          "label": "synth.param.lpf",
+          "unit": "Hz",
+          "min": 20.0,
+          "max": 20000.0,
+          "step": 10.0,
+          "default": 20000.0,
+          "kind": "continuous",
+          "control": "slider",
           "options": []
         }
       ]
@@ -4758,7 +7844,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "min": 0.0,
           "max": 1.0,
           "step": 0.01,
-          "default": 0.55,
+          "default": 1.0,
           "kind": "continuous",
           "control": "slider",
           "options": []
@@ -4792,11 +7878,118 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "label": "synth.param.level_out",
           "unit": "fraction",
           "min": 0.0,
-          "max": 2.0,
+          "max": 4.0,
           "step": 0.01,
           "default": 1.0,
           "kind": "continuous",
           "control": "none",
+          "options": []
+        },
+        {
+          "key": "bw",
+          "label": "synth.param.bandwidth",
+          "unit": "oct",
+          "min": 0.0,
+          "max": 8.0,
+          "step": 0.1,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "mode",
+          "label": "synth.param.mode",
+          "unit": "none",
+          "min": 0.0,
+          "max": 5.0,
+          "step": 1.0,
+          "default": 0.0,
+          "kind": "enum",
+          "control": "select",
+          "options": [
+            {
+              "id": 0,
+              "label": "Soft",
+              "status": "working"
+            },
+            {
+              "id": 1,
+              "label": "Hard",
+              "status": "working"
+            },
+            {
+              "id": 2,
+              "label": "Fold",
+              "status": "working"
+            },
+            {
+              "id": 3,
+              "label": "Asymmetric",
+              "status": "working"
+            },
+            {
+              "id": 4,
+              "label": "Diode",
+              "status": "working"
+            },
+            {
+              "id": 5,
+              "label": "Crush",
+              "status": "working"
+            }
+          ]
+        },
+        {
+          "key": "stages",
+          "label": "synth.param.stages",
+          "unit": "none",
+          "min": 2.0,
+          "max": 16.0,
+          "step": 1.0,
+          "default": 2.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "filter_pos",
+          "label": "synth.param.filter_pos",
+          "unit": "none",
+          "min": 0.0,
+          "max": 2.0,
+          "step": 1.0,
+          "default": 0.0,
+          "kind": "enum",
+          "control": "select",
+          "options": [
+            {
+              "id": 0,
+              "label": "Post",
+              "status": "working"
+            },
+            {
+              "id": 1,
+              "label": "Pre",
+              "status": "working"
+            },
+            {
+              "id": 2,
+              "label": "Off",
+              "status": "working"
+            }
+          ]
+        },
+        {
+          "key": "filter_shape",
+          "label": "synth.param.filter_shape",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
           "options": []
         }
       ]
@@ -4835,8 +8028,8 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "key": "feedback",
           "label": "synth.param.feedback",
           "unit": "fraction",
-          "min": 0.0,
-          "max": 0.85,
+          "min": -0.95,
+          "max": 0.95,
           "step": 0.01,
           "default": 0.35,
           "kind": "continuous",
@@ -4860,11 +8053,47 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "label": "synth.param.level_out",
           "unit": "fraction",
           "min": 0.0,
-          "max": 2.0,
+          "max": 4.0,
           "step": 0.01,
           "default": 1.0,
           "kind": "continuous",
           "control": "none",
+          "options": []
+        },
+        {
+          "key": "cutoff",
+          "label": "synth.param.cutoff",
+          "unit": "Hz",
+          "min": 20.0,
+          "max": 20000.0,
+          "step": 1.0,
+          "default": 700.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "poles",
+          "label": "synth.param.poles",
+          "unit": "none",
+          "min": 2.0,
+          "max": 12.0,
+          "step": 1.0,
+          "default": 4.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "depth2",
+          "label": "synth.param.depth2",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
           "options": []
         }
       ]
@@ -4903,8 +8132,8 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "key": "feedback",
           "label": "synth.param.feedback",
           "unit": "fraction",
-          "min": 0.0,
-          "max": 0.85,
+          "min": -0.95,
+          "max": 0.95,
           "step": 0.01,
           "default": 0.5,
           "kind": "continuous",
@@ -4928,7 +8157,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "label": "synth.param.level_out",
           "unit": "fraction",
           "min": 0.0,
-          "max": 2.0,
+          "max": 4.0,
           "step": 0.01,
           "default": 1.0,
           "kind": "continuous",
@@ -4972,7 +8201,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "label": "synth.param.mode",
           "unit": "none",
           "min": 0.0,
-          "max": 2.0,
+          "max": 19.0,
           "step": 1.0,
           "default": 0.0,
           "kind": "enum",
@@ -4991,6 +8220,91 @@ export const SYNTH_CATALOG: SynthCatalog = {
             {
               "id": 2,
               "label": "Band-pass",
+              "status": "working"
+            },
+            {
+              "id": 3,
+              "label": "Notch",
+              "status": "working"
+            },
+            {
+              "id": 4,
+              "label": "Peak",
+              "status": "working"
+            },
+            {
+              "id": 5,
+              "label": "Formant",
+              "status": "working"
+            },
+            {
+              "id": 6,
+              "label": "Morph LP-HP",
+              "status": "working"
+            },
+            {
+              "id": 7,
+              "label": "Morph LP-BP-HP",
+              "status": "working"
+            },
+            {
+              "id": 8,
+              "label": "Morph LP-Notch-HP",
+              "status": "working"
+            },
+            {
+              "id": 9,
+              "label": "Morph LP-Peak-HP",
+              "status": "working"
+            },
+            {
+              "id": 10,
+              "label": "Morph BP-Peak-Notch",
+              "status": "working"
+            },
+            {
+              "id": 11,
+              "label": "High-pass + Peak",
+              "status": "working"
+            },
+            {
+              "id": 12,
+              "label": "DJ Mixer",
+              "status": "working"
+            },
+            {
+              "id": 13,
+              "label": "Band-reject",
+              "status": "working"
+            },
+            {
+              "id": 14,
+              "label": "All-pass",
+              "status": "working"
+            },
+            {
+              "id": 15,
+              "label": "Phaser",
+              "status": "working"
+            },
+            {
+              "id": 16,
+              "label": "Comb +",
+              "status": "working"
+            },
+            {
+              "id": 17,
+              "label": "Comb -",
+              "status": "working"
+            },
+            {
+              "id": 18,
+              "label": "Damped Comb +",
+              "status": "working"
+            },
+            {
+              "id": 19,
+              "label": "Damped Comb -",
               "status": "working"
             }
           ]
@@ -5012,7 +8326,159 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "label": "synth.param.level_out",
           "unit": "fraction",
           "min": 0.0,
-          "max": 2.0,
+          "max": 4.0,
+          "step": 0.01,
+          "default": 1.0,
+          "kind": "continuous",
+          "control": "none",
+          "options": []
+        },
+        {
+          "key": "drive",
+          "label": "synth.param.drive",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "variation",
+          "label": "synth.param.filter_variation",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01,
+          "default": 0.5,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        }
+      ]
+    },
+    {
+      "id": "utils",
+      "label": "Utils",
+      "index": 10,
+      "status": "working",
+      "params": [
+        {
+          "key": "hpf",
+          "label": "synth.param.hpf",
+          "unit": "Hz",
+          "min": 1.0,
+          "max": 400.0,
+          "step": 1.0,
+          "default": 20.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "lpf",
+          "label": "synth.param.lpf",
+          "unit": "Hz",
+          "min": 50.0,
+          "max": 20000.0,
+          "step": 10.0,
+          "default": 20000.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "lf_mono",
+          "label": "synth.param.lf_mono",
+          "unit": "none",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 1.0,
+          "default": 0.0,
+          "kind": "bool",
+          "control": "toggle",
+          "options": []
+        },
+        {
+          "key": "lf_xover",
+          "label": "synth.param.lf_xover",
+          "unit": "Hz",
+          "min": 20.0,
+          "max": 400.0,
+          "step": 1.0,
+          "default": 120.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "width",
+          "label": "synth.param.width",
+          "unit": "%",
+          "min": 0.0,
+          "max": 800.0,
+          "step": 1.0,
+          "default": 100.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "balance",
+          "label": "synth.param.balance",
+          "unit": "%",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "polarity_l",
+          "label": "synth.param.polarity_l",
+          "unit": "none",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 1.0,
+          "default": 0.0,
+          "kind": "bool",
+          "control": "toggle",
+          "options": []
+        },
+        {
+          "key": "polarity_r",
+          "label": "synth.param.polarity_r",
+          "unit": "none",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 1.0,
+          "default": 0.0,
+          "kind": "bool",
+          "control": "toggle",
+          "options": []
+        },
+        {
+          "key": "mix",
+          "label": "synth.param.mix",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01,
+          "default": 1.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "level_out",
+          "label": "synth.param.level_out",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 4.0,
           "step": 0.01,
           "default": 1.0,
           "kind": "continuous",
@@ -5022,76 +8488,1412 @@ export const SYNTH_CATALOG: SynthCatalog = {
       ]
     },
     {
-      "id": "utils",
-      "label": "Utils",
-      "index": 10,
-      "status": "partial",
-      "note": "Rack-ready; no dedicated editor controls yet.",
-      "params": []
-    },
-    {
       "id": "split",
       "label": "Split",
       "index": 11,
-      "status": "partial",
-      "note": "Rack-ready; no dedicated editor controls yet.",
-      "params": []
+      "status": "working",
+      "params": [
+        {
+          "key": "freq",
+          "label": "synth.param.crossover",
+          "unit": "Hz",
+          "min": 20.0,
+          "max": 20000.0,
+          "step": 1.0,
+          "default": 500.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "count1",
+          "label": "synth.param.branch1_count",
+          "unit": "none",
+          "min": 0.0,
+          "max": 16.0,
+          "step": 1.0,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "none",
+          "options": []
+        },
+        {
+          "key": "count2",
+          "label": "synth.param.branch2_count",
+          "unit": "none",
+          "min": 0.0,
+          "max": 16.0,
+          "step": 1.0,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "none",
+          "options": []
+        },
+        {
+          "key": "bypass1",
+          "label": "synth.param.branch1_bypass",
+          "unit": "none",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 1.0,
+          "default": 0.0,
+          "kind": "bool",
+          "control": "toggle",
+          "options": []
+        },
+        {
+          "key": "bypass2",
+          "label": "synth.param.branch2_bypass",
+          "unit": "none",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 1.0,
+          "default": 0.0,
+          "kind": "bool",
+          "control": "toggle",
+          "options": []
+        },
+        {
+          "key": "level_out",
+          "label": "synth.param.level_out",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 4.0,
+          "step": 0.01,
+          "default": 1.0,
+          "kind": "continuous",
+          "control": "none",
+          "options": []
+        },
+        {
+          "key": "gain1",
+          "label": "synth.param.branch1_gain",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 4.0,
+          "step": 0.01,
+          "default": 1.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "gain2",
+          "label": "synth.param.branch2_gain",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 4.0,
+          "step": 0.01,
+          "default": 1.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        }
+      ]
     },
     {
       "id": "split3",
       "label": "Split 3",
       "index": 12,
-      "status": "partial",
-      "note": "Rack-ready; no dedicated editor controls yet.",
-      "params": []
+      "status": "working",
+      "params": [
+        {
+          "key": "freq",
+          "label": "synth.param.low_freq",
+          "unit": "Hz",
+          "min": 20.0,
+          "max": 20000.0,
+          "step": 1.0,
+          "default": 300.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "freq2",
+          "label": "synth.param.high_freq",
+          "unit": "Hz",
+          "min": 20.0,
+          "max": 20000.0,
+          "step": 1.0,
+          "default": 2000.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "count1",
+          "label": "synth.param.branch1_count",
+          "unit": "none",
+          "min": 0.0,
+          "max": 16.0,
+          "step": 1.0,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "none",
+          "options": []
+        },
+        {
+          "key": "count2",
+          "label": "synth.param.branch2_count",
+          "unit": "none",
+          "min": 0.0,
+          "max": 16.0,
+          "step": 1.0,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "none",
+          "options": []
+        },
+        {
+          "key": "count3",
+          "label": "synth.param.branch3_count",
+          "unit": "none",
+          "min": 0.0,
+          "max": 16.0,
+          "step": 1.0,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "none",
+          "options": []
+        },
+        {
+          "key": "bypass1",
+          "label": "synth.param.branch1_bypass",
+          "unit": "none",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 1.0,
+          "default": 0.0,
+          "kind": "bool",
+          "control": "toggle",
+          "options": []
+        },
+        {
+          "key": "bypass2",
+          "label": "synth.param.branch2_bypass",
+          "unit": "none",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 1.0,
+          "default": 0.0,
+          "kind": "bool",
+          "control": "toggle",
+          "options": []
+        },
+        {
+          "key": "bypass3",
+          "label": "synth.param.branch3_bypass",
+          "unit": "none",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 1.0,
+          "default": 0.0,
+          "kind": "bool",
+          "control": "toggle",
+          "options": []
+        },
+        {
+          "key": "level_out",
+          "label": "synth.param.level_out",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 4.0,
+          "step": 0.01,
+          "default": 1.0,
+          "kind": "continuous",
+          "control": "none",
+          "options": []
+        },
+        {
+          "key": "gain1",
+          "label": "synth.param.branch1_gain",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 4.0,
+          "step": 0.01,
+          "default": 1.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "gain2",
+          "label": "synth.param.branch2_gain",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 4.0,
+          "step": 0.01,
+          "default": 1.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "gain3",
+          "label": "synth.param.branch3_gain",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 4.0,
+          "step": 0.01,
+          "default": 1.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        }
+      ]
     },
     {
       "id": "split_ms",
       "label": "Split MS",
       "index": 13,
-      "status": "partial",
-      "note": "Rack-ready; no dedicated editor controls yet.",
-      "params": []
+      "status": "working",
+      "params": [
+        {
+          "key": "count1",
+          "label": "synth.param.branch1_count",
+          "unit": "none",
+          "min": 0.0,
+          "max": 16.0,
+          "step": 1.0,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "none",
+          "options": []
+        },
+        {
+          "key": "count2",
+          "label": "synth.param.branch2_count",
+          "unit": "none",
+          "min": 0.0,
+          "max": 16.0,
+          "step": 1.0,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "none",
+          "options": []
+        },
+        {
+          "key": "bypass1",
+          "label": "synth.param.branch1_bypass",
+          "unit": "none",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 1.0,
+          "default": 0.0,
+          "kind": "bool",
+          "control": "toggle",
+          "options": []
+        },
+        {
+          "key": "bypass2",
+          "label": "synth.param.branch2_bypass",
+          "unit": "none",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 1.0,
+          "default": 0.0,
+          "kind": "bool",
+          "control": "toggle",
+          "options": []
+        },
+        {
+          "key": "level_out",
+          "label": "synth.param.level_out",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 4.0,
+          "step": 0.01,
+          "default": 1.0,
+          "kind": "continuous",
+          "control": "none",
+          "options": []
+        },
+        {
+          "key": "gain1",
+          "label": "synth.param.branch1_gain",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 4.0,
+          "step": 0.01,
+          "default": 1.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "gain2",
+          "label": "synth.param.branch2_gain",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 4.0,
+          "step": 0.01,
+          "default": 1.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        }
+      ]
     },
     {
       "id": "bode",
       "label": "Bode",
       "index": 14,
-      "status": "partial",
-      "note": "Rack-ready; no dedicated editor controls yet.",
-      "params": []
+      "status": "working",
+      "params": [
+        {
+          "key": "shift",
+          "label": "synth.param.shift",
+          "unit": "%",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 0.5,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "range",
+          "label": "synth.param.range",
+          "unit": "Hz",
+          "min": 0.0,
+          "max": 5000.0,
+          "step": 0.1,
+          "default": 22.4,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "feedback",
+          "label": "synth.param.feedback",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 0.95,
+          "step": 0.01,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "delay",
+          "label": "synth.param.delay",
+          "unit": "s",
+          "min": 0.0,
+          "max": 1.2,
+          "step": 0.001,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "output_mix",
+          "label": "synth.param.output_mix",
+          "unit": "%",
+          "min": -100.0,
+          "max": 100.0,
+          "step": 1.0,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "output_width",
+          "label": "synth.param.output_width",
+          "unit": "%",
+          "min": 0.0,
+          "max": 200.0,
+          "step": 1.0,
+          "default": 100.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "mono_input",
+          "label": "synth.param.mono_input",
+          "unit": "none",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 1.0,
+          "default": 0.0,
+          "kind": "bool",
+          "control": "toggle",
+          "options": []
+        },
+        {
+          "key": "mix",
+          "label": "synth.param.mix",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01,
+          "default": 1.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "level_out",
+          "label": "synth.param.level_out",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 4.0,
+          "step": 0.01,
+          "default": 1.0,
+          "kind": "continuous",
+          "control": "none",
+          "options": []
+        },
+        {
+          "key": "swap_ab",
+          "label": "synth.param.swap_ab",
+          "unit": "none",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 1.0,
+          "default": 0.0,
+          "kind": "bool",
+          "control": "toggle",
+          "options": []
+        },
+        {
+          "key": "blur",
+          "label": "synth.param.blur",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        }
+      ]
     },
     {
       "id": "parallel",
       "label": "Parallel Rack",
       "index": 15,
-      "status": "partial",
-      "note": "Rack-ready; no dedicated editor controls yet.",
-      "params": []
+      "status": "working",
+      "params": [
+        {
+          "key": "count1",
+          "label": "synth.param.branch1_count",
+          "unit": "none",
+          "min": 0.0,
+          "max": 16.0,
+          "step": 1.0,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "none",
+          "options": []
+        },
+        {
+          "key": "count2",
+          "label": "synth.param.branch2_count",
+          "unit": "none",
+          "min": 0.0,
+          "max": 16.0,
+          "step": 1.0,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "none",
+          "options": []
+        },
+        {
+          "key": "count3",
+          "label": "synth.param.branch3_count",
+          "unit": "none",
+          "min": 0.0,
+          "max": 16.0,
+          "step": 1.0,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "none",
+          "options": []
+        },
+        {
+          "key": "gain1",
+          "label": "synth.param.branch1_gain",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 4.0,
+          "step": 0.01,
+          "default": 1.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "gain2",
+          "label": "synth.param.branch2_gain",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 4.0,
+          "step": 0.01,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "gain3",
+          "label": "synth.param.branch3_gain",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 4.0,
+          "step": 0.01,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "level_out",
+          "label": "synth.param.level_out",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 4.0,
+          "step": 0.01,
+          "default": 1.0,
+          "kind": "continuous",
+          "control": "none",
+          "options": []
+        },
+        {
+          "key": "return2",
+          "label": "synth.param.return2",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 4.0,
+          "step": 0.01,
+          "default": 1.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "return3",
+          "label": "synth.param.return3",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 4.0,
+          "step": 0.01,
+          "default": 1.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        }
+      ]
     },
     {
       "id": "hyperd",
       "label": "Hyper D",
       "index": 16,
-      "status": "partial",
-      "note": "Rack-ready; no dedicated editor controls yet.",
-      "params": []
+      "status": "working",
+      "params": [
+        {
+          "key": "rate",
+          "label": "synth.param.rate",
+          "unit": "Hz",
+          "min": 0.01,
+          "max": 5.0,
+          "step": 0.01,
+          "default": 0.35,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "depth",
+          "label": "synth.param.depth",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01,
+          "default": 0.35,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "feedback",
+          "label": "synth.param.feedback",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 0.95,
+          "step": 0.01,
+          "default": 0.5,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "spread",
+          "label": "synth.param.spread",
+          "unit": "ratio",
+          "min": 0.25,
+          "max": 2.0,
+          "step": 0.01,
+          "default": 1.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "mix",
+          "label": "synth.param.mix",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01,
+          "default": 0.5,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "level_out",
+          "label": "synth.param.level_out",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 4.0,
+          "step": 0.01,
+          "default": 1.0,
+          "kind": "continuous",
+          "control": "none",
+          "options": []
+        },
+        {
+          "key": "dim_size",
+          "label": "synth.param.dim_size",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01,
+          "default": 0.5,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "dim_wet",
+          "label": "synth.param.dim_wet",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "unison",
+          "label": "synth.param.unison",
+          "unit": "none",
+          "min": 1.0,
+          "max": 7.0,
+          "step": 1.0,
+          "default": 4.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        }
+      ]
     },
     {
       "id": "conv",
       "label": "Conv",
       "index": 17,
-      "status": "partial",
-      "note": "Rack-ready; no dedicated editor controls yet.",
-      "params": []
+      "status": "working",
+      "params": [
+        {
+          "key": "size",
+          "label": "synth.param.size",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01,
+          "default": 0.5,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "damp",
+          "label": "synth.param.damp",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01,
+          "default": 0.3,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "predelay",
+          "label": "synth.param.predelay",
+          "unit": "s",
+          "min": 0.0,
+          "max": 0.2,
+          "step": 0.001,
+          "default": 0.02,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "width",
+          "label": "synth.param.width",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 2.0,
+          "step": 0.01,
+          "default": 0.8,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "mix",
+          "label": "synth.param.mix",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01,
+          "default": 0.25,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "level_out",
+          "label": "synth.param.level_out",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 4.0,
+          "step": 0.01,
+          "default": 1.0,
+          "kind": "continuous",
+          "control": "none",
+          "options": []
+        },
+        {
+          "key": "input_gain",
+          "label": "synth.param.input_gain",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 16.0,
+          "step": 0.01,
+          "default": 1.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "tone",
+          "label": "synth.param.tone",
+          "unit": "none",
+          "min": -1.0,
+          "max": 1.0,
+          "step": 0.01,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "decay",
+          "label": "synth.param.decay",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01,
+          "default": 1.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "ir_file",
+          "label": "synth.param.ir_file",
+          "unit": "none",
+          "min": 0.0,
+          "max": 0.0,
+          "step": 0.0,
+          "default": 0.0,
+          "kind": "string",
+          "control": "none",
+          "options": [],
+          "note": "Project-relative or absolute audio file path for a custom convolution impulse response."
+        }
+      ]
     },
     {
       "id": "multiband",
       "label": "Multiband",
       "index": 18,
-      "status": "partial",
-      "note": "Rack-ready; no dedicated editor controls yet.",
-      "params": []
+      "status": "working",
+      "params": [
+        {
+          "key": "band_count",
+          "label": "synth.param.band_count",
+          "unit": "none",
+          "min": 0.0,
+          "max": 2.0,
+          "step": 1.0,
+          "default": 1.0,
+          "kind": "enum",
+          "control": "select",
+          "options": [
+            {
+              "id": 0,
+              "label": "2 Bands",
+              "status": "working"
+            },
+            {
+              "id": 1,
+              "label": "3 Bands",
+              "status": "working"
+            },
+            {
+              "id": 2,
+              "label": "4 Bands",
+              "status": "working"
+            }
+          ]
+        },
+        {
+          "key": "slope",
+          "label": "synth.param.slope",
+          "unit": "none",
+          "min": 0.0,
+          "max": 4.0,
+          "step": 1.0,
+          "default": 1.0,
+          "kind": "enum",
+          "control": "select",
+          "options": [
+            {
+              "id": 0,
+              "label": "6 dB/oct",
+              "status": "working"
+            },
+            {
+              "id": 1,
+              "label": "12 dB/oct",
+              "status": "working"
+            },
+            {
+              "id": 2,
+              "label": "24 dB/oct",
+              "status": "working"
+            },
+            {
+              "id": 3,
+              "label": "36 dB/oct",
+              "status": "working"
+            },
+            {
+              "id": 4,
+              "label": "48 dB/oct",
+              "status": "working"
+            }
+          ]
+        },
+        {
+          "key": "phase_mode",
+          "label": "synth.param.phase_mode",
+          "unit": "none",
+          "min": 0.0,
+          "max": 2.0,
+          "step": 1.0,
+          "default": 0.0,
+          "kind": "enum",
+          "control": "select",
+          "options": [
+            {
+              "id": 0,
+              "label": "Minimum",
+              "status": "working"
+            },
+            {
+              "id": 1,
+              "label": "Dynamic",
+              "status": "working"
+            },
+            {
+              "id": 2,
+              "label": "Linear",
+              "status": "working"
+            }
+          ]
+        },
+        {
+          "key": "crossover_1",
+          "label": "synth.param.low_freq",
+          "unit": "Hz",
+          "min": 20.0,
+          "max": 20000.0,
+          "step": 1.0,
+          "default": 125.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "crossover_2",
+          "label": "synth.param.high_freq",
+          "unit": "Hz",
+          "min": 20.0,
+          "max": 20000.0,
+          "step": 1.0,
+          "default": 2500.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "mix",
+          "label": "synth.param.mix",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01,
+          "default": 1.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "detector_link",
+          "label": "synth.param.detector_link",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01,
+          "default": 1.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "makeup",
+          "label": "synth.param.makeup",
+          "unit": "dB",
+          "min": -24.0,
+          "max": 24.0,
+          "step": 0.1,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "level_out",
+          "label": "synth.param.level_out",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 4.0,
+          "step": 0.01,
+          "default": 1.0,
+          "kind": "continuous",
+          "control": "none",
+          "options": []
+        },
+        {
+          "key": "band1_enabled",
+          "label": "synth.param.band1_enabled",
+          "unit": "none",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 1.0,
+          "default": 1.0,
+          "kind": "bool",
+          "control": "toggle",
+          "options": []
+        },
+        {
+          "key": "band1_threshold",
+          "label": "synth.param.band1_threshold",
+          "unit": "dB",
+          "min": -60.0,
+          "max": 14.2,
+          "step": 0.5,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "band1_threshold_below",
+          "label": "synth.param.band1_threshold_below",
+          "unit": "dB",
+          "min": -60.0,
+          "max": 14.2,
+          "step": 0.5,
+          "default": -60.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "band1_range",
+          "label": "synth.param.band1_range",
+          "unit": "dB",
+          "min": -60.0,
+          "max": 60.0,
+          "step": 0.5,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "band1_ratio",
+          "label": "synth.param.band1_ratio",
+          "unit": "ratio",
+          "min": 1.0,
+          "max": 20.0,
+          "step": 0.1,
+          "default": 1.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "band1_ratio_below",
+          "label": "synth.param.band1_ratio_below",
+          "unit": "ratio",
+          "min": 1.0,
+          "max": 20.0,
+          "step": 0.1,
+          "default": 1.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "band1_attack",
+          "label": "synth.param.band1_attack",
+          "unit": "ms",
+          "min": 0.1,
+          "max": 200.0,
+          "step": 0.1,
+          "default": 10.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "band1_release",
+          "label": "synth.param.band1_release",
+          "unit": "ms",
+          "min": 10.0,
+          "max": 2000.0,
+          "step": 1.0,
+          "default": 100.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "band1_knee",
+          "label": "synth.param.band1_knee",
+          "unit": "dB",
+          "min": 0.0,
+          "max": 24.0,
+          "step": 0.5,
+          "default": 6.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "band1_makeup",
+          "label": "synth.param.band1_makeup",
+          "unit": "dB",
+          "min": -24.0,
+          "max": 24.0,
+          "step": 0.1,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "band2_enabled",
+          "label": "synth.param.band2_enabled",
+          "unit": "none",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 1.0,
+          "default": 1.0,
+          "kind": "bool",
+          "control": "toggle",
+          "options": []
+        },
+        {
+          "key": "band2_threshold",
+          "label": "synth.param.band2_threshold",
+          "unit": "dB",
+          "min": -60.0,
+          "max": 14.2,
+          "step": 0.5,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "band2_threshold_below",
+          "label": "synth.param.band2_threshold_below",
+          "unit": "dB",
+          "min": -60.0,
+          "max": 14.2,
+          "step": 0.5,
+          "default": -60.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "band2_range",
+          "label": "synth.param.band2_range",
+          "unit": "dB",
+          "min": -60.0,
+          "max": 60.0,
+          "step": 0.5,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "band2_ratio",
+          "label": "synth.param.band2_ratio",
+          "unit": "ratio",
+          "min": 1.0,
+          "max": 20.0,
+          "step": 0.1,
+          "default": 1.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "band2_ratio_below",
+          "label": "synth.param.band2_ratio_below",
+          "unit": "ratio",
+          "min": 1.0,
+          "max": 20.0,
+          "step": 0.1,
+          "default": 1.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "band2_attack",
+          "label": "synth.param.band2_attack",
+          "unit": "ms",
+          "min": 0.1,
+          "max": 200.0,
+          "step": 0.1,
+          "default": 10.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "band2_release",
+          "label": "synth.param.band2_release",
+          "unit": "ms",
+          "min": 10.0,
+          "max": 2000.0,
+          "step": 1.0,
+          "default": 100.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "band2_knee",
+          "label": "synth.param.band2_knee",
+          "unit": "dB",
+          "min": 0.0,
+          "max": 24.0,
+          "step": 0.5,
+          "default": 6.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "band2_makeup",
+          "label": "synth.param.band2_makeup",
+          "unit": "dB",
+          "min": -24.0,
+          "max": 24.0,
+          "step": 0.1,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "band3_enabled",
+          "label": "synth.param.band3_enabled",
+          "unit": "none",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 1.0,
+          "default": 1.0,
+          "kind": "bool",
+          "control": "toggle",
+          "options": []
+        },
+        {
+          "key": "band3_threshold",
+          "label": "synth.param.band3_threshold",
+          "unit": "dB",
+          "min": -60.0,
+          "max": 14.2,
+          "step": 0.5,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "band3_threshold_below",
+          "label": "synth.param.band3_threshold_below",
+          "unit": "dB",
+          "min": -60.0,
+          "max": 14.2,
+          "step": 0.5,
+          "default": -60.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "band3_range",
+          "label": "synth.param.band3_range",
+          "unit": "dB",
+          "min": -60.0,
+          "max": 60.0,
+          "step": 0.5,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "band3_ratio",
+          "label": "synth.param.band3_ratio",
+          "unit": "ratio",
+          "min": 1.0,
+          "max": 20.0,
+          "step": 0.1,
+          "default": 1.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "band3_ratio_below",
+          "label": "synth.param.band3_ratio_below",
+          "unit": "ratio",
+          "min": 1.0,
+          "max": 20.0,
+          "step": 0.1,
+          "default": 1.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "band3_attack",
+          "label": "synth.param.band3_attack",
+          "unit": "ms",
+          "min": 0.1,
+          "max": 200.0,
+          "step": 0.1,
+          "default": 10.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "band3_release",
+          "label": "synth.param.band3_release",
+          "unit": "ms",
+          "min": 10.0,
+          "max": 2000.0,
+          "step": 1.0,
+          "default": 100.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "band3_knee",
+          "label": "synth.param.band3_knee",
+          "unit": "dB",
+          "min": 0.0,
+          "max": 24.0,
+          "step": 0.5,
+          "default": 6.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "band3_makeup",
+          "label": "synth.param.band3_makeup",
+          "unit": "dB",
+          "min": -24.0,
+          "max": 24.0,
+          "step": 0.1,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "global_threshold",
+          "label": "synth.param.global_threshold",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01,
+          "default": 0.5,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "import_gain_range",
+          "label": "synth.param.import_gain_range",
+          "unit": "none",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 1.0,
+          "default": 0.0,
+          "kind": "bool",
+          "control": "none",
+          "options": [],
+          "note": "Enables extended threshold, ratio and makeup ranges for imported patches."
+        }
+      ]
     }
   ],
   "modLearnTargets": [
@@ -5112,6 +9914,10 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "destination": 38
     },
     {
+      "control": "filter.level_out",
+      "destination": 80
+    },
+    {
       "control": "filter2.cutoff",
       "destination": 12
     },
@@ -5126,6 +9932,10 @@ export const SYNTH_CATALOG: SynthCatalog = {
     {
       "control": "filter2.wet",
       "destination": 39
+    },
+    {
+      "control": "filter2.level_out",
+      "destination": 81
     },
     {
       "control": "osc.a.level",
@@ -5153,7 +9963,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
     },
     {
       "control": "osc.b.semitones",
-      "destination": 8
+      "destination": 41
     },
     {
       "control": "osc.b.wavetable_position",
@@ -5188,13 +9998,378 @@ export const SYNTH_CATALOG: SynthCatalog = {
       "destination": 36
     },
     {
+      "control": "sub.pan",
+      "destination": 92
+    },
+    {
+      "control": "noise.pan",
+      "destination": 93
+    },
+    {
+      "control": "noise.color",
+      "destination": 94
+    },
+    {
       "control": "sub.level",
       "destination": 37
     },
     {
+      "control": "sub.semitones",
+      "destination": 68
+    },
+    {
+      "control": "sub.fine",
+      "destination": 69
+    },
+    {
+      "control": "tuning.transpose",
+      "destination": 1
+    },
+    {
       "control": "ring.level",
       "destination": 6
+    },
+    {
+      "control": "osc.a.semitones",
+      "destination": 40
+    },
+    {
+      "control": "osc.c.semitones",
+      "destination": 42
+    },
+    {
+      "control": "osc.a.pan",
+      "destination": 46
+    },
+    {
+      "control": "osc.b.pan",
+      "destination": 47
+    },
+    {
+      "control": "osc.c.pan",
+      "destination": 48
+    },
+    {
+      "control": "voice.amp",
+      "destination": 15
+    },
+    {
+      "control": "amp.attack",
+      "destination": 49
+    },
+    {
+      "control": "amp.decay",
+      "destination": 50
+    },
+    {
+      "control": "amp.sustain",
+      "destination": 51
+    },
+    {
+      "control": "amp.release",
+      "destination": 52
+    },
+    {
+      "control": "filter_env.attack",
+      "destination": 53
+    },
+    {
+      "control": "filter_env.decay",
+      "destination": 54
+    },
+    {
+      "control": "filter_env.sustain",
+      "destination": 55
+    },
+    {
+      "control": "filter_env.release",
+      "destination": 56
+    },
+    {
+      "control": "env3.attack",
+      "destination": 57
+    },
+    {
+      "control": "env3.decay",
+      "destination": 58
+    },
+    {
+      "control": "env3.sustain",
+      "destination": 59
+    },
+    {
+      "control": "env3.release",
+      "destination": 60
+    },
+    {
+      "control": "env4.attack",
+      "destination": 61
+    },
+    {
+      "control": "env4.decay",
+      "destination": 62
+    },
+    {
+      "control": "env4.sustain",
+      "destination": 63
+    },
+    {
+      "control": "env4.release",
+      "destination": 64
+    },
+    {
+      "control": "osc.a.detune",
+      "destination": 65
+    },
+    {
+      "control": "osc.b.detune",
+      "destination": 66
+    },
+    {
+      "control": "osc.c.detune",
+      "destination": 67
+    },
+    {
+      "control": "lfo.rate",
+      "destination": 70
+    },
+    {
+      "control": "lfo2.rate",
+      "destination": 71
+    },
+    {
+      "control": "lfo3.rate",
+      "destination": 72
+    },
+    {
+      "control": "lfo4.rate",
+      "destination": 73
+    },
+    {
+      "control": "lfo5.rate",
+      "destination": 74
+    },
+    {
+      "control": "lfo6.rate",
+      "destination": 75
+    },
+    {
+      "control": "lfo7.rate",
+      "destination": 76
+    },
+    {
+      "control": "lfo8.rate",
+      "destination": 77
+    },
+    {
+      "control": "lfo9.rate",
+      "destination": 78
+    },
+    {
+      "control": "lfo10.rate",
+      "destination": 79
+    },
+    {
+      "control": "macro.1",
+      "destination": 82
+    },
+    {
+      "control": "macro.2",
+      "destination": 83
+    },
+    {
+      "control": "macro.3",
+      "destination": 84
+    },
+    {
+      "control": "macro.4",
+      "destination": 85
+    },
+    {
+      "control": "macro.5",
+      "destination": 86
+    },
+    {
+      "control": "macro.6",
+      "destination": 87
+    },
+    {
+      "control": "macro.7",
+      "destination": 88
+    },
+    {
+      "control": "macro.8",
+      "destination": 89
+    },
+    {
+      "control": "filter.variation",
+      "destination": 90
+    },
+    {
+      "control": "filter2.variation",
+      "destination": 91
     }
   ],
   "unmappedModDestinations": []
 };
+
+export const FX_MOD_PARAMS_BY_TYPE: Readonly<Record<string, readonly number[]>> = {
+  "bode": [
+    0,
+    1,
+    8,
+    13,
+    14,
+    24,
+    25,
+    26,
+    38
+  ],
+  "chorus": [
+    0,
+    1,
+    2,
+    8,
+    12,
+    17,
+    26
+  ],
+  "compressor": [
+    0,
+    8,
+    22,
+    46
+  ],
+  "conv": [
+    0,
+    8,
+    15,
+    27,
+    42,
+    43
+  ],
+  "delay": [
+    0,
+    1,
+    8,
+    9,
+    11,
+    21,
+    36
+  ],
+  "distortion": [
+    0,
+    5,
+    8,
+    9,
+    11,
+    33,
+    48
+  ],
+  "drive": [
+    0,
+    5,
+    8,
+    11,
+    48
+  ],
+  "eq3": [
+    3,
+    4,
+    6,
+    7,
+    8,
+    19,
+    20
+  ],
+  "filter": [
+    0,
+    5,
+    8,
+    10,
+    23,
+    32
+  ],
+  "flanger": [
+    0,
+    1,
+    2,
+    8,
+    12
+  ],
+  "hyperd": [
+    0,
+    1,
+    2,
+    8,
+    12,
+    34,
+    35,
+    47
+  ],
+  "multiband": [
+    0,
+    8,
+    22,
+    28,
+    29,
+    30,
+    31
+  ],
+  "parallel": [
+    8,
+    39,
+    40,
+    41
+  ],
+  "phaser": [
+    0,
+    1,
+    2,
+    8,
+    10,
+    12,
+    37
+  ],
+  "reverb": [
+    0,
+    1,
+    6,
+    7,
+    8,
+    15,
+    27,
+    42,
+    43,
+    44,
+    45
+  ],
+  "split": [
+    8,
+    39,
+    40,
+    49
+  ],
+  "split3": [
+    8,
+    39,
+    40,
+    41,
+    49
+  ],
+  "split_ms": [
+    8,
+    39,
+    40
+  ],
+  "utils": [
+    0,
+    8,
+    15,
+    16,
+    17,
+    18
+  ]
+};
+
+export const FILTER_MODELS_WITH_VARIATION: readonly number[] = [0,1,2,3,4,5,6,7,8,9,10,11,20,21,22,23,24,25,26,27,28];

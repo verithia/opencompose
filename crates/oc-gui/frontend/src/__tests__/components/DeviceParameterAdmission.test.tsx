@@ -2,7 +2,9 @@ import type { DeviceDef } from "../../types/devices";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, waitFor } from "@solidjs/testing-library";
 import { DevicePanel } from "../../components/DevicePanel";
-import { FALLBACK_DEVICES } from "../../devices/catalog";
+import { EqCurveEditor } from "../../components/EqCurveEditor";
+import { TransferCurveEditor } from "../../components/TransferCurveEditor";
+import { FALLBACK_DEVICES, findDevice } from "../../devices/catalog";
 import { store } from "../../stores/project";
 import { resetAutomationWriteForTests } from "../../stores/automationWrite";
 import type { ParameterTargetStamp, ProjectSnapshot } from "../../types/project";
@@ -449,5 +451,82 @@ describe("live effect touch ownership", () => {
       fireEvent.mouseUp(document);
       expect(edits()).toEqual([]);
     } finally { vi.useRealTimers(); }
+  });
+
+  it("commits knob drags via clip_edit_effect in authored mode without calling score-only touch IPCs", async () => {
+    let authoredBackend: ProjectSnapshot = {
+      ...backend,
+      document_start: 1,
+      content_epoch: 1,
+      save_epoch: 0,
+      authored: {
+        project: { presets: [], clips: [], tracks: [] },
+        playback_gap: null,
+        dormant_hosted_automation: [],
+      } as unknown as ProjectSnapshot["authored"],
+    };
+    const base = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === "get_project") return authoredBackend;
+      if (command === "begin_guarded_effect_param_touch" || command === "begin_guarded_effect_param_write") {
+        throw new Error("Score-only command called in authored clip mode");
+      }
+      if (command === "clip_edit_effect") {
+        authoredBackend = {
+          ...authoredBackend,
+          revision: authoredBackend.revision + 1,
+          content_epoch: (authoredBackend.content_epoch ?? 0) + 1,
+        };
+        return authoredBackend;
+      }
+      return base(command, args);
+    });
+    await store.initProject();
+    invokeMock.mockClear();
+
+    const view = mountedDevice();
+    const knob = knobIn(view);
+    fireEvent.mouseDown(knob, { button: 0, clientY: 100 });
+    fireEvent.mouseMove(document, { clientY: 60 });
+    fireEvent.mouseUp(document);
+
+    await waitFor(() => {
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "clip_edit_effect")).toHaveLength(1);
+    });
+    await waitFor(() => expect(store.clipMenuPending()).toBe(false));
+    expect(touchCalls("begin_guarded_effect_param_touch")).toEqual([]);
+    expect(touchCalls("begin_guarded_effect_param_write")).toEqual([]);
+    expect(edits()).toEqual([]);
+
+    // EqCurveEditor and TransferCurveEditor share `store.effectRequestOwner` so
+    // authored mode edits commit via `clip_edit_effect` with no score gestures.
+    const eqDevice = findDevice(FALLBACK_DEVICES, "eq")!;
+    const eqView = render(() => (
+      <EqCurveEditor
+        target="preset:Tone"
+        index={0}
+        effect={{ effect_type: "Eq", params: [["low_gain", { Number: 3 }]] }}
+        device={eqDevice}
+      />
+    ));
+    fireEvent.click(eqView.container.querySelector('[data-band-toggle="low"]')!);
+    await waitFor(() => {
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "clip_edit_effect")).toHaveLength(2);
+    });
+    await waitFor(() => expect(store.clipMenuPending()).toBe(false));
+    eqView.unmount();
+
+    const shaperView = render(() => (
+      <TransferCurveEditor
+        target="preset:Tone"
+        index={0}
+        effect={{ effect_type: "TransferShaper", params: [] }}
+      />
+    ));
+    fireEvent.click(shaperView.getByRole("button", { name: /reset/i }));
+    await waitFor(() => {
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "clip_edit_effect")).toHaveLength(3);
+    });
+    shaperView.unmount();
   });
 });

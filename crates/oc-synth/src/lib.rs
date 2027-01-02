@@ -14,9 +14,10 @@ pub mod synth {
 
     pub use oc_synth_core::synth::*;
     pub use oc_synth_import::{
-        PROJECT_ASSET_KEYS, anchor_project_patch_assets, apply_project_patch_params,
-        has_relative_project_patch_assets, load_project_patch, load_project_patch_assets,
-        load_project_patch_assets_with_evidence, project_patch_asset_paths,
+        PROJECT_ASSET_KEYS, ProjectPatchAssets, anchor_project_patch_assets,
+        apply_project_patch_params, has_relative_project_patch_assets, is_project_asset_key,
+        load_project_patch, load_project_patch_assets, load_project_patch_assets_with_evidence,
+        load_project_patch_with_fx_rack, project_patch_asset_paths, project_patch_assets,
         validate_project_mpe_params,
     };
 

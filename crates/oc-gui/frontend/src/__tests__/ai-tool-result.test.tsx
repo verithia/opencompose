@@ -41,6 +41,25 @@ afterEach(() => {
 });
 
 describe("rich tool results", () => {
+  it("shows stable keys and physical units in a ranked control result", () => {
+    const builtIn = mount("devices_catalog", {
+      device: "delay", total: 13, offset: 0, next_offset: 1,
+      controls: [{ key: "quarters_l", label: "Left Quarter Notes", unit: "quarter_notes", value: 0.75, activity: "active" }],
+    });
+    const row = builtIn.getByText("quarters_l").closest("tr");
+    expect(row?.textContent).toContain("0.75");
+    expect(row?.textContent).toContain("quarter_notes");
+    expect(row?.textContent).toContain("active");
+
+    const hosted = mount("plugins_params", {
+      preset: "Lead", total: 12, offset: 0, next_offset: 1,
+      controls: [{ id: 47, name: "Macro A", display: "40%", current: 0.4, writable: true }],
+    });
+    const external = hosted.getByText("Macro A").closest("tr");
+    expect(external?.textContent).toContain("47");
+    expect(external?.textContent).toContain("40%");
+  });
+
   it("shows signed stereo evidence and leaves unsupported bands blank", () => {
     const report = {
       schema: "oc.audio_stereo_evidence.v1",

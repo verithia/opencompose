@@ -83,6 +83,29 @@ pub(crate) struct MacroLearnEditReply {
     pub(crate) result: MacroLearnResult,
 }
 
+pub(super) fn canonical_opensynth_key(key: &str) -> String {
+    let mut out = key.trim().to_owned();
+    if let Some(param) = oc_engine::dsp::schema::synth::find_param(&out) {
+        let shared_unison = matches!(
+            param.canonical(),
+            "osc.a.unison" | "osc.a.detune" | "osc.a.width"
+        );
+        if shared_unison || param.aliases.contains(&out.as_str()) {
+            return param.canonical().to_owned();
+        }
+        return out;
+    }
+    if let Some(family) = oc_engine::dsp::schema::synth::find_family(&out) {
+        let start = family.prefix.len();
+        let digits = out[start..].split('.').next().unwrap_or_default();
+        if digits.starts_with('0') && digits.len() > 1 {
+            let keep = digits.trim_start_matches('0').len().max(1);
+            out.replace_range(start..start + digits.len() - keep, "");
+        }
+    }
+    out
+}
+
 fn upsert_param(params: &mut Vec<(ParameterIdentity, Value)>, key: ParameterIdentity, val: Value) {
     if let Some((_, existing)) = params.iter_mut().find(|(k, _)| k == &key) {
         *existing = val;
@@ -91,8 +114,38 @@ fn upsert_param(params: &mut Vec<(ParameterIdentity, Value)>, key: ParameterIden
     }
 }
 
+fn upsert_opensynth_param(
+    params: &mut Vec<(ParameterIdentity, Value)>,
+    key: ParameterIdentity,
+    val: Value,
+) {
+    let target = canonical_opensynth_key(&key.canonical_text());
+    let mut updated = false;
+    params.retain_mut(|(existing_key, existing_val)| {
+        if canonical_opensynth_key(&existing_key.canonical_text()) == target {
+            if !updated {
+                *existing_val = val.clone();
+                updated = true;
+                true
+            } else {
+                false
+            }
+        } else {
+            true
+        }
+    });
+    if !updated {
+        params.push((key, val));
+    }
+}
+
 fn remove_param(params: &mut Vec<(ParameterIdentity, Value)>, key: &ParameterIdentity) {
     params.retain(|(k, _)| k != key);
+}
+
+fn remove_opensynth_param(params: &mut Vec<(ParameterIdentity, Value)>, key: &ParameterIdentity) {
+    let target = canonical_opensynth_key(&key.canonical_text());
+    params.retain(|(k, _)| canonical_opensynth_key(&k.canonical_text()) != target);
 }
 
 fn midi_note_to_pitch(note: u8) -> Pitch {
@@ -158,11 +211,12 @@ fn parse_kit_param(
                 if let Some(pad) = pads.iter_mut().find(|p| p.name == pad_name) {
                     pad.gain = match raw {
                         None => None,
-                        Some(text) => {
-                            let parsed = parse_param_value(text)
-                                .map_err(|msg| Issue::refusal("clip.invalid_param", msg))?;
-                            parsed.as_f64().map(Level::Db)
-                        }
+                        Some(text) => match parse_param_value(text)
+                            .map_err(|msg| Issue::refusal("clip.invalid_param", msg))?
+                        {
+                            ParamValue::Percentage(percent) => Some(Level::Percent(percent)),
+                            other => other.as_f64().map(Level::Db),
+                        },
                     };
                 }
                 return Ok(());
@@ -242,7 +296,7 @@ fn parse_kit_param(
                         let sample = match parse_param_value(text)
                             .map_err(|msg| Issue::refusal("clip.invalid_param", msg))?
                         {
-                            ParamValue::String(s) => s.trim_matches('"').to_owned(),
+                            ParamValue::String(s) => s,
                             _ => text.trim_matches('"').to_owned(),
                         };
                         if let Some(&layer_pos) = matching_indices.get(idx) {
@@ -352,13 +406,18 @@ fn upsert_attr(
 pub(super) fn is_opensynth_preset(preset: &PresetDefinition) -> bool {
     matches!(
         &preset.source,
-        PresetSource::Device { plugin, .. } if plugin.as_deref() == Some(oc_synth::synth::PLUGIN_ID)
+        PresetSource::Device {
+            kind: oc_dsl::authored::DeviceKind::Builtin,
+            plugin,
+            ..
+        } if plugin.as_deref().is_none_or(|id| id == oc_synth::synth::PLUGIN_ID)
     )
 }
 
 pub(super) fn stage(
     mut project: Project,
     session: Option<&ClipSession>,
+    root: Option<&std::path::Path>,
     request: Request,
 ) -> Result<(Option<Candidate>, Option<MacroLearnResult>), Issue> {
     let proof = session.map(|session| &**session);
@@ -381,7 +440,8 @@ pub(super) fn stage(
                 None => None,
             };
             let preset = project.presets[pos].make_mut();
-            let check_mpe = is_opensynth_preset(preset)
+            let open_synth = is_opensynth_preset(preset);
+            let check_mpe = open_synth
                 && (replace_synth
                     || params.iter().any(|(name, _)| {
                         let name = name.trim();
@@ -408,16 +468,30 @@ pub(super) fn stage(
                 PresetSource::Device { .. } => {
                     if replace_synth {
                         preset.params.clear();
+                        // Replacing the whole synth patch detaches any prior
+                        // external state or origin so it cannot bleed underneath.
+                        preset.state = None;
+                        preset.create_from = None;
                     }
                     for (key, value) in &params {
                         let id = param_identity(key)?;
-                        match value.as_deref() {
-                            None => remove_param(&mut preset.params, &id),
+                        match value.as_deref().filter(|raw| !raw.trim().is_empty()) {
+                            None => {
+                                if open_synth {
+                                    remove_opensynth_param(&mut preset.params, &id);
+                                } else {
+                                    remove_param(&mut preset.params, &id);
+                                }
+                            }
                             Some(raw) => {
                                 let parsed = parse_param_value(raw)
                                     .map_err(|msg| Issue::refusal("clip.invalid_param", msg))?;
                                 let val = param_value_to_authored(&parsed)?;
-                                upsert_param(&mut preset.params, id, val);
+                                if open_synth {
+                                    upsert_opensynth_param(&mut preset.params, id, val);
+                                } else {
+                                    upsert_param(&mut preset.params, id, val);
+                                }
                             }
                         }
                     }
@@ -435,13 +509,17 @@ pub(super) fn stage(
                     .map_err(|error| Issue::refusal("clip.invalid_param", error.to_string()))?;
             }
             if let Some(chain) = built_effects {
-                if let Some(group) = preset
+                if chain.is_empty() {
+                    // Remove empty main-port groups so the writer never emits
+                    // an empty `effects:` block that the parser rejects.
+                    preset.effects.retain(|g| !g.selector.is_main_port());
+                } else if let Some(group) = preset
                     .effects
                     .iter_mut()
                     .find(|g| g.selector.is_main_port())
                 {
                     group.chain = chain;
-                } else if !chain.is_empty() {
+                } else {
                     preset.effects.push(OutputEffects {
                         selector: OutputSelector::Main,
                         chain,
@@ -477,13 +555,17 @@ pub(super) fn stage(
         }
         Action::Randomize { seed } => {
             let params = randomized_preset_params(&project.presets[pos], seed)?;
-            project.presets[pos].make_mut().params = params;
+            let preset = project.presets[pos].make_mut();
+            preset.params = params;
+            preset.state = None;
+            preset.create_from = None;
         }
         Action::MacroLearn {
             macro_index,
             control,
         } => {
-            let learned = macro_learn_preset_params(&project.presets[pos], macro_index, &control)?;
+            let learned =
+                macro_learn_preset_params(&project.presets[pos], macro_index, &control, root)?;
             learn_result = Some(learned.result);
             let Some(params) = learned.params else {
                 return Ok((None, learn_result));
@@ -506,8 +588,16 @@ pub(crate) async fn apply(state: &AppState, request: Request) -> Result<EditRepl
         Action::Randomize { .. } => "Randomize preset",
         Action::MacroLearn { .. } => "Macro learn",
     };
+    let patch_label_to_record = match &request.action {
+        Action::SetParams {
+            replace_synth: true,
+            patch_label: Some(name),
+            ..
+        } if !name.trim().is_empty() => Some(name.clone()),
+        _ => None,
+    };
     let base = request.base;
-    edit_staged(
+    let reply = edit_staged(
         state,
         base,
         label,
@@ -522,11 +612,19 @@ pub(crate) async fn apply(state: &AppState, request: Request) -> Result<EditRepl
                 check_replacement_state(path, root)
                     .map_err(|error| Issue::refusal("clip.patch_state", error))?;
             }
-            stage(project, session, request).map(|(candidate, _)| candidate)
+            stage(project, session, root, request).map(|(candidate, _)| candidate)
         },
         |_| Ok(()),
     )
-    .await
+    .await?;
+    if let Some(patch_label) = patch_label_to_record {
+        let _ = crate::commands::shared::run_blocking(move || {
+            super::patch::record_patch_use(&patch_label);
+            Ok(())
+        })
+        .await;
+    }
+    Ok(reply)
 }
 
 #[tauri::command]
@@ -551,10 +649,11 @@ pub(crate) async fn clip_macro_learn(
         &state,
         base,
         "Macro learn",
-        move |project, session, _, _| {
+        move |project, session, _, root| {
             let (candidate, res) = stage(
                 project,
                 session,
+                root,
                 Request {
                     base,
                     preset_name,
@@ -823,6 +922,7 @@ mod tests {
         let (cand, bound) = stage(
             project,
             session.as_ref(),
+            None,
             Request {
                 base,
                 preset_name: "lead".into(),
@@ -841,6 +941,7 @@ mod tests {
         // Same macro + control unbinds cleanly.
         let (cand2, unbound) = stage(
             bound_project.clone(),
+            None,
             None,
             Request {
                 base,
@@ -861,6 +962,7 @@ mod tests {
         let (cand3, unsupported) = stage(
             bound_project,
             None,
+            None,
             Request {
                 base,
                 preset_name: "lead".into(),
@@ -876,5 +978,471 @@ mod tests {
             unsupported.expect("unsupported result").status,
             MacroLearnStatus::Unsupported
         );
+    }
+
+    #[tokio::test]
+    async fn authored_opensynth_single_batch_clear_and_lfo_edits_save_undo_redo_and_reopen() {
+        let source = r#"@ocp "0.1.0"
+
+@project "Playable Authored Synth"
+  tempo: 120
+  time_signature: 4/4
+
+@preset Tone | source: builtin, plugin: "builtin.open_synth"
+  params: {osc.a.waveform: 1, filter.cutoff: 1200Hz, lfo.shape: 1, lfo.shape.points: 5, lfo.shape.x: [0, 0.25, 0.5, 0.75, 1], lfo.shape.y: [0, 0.75, 1, 0.35, 0], lfo.shape.curve: [0.5, 0.5, 0.5, 0.5, 0.5], fx.count: 2, fx.1.type: delay, fx.1.mix: 0.2, fx.1.time: 0.375, fx.2.type: conv, fx.2.mix: 0.1, fx.2.ir_file: "assets/Impulse.wav"}
+
+@clip Note
+  - tone | preset: Tone
+    @0 C4 h mp
+
+@track "Synth"
+  clip: Note [1:1 - 2:1]
+"#;
+        let (dir, state, base) = open_state(source);
+        let param_of = |name: &str| -> Option<Value> {
+            let inner = state.lock_inner();
+            let preset = inner
+                .authored
+                .as_ref()
+                .expect("authored document")
+                .project
+                .presets
+                .iter()
+                .find(|p| p.name == "Tone")
+                .expect("Tone preset");
+            preset
+                .params
+                .iter()
+                .find(|(key, _)| key.canonical_text() == name)
+                .map(|(_, value)| value.clone())
+        };
+
+        // 1. Atomic single edit: filter.routing = Reverse serial (2).
+        apply(
+            &state,
+            Request {
+                base,
+                preset_name: "Tone".into(),
+                action: Action::SetParams {
+                    params: vec![("filter.routing".into(), Some("2".into()))],
+                    replace_synth: false,
+                    effects: None,
+                    patch_label: None,
+                },
+            },
+        )
+        .await
+        .expect("set filter.routing");
+        assert_eq!(param_of("filter.routing"), Some(Value::Number(2.0)));
+
+        // 2. Batch edit: add FX modulation route 1.
+        let base = Base::capture(&state.lock_inner());
+        apply(
+            &state,
+            Request {
+                base,
+                preset_name: "Tone".into(),
+                action: Action::SetParams {
+                    params: vec![
+                        ("fxmod.1.source".into(), Some("0".into())),
+                        ("fxmod.1.fx_index".into(), Some("0".into())),
+                        ("fxmod.1.parameter".into(), Some("1".into())),
+                        ("fxmod.1.amount".into(), Some("0.5".into())),
+                        ("fxmod.1.bipolar".into(), Some("0".into())),
+                    ],
+                    replace_synth: false,
+                    effects: None,
+                    patch_label: None,
+                },
+            },
+        )
+        .await
+        .expect("add fxmod route");
+        assert_eq!(param_of("fxmod.1.amount"), Some(Value::Number(0.5)));
+
+        // 3. Clear convolution impulse file.
+        let base = Base::capture(&state.lock_inner());
+        apply(
+            &state,
+            Request {
+                base,
+                preset_name: "Tone".into(),
+                action: Action::SetParams {
+                    params: vec![("fx.2.ir_file".into(), None)],
+                    replace_synth: false,
+                    effects: None,
+                    patch_label: None,
+                },
+            },
+        )
+        .await
+        .expect("clear fx.2.ir_file");
+        assert_eq!(param_of("fx.2.ir_file"), None);
+
+        // 4. Batch LFO curve preset edit (Triangle: 3 points + arrays).
+        let base = Base::capture(&state.lock_inner());
+        apply(
+            &state,
+            Request {
+                base,
+                preset_name: "Tone".into(),
+                action: Action::SetParams {
+                    params: vec![
+                        ("lfo.shape".into(), Some("1".into())),
+                        ("lfo.shape.points".into(), Some("3".into())),
+                        ("lfo.shape.x".into(), Some("[0, 0.5, 1]".into())),
+                        ("lfo.shape.y".into(), Some("[0, 1, 0]".into())),
+                        ("lfo.shape.curve".into(), Some("[0.5, 0.5, 0.5]".into())),
+                    ],
+                    replace_synth: false,
+                    effects: None,
+                    patch_label: None,
+                },
+            },
+        )
+        .await
+        .expect("apply triangle LFO batch");
+        assert_eq!(param_of("lfo.shape.points"), Some(Value::Number(3.0)));
+        assert_eq!(
+            param_of("lfo.shape.x"),
+            Some(Value::Array(vec![0.0, 0.5, 1.0]))
+        );
+
+        // Save to disk and verify reopening parses cleanly with zero playback gap and exact params.
+        let saved_path = dir.path().join("saved-opensynth.ocp");
+        let saved_source = state.lock_inner().dsl_source.clone();
+        std::fs::write(&saved_path, &saved_source).expect("write saved ocp");
+        let reopened = Candidate::parse(std::fs::read_to_string(&saved_path).expect("read ocp"))
+            .expect("reopen saved ocp");
+        assert!(
+            reopened.document.playback_gap.is_none(),
+            "reopened document must stay playable: {:?}",
+            reopened.document.playback_gap
+        );
+        let reopened_tone = reopened
+            .document
+            .project
+            .presets
+            .iter()
+            .find(|p| p.name == "Tone")
+            .expect("reopened Tone preset");
+        let reopened_param = |name: &str| {
+            reopened_tone
+                .params
+                .iter()
+                .find(|(key, _)| key.canonical_text() == name)
+                .map(|(_, value)| value.clone())
+        };
+        assert_eq!(reopened_param("filter.routing"), Some(Value::Number(2.0)));
+        assert_eq!(reopened_param("fxmod.1.amount"), Some(Value::Number(0.5)));
+        assert_eq!(reopened_param("fx.2.ir_file"), None);
+        assert_eq!(reopened_param("lfo.shape.points"), Some(Value::Number(3.0)));
+        assert_eq!(
+            reopened_param("lfo.shape.y"),
+            Some(Value::Array(vec![0.0, 1.0, 0.0]))
+        );
+
+        // Undo all four atomic steps one by one, then Redo back to the final state.
+        state.lock_inner().undo_step().expect("undo LFO batch");
+        assert_eq!(param_of("lfo.shape.points"), Some(Value::Number(5.0)));
+        assert_eq!(param_of("fx.2.ir_file"), None);
+
+        state.lock_inner().undo_step().expect("undo IR clear");
+        assert_eq!(
+            param_of("fx.2.ir_file"),
+            Some(Value::Text("assets/Impulse.wav".into()))
+        );
+        assert_eq!(param_of("fxmod.1.amount"), Some(Value::Number(0.5)));
+
+        state.lock_inner().undo_step().expect("undo fxmod batch");
+        assert_eq!(param_of("fxmod.1.amount"), None);
+        assert_eq!(param_of("filter.routing"), Some(Value::Number(2.0)));
+
+        state.lock_inner().undo_step().expect("undo filter.routing");
+        assert_eq!(param_of("filter.routing"), None);
+
+        for _ in 0..4 {
+            state.lock_inner().redo_step().expect("redo step");
+        }
+        assert_eq!(param_of("filter.routing"), Some(Value::Number(2.0)));
+        assert_eq!(param_of("fxmod.1.amount"), Some(Value::Number(0.5)));
+        assert_eq!(param_of("fx.2.ir_file"), None);
+        assert_eq!(param_of("lfo.shape.points"), Some(Value::Number(3.0)));
+    }
+
+    #[tokio::test]
+    async fn whole_patch_replace_clears_prior_state_and_undo_restores_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_file = dir.path().join("base.json");
+        let document = oc_synth::synth::document::PatchDocument {
+            version: oc_synth::synth::document::PatchDocument::PORTABLE_VERSION,
+            name: "Base".into(),
+            author: "OpenCompose".into(),
+            category: "Synth".into(),
+            use_policy: "free".into(),
+            patch: oc_synth::synth::SynthPatch::default(),
+        };
+        std::fs::write(&state_file, document.to_json().expect("serialize patch"))
+            .expect("write portable patch state");
+
+        let source = r#"@ocp "0.1.0"
+@project "Replace State Test"
+@preset Lead | source: builtin, plugin: "builtin.open_synth", state: "base.json"
+  params: {filter.cutoff: 800Hz}
+"#;
+        let path = dir.path().join("replace-state.ocp");
+        let state = AppState::new();
+        {
+            let mut inner = state.lock_inner();
+            crate::commands::install_clip_project(
+                &mut inner,
+                path,
+                Candidate::parse(source.into()).expect("parse fixture"),
+                true,
+            )
+            .expect("install fixture");
+        }
+        let base = Base::capture(&state.lock_inner());
+        apply(
+            &state,
+            Request {
+                base,
+                preset_name: "Lead".into(),
+                action: Action::SetParams {
+                    params: vec![("filter.cutoff".into(), Some("2400".into()))],
+                    replace_synth: true,
+                    effects: Some(vec![]),
+                    patch_label: Some("Init".into()),
+                },
+            },
+        )
+        .await
+        .expect("replace synth patch");
+
+        {
+            let inner = state.lock_inner();
+            let lead = &inner.authored.as_ref().unwrap().project.presets[0];
+            assert_eq!(
+                lead.state, None,
+                "replace_synth must detach prior state file"
+            );
+            assert_eq!(lead.create_from, None);
+        }
+
+        state.lock_inner().undo_step().expect("undo replace");
+        {
+            let inner = state.lock_inner();
+            let lead = &inner.authored.as_ref().unwrap().project.presets[0];
+            assert_eq!(lead.state.as_deref(), Some("base.json"));
+        }
+    }
+
+    #[test]
+    fn authored_audition_resolves_unplaced_opensynth_preset_and_inserts() {
+        let source = r#"@ocp "0.1.0"
+@project "Unplaced Audition"
+@preset UnplacedLead | source: builtin, plugin: "builtin.open_synth"
+  params: {osc.a.waveform: saw, osc.a.level: 70%, fx.count: 1, fx.1.type: delay, fx.1.time: 375ms}
+  effects:
+    - reverb: mix=25%
+"#;
+        let (_dir, state, _base) = open_state(source);
+        let inner = state.lock_inner();
+        assert!(
+            inner
+                .project
+                .presets
+                .iter()
+                .all(|p| p.name != "UnplacedLead"),
+            "lowered score omits unplaced authored presets"
+        );
+        let resolved = crate::commands::resolve_audition_preset(&inner, "UnplacedLead")
+            .expect("resolve unplaced authored OpenSynth preset");
+        assert_eq!(resolved.plugin.as_deref(), Some(oc_synth::synth::PLUGIN_ID));
+        let param = |key: &str| {
+            resolved
+                .params
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(param("osc.a.waveform"), Some(ParamValue::Number(1.0)));
+        assert_eq!(param("osc.a.level"), Some(ParamValue::Number(0.7)));
+        assert_eq!(param("fx.1.time"), Some(ParamValue::Number(0.375)));
+        assert_eq!(
+            resolved.effects.len(),
+            1,
+            "main-port preset insert must be preserved for audition"
+        );
+    }
+
+    #[tokio::test]
+    async fn factory_replace_clears_inserts_dedups_aliases_and_inspects_inherited_fx() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut base_patch = oc_synth::synth::SynthPatch::default();
+        let mut delay = oc_synth::synth::SynthFx::new(oc_synth::synth::SynthFxType::Delay);
+        delay.set_param("time", 0.25);
+        delay.set_param("feedback", 0.45);
+        base_patch.fx.push(delay);
+        base_patch.mod_routes[0] = oc_synth::synth::ModRoute {
+            source: oc_synth::synth::ModSource::Macro1,
+            destination: oc_synth::synth::ModDestination::FilterCutoff,
+            amount: 0.6,
+            bipolar: false,
+            pitch_range: 12.0,
+            ..Default::default()
+        };
+        let doc = oc_synth::synth::document::PatchDocument {
+            version: oc_synth::synth::document::PatchDocument::PORTABLE_VERSION,
+            name: "Base Delay".into(),
+            author: "OpenCompose".into(),
+            category: "Synth".into(),
+            use_policy: "free".into(),
+            patch: base_patch,
+        };
+        std::fs::write(dir.path().join("delay.json"), doc.to_json().unwrap()).unwrap();
+
+        let source = r#"@ocp "0.1.0"
+@project "Inherited FX Inspect"
+@preset Lead | source: builtin, plugin: "builtin.open_synth"
+  params: {open_synth_state_file: "delay.json", fx.1.time: 375ms}
+  effects:
+    - reverb: mix=25%
+@clip c
+  - v | preset: Lead
+    @0 C4 q
+@track T1
+  clip: c [1:1 - 2:1]
+"#;
+        let path = dir.path().join("project.ocp");
+        let state = AppState::new();
+        {
+            let mut inner = state.lock_inner();
+            crate::commands::install_clip_project(
+                &mut inner,
+                path,
+                Candidate::parse(source.into()).expect("parse fixture"),
+                true,
+            )
+            .expect("install fixture");
+        }
+
+        // 1. Inspecting the inherited rack returns the pure base inherited slot
+        //    (without baking scalar overrides so edits/undos overlay client-side
+        //    without re-reading external state), and preserves pre-compaction
+        //    source slot indices for sparse racks.
+        {
+            let inner = state.lock_inner();
+            let slots = crate::commands::inspect_synth_fx_rack_inner(&inner, "Lead")
+                .expect("inspect inherited FX rack");
+            assert_eq!(slots.len(), 1);
+            assert_eq!(slots[0].kind, "delay");
+            assert_eq!(slots[0].index, 1);
+            assert!(
+                slots[0]
+                    .params
+                    .iter()
+                    .any(|(k, v)| k == "time" && v.as_f64() == Some(0.25))
+            );
+            assert!(
+                slots[0]
+                    .params
+                    .iter()
+                    .any(|(k, v)| k == "feedback" && v.as_f64() == Some(0.45))
+            );
+        }
+        let sparse_source = r#"@ocp "0.1.0"
+@project "Sparse FX Inspect"
+@preset Lead | source: builtin, plugin: "builtin.open_synth"
+  params: {open_synth_state_file: "delay.json", fx.3.type: reverb}
+@clip c
+  - v | preset: Lead
+    @0 C4 q
+@track T1
+  clip: c [1:1 - 2:1]
+"#;
+        {
+            let sparse_state = AppState::new();
+            let mut inner = sparse_state.lock_inner();
+            crate::commands::install_clip_project(
+                &mut inner,
+                dir.path().join("sparse.ocp"),
+                Candidate::parse(sparse_source.into()).expect("parse sparse fixture"),
+                true,
+            )
+            .expect("install sparse fixture");
+            let slots = crate::commands::inspect_synth_fx_rack_inner(&inner, "Lead")
+                .expect("inspect sparse inherited FX rack");
+            assert_eq!(slots.len(), 2);
+            assert_eq!(slots[0].index, 1);
+            assert_eq!(slots[0].kind, "delay");
+            assert_eq!(slots[1].index, 3);
+            assert_eq!(slots[1].kind, "reverb");
+        }
+
+        // 2. Macro learn on an inherited Macro1->FilterCutoff route mutes it explicitly (mod.1.amount = 0).
+        let base = Base::capture(&state.lock_inner());
+        let _reply = apply(
+            &state,
+            Request {
+                base,
+                preset_name: "Lead".into(),
+                action: Action::MacroLearn {
+                    macro_index: 1,
+                    control: "filter.cutoff".into(),
+                },
+            },
+        )
+        .await
+        .expect("macro learn unbind inherited route");
+        {
+            let inner = state.lock_inner();
+            let lead = &inner.authored.as_ref().unwrap().project.presets[0];
+            assert!(lead.params.iter().any(|(k, v)| {
+                k.canonical_text() == "mod.1.amount" && *v == Value::Number(0.0)
+            }));
+        }
+
+        // 3. Whole-patch replace with empty effects clears the existing `effects:` block cleanly
+        //    and deduplicates alias pairs in the same batch without `authored.duplicate`.
+        let base = Base::capture(&state.lock_inner());
+        apply(
+            &state,
+            Request {
+                base,
+                preset_name: "Lead".into(),
+                action: Action::SetParams {
+                    params: vec![
+                        ("osc.a.unison".into(), Some("7".into())),
+                        ("unison.voices".into(), Some("5".into())),
+                    ],
+                    replace_synth: true,
+                    effects: Some(vec![]),
+                    patch_label: Some("Factory Init".into()),
+                },
+            },
+        )
+        .await
+        .expect("replace synth with empty effects and alias pair must succeed");
+        {
+            let inner = state.lock_inner();
+            let lead = &inner.authored.as_ref().unwrap().project.presets[0];
+            assert!(
+                lead.effects.is_empty(),
+                "empty effects replace must remove the main-port insert group"
+            );
+            let unison_entries: Vec<_> = lead
+                .params
+                .iter()
+                .filter(|(k, _)| {
+                    matches!(
+                        k.canonical_text().as_str(),
+                        "osc.a.unison" | "unison.voices"
+                    )
+                })
+                .collect();
+            assert_eq!(unison_entries.len(), 1);
+            assert_eq!(unison_entries[0].1, Value::Number(5.0));
+        }
     }
 }

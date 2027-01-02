@@ -71,7 +71,7 @@ impl Hit {
         Self {
             kind,
             id,
-            path: format!("{kind}:{id}"),
+            path: crate::state::clip_document::inspection::declaration_path(kind, id),
             name: name.into(),
             affected_placements,
         }

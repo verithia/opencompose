@@ -1,7 +1,7 @@
 //! Minimal SFZ sampler used by `builtin.sampler` and by imported sample layers.
 //!
 //! This is deliberately a *subset* of SFZ, not a full sfizz replacement. It
-//! decodes WAV and FLAC at load/render time, keeps decoded PCM in memory, and
+//! decodes WAV, FLAC and AIFF at load/render time, keeps decoded PCM in memory, and
 //! performs pitch resampling per output sample. No decoding or heap allocation
 //! happens inside [`Sampler::next_stereo`].
 //!
@@ -39,6 +39,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+mod aiff;
 mod coverage;
 mod envelope;
 mod packed_pcm;
@@ -85,10 +86,22 @@ pub enum LoopMode {
     LoopPingPong,
 }
 
+/// OpenSynth oscillator that owns a sample layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(usize)]
+pub enum OscillatorSlot {
+    A,
+    B,
+    C,
+}
+
 /// One SFZ region after sample-path resolution.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SampleRegion {
     pub sample: PathBuf,
+    /// Tagged layers replace this oscillator's tonal signal in OpenSynth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oscillator_slot: Option<OscillatorSlot>,
     #[serde(default)]
     pub lokey: u8,
     #[serde(default = "hikey_default")]
@@ -105,6 +118,10 @@ pub struct SampleRegion {
     /// Exclusive loop end. SFZ's inclusive endpoint is converted when parsed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loop_end: Option<u64>,
+    /// Loop crossfade duration in seconds (SFZ `loop_crossfade`), equal-power blended
+    /// across the pre-loop region into the loop end.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub loop_crossfade: f64,
     #[serde(default)]
     pub loop_mode: LoopMode,
     /// First frame to play (SFZ `offset`); `None` starts at frame 0.
@@ -121,6 +138,12 @@ pub struct SampleRegion {
     /// 0..=100, SFZ's percentage of velocity-to-amplitude tracking.
     #[serde(default = "veltrack_default")]
     pub amp_veltrack: f64,
+    /// dB per semitone of keyboard amplitude tracking (SFZ `amp_keytrack`), centered at `amp_keycenter`.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub amp_keytrack: f64,
+    /// MIDI note where keyboard amplitude tracking is 0 dB (SFZ `amp_keycenter`, default 60).
+    #[serde(default = "root_default", skip_serializing_if = "is_default_root")]
+    pub amp_keycenter: f64,
     #[serde(default)]
     pub pan: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -145,8 +168,28 @@ pub struct SampleRegion {
     /// `kParamUnisonStereo`).
     #[serde(default)]
     pub unison_width: f64,
+    /// When false, playback ignores the MIDI note distance from `pitch_keycenter`
+    /// while preserving explicit `tune_cents` and live pitch modulation.
+    #[serde(default = "default_pitch_track", skip_serializing_if = "is_true")]
+    pub pitch_track: bool,
     #[serde(default)]
     pub ampeg: AmpEnvelope,
+}
+
+fn default_pitch_track() -> bool {
+    true
+}
+
+fn is_zero_f64(value: &f64) -> bool {
+    *value == 0.0
+}
+
+fn is_default_root(value: &f64) -> bool {
+    *value == 60.0
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 fn unison_default() -> u32 {
@@ -201,8 +244,7 @@ pub struct SamplerPatch {
     pub regions: Vec<SampleRegion>,
     #[serde(default = "gain_default")]
     pub gain: f64,
-    /// Downmix every region to mono before panning. Imported sample and
-    /// multisample oscillators are single mono layers.
+    /// Sum both channels to mono before panning when explicitly requested.
     #[serde(default)]
     pub mono: bool,
     /// Velocity response law for `amp_veltrack`; imports use [`VelocityCurve::Preset`].
@@ -235,6 +277,20 @@ impl Default for SamplerPatch {
 }
 
 impl SamplerPatch {
+    /// Which oscillators belong to this patch, independent of the current
+    /// note, region selection, or whether a sample frame is audible.
+    pub fn oscillator_slots(&self) -> [bool; 3] {
+        let mut slots = [false; 3];
+        for slot in self
+            .regions
+            .iter()
+            .filter_map(|region| region.oscillator_slot)
+        {
+            slots[slot as usize] = true;
+        }
+        slots
+    }
+
     /// Longest release across regions.
     pub fn max_release_seconds(&self) -> f64 {
         self.regions
@@ -254,6 +310,14 @@ impl SamplerPatch {
             let envelope = region.ampeg;
             let bounded = [
                 ("root note", region.pitch_keycenter, 0.0, 127.0),
+                ("amp keycenter", region.amp_keycenter, 0.0, 127.0),
+                ("amp keytrack", region.amp_keytrack, -96.0, 12.0),
+                (
+                    "loop crossfade",
+                    region.loop_crossfade,
+                    0.0,
+                    MAX_ENVELOPE_SECONDS,
+                ),
                 (
                     "tuning",
                     region.tune_cents,
@@ -478,6 +542,39 @@ pub(crate) fn decode_sample_with_policy(
     decode_limited(path, policy, &mut DecodeBudget::new(usize::MAX, &|| false))
 }
 
+/// Decode an impulse directly into the bounded mono/stereo convolution format.
+pub struct DecodedImpulse {
+    pub impulse: oc_synth_fx::ConvolutionImpulse,
+    pub truncated: bool,
+}
+
+/// Decode only the impulse frames the bounded convolver can retain.
+pub fn decode_convolution_impulse(path: &Path) -> Result<DecodedImpulse, String> {
+    use oc_synth_fx::ConvolutionImpulse;
+    let mut budget = DecodeBudget::new(usize::MAX, &|| false);
+    budget.samples = 2 * ConvolutionImpulse::MAX_FRAMES;
+    budget.frame_limit = Some(ConvolutionImpulse::MAX_FRAMES);
+    budget.allow_prefix = true;
+    let sample = decode_limited(path, DecodeChannelPolicy::MonoOrStereo, &mut budget)?;
+    let channels = sample.channels();
+    let mut left = Vec::with_capacity(sample.frame_count());
+    let mut right = if channels == 2 {
+        Vec::with_capacity(sample.frame_count())
+    } else {
+        Vec::new()
+    };
+    for frame in sample.frames.chunks_exact(channels) {
+        left.push(frame[0]);
+        if channels == 2 {
+            right.push(frame[1]);
+        }
+    }
+    Ok(DecodedImpulse {
+        impulse: ConvolutionImpulse::new(sample.rate(), left, right).map_err(str::to_owned)?,
+        truncated: budget.truncated,
+    })
+}
+
 pub(crate) enum FrameLimitedDecodeError {
     FrameLimit,
     Decode(String),
@@ -507,6 +604,8 @@ pub(crate) fn decode_sample_with_frame_limit(
 struct DecodeBudget<'a> {
     samples: usize,
     frame_limit: Option<usize>,
+    allow_prefix: bool,
+    truncated: bool,
     stopped: &'a dyn Fn() -> bool,
     interrupted: bool,
 }
@@ -516,6 +615,8 @@ impl<'a> DecodeBudget<'a> {
         Self {
             samples: bytes / size_of::<f32>(),
             frame_limit: None,
+            allow_prefix: false,
+            truncated: false,
             stopped,
             interrupted: false,
         }
@@ -524,6 +625,15 @@ impl<'a> DecodeBudget<'a> {
     fn apply_frame_limit(&mut self, channels: usize) {
         if let Some(frames) = self.frame_limit {
             self.samples = self.samples.min(frames.saturating_mul(channels));
+        }
+    }
+
+    fn prefix_length(&mut self, declared: usize) -> usize {
+        if self.allow_prefix && declared > self.samples {
+            self.truncated = true;
+            self.samples
+        } else {
+            declared
         }
     }
 
@@ -576,21 +686,27 @@ fn decode_file(
         .extension()
         .and_then(std::ffi::OsStr::to_str)
         .map(str::to_ascii_lowercase);
-    let flac = match extension.as_deref() {
-        Some("wav" | "wave") => false,
-        Some("flac") => true,
-        // Extensionless and unusual names: sniff the first four magic bytes.
+    match extension.as_deref() {
+        Some("wav" | "wave") => decode_wav(file, path, policy, budget),
+        Some("flac") => decode_flac(file, path, policy, budget),
+        Some("aif" | "aiff" | "aifc") => aiff::decode(file, path, policy, budget),
         _ => {
+            // An extensionless asset can still identify its container.
             let mut magic = [0; 4];
-            let flac = file.read_exact(&mut magic).is_ok() && &magic == b"fLaC";
+            let known_magic = file.read_exact(&mut magic).is_ok();
+            let aiff = known_magic && &magic == b"FORM" && {
+                let mut form = [0; 8];
+                file.read_exact(&mut form).is_ok() && matches!(&form[4..], b"AIFF" | b"AIFC")
+            };
             file.rewind().map_err(|error| error.to_string())?;
-            flac
+            if known_magic && &magic == b"fLaC" {
+                decode_flac(file, path, policy, budget)
+            } else if aiff {
+                aiff::decode(file, path, policy, budget)
+            } else {
+                decode_wav(file, path, policy, budget)
+            }
         }
-    };
-    if flac {
-        decode_flac(file, path, policy, budget)
-    } else {
-        decode_wav(file, path, policy, budget)
     }
 }
 
@@ -659,12 +775,13 @@ fn decode_wav(
     validate_decode_channels(channels, policy)?;
     budget.apply_frame_limit(channels);
     let mut frames = Vec::new();
-    let declared = reader.len() as usize;
+    let length = reader.len() as usize;
+    let declared = budget.prefix_length(length);
     budget.check(declared)?;
     reserve_decoded(&mut frames, declared, path)?;
     match spec.sample_format {
         hound::SampleFormat::Float => {
-            for sample in reader.samples::<f32>() {
+            for sample in reader.samples::<f32>().take(declared) {
                 push_decoded(
                     &mut frames,
                     sample.map_err(|error| error.to_string())?,
@@ -673,7 +790,9 @@ fn decode_wav(
                 )?;
             }
         }
-        hound::SampleFormat::Int if spec.bits_per_sample == 24 && declared >= 4096 => {
+        hound::SampleFormat::Int
+            if spec.bits_per_sample == 24 && declared >= 4096 && declared == length =>
+        {
             packed_pcm::read_24(reader, &mut frames, path, budget)?;
         }
         hound::SampleFormat::Int => {
@@ -685,7 +804,7 @@ fn decode_wav(
                 ));
             }
             let scale = 1.0 / (1i64 << (spec.bits_per_sample - 1)) as f32;
-            for sample in reader.samples::<i32>() {
+            for sample in reader.samples::<i32>().take(declared) {
                 push_decoded(
                     &mut frames,
                     sample.map_err(|error| error.to_string())? as f32 * scale,
@@ -718,16 +837,30 @@ fn decode_flac(
     budget.apply_frame_limit(channels);
     let scale = 1.0 / (1i64 << (info.bits_per_sample - 1)) as f32;
     let mut frames = Vec::new();
-    let declared = (info.samples.unwrap_or(0) as usize).saturating_mul(channels);
+    let length = (info.samples.unwrap_or(0) as usize).saturating_mul(channels);
+    let declared = budget.prefix_length(length);
     budget.check(declared)?;
     reserve_decoded(&mut frames, declared, path)?;
-    for sample in reader.samples() {
+    let mut samples = reader.samples();
+    let limit = if budget.allow_prefix {
+        budget.samples
+    } else {
+        usize::MAX
+    };
+    for sample in samples.by_ref().take(limit) {
         push_decoded(
             &mut frames,
             sample.map_err(|error| error.to_string())? as f32 * scale,
             path,
             budget,
         )?;
+    }
+    if budget.allow_prefix && frames.len() == limit && !budget.truncated {
+        budget.truncated = samples
+            .next()
+            .transpose()
+            .map_err(|error| error.to_string())?
+            .is_some();
     }
     finish_decoded(frames, channels, info.sample_rate, path, budget)
 }
@@ -800,16 +933,20 @@ fn unison_pan(position: f64, width: f64) -> f64 {
     side * width
 }
 
-/// Per-voice gain for a sample-layer unison stack. Detuned voices are mutually
-/// incoherent, so the stack's power is `N * g^2`; the incoherent normalisation
-/// `g = 1 / sqrt(N)` keeps that power flat instead of letting the layer grow as
-/// `N^0.68` (+16 dB at sixteen voices). See `docs/synth-levels.md`.
-fn sample_unison_voice_gain(count: u32) -> f64 {
+/// Identical reads add as amplitudes with symmetric pan. Detuned reads
+/// approach a power sum. A side voice contributes (1-w)^2 and (1+w)^2
+/// across stereo, averaging 1+w^2. An odd stack keeps one centre voice.
+/// Interpolate between these limits at note-on without analysing the PCM.
+fn sample_unison_voice_gain(count: u32, detune_cents: f64, width: f64) -> f64 {
     if count <= 1 {
-        1.0
-    } else {
-        f64::from(count).sqrt().recip()
+        return 1.0;
     }
+    let n = f64::from(count);
+    let coherent = n.recip();
+    let side_voices = f64::from(count - count % 2);
+    let power = (n + side_voices * width * width).sqrt().recip();
+    let spread = (detune_cents.abs() / crate::synth::UNISON_POWER_SPREAD_CENTS).min(1.);
+    coherent + (power - coherent) * spread
 }
 
 #[derive(Debug, Clone, Default)]
@@ -826,12 +963,15 @@ struct RawRegion {
     pitch_keycenter: Option<f64>,
     loop_start: Option<u64>,
     loop_end: Option<u64>,
+    loop_crossfade: Option<f64>,
     loop_mode: Option<LoopMode>,
     offset: Option<u64>,
     end: Option<u64>,
     tune: Option<f64>,
     gain: Option<f64>,
     amp_veltrack: Option<f64>,
+    amp_keytrack: Option<f64>,
+    amp_keycenter: Option<f64>,
     pan: Option<f64>,
     seq_position: Option<u32>,
     seq_length: Option<u32>,
@@ -869,12 +1009,15 @@ impl RawRegion {
             pitch_keycenter,
             loop_start,
             loop_end,
+            loop_crossfade,
             loop_mode,
             offset,
             end,
             tune,
             gain,
             amp_veltrack,
+            amp_keytrack,
+            amp_keycenter,
             pan,
             seq_position,
             seq_length,
@@ -1128,6 +1271,7 @@ fn finish_region(
     let resolved = sample.is_some();
     let region = SampleRegion {
         sample: sample.unwrap_or_default(),
+        oscillator_slot: None,
         lokey,
         hikey,
         lovel,
@@ -1140,12 +1284,15 @@ fn finish_region(
             .unwrap_or(60.0),
         loop_start: raw.loop_start,
         loop_end: raw.loop_end,
+        loop_crossfade: raw.loop_crossfade.unwrap_or(0.0).max(0.0),
         loop_mode: raw.loop_mode.unwrap_or_default(),
         offset: raw.offset,
         end: raw.end,
         tune_cents: raw.tune.unwrap_or(0.0),
         gain: raw.gain.unwrap_or(1.0),
         amp_veltrack: raw.amp_veltrack.unwrap_or(100.0).clamp(0.0, 100.0),
+        amp_keytrack: raw.amp_keytrack.unwrap_or(0.0).clamp(-96.0, 12.0),
+        amp_keycenter: raw.amp_keycenter.unwrap_or(60.0).clamp(0.0, 127.0),
         pan: raw.pan.unwrap_or(0.0).clamp(-100.0, 100.0) / 100.0,
         seq_position: raw.seq_position,
         seq_length: raw.seq_length,
@@ -1154,6 +1301,7 @@ fn finish_region(
         unison: unison_default(),
         unison_detune_cents: 0.0,
         unison_width: 0.0,
+        pitch_track: true,
         ampeg: AmpEnvelope {
             attack: raw.ampeg_attack.unwrap_or(0.0).max(0.0),
             decay: raw.ampeg_decay.unwrap_or(0.0).max(0.0),
@@ -1344,6 +1492,7 @@ fn set_opcode(
         }
         "loop_start" => region.loop_start = Some(frame_value(value)?),
         "loop_end" => region.loop_end = Some(exclusive_sfz_end(value)?),
+        "loop_crossfade" => region.loop_crossfade = Some(duration()?),
         "offset" => region.offset = Some(frame_value(value)?),
         "end" => region.end = Some(exclusive_sfz_end(value)?),
         "loop_mode" => {
@@ -1375,6 +1524,20 @@ fn set_opcode(
             region.gain = Some(gain);
         }
         "amp_veltrack" => region.amp_veltrack = Some(numeric()?),
+        "amp_keytrack" => {
+            let db_per_semi = numeric()?;
+            if !(-96.0..=12.0).contains(&db_per_semi) {
+                return Err("is outside the amp_keytrack range (-96..=12 dB/st)".into());
+            }
+            region.amp_keytrack = Some(db_per_semi);
+        }
+        "amp_keycenter" => {
+            let center = note_number(value)?;
+            if !(0.0..=127.0).contains(&center) {
+                return Err("must be within MIDI note range".into());
+            }
+            region.amp_keycenter = Some(center);
+        }
         "pan" => region.pan = Some(numeric()?),
         "seq_position" => region.seq_position = Some(integer_value(value)?),
         "seq_length" => region.seq_length = Some(integer_value(value)?),
@@ -1621,6 +1784,7 @@ pub fn patch_from_params_in(
         SamplerPatch {
             regions: vec![SampleRegion {
                 sample,
+                oscillator_slot: None,
                 lokey: 0,
                 hikey: 127,
                 lovel: 0,
@@ -1628,12 +1792,15 @@ pub fn patch_from_params_in(
                 pitch_keycenter: root_note,
                 loop_start,
                 loop_end,
+                loop_crossfade: 0.0,
                 loop_mode,
                 offset: None,
                 end: None,
                 tune_cents: 0.0,
                 gain: 1.0,
                 amp_veltrack: 100.0,
+                amp_keytrack: 0.0,
+                amp_keycenter: 60.0,
                 pan: 0.0,
                 seq_position: None,
                 seq_length: None,
@@ -1642,6 +1809,7 @@ pub fn patch_from_params_in(
                 unison: 1,
                 unison_detune_cents: 0.0,
                 unison_width: 0.0,
+                pitch_track: true,
                 ampeg: AmpEnvelope::default(),
             }],
             sfz: None,
@@ -1674,13 +1842,17 @@ pub fn params_tail_seconds(params: &[(String, ParamValue)], root: Option<&Path>)
 struct RuntimeRegion {
     sample: Arc<DecodedSample>,
     trigger: RegionTrigger,
+    oscillator_slot: Option<OscillatorSlot>,
     root: f64,
     tune_cents: f64,
     gain: f64,
     pan: f64,
     amp_veltrack: f64,
+    amp_keytrack: f64,
+    amp_keycenter: f64,
     loop_start: u64,
     loop_end: u64,
+    loop_crossfade_frames: u64,
     start: u64,
     end: u64,
     loop_mode: LoopMode,
@@ -1689,6 +1861,7 @@ struct RuntimeRegion {
     unison: u32,
     unison_detune_cents: f64,
     unison_width: f64,
+    pitch_track: bool,
     envelope: AmpEnvelope,
 }
 
@@ -1706,8 +1879,24 @@ enum EnvStage {
 pub struct OwnedSample {
     /// Owning synth voice id; `0` for the standalone sampler instrument.
     pub owner: u64,
+    /// Stereo sum of untagged sample layers.
     pub left: f64,
     pub right: f64,
+    /// Tagged stereo sums in oscillator A, B, C order.
+    pub slots: [[f64; 2]; 3],
+}
+
+impl OwnedSample {
+    fn add(&mut self, slot: Option<OscillatorSlot>, left: f64, right: f64) {
+        if let Some(slot) = slot {
+            let [sum_left, sum_right] = &mut self.slots[slot as usize];
+            *sum_left += left;
+            *sum_right += right;
+        } else {
+            self.left += left;
+            self.right += right;
+        }
+    }
 }
 
 struct SampleVoice {
@@ -2197,17 +2386,30 @@ impl PreparedSampler {
                 loop_start = 0;
                 loop_end = 0;
             }
+            let loop_len = loop_end.saturating_sub(loop_start);
+            let loop_crossfade_frames = if spec.loop_crossfade > 0.0 && loop_len > 1 {
+                let requested = (spec.loop_crossfade * f64::from(sample.rate)).floor() as u64;
+                // Bound crossfade to the available pre-loop frames and half the
+                // loop length so pre-loop reads stay inside the sample buffer.
+                requested.min(loop_start).min(loop_len / 2)
+            } else {
+                0
+            };
             let start = spec.offset.unwrap_or(0).min(end.saturating_sub(1));
             regions.push(RuntimeRegion {
                 sample,
                 trigger,
+                oscillator_slot: spec.oscillator_slot,
                 root: spec.pitch_keycenter,
                 tune_cents: spec.tune_cents,
                 gain: spec.gain,
                 pan: spec.pan.clamp(-1.0, 1.0),
                 amp_veltrack: spec.amp_veltrack.clamp(0.0, 100.0),
+                amp_keytrack: spec.amp_keytrack.clamp(-96.0, 12.0),
+                amp_keycenter: spec.amp_keycenter.clamp(0.0, 127.0),
                 loop_start,
                 loop_end,
+                loop_crossfade_frames,
                 start,
                 end,
                 loop_mode: spec.loop_mode,
@@ -2216,6 +2418,7 @@ impl PreparedSampler {
                 unison: spec.unison.max(1),
                 unison_detune_cents: spec.unison_detune_cents,
                 unison_width: spec.unison_width.clamp(0.0, 1.0),
+                pitch_track: spec.pitch_track,
                 envelope: spec.ampeg,
             });
         }
@@ -2329,6 +2532,12 @@ impl Sampler {
                 self.start_voice(channel, note, velocity_gain, index, owner, onset_age);
             }
         }
+        // Usually new owner ids already append in order. Stealing can
+        // replace an older member in place, so restore contiguous groups.
+        if !self.voices.is_sorted_by_key(|voice| voice.owner) {
+            self.voices
+                .sort_unstable_by_key(|voice| (voice.owner, voice.age));
+        }
     }
 
     fn start_voice(
@@ -2345,8 +2554,12 @@ impl Sampler {
             VelocityCurve::Linear => 1.0 - (1.0 - velocity_gain) * (region.amp_veltrack / 100.0),
             VelocityCurve::Preset => velocity_gain.powf(2.0 * region.amp_veltrack / 100.0),
         };
-        let base_ratio =
-            2f64.powf((f64::from(note) - region.root + region.tune_cents / 100.0) / 12.0);
+        let semitones = if region.pitch_track {
+            f64::from(note) - region.root + region.tune_cents / 100.0
+        } else {
+            region.tune_cents / 100.0
+        };
+        let base_ratio = 2f64.powf(semitones / 12.0);
         let envelope = region.envelope;
         let asset_rate = region.sample.rate;
         let start = region.start as f64;
@@ -2363,7 +2576,14 @@ impl Sampler {
                     || self.regions[voice.region].off_by != Some(group)
             });
         }
-        let unison_gain = sample_unison_voice_gain(voices);
+        let key_gain = if region.amp_keytrack != 0.0 {
+            10f64
+                .powf(region.amp_keytrack * (f64::from(note) - region.amp_keycenter) / 20.0)
+                .clamp(0.0, MAX_SAMPLE_GAIN)
+        } else {
+            1.0
+        };
+        let unison_gain = sample_unison_voice_gain(voices, detune, width);
         for voice_index in 0..voices {
             let position = unison_position(voice_index, voices);
             let note_ratio = base_ratio * 2f64.powf(position * detune / 1200.0);
@@ -2379,7 +2599,7 @@ impl Sampler {
                 position: start,
                 reverse: false,
                 unison_pan: unison_pan(position, width),
-                velocity_gain: velocity * unison_gain,
+                velocity_gain: velocity * unison_gain * key_gain,
                 envelope,
                 env_level: 0.0,
                 env_stage: EnvStage::Attack,
@@ -2554,7 +2774,7 @@ impl Sampler {
         let mut right = 0.0;
         for voice in &mut self.voices {
             let Some((voice_left, voice_right)) =
-                render_sample_voice(voice, &self.regions, rate, gain, pan, self.mono)
+                render_sample_voice(voice, &self.regions, rate, gain, pan, self.mono, 1.0)
             else {
                 continue;
             };
@@ -2565,8 +2785,8 @@ impl Sampler {
         [left as f32, right as f32]
     }
 
-    /// Render one frame with voices grouped by owning synth voice. `output` is
-    /// reserved by the caller, so this never allocates.
+    /// Render one frame grouped by synth voice and oscillator slot. The
+    /// caller reserves `output` so this never allocates.
     pub fn next_owned_stereo(&mut self, sample_rate: u32, output: &mut Vec<OwnedSample>) -> usize {
         self.ensure_sample_rate(sample_rate);
         let rate = f64::from(sample_rate.max(1));
@@ -2575,31 +2795,84 @@ impl Sampler {
         output.clear();
         for voice in &mut self.voices {
             let Some((left, right)) =
-                render_sample_voice(voice, &self.regions, rate, gain, pan, self.mono)
+                render_sample_voice(voice, &self.regions, rate, gain, pan, self.mono, 1.0)
             else {
                 continue;
             };
             let owner = voice.owner;
-            match output.iter().position(|slot| slot.owner == owner) {
-                Some(index) => {
-                    output[index].left += left;
-                    output[index].right += right;
+            let oscillator = self.regions[voice.region].oscillator_slot;
+            match output.iter().position(|sample| sample.owner == owner) {
+                Some(index) => output[index].add(oscillator, left, right),
+                None if output.len() < output.capacity() => {
+                    let mut sample = OwnedSample {
+                        owner,
+                        ..OwnedSample::default()
+                    };
+                    sample.add(oscillator, left, right);
+                    output.push(sample);
                 }
-                None => {
-                    if output.len() < output.capacity() {
-                        output.push(OwnedSample { owner, left, right });
-                    }
-                }
+                None => {}
             }
         }
         self.voices.retain(|voice| !voice.finished);
         output.len()
     }
 
+    /// Read and advance one synth voice's layers with their frame-local pitch
+    /// ratios. Tagged layers use their own ratio; untagged ones use the common
+    /// ratio. A sampler voice keeps its zone, phase, loop and envelope state.
+    pub(crate) fn next_owner_stereo(
+        &mut self,
+        sample_rate: u32,
+        owner: u64,
+        common_pitch: f64,
+        slot_pitch: [f64; 3],
+    ) -> OwnedSample {
+        self.ensure_sample_rate(sample_rate);
+        let mut mix = OwnedSample {
+            owner,
+            ..OwnedSample::default()
+        };
+        let start = self.voices.partition_point(|voice| voice.owner < owner);
+        for voice in self.voices[start..]
+            .iter_mut()
+            .take_while(|voice| voice.owner == owner)
+        {
+            let slot = self.regions[voice.region].oscillator_slot;
+            let pitch = slot.map_or(common_pitch, |slot| slot_pitch[slot as usize]);
+            let Some((left, right)) = render_sample_voice(
+                voice,
+                &self.regions,
+                f64::from(sample_rate.max(1)),
+                self.gain,
+                self.pan,
+                self.mono,
+                pitch,
+            ) else {
+                continue;
+            };
+            mix.add(slot, left, right);
+        }
+        mix
+    }
+
     /// Drop owned voices whose synth voice is gone. Unowned voices are kept.
     pub fn retain_owners(&mut self, live: &[u64]) {
-        self.voices
-            .retain(|voice| voice.owner == 0 || live.contains(&voice.owner));
+        if !live.is_sorted() {
+            self.voices.retain(|voice| {
+                !voice.finished && (voice.owner == 0 || live.contains(&voice.owner))
+            });
+            return;
+        }
+        let mut live = live.iter().copied().peekable();
+        // Both lists are in owner order. Advance past each absent owner once,
+        // including when several sampler voices share one synth voice.
+        self.voices.retain(|voice| {
+            while live.peek().is_some_and(|owner| *owner < voice.owner) {
+                live.next();
+            }
+            !voice.finished && (voice.owner == 0 || live.peek() == Some(&voice.owner))
+        });
     }
 
     /// Render an interleaved stereo block. Only the output buffer is allocated.
@@ -2695,6 +2968,7 @@ fn render_sample_voice(
     gain: f64,
     pan: f64,
     mono: bool,
+    pitch_multiplier: f64,
 ) -> Option<(f64, f64)> {
     if voice.finished || !voice.advance_envelope(sample_rate) {
         return None;
@@ -2716,8 +2990,27 @@ fn render_sample_voice(
         // A fractional read at a slice boundary must stay in the same slice.
         (region.end.saturating_sub(1) as usize, None)
     };
-    let sample = read_stereo_through(&region.sample, voice.position, last_frame, loop_head);
-    let step = voice.increment();
+    let mut sample = read_stereo_through(&region.sample, voice.position, last_frame, loop_head);
+    if looping && region.loop_mode != LoopMode::LoopPingPong && region.loop_crossfade_frames > 0 {
+        let remaining = region.loop_end as f64 - voice.position;
+        let xf = region.loop_crossfade_frames as f64;
+        if remaining > 0.0 && remaining < xf {
+            // Equal-power quarter-sine crossfade into the pre-loop region
+            // maintains constant perceived loudness across pad/ambient wraps
+            // and meets `loop_start` continuously at wrap time.
+            let u = 1.0 - remaining / xf;
+            let angle = std::f64::consts::FRAC_PI_2 * u;
+            let pre_pos = (region.loop_start as f64 - remaining).max(0.0);
+            let pre =
+                read_stereo_through(&region.sample, pre_pos, region.loop_start as usize, None);
+            let (sin_a, cos_a) = angle.sin_cos();
+            sample = (
+                cos_a * sample.0 + sin_a * pre.0,
+                cos_a * sample.1 + sin_a * pre.1,
+            );
+        }
+    }
+    let step = voice.increment() * pitch_multiplier;
     voice.position += if voice.reverse { -step } else { step };
     if looping {
         region.fold_loop_position(voice);
@@ -2858,6 +3151,7 @@ impl Sampler {
                         self.gain,
                         self.pan,
                         self.mono,
+                        1.0,
                     ) else {
                         break;
                     };
@@ -2963,6 +3257,88 @@ mod tests {
         assert_eq!(actual.channels, expected.channels);
         assert_eq!(actual.rate, expected.rate);
         assert_eq!(actual.frames, expected.frames);
+    }
+
+    fn aiff_fixture(float: bool) -> Vec<u8> {
+        fn chunk(output: &mut Vec<u8>, id: &[u8; 4], bytes: &[u8]) {
+            output.extend(id);
+            output.extend((bytes.len() as u32).to_be_bytes());
+            output.extend(bytes);
+            if !bytes.len().is_multiple_of(2) {
+                output.push(0);
+            }
+        }
+
+        let mut output = b"FORM\0\0\0\0".to_vec();
+        output.extend(if float { b"AIFC" } else { b"AIFF" });
+        if float {
+            chunk(&mut output, b"FVER", &[0xa2, 0x80, 0x51, 0x40]);
+        }
+        let mut common = vec![0, 2, 0, 0, 0, 3, 0, if float { 32 } else { 24 }];
+        common.extend([0x40, 0x0e, 0xac, 0x44, 0, 0, 0, 0, 0, 0]); // 44.1 kHz.
+        if float {
+            common.extend(b"fl32\0\0");
+        }
+        chunk(&mut output, b"COMM", &common);
+        chunk(&mut output, b"ANNO", b"synthetic");
+        let mut sound = vec![0; 8];
+        for value in [-1.0_f32, 0.5, -0.125, 0.0, 0.75, -0.5] {
+            if float {
+                sound.extend(value.to_be_bytes());
+            } else {
+                sound.extend(&((value * 8_388_608.0) as i32).to_be_bytes()[1..]);
+            }
+        }
+        chunk(&mut output, b"SSND", &sound);
+        let length = (output.len() as u32 - 8).to_be_bytes();
+        output[4..8].copy_from_slice(&length);
+        output
+    }
+
+    #[test]
+    fn aiff_pcm_and_aifc_float_share_sample_pool_and_frame_limits() {
+        let directory = TempDir::new("bounded-aiff");
+        let wanted = [-1.0_f32, 0.5, -0.125, 0.0, 0.75, -0.5];
+        for (filename, float) in [("stereo.AIF", false), ("extensionless", true)] {
+            let path = directory.join(filename);
+            std::fs::write(&path, aiff_fixture(float)).unwrap();
+            let mut pool = SamplePool::default();
+            let sample = pool.kit_layer(&path, false).unwrap();
+            assert_eq!(sample.rate(), 44_100);
+            assert_eq!(sample.channels(), 2);
+            assert_eq!(sample.frames, wanted);
+            assert!(Arc::ptr_eq(&sample, &pool.kit_layer(&path, false).unwrap()));
+            assert_eq!(sample_duration_seconds(&path), Some(3.0 / 44_100.0));
+            assert!(matches!(
+                decode_sample_with_frame_limit(&path, 2, 8),
+                Err(FrameLimitedDecodeError::FrameLimit)
+            ));
+            let mut budget = DecodeBudget::new(usize::MAX, &|| false);
+            budget.frame_limit = Some(2);
+            budget.allow_prefix = true;
+            let short =
+                decode_limited(&path, DecodeChannelPolicy::MonoOrStereo, &mut budget).unwrap();
+            assert!(budget.truncated);
+            assert_eq!(short.frames, wanted[..4]);
+        }
+    }
+
+    #[test]
+    fn aiff_rejects_truncated_or_inconsistent_chunks_before_decoding() {
+        let directory = TempDir::new("invalid-aiff");
+        let path = directory.join("sample.aiff");
+        let mut bytes = aiff_fixture(false);
+        std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+        assert!(decode_sample(&path).is_err());
+        bytes[22..26].copy_from_slice(&u32::MAX.to_be_bytes()); // Declared frame count.
+        std::fs::write(&path, bytes).unwrap();
+        assert!(decode_sample(&path).is_err());
+
+        let mut float = aiff_fixture(true);
+        let comm = float.windows(4).position(|bytes| bytes == b"COMM").unwrap();
+        float[comm + 8 + 22] = 255; // Malformed AIFC compression name.
+        std::fs::write(&path, float).unwrap();
+        assert!(decode_sample(&path).is_err());
     }
 
     #[test]
@@ -3074,6 +3450,7 @@ mod tests {
     pub(super) fn region(sample: PathBuf, lokey: u8, hikey: u8) -> SampleRegion {
         SampleRegion {
             sample,
+            oscillator_slot: None,
             lokey,
             hikey,
             lovel: 0,
@@ -3081,12 +3458,15 @@ mod tests {
             pitch_keycenter: 60.0,
             loop_start: None,
             loop_end: None,
+            loop_crossfade: 0.0,
             loop_mode: LoopMode::NoLoop,
             offset: None,
             end: None,
             tune_cents: 0.0,
             gain: 1.0,
             amp_veltrack: 0.0,
+            amp_keytrack: 0.0,
+            amp_keycenter: 60.0,
             pan: 0.0,
             seq_position: None,
             seq_length: None,
@@ -3095,6 +3475,7 @@ mod tests {
             unison: 1,
             unison_detune_cents: 0.0,
             unison_width: 0.0,
+            pitch_track: true,
             ampeg: AmpEnvelope {
                 attack: 0.0,
                 decay: 0.0,
@@ -3103,6 +3484,116 @@ mod tests {
                 release_shape: oc_device_schema::sampler::RELEASE_SHAPE.default,
             },
         }
+    }
+
+    #[test]
+    fn oscillator_slots_round_trip_and_untagged_regions_keep_legacy_json() {
+        let legacy = serde_json::json!({"sample": "tone.wav"});
+        let region: SampleRegion = serde_json::from_value(legacy).unwrap();
+        assert_eq!(region.oscillator_slot, None);
+        assert!(
+            serde_json::to_value(&region)
+                .unwrap()
+                .get("oscillator_slot")
+                .is_none()
+        );
+        let mut tagged = region.clone();
+        tagged.oscillator_slot = Some(OscillatorSlot::B);
+        let patch = patch_with_regions(vec![region, tagged]);
+        let restored: SamplerPatch =
+            serde_json::from_slice(&serde_json::to_vec(&patch).unwrap()).unwrap();
+        assert_eq!(restored.regions[0].oscillator_slot, None);
+        assert_eq!(restored.regions[1].oscillator_slot, Some(OscillatorSlot::B));
+        assert_eq!(restored.oscillator_slots(), [false, true, false]);
+    }
+
+    #[test]
+    fn matrix_owned_sampler_orders_stolen_voices_and_keeps_unowned_layers() {
+        let dir = TempDir::new("owned-pitch-stealing");
+        let path = dir.join("level.wav");
+        write_stereo_dc(&path, 32, 0.125);
+        let patch = patch_with_regions(vec![region(path, 60, 60)]);
+        let mut sampler = Sampler::from_patch(&patch).unwrap();
+        for index in 1..MAX_VOICES {
+            sampler.note_on_owned(0, 60, 127, index as u64);
+        }
+        sampler.note_on(0, 60, 127);
+        sampler.note_on_owned(0, 60, 127, 100);
+        assert!(sampler.voices.is_sorted_by_key(|voice| voice.owner));
+        assert!(!sampler.voices.iter().any(|voice| voice.owner == 1));
+        sampler.retain_owners(&[100, 3]);
+        assert_eq!(
+            sampler
+                .voices
+                .iter()
+                .map(|voice| voice.owner)
+                .collect::<Vec<_>>(),
+            [0, 3, 100]
+        );
+        assert!(sampler.next_owner_stereo(44_100, 100, 2.0, [2.0; 3]).left > 0.0);
+        assert_eq!(sampler.voices[0].position, 0.0);
+        assert_eq!(sampler.voices[1].position, 0.0);
+        assert_eq!(sampler.voices[2].position, 2.0);
+        sampler.retain_owners(&[3]);
+        assert_eq!(sampler.voices.len(), 2);
+    }
+
+    #[test]
+    fn owned_sampler_groups_tagged_slots_without_changing_standalone_output() {
+        let dir = TempDir::new("owned-oscillator-slots");
+        let file = dir.join("level.wav");
+        write_stereo_dc(&file, 16, 0.125);
+        let layer = |key, oscillator_slot, pan, gain| SampleRegion {
+            oscillator_slot,
+            pan,
+            gain,
+            ..region(file.clone(), key, key)
+        };
+        let patch = patch_with_regions(vec![
+            layer(60, Some(OscillatorSlot::A), -1.0, 1.0),
+            layer(60, Some(OscillatorSlot::A), -1.0, 0.5),
+            layer(60, Some(OscillatorSlot::B), 1.0, 2.0),
+            layer(60, None, 0.0, 0.25),
+            layer(62, Some(OscillatorSlot::C), 0.0, 1.0),
+        ]);
+        let mut owned = Sampler::from_patch(&patch).unwrap();
+        let mut standalone = Sampler::from_patch(&patch).unwrap();
+        let mut output = Vec::with_capacity(MAX_VOICES);
+        assert_eq!(patch.oscillator_slots(), [true; 3]);
+        assert_eq!(owned.next_owned_stereo(44_100, &mut output), 0);
+        owned.note_on_owned(0, 60, 100, 17);
+        owned.note_on_owned(0, 62, 100, 19);
+        standalone.note_on(0, 60, 100);
+        standalone.note_on(0, 62, 100);
+        let capacity = output.capacity();
+        assert_eq!(owned.next_owned_stereo(44_100, &mut output), 2);
+        assert_eq!(output.capacity(), capacity);
+        let [a, b] = output.as_slice() else {
+            panic!("expected two owners")
+        };
+        assert_eq!((a.owner, b.owner), (17, 19));
+        let approx =
+            |left: f64, right: f64| assert!((left - right).abs() < 0.0001, "{left} vs {right}");
+        approx(a.left, a.right);
+        assert!(a.left > 0.0);
+        approx(a.slots[0][0], 6.0 * a.left);
+        approx(a.slots[1][1], 8.0 * a.right);
+        assert_eq!(a.slots[0][1], 0.0);
+        assert_eq!(a.slots[1][0], 0.0);
+        assert_eq!(a.slots[2], [0.0; 2]);
+        assert_eq!([b.left, b.right], [0.0; 2]);
+        assert_eq!(b.slots[0], [0.0; 2]);
+        assert_eq!(b.slots[1], [0.0; 2]);
+        assert!(b.slots[2][0] > 0.0);
+        let reference = standalone.next_stereo(44_100);
+        approx(
+            f64::from(reference[0]),
+            a.left + a.slots[0][0] + b.slots[2][0],
+        );
+        approx(
+            f64::from(reference[1]),
+            a.right + a.slots[1][1] + b.slots[2][1],
+        );
     }
 
     #[test]
@@ -3188,7 +3679,7 @@ mod tests {
             region(second.clone(), 61, 61),
         ]);
         let mut pool = SamplePool::default();
-        let state = 2 * size_of::<RuntimeRegion>() + MAX_VOICES * size_of::<SampleVoice>();
+        let state = sampler_state_bytes(2, 0, MAX_VOICES);
         let limit = state + 2 * size_of::<DecodedSample>() + 1500 * size_of::<f32>();
         assert!(
             Sampler::try_from_patch_in(&patch, &mut pool, limit, &|| false)
@@ -3428,6 +3919,7 @@ mod tests {
                         gain,
                         pan,
                         mono,
+                        1.0,
                     ) {
                         expected[0] += left;
                         expected[1] += right;
@@ -4674,41 +5166,65 @@ default_path=Upright Piano Samples/\n\
         assert_eq!(steal_sampler.voices.capacity(), initial_cap);
     }
 
-    /// The sample-layer unison law: `1/sqrt(N)` keeps the stack's power flat,
-    /// so 1/2/4/8 detuned voices sit within 0.5 dB of each other on a sine.
-    /// The width stays zero so the linear pan law does not enter the reading.
     #[test]
-    fn unison_law_keeps_the_mono_level_flat() {
+    fn coherent_unison_preserves_both_channels_sample_for_sample() {
+        let dir = TempDir::new("coherent-unison");
+        let path = dir.join("tone.wav");
+        write_tone(&path, 330.0, 2048, 0.1);
+        let render = |count, width| {
+            let mut layer = region(path.clone(), 60, 60);
+            layer.unison = count;
+            layer.unison_width = width;
+            layer.unison_detune_cents = 0.0;
+            let mut sampler = Sampler::from_patch(&patch_with_regions(vec![layer])).unwrap();
+            sampler.note_on(0, 60, 100);
+            (0..2048)
+                .map(|_| sampler.next_stereo(44_100))
+                .collect::<Vec<_>>()
+        };
+        let reference = render(1, 0.);
+        assert!(reference.iter().any(|pair| pair[0].abs() > 0.01));
+        for count in [2, 3, 8, 16] {
+            for width in [0., 0.5, 1.] {
+                let actual = render(count, width);
+                for (one, stack) in reference.iter().flatten().zip(actual.iter().flatten()) {
+                    assert!(
+                        (one - stack).abs() < 1e-7,
+                        "{count} voices at {width}: {stack} vs {one}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A wide detune separates voices over a four-second window. The pan law
+    /// changes the power of the side voices but leaves the centre voice alone.
+    #[test]
+    fn unison_law_keeps_detuned_stereo_power_flat() {
         let dir = TempDir::new("unison");
         let path = dir.join("tone.wav");
-        // Four seconds so the RMS window averages the beat between voices.
         write_tone(&path, 220.0, 176_400, 0.5);
-        let rms = |unison: u32| {
+        let rms = |unison: u32, width| {
             let mut region = region(path.clone(), 60, 60);
             region.unison = unison;
-            // A wide detune makes the voices mutually incoherent, which is
-            // the sum the normalisation is derived from.
             region.unison_detune_cents = 100.0;
-            region.unison_width = 0.0;
+            region.unison_width = width;
             let mut sampler = Sampler::from_patch(&patch_with_regions(vec![region])).unwrap();
             sampler.note_on(0, 60, 100);
             assert_eq!(sampler.voices.len() as u32, unison);
             let mut sum = 0.0;
-            let mut count = 0.0;
-            // Long enough to average the beat of a 100-cent detune.
             for _ in 0..176_400 {
                 let [left, right] = sampler.next_stereo(44_100);
                 sum += left * left + right * right;
-                count += 2.0;
             }
-            (sum / count).sqrt()
+            (sum / 352_800.).sqrt()
         };
-        let single = rms(1);
-        for count in [1, 2, 4, 8] {
-            let level = 20.0 * (rms(count) / single).log10();
+        let single = rms(1, 0.);
+        for (count, width) in [(2, 0.), (4, 0.), (8, 0.), (3, 0.5), (4, 1.), (8, 1.)] {
+            let level = 20.0 * (rms(count, width) / single).log10();
             assert!(
                 level.abs() <= 0.5,
-                "{count} voices: {level:+.2} dB from one voice"
+                "{count} voices at {width}: {level:+.2} dB from one voice"
             );
         }
     }
@@ -4887,5 +5403,48 @@ default_path=Upright Piano Samples/\n\
         ];
         let patch = patch_from_params(&params, Some(dir.0.as_path())).expect("the patch builds");
         assert_eq!(patch.regions[0].loop_mode, LoopMode::LoopPingPong);
+    }
+
+    #[test]
+    fn sfz_amp_keytrack_and_loop_crossfade_shape_playback() {
+        let dir = TempDir::new("sfz-keytrack-xfade");
+        let path = dir.join("ramp.wav");
+        write_ramp(&path, 512);
+        let sfz = format!(
+            "<region> sample={} pitch_keycenter=60 amp_keycenter=60 amp_keytrack=-0.5 loop_mode=loop_continuous loop_start=64 loop_end=256 loop_crossfade=0.001 ampeg_attack=0 ampeg_decay=0 ampeg_sustain=100",
+            path.display()
+        );
+        let patch = patch_from_sfz_text(&sfz, std::slice::from_ref(&dir.0));
+        assert!(patch.diagnostics.is_empty(), "{:?}", patch.diagnostics);
+        assert!((patch.regions[0].amp_keytrack + 0.5).abs() < 1e-6);
+        assert_eq!(patch.regions[0].amp_keycenter, 60.0);
+        assert!((patch.regions[0].loop_crossfade - 0.001).abs() < 1e-6);
+
+        let mut sampler = Sampler::from_patch(&patch).unwrap();
+        let center_out = render_note(&mut sampler, 60, 127, 400);
+        let mut sampler_hi = Sampler::from_patch(&patch).unwrap();
+        let hi_out = render_note(&mut sampler_hi, 72, 127, 400);
+        let rms = |buf: &[f32]| {
+            (buf.iter()
+                .map(|&s| f64::from(s) * f64::from(s))
+                .sum::<f64>()
+                / buf.len() as f64)
+                .sqrt()
+        };
+        let ratio = rms(&hi_out) / rms(&center_out).max(1e-9);
+        // -0.5 dB/st * 12 st = -6 dB (~0.501x linear gain).
+        assert!(
+            (ratio - 0.501).abs() < 0.08,
+            "amp_keytrack=-0.5 dB/st over +12 st should attenuate ~6 dB, got ratio {ratio}"
+        );
+        // Equal-power crossfade smooths the loop wrap boundary compared to a hard discontinuity.
+        let max_jump = center_out[100..350]
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_jump < 0.15,
+            "loop_crossfade should prevent a hard discontinuity at the wrap boundary, max_jump={max_jump}"
+        );
     }
 }

@@ -9,7 +9,7 @@ description = "Synth-level FX rack: serial, split and parallel routing over the 
 
 [dependencies]
 oc-dsp = { path = "../oc-dsp" }
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 
 [dev-dependencies]
 oc-test-support = { path = "../oc-test-support" }

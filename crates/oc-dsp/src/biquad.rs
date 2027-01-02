@@ -241,6 +241,18 @@ impl BiquadState {
         self.z1 = 0.0;
         self.z2 = 0.0;
     }
+
+    /// Flush denormal or non-finite delay elements to exact zero so silent
+    /// tails cannot stall CPU pipelines or poison feedback loops.
+    #[inline]
+    pub fn flush_denormals(&mut self) {
+        if !self.z1.is_finite() || self.z1.abs() < 1e-25 {
+            self.z1 = 0.0;
+        }
+        if !self.z2.is_finite() || self.z2.abs() < 1e-25 {
+            self.z2 = 0.0;
+        }
+    }
 }
 
 /// One channel of a biquad whose coefficients can change between samples.

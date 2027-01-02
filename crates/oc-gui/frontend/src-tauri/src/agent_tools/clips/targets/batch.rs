@@ -465,8 +465,15 @@ pub(in crate::agent_tools::clips) fn declarations(
                 let Slot::Preset(preset) = region.slot else {
                     return Err(scope());
                 };
-                let (patches, result) =
-                    preset_actions::macro_learn(document, source, preset, *macro_index, control)?;
+                let root = media.and_then(crate::commands::shared::ProjectMedia::root);
+                let (patches, result) = preset_actions::macro_learn(
+                    document,
+                    source,
+                    preset,
+                    *macro_index,
+                    control,
+                    root,
+                )?;
                 edits.extend(patches);
                 macro_results.push(result);
             }

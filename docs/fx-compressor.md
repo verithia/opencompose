@@ -33,7 +33,15 @@ x ──► 3-band crossover (120 Hz, 2.5 kHz) ──► RMS detector + static g
 - The wet signal is the sum of the three bands. `mix` is the rack's shared
   linear crossfade (`dry = 1 − mix`, `wet = mix`); the limiter is after the
   crossfade, so wet 0 is a delayed dry pass, not a bit-exact bypass.
-- The limiter delay is the module's reported latency (§5).
+- The limiter delay is the module's reported latency (§5). Native rack
+  compressors enable this limiter by default. Imported single-band
+  compressors start with it disabled and contribute zero lookahead latency.
+  You can enable it explicitly in the rack state. The synth master ceiling
+  still applies after the rack.
+- Imported compressors and multiband racks (`import_gain_range = 1`) retain
+  authored wet make-up up to +36 dB (−24..+36 dB), band trims within ±24 dB,
+  extended threshold floors down to −120 dBFS, ratios up to 1000:1, and attack
+  times up to 500 ms. Native racks keep a ±12 dB static-gain safety range.
 
 ## 2. Crossover flatness
 
@@ -66,7 +74,7 @@ level_dB = 10·log10(max(power, 1e−30))
 - **Window:** the detector is exponential, not block-based. Its memory is the
   time constant `τ`; after a step the power reaches `1 − 1/e` of the new value
   in `τ`. Attack and release are separate `τ`s, shared by all three bands.
-  Defaults: attack 10 ms, release 100 ms; the controls are 0.1–200 ms and
+  Defaults: attack 10 ms, release 100 ms; the controls cover 0.1–500 ms and
   5–2000 ms.
 - **RMS, not peak:** `power` is the stereo mean square; the reported level is
   the RMS dBFS of the band. The threshold is therefore an RMS threshold.
@@ -134,10 +142,11 @@ neutral until the compression threshold; above 0 dB the ratio applies.
 
 The limiter is a sample-peak limiter with a **2 ms lookahead** and a fixed
 **−0.3 dBFS ceiling**. Two milliseconds covers the rack's 1 ms modulation
-control tick plus the sample-accurate attack, while keeping the added PDC far
-below the delay's 62.5 ms; the ceiling matches the existing limiter's default
-and the 80 ms release is slower than the compressor's fastest release, so the
-limiter does not pump. It keeps a delayed copy of the mixed signal and a
+control tick plus the sample-accurate attack while keeping added PDC minimal;
+the ceiling matches the mixer limiter's default and the 80 ms release is slower
+than the compressor's fastest release, so the limiter does not pump. Its delay
+buffer is preallocated for rates up to 192 kHz so in-place sample-rate updates
+perform zero heap allocations. It keeps a delayed copy of the mixed signal and a
 monotonic window of the gain each recent input sample requires; the applied
 gain is the window minimum, so a delayed sample is always attenuated by at
 least what its own peak needs. The release is a one-pole toward unity with an
@@ -171,12 +180,10 @@ The module reports its limiter lookahead through the same path as the delay:
 - The built-in track renderer returns it as the track's source latency and the
   render cache passes it to the mixer's PDC.
 
-A rack with a 3000-sample delay, a 97-sample shaper and two 96-sample
-compressors reports `3000 + 97 + 2×96 = 3289` samples. A bass rack reporting
-6097 keeps the file's leading PDC silence at 6097: **the render length does not
-change** (see §7). The pluck is delayed by 2808 samples in PDC instead of 3000;
-its stem, captured before the per-track PDC delay, moves by the 192 samples the
-compressors added plus the crossover's group delay.
+A rack with a zero-latency delay, a 97-sample shaper and two 96-sample
+compressors reports `97 + 2×96 = 289` samples. Stems captured before the
+per-track PDC delay reflect the 192 samples added by the compressors plus the
+crossover's group delay.
 
 ## 9. Failure modes
 
@@ -195,10 +202,11 @@ compressors added plus the crossover's group delay.
 - **Phase, not magnitude, moves transients.** The crossover is minimum-phase;
   the band sum is flat in magnitude but not a pure delay. The pluck peak
   changes 0.39 dB with no gain reduction.
-- **The threshold is RMS.** A sine's peak is 3.01 dB above its RMS; an
-  `.ocp` author setting `threshold: -20` with a sine at −20 dBFS peak will
-  compress 3 dB earlier than the number suggests. The importer compensates only
-  for the measured single-band taper, not for hand-written patches.
+- **The threshold is RMS.** A sine at −20 dBFS peak measures −23.01 dBFS RMS
+  before detector ballistics and crossover effects. For a peak-referenced
+  threshold control, the importer subtracts 3.01 dB to obtain its nominal RMS
+  equivalent. Authored OpenSynth thresholds and explicit imported dB values
+  use RMS dBFS directly.
 - **The limiter is fixed.** 2 ms, −0.3 dBFS sample peak, 80 ms release; it is
   not true-peak and has no user ceiling or lookahead control.
 - **The module is synth-rack only.** It is not an `AudioEffect` and is not in
@@ -231,8 +239,8 @@ compressors added plus the crossover's group delay.
 
 `crates/oc-synth-import/src/foreign_preset.rs`:
 
-- `compressor_reads_the_imported_threshold` — the imported threshold includes the
-  sine crest offset.
+- `compressor_reads_preset_threshold` — the normalized threshold converts from
+  a sine peak to RMS.
 - `single_band_compressor_maps_onto_the_three_band_compander` — crossovers,
   ratio, timing, make-up, per-band gain, and one deduplicated warning.
 
@@ -243,10 +251,21 @@ compressors added plus the crossover's group delay.
 
 ## 11. What is still missing
 
-- The `multiband` synth FX type still
-  uses the older peak-linked three-band detector. Folding it onto this
-  compander would need its per-band thresholds and ratios, which the current
-  compressor palette does not expose.
+- The separate `multiband` synth FX type uses a linear-domain peak envelope
+  detector (smoothing rectified peak amplitude before taking `20·log10` to avoid
+  zero-crossing droop on high-crest high-frequency bands) and offers per-band
+  thresholds, deadbands and ratios. Imported multiband racks select 24 dB/oct
+  Linkwitz-Riley crossovers (`slope = 2`), hard knees (`band*_knee = 0`),
+  `import_gain_range = 1`, and unlinked per-band detectors. Global makeup
+  applies to the wet signal before the mix in both modules. Each multiband
+  makeup route moves one band's gain in dB, and offsets to the same band add
+  before clamping. The multiband `global_threshold` fader scales each band's
+  downward knee around the detector ceiling (`+14.2 dBFS`) across the full
+  travel, and scales upward knees downward alongside them above midpoint (`0.5`)
+  while holding upward knees at their authored thresholds below midpoint so
+  backing off threshold toward zero never lifts upward expansion above 0 dBFS.
+  Fixed settings and modulation share the same normalized fader, with midpoint
+  `0.5` preserving each band's authored knees.
 - No per-band threshold, ratio or timing, and no sidechain filter or external
   key.
 - No true-peak detection, auto release or user ceiling in the output limiter.

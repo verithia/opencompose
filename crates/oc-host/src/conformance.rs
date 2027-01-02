@@ -2646,6 +2646,7 @@ mod tests {
             default: 0.0,
             step_count: 0,
             unit: String::new(),
+            flags: 0,
         }
     }
 

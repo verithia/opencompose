@@ -5,8 +5,10 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createSignal } from "solid-js";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { OpenSynthEditor } from "../../components/OpenSynthEditor";
+import { SynthFxEditor } from "../../components/SynthFxEditor";
+import { SynthFxModEditor } from "../../components/SynthFxModEditor";
 import { i18n } from "../../stores/i18n";
-import { paramLabel, specForConcreteKey } from "../../data/synthCatalog";
+import { enumOptions, fxModParamsForType, paramLabel, specForConcreteKey } from "../../data/synthCatalog";
 import { synthOptionLabel } from "../../utils/synthOptionLabel";
 import { openDialogMock } from "../setup";
 import { uiScaleStore } from "../../stores/uiScale";
@@ -25,9 +27,10 @@ const PRESET: PresetDef = {
   effects: [],
 };
 
-function setup(refreshPreset = false, initialParams: PresetDef["params"] = []) {
+function setupWithBatch(refreshPreset = false, initialParams: PresetDef["params"] = []) {
   store.applyAiSnapshot(makeSnapshot());
   const calls: [string, string][] = [];
+  const batchCalls: [string, string | null][][] = [];
   const [preset, setPreset] = createSignal({ ...PRESET, params: initialParams });
   render(() => (
     <OpenSynthEditor
@@ -40,7 +43,25 @@ function setup(refreshPreset = false, initialParams: PresetDef["params"] = []) {
         }));
         return null;
       }}
-      setParams={async () => null}
+      setParams={async (params) => {
+        batchCalls.push(params);
+        if (refreshPreset) {
+          setPreset(current => {
+            let next = [...current.params];
+            for (const [key, raw] of params) {
+              next = next.filter(([existing]) => existing !== key);
+              if (raw === null) continue;
+              if (raw.startsWith("\"")) {
+                try { next.push([key, { String: JSON.parse(raw) }]); continue; } catch {}
+              }
+              const parsed = Number(raw);
+              next.push([key, Number.isFinite(parsed) ? { Number: parsed } : { String: raw }]);
+            }
+            return { ...current, params: next };
+          });
+        }
+        return null;
+      }}
       macroLearn={async () => ({ error: null, result: null })}
       loadPatch={async () => null}
       noteOn={async () => {}}
@@ -61,7 +82,11 @@ function setup(refreshPreset = false, initialParams: PresetDef["params"] = []) {
       }}
     />
   ));
-  return calls;
+  return { calls, batchCalls };
+}
+
+function setup(refreshPreset = false, initialParams: PresetDef["params"] = []) {
+  return setupWithBatch(refreshPreset, initialParams).calls;
 }
 
 function control(key: string): HTMLElement | null {
@@ -275,11 +300,68 @@ describe("catalog-driven synth controls", () => {
     await waitFor(() => expect(calls).toContainEqual(["osc.a.warp_var", "0.5"]));
   });
 
-  it("offers all twelve filter models", () => {
-    setup();
+  it("toggles pitch tracking independently for wavetable oscillators", async () => {
+    const calls = setup(true, [
+      ["osc.a.waveform", { Number: 4 }],
+      ["osc.c.waveform", { Number: 4 }],
+    ]);
+    const a = control("osc.a.pitch_track")!.querySelector("input")!;
+    const c = control("osc.c.pitch_track")!.querySelector("input")!;
+    expect(a.checked).toBe(true);
+    expect(c.checked).toBe(true);
+    expect(control("osc.b.pitch_track")).toBeNull();
+    fireEvent.click(a);
+    await waitFor(() => expect(calls).toEqual([["osc.a.pitch_track", "0"]]));
+    expect(a.checked).toBe(false);
+    expect(c.checked).toBe(true);
+  });
+
+  it("commits each filter output level from the catalog range", async () => {
+    const calls = setup();
     openFilterPage();
-    fireEvent.click(control("filter.model")!.querySelector("button")!);
-    expect(document.querySelectorAll('[role="option"]')).toHaveLength(12);
+    for (const key of ["filter.level_out", "filter2.level_out"]) {
+      const input = openSynthRange(control(key)!);
+      expect(input).toBeTruthy();
+      fireEvent.input(input!, { target: { value: "0.25" } });
+      fireEvent.change(input!, { target: { value: "0.25" } });
+      await waitFor(() => expect(calls).toContainEqual([key, "0.5"]));
+    }
+  });
+
+  it("selects phase filter models and previews their complementary responses", async () => {
+    const cutoff = 40 * Math.sqrt(1000);
+    const calls = setup(true, [
+      ["filter.cutoff", { Number: cutoff }],
+      ["filter2.cutoff", { Number: cutoff }],
+      ["filter.resonance", { Number: 0 }],
+      ["filter2.resonance", { Number: 0 }],
+    ]);
+    openFilterPage();
+
+    for (const [prefix, id, centerY, edgeY] of [["filter", 12, 10, 10], ["filter2", 13, 44, 40]] as const) {
+      const model = enumOptions("filterModel").find(({ value }) => value === id)!;
+      const trigger = control(`${prefix}.model`)!.querySelector("button")!;
+      fireEvent.click(trigger);
+      expect(await screen.findAllByRole("option")).toHaveLength(enumOptions("filterModel").length);
+      fireEvent.click(screen.getByRole("option", { name: model.label }));
+      await waitFor(() => expect(calls).toContainEqual([`${prefix}.model`, String(id)]));
+
+      const preview = screen.getByRole("img", {
+        name: i18n.t("synth.ui.modelFilterResponse", {
+          name: prefix === "filter2" ? i18n.t("synth.ui.secondFilter") : "",
+          model: model.label,
+        }).trim(),
+      });
+      const curve = preview.querySelector(".synth-graph-line")!;
+      const points = curve.getAttribute("d")!;
+      expect(points).toContain(`L50 ${centerY.toFixed(2)}`);
+      expect(Number(/^M0 ([\d.]+)/.exec(points)?.[1])).toBeCloseTo(edgeY, 0);
+
+      fireEvent.click(control(`${prefix}.mode`)!.querySelector("button")!);
+      fireEvent.click(await screen.findByRole("option", { name: enumOptions("filterMode")[1].label }));
+      await waitFor(() => expect(calls).toContainEqual([`${prefix}.mode`, "1"]));
+      expect(curve.getAttribute("d")).toBe(points);
+    }
   });
 });
 
@@ -376,5 +458,254 @@ describe("localized OpenSynth controls", () => {
     fireEvent.click(screen.getByRole("button", { name: "VOICE" }));
     expect(control("voice.polyphony")?.textContent).toContain("16 voices");
     expect(control("unison.voices")?.textContent).toContain("4 layers");
+  });
+
+  it("renders FX toggle controls as checkboxes and scales ms Time values", async () => {
+    const writes: [string, string | null][][] = [];
+    const preset: PresetDef = {
+      ...PRESET,
+      params: [
+        ["fx.count", { Number: 2 }],
+        ["fx.1.type", { String: "compressor" }],
+        ["fx.1.attack", { Time: 0.015 }],
+        ["fx.1.limiter", { Number: 1 }],
+        ["fx.2.type", { String: "utils" }],
+        ["fx.2.lf_mono", { Number: 0 }],
+      ],
+    };
+    render(() => (
+      <SynthFxEditor
+        preset={preset}
+        setParams={async (params) => {
+          writes.push(params);
+          return null;
+        }}
+      />
+    ));
+    const attackRange = document.querySelector(
+      '[data-param="fx.1.attack"] input[type="range"]',
+    ) as HTMLInputElement;
+    expect(Number(attackRange.value)).toBeCloseTo(15, 6);
+    const limiterToggle = document.querySelector(
+      '[data-param="fx.1.limiter"] input[type="checkbox"]',
+    ) as HTMLInputElement;
+    expect(limiterToggle.checked).toBe(true);
+    fireEvent.click(limiterToggle);
+    await waitFor(() => expect(writes).toContainEqual([["fx.1.limiter", "0"]]));
+
+    const lfMonoToggle = document.querySelector(
+      '[data-param="fx.2.lf_mono"] input[type="checkbox"]',
+    ) as HTMLInputElement;
+    expect(lfMonoToggle.checked).toBe(false);
+    fireEvent.click(lfMonoToggle);
+    await waitFor(() => expect(writes).toContainEqual([["fx.2.lf_mono", "1"]]));
+  });
+
+  it("preserves quoted ir_file string paths when reordering Conv modules", async () => {
+    const writes: [string, string | null][][] = [];
+    const preset: PresetDef = {
+      ...PRESET,
+      params: [
+        ["fx.count", { Number: 2 }],
+        ["fx.1.type", { String: "drive" }],
+        ["fx.2.type", { String: "conv" }],
+        ["fx.2.ir_file", { String: "assets/hall.wav" }],
+        ["fx.2.mix", { Number: 0.5 }],
+      ],
+    };
+    render(() => (
+      <SynthFxEditor
+        preset={preset}
+        setParams={async (params) => {
+          writes.push(params);
+          return null;
+        }}
+      />
+    ));
+    const moveUpButtons = screen.getAllByRole("button", { name: "Move effect up" });
+    fireEvent.click(moveUpButtons[1]);
+    await waitFor(() => expect(writes.length).toBeGreaterThan(0));
+    expect(writes[0]).toContainEqual(["fx.1.ir_file", "\"assets/hall.wav\""]);
+  });
+
+  it("browses and clears Conv impulse response files in SynthFxEditor", async () => {
+    const writes: [string, string | null][][] = [];
+    const [preset, setPreset] = createSignal<PresetDef>({
+      ...PRESET,
+      params: [
+        ["fx.count", { Number: 1 }],
+        ["fx.1.type", { String: "conv" }],
+      ],
+    });
+    render(() => (
+      <SynthFxEditor
+        preset={preset()}
+        setParams={async (params) => {
+          writes.push(params);
+          setPreset((current) => {
+            let next = [...current.params];
+            for (const [key, raw] of params) {
+              next = next.filter(([existing]) => existing !== key);
+              if (raw !== null) next.push([key, { String: JSON.parse(raw) }]);
+            }
+            return { ...current, params: next };
+          });
+          return null;
+        }}
+      />
+    ));
+    expect(screen.getByText("Built-in impulse")).toBeVisible();
+    openDialogMock.mockResolvedValueOnce("/irs/hall_plate.wav");
+    fireEvent.click(screen.getByRole("button", { name: "Conv · Impulse response file" }));
+    await waitFor(() => expect(writes).toContainEqual([["fx.1.ir_file", "\"/irs/hall_plate.wav\""]]));
+    expect(screen.getByText("hall_plate.wav")).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear impulse response" }));
+    await waitFor(() => expect(writes).toContainEqual([["fx.1.ir_file", null]]));
+    expect(screen.getByText("Built-in impulse")).toBeVisible();
+  });
+
+  it("renders Granular and Spectral oscillator modes with sample pickers and per-osc wavetable pickers", async () => {
+    const { calls, batchCalls } = setupWithBatch(true, [
+      ["osc.a.waveform", { Number: 4 }],
+      ["osc.b.waveform", { Number: 5 }],
+      ["osc.c.waveform", { Number: 6 }],
+    ]);
+
+    expect(control("osc.b.granular.sample")).toBeTruthy();
+    expect(control("osc.b.granular.density")).toBeTruthy();
+    expect(control("osc.b.granular.grain_length")).toBeTruthy();
+    expect(control("osc.b.granular.random_offset")).toBeTruthy();
+    expect(control("osc.c.spectral.sample")).toBeTruthy();
+    expect(control("osc.c.spectral.warp")).toBeTruthy();
+    expect(control("osc.c.spectral.morph")).toBeTruthy();
+    expect(control("osc.c.spectral.phase_lock")).toBeTruthy();
+
+    openDialogMock.mockResolvedValueOnce("/samples/choir.wav");
+    fireEvent.click(within(control("osc.b.granular.sample")!).getByRole("button", { name: "Load sample" }));
+    await waitFor(() =>
+      expect(batchCalls).toContainEqual([["osc.b.granular.sample", "\"/samples/choir.wav\""]]),
+    );
+    expect(within(control("osc.b.granular.sample")!).getByText("choir.wav")).toBeVisible();
+    fireEvent.click(within(control("osc.b.granular.sample")!).getByRole("button", { name: "Clear sample file" }));
+    await waitFor(() =>
+      expect(batchCalls).toContainEqual([["osc.b.granular.sample", null]]),
+    );
+
+    openDialogMock.mockResolvedValueOnce("/samples/cello.flac");
+    fireEvent.click(within(control("osc.c.spectral.sample")!).getByRole("button", { name: "Load sample" }));
+    await waitFor(() =>
+      expect(batchCalls).toContainEqual([["osc.c.spectral.sample", "\"/samples/cello.flac\""]]),
+    );
+
+    // Switch Osc B to Wavetable and load an independent wavetable file.
+    fireEvent.click(control("osc.b.waveform")!.querySelector("button")!);
+    fireEvent.click(await screen.findByRole("option", { name: "Wavetable" }));
+    await waitFor(() => expect(calls).toContainEqual(["osc.b.waveform", "4"]));
+    openDialogMock.mockResolvedValueOnce("/tables/glass.wav");
+    fireEvent.click(within(control("osc.b.wavetable_file")!).getByRole("button", { name: "Load wavetable" }));
+    await waitFor(() => expect(batchCalls).toContainEqual([
+      ["osc.b.wavetable_file", "\"/tables/glass.wav\""],
+      ["osc.b.waveform", "4"],
+    ]));
+  });
+
+  it("shows filter variation for catalog-supported models, Reverse serial routing, and noise color", async () => {
+    const calls = setup(true, [
+      ["filter.model", { Number: 0 }], // SVF supports variation
+      ["filter2.model", { Number: 12 }], // Phaser does not support variation
+    ]);
+    openFilterPage();
+    expect(control("filter.variation")).not.toBeNull();
+    expect(control("filter2.variation")).toBeNull();
+
+    // Switch Filter 2 to Scream (27), which supports variation.
+    fireEvent.click(control("filter2.model")!.querySelector("button")!);
+    fireEvent.click(await screen.findByRole("option", { name: "Scream" }));
+    await waitFor(() => expect(calls).toContainEqual(["filter2.model", "27"]));
+    expect(control("filter2.variation")).not.toBeNull();
+
+    // Select Reverse serial routing (2).
+    fireEvent.click(control("filter.routing")!.querySelector("button")!);
+    fireEvent.click(await screen.findByRole("option", { name: "Reverse serial" }));
+    await waitFor(() => expect(calls).toContainEqual(["filter.routing", "2"]));
+
+    // Check Noise color and Sub shape on AMP page.
+    const ampTab = Array.from(document.querySelectorAll(".synth-subtabs button"))
+      .find((button) => button.textContent === i18n.t("synth.ui.ampTab").toUpperCase())!;
+    fireEvent.click(ampTab);
+    expect(control("noise.color")).not.toBeNull();
+    expect(control("sub.waveform")).not.toBeNull();
+  });
+
+  it("adds, filters, updates, localizes, and removes FX modulation routes in SynthFxModEditor", async () => {
+    const writes: [string, string | null][][] = [];
+    const [preset, setPreset] = createSignal<PresetDef>({
+      ...PRESET,
+      params: [
+        ["fx.count", { Number: 2 }],
+        ["fx.1.type", { String: "distortion" }],
+        ["fx.2.type", { String: "reverb" }],
+      ],
+    });
+    render(() => (
+      <SynthFxModEditor
+        preset={preset()}
+        setParams={async (params) => {
+          writes.push(params);
+          setPreset((current) => {
+            let next = [...current.params];
+            for (const [key, raw] of params) {
+              next = next.filter(([existing]) => existing !== key);
+              if (raw !== null) next.push([key, { Number: Number(raw) }]);
+            }
+            return { ...current, params: next };
+          });
+          return null;
+        }}
+      />
+    ));
+
+    // Add route: targets first FX slot (Distortion, fx_index 0).
+    fireEvent.click(screen.getByRole("button", { name: "+ Add FX route" }));
+    await waitFor(() => expect(writes.length).toBe(1));
+    expect(writes[0]).toContainEqual(["fxmod.1.fx_index", "0"]);
+    expect(writes[0]).toContainEqual(["fxmod.1.amount", "0.5"]);
+
+    // Parameter dropdown only lists parameters supported by Distortion.
+    const paramTrigger = document.querySelector('[data-param="fxmod.1.parameter"] button')!;
+    fireEvent.click(paramTrigger);
+    const distOptions = await screen.findAllByRole("option");
+    expect(distOptions).toHaveLength(fxModParamsForType("distortion").length);
+    fireEvent.click(screen.getByRole("option", { name: "Drive" }));
+    await waitFor(() => expect(writes.at(-1)).toEqual([["fxmod.1.parameter", "5"]]));
+
+    // Drive parameter in Chinese must be "驱动量", not the Drive processor name "过载失真".
+    i18n.setLocale("zh-Hans");
+    expect(paramTrigger.textContent).toContain("驱动量");
+    expect(paramTrigger.textContent).not.toContain("过载失真");
+    i18n.setLocale("en");
+
+    // Switching target FX to Reverb (index 1) atomically replaces Drive (5) with Reverb's first valid param (0 = Mix).
+    const fxTrigger = document.querySelector('[data-param="fxmod.1.fx_index"] button')!;
+    fireEvent.click(fxTrigger);
+    fireEvent.click(await screen.findByRole("option", { name: "02 · Reverb" }));
+    await waitFor(() => expect(writes.at(-1)).toEqual([
+      ["fxmod.1.fx_index", "1"],
+      ["fxmod.1.parameter", String(fxModParamsForType("reverb")[0])],
+    ]));
+
+    // Toggle bipolar and remove route cleanly.
+    fireEvent.click(document.querySelector('[data-param="fxmod.1.bipolar"] input')!);
+    await waitFor(() => expect(writes.at(-1)).toEqual([["fxmod.1.bipolar", "1"]]));
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove FX route 1" }));
+    await waitFor(() => expect(writes.at(-1)).toEqual([
+      ["fxmod.1.source", null],
+      ["fxmod.1.fx_index", null],
+      ["fxmod.1.parameter", null],
+      ["fxmod.1.amount", null],
+      ["fxmod.1.bipolar", null],
+    ]));
   });
 });

@@ -13,12 +13,14 @@ use oc_dsl::ast;
 use oc_engine::dsp::schema::{DeviceSchema, find_device};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tauri::State;
+use tauri::Manager;
 
 use crate::commands::set_effect_params_inner;
-use crate::commands::shared::{ProjectSnapshot, snapshot};
+use crate::commands::shared::{ProjectSnapshot, run_blocking, snapshot};
 use crate::private_fs::{config_dir, write_atomic};
-use crate::state::{AppState, AppStateInner};
+use crate::state::AppState;
+#[cfg(test)]
+use crate::state::AppStateInner;
 
 /// The only schema version this module reads or writes.
 pub const SCHEMA: &str = "opencompose.device_presets.v1";
@@ -401,6 +403,7 @@ fn device_name(id: &str) -> String {
 }
 
 /// Apply one preset to a chain entry as a single undoable edit.
+#[cfg(test)]
 pub(crate) fn apply_with(
     inner: &mut AppStateInner,
     path: &Path,
@@ -502,6 +505,7 @@ pub(crate) fn list_value(path: &Path, device: Option<&str>) -> Result<Value, Str
 }
 
 /// The agent apply: the command's own path, so the refusal sentences match.
+/// Reads and validates the device preset file before acquiring `AppState`.
 pub(crate) fn apply_to(
     state: &AppState,
     id: &str,
@@ -509,8 +513,9 @@ pub(crate) fn apply_to(
     effect_index: usize,
     device: &str,
 ) -> Result<ProjectSnapshot, String> {
+    let params = resolve_preset_params(id, device)?;
     let mut inner = state.lock_inner();
-    apply_with(&mut inner, &user_path(), id, target, effect_index, device)?;
+    set_effect_params_inner(&mut inner, target, effect_index, &params)?;
     Ok(snapshot(&inner))
 }
 
@@ -524,45 +529,52 @@ fn value_to_string(value: &Value) -> String {
     }
 }
 
-/// List user device presets.
+/// List user device presets off the main thread.
 #[tauri::command]
-pub fn device_presets() -> Result<PresetListing, String> {
-    list(&user_path())
+pub async fn device_presets() -> Result<PresetListing, String> {
+    run_blocking(|| list(&user_path())).await
 }
 
-/// Save a device preset.
+/// Save a device preset off the main thread.
 #[tauri::command]
-pub fn save_device_preset(
+pub async fn save_device_preset(
     device: String,
     name: String,
     params: BTreeMap<String, Value>,
     replace: Option<bool>,
 ) -> Result<PresetListing, String> {
-    save(
-        &user_path(),
-        &device,
-        &name,
-        &params,
-        replace.unwrap_or(false),
-    )
+    run_blocking(move || {
+        save(
+            &user_path(),
+            &device,
+            &name,
+            &params,
+            replace.unwrap_or(false),
+        )
+    })
+    .await
 }
 
-/// Delete a device preset.
+/// Delete a device preset off the main thread.
 #[tauri::command]
-pub fn delete_device_preset(id: String) -> Result<PresetListing, String> {
-    delete(&user_path(), &id)
+pub async fn delete_device_preset(id: String) -> Result<PresetListing, String> {
+    run_blocking(move || delete(&user_path(), &id)).await
 }
 
 crate::commands::score_ipc::score_command! {[]
-/// Apply a device preset to an effect slot.
-pub fn apply_device_preset(
+/// Apply a device preset to an effect slot off the main thread.
+pub async fn apply_device_preset(
     id: String,
     target: String,
     effect_index: usize,
     device: String,
-    state: State<AppState>,
+    app: tauri::AppHandle,
 ) -> Result<ProjectSnapshot, String> {
-    apply_to(&state, &id, &target, effect_index, &device)
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        apply_to(&state, &id, &target, effect_index, &device)
+    })
+    .await
 }
 }
 

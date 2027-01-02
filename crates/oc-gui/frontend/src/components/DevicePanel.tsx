@@ -1,5 +1,5 @@
 import { createParameterGesture } from "../utils/parameterGesture";
-import { withParameterTarget, type ParameterRequestOwner } from "../stores/parameterAdmission";
+import type { ParameterRequestOwner } from "../stores/parameterAdmission";
 /**
  * Generic, schema-driven device panel with special EQ, dynamics, and time
  * views layered on top. Every edit goes through the shared effect-param store.
@@ -354,7 +354,9 @@ function DevicePresetRow(props: {
     setFailure(null);
     try {
       const snap = await store.applyDevicePreset(id, props.target, props.index, deviceId());
-      const effect = ownerEffects(snap.project, props.target)?.[props.index];
+      const effect = store.authored()
+        ? props.effect
+        : ownerEffects(snap.project, props.target)?.[props.index];
       setApplied(effect ? paramKey(effect.params) : null);
       setSelected(id);
     } catch (error) {
@@ -553,14 +555,19 @@ function ParamControl(props: {
   let disposed = false;
 
   function captureTarget(): ParameterRequestOwner {
-    const ownsDocument = store.parameterRequestOwner();
     const target = props.target;
     const index = props.index;
     const parameter = props.param.id;
     const type = JSON.stringify(props.effect.effect_type);
-    return withParameterTarget(ownsDocument, () => !disposed && props.target === target && props.index === index
-      && props.param.id === parameter && JSON.stringify(props.effect.effect_type) === type);
+    const sameTarget = () => !disposed && props.target === target && props.index === index
+      && props.param.id === parameter && JSON.stringify(props.effect.effect_type) === type;
+    return store.effectRequestOwner(sameTarget);
   }
+  createEffect(on(
+    () => [props.target, props.index, props.param.id, JSON.stringify(props.effect.effect_type), store.documentIdentity().generation],
+    () => setDraft(null),
+    { defer: true },
+  ));
 
   /** Bar numerator a sampled quarter is read against. */
   const writeNumerator = () => Math.max(1, store.project.properties.time_signature.numerator);
@@ -570,6 +577,7 @@ function ParamControl(props: {
 
   /** The write surface for this control; null when it has no automation lane. */
   const writeSurface = (): AutomationWriteSurface | null => {
+    if (store.authored()) return null;
     const target = writeTarget();
     if (!target.available) return null;
     const param = props.param;
@@ -601,7 +609,7 @@ function ParamControl(props: {
    * ordinary edit and shows the device schema's reason instead.
    */
   function captureWrite(owns = captureTarget()): () => OwnedWrite | null {
-    const armed = automationWriteArmed();
+    const armed = !store.authored() && automationWriteArmed();
     const surface = armed ? writeSurface() : null;
     const target = armed && !surface ? writeTarget() : null;
     return () => {
@@ -637,6 +645,7 @@ function ParamControl(props: {
 
   /** The lane on this owner that drives this parameter, if one targets it. */
   const lane = (): string | null => {
+    if (store.authored()) return null;
     const address = `fx${props.index + 1}`;
     const type = canonicalDeviceId(props.device.id).replaceAll("-", "_");
     const found = ownerAutomationLanes(store.project, props.target).find((entry) => {
@@ -685,7 +694,7 @@ function ParamControl(props: {
     if (!isCurrent()) return;
     const clamped = clampParam(props.param, next);
     setDraft(clamped);
-    if (!ordinary && automationWriteArmed()) {
+    if (!ordinary && !store.authored() && automationWriteArmed()) {
       const surface = writeSurface();
       const handle = surface ? openAutomationWrite(surface) : null;
       if (handle) {
@@ -759,6 +768,15 @@ function ParamControl(props: {
 
   let latestTouch: object | null = null;
   function captureTouch(initial: number, owns: ParameterRequestOwner): () => TouchSession {
+    if (store.authored()) {
+      return () => ({
+        accepted: Promise.resolve(false),
+        update() {},
+        end() {},
+        isEngaged: () => false,
+        onRetired() {},
+      });
+    }
     const target = props.target;
     const index = props.index;
     const parameter = props.param.id;
@@ -1474,9 +1492,10 @@ function TimeViz(props: {
     const type = JSON.stringify(props.effect.effect_type);
     const device = props.device.id;
     const definition = findParam(props.device, "mix");
-    const owner = withParameterTarget(store.parameterRequestOwner(), () => !disposed
+    const sameMixTarget = () => !disposed
       && props.target === target && props.index === index && props.device.id === device
-      && JSON.stringify(props.effect.effect_type) === type);
+      && JSON.stringify(props.effect.effect_type) === type;
+    const owner = store.effectRequestOwner(sameMixTarget);
     latestMixOwner = owner;
     return (next: number) => {
       if (!definition || !owner()) {
@@ -1497,6 +1516,11 @@ function TimeViz(props: {
     quarter: () => store.transport().position_beats,
   });
   onCleanup(() => { disposed = true; mixGesture.dispose(); });
+  createEffect(on(
+    () => [props.target, props.index, props.device.id, JSON.stringify(props.effect.effect_type), store.documentIdentity().generation],
+    () => setMixDraft(null),
+    { defer: true },
+  ));
   const mixKeyDown = (event: KeyboardEvent) => {
     if (event.key === "Escape") { mixGesture.interrupt(); return; }
     const current = shownMix();

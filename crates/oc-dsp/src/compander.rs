@@ -22,18 +22,23 @@ const LIMITER_RELEASE_MS: f64 = 80.0;
 /// Sine crest factor: a sine's peak-equivalent level is its RMS level + 3.01 dB.
 pub const SINE_CREST_DB: f64 = 3.010_299_956_639_812;
 
-const MIN_THRESHOLD_DB: f64 = -60.0;
+/// Minimum supported RMS threshold, in dBFS.
+pub const MIN_THRESHOLD_DB: f64 = -60.0;
+/// Extended synth-rack RMS threshold floor for high-depth imported dynamics.
+pub const SYNTH_MIN_THRESHOLD_DB: f64 = -120.0;
 const MAX_THRESHOLD_DB: f64 = 20.0;
 const MIN_RATIO: f64 = 1.0;
 const MAX_RATIO: f64 = 1_000.0;
 const MIN_ATTACK_MS: f64 = 0.1;
-const MAX_ATTACK_MS: f64 = 200.0;
+const MAX_ATTACK_MS: f64 = 500.0;
 const MIN_RELEASE_MS: f64 = 5.0;
 const MAX_RELEASE_MS: f64 = 2_000.0;
 const MIN_BAND_GAIN_DB: f64 = -24.0;
 const MAX_BAND_GAIN_DB: f64 = 24.0;
 const MIN_MAKEUP_DB: f64 = -24.0;
 const MAX_MAKEUP_DB: f64 = 24.0;
+/// Extended synth-rack makeup ceiling for high-depth imported dynamics.
+pub const SYNTH_MAX_MAKEUP_DB: f64 = 36.0;
 /// Deepest attenuation a band may apply.
 const MAX_COMPRESSION_DB: f64 = 60.0;
 /// Largest boost the below-threshold expansion may apply.
@@ -122,9 +127,11 @@ fn time_coefficient(ms: f64, sample_rate: f64) -> f64 {
 }
 
 /// Lookahead limiter: delayed signal plus a monotonic window of required gains.
+/// Buffers are sized once for 192 kHz so sample-rate changes never allocate.
 struct LookaheadLimiter {
     delay_left: Vec<f64>,
     delay_right: Vec<f64>,
+    active_length: usize,
     position: usize,
     frame: u64,
     window: std::collections::VecDeque<(u64, f64)>,
@@ -135,17 +142,26 @@ struct LookaheadLimiter {
 
 impl LookaheadLimiter {
     fn new(sample_rate: u32) -> Self {
-        let length = lookahead_samples(sample_rate as f64);
+        let max_len = lookahead_samples(192_000.0).max(1);
+        let active_length = lookahead_samples(sample_rate as f64).clamp(1, max_len);
         Self {
-            delay_left: vec![0.0; length.max(1)],
-            delay_right: vec![0.0; length.max(1)],
+            delay_left: vec![0.0; max_len],
+            delay_right: vec![0.0; max_len],
+            active_length,
             position: 0,
             frame: 0,
-            window: std::collections::VecDeque::with_capacity(length + 1),
+            window: std::collections::VecDeque::with_capacity(max_len + 1),
             gain: 1.0,
             release_coefficient: time_coefficient(LIMITER_RELEASE_MS, sample_rate as f64),
             ceiling: db_to_linear(LIMITER_CEILING_DB),
         }
+    }
+
+    fn set_sample_rate_rt(&mut self, sample_rate: u32) {
+        let rate = sample_rate.max(8_000) as f64;
+        self.active_length = lookahead_samples(rate).clamp(1, self.delay_left.len());
+        self.release_coefficient = time_coefficient(LIMITER_RELEASE_MS, rate);
+        self.reset();
     }
 
     fn reset(&mut self) {
@@ -158,7 +174,7 @@ impl LookaheadLimiter {
     }
 
     fn process(&mut self, left: f64, right: f64) -> (f64, f64) {
-        let length = self.delay_left.len();
+        let length = self.active_length;
         if length == 0 {
             return (left, right);
         }
@@ -323,6 +339,50 @@ impl Compander {
         }
     }
 
+    /// Update the compander sample rate in place without heap allocations.
+    pub fn set_sample_rate_rt(&mut self, sample_rate: u32) {
+        let sr = sample_rate.max(8_000);
+        if self.sample_rate == sr {
+            return;
+        }
+        self.sample_rate = sr;
+        self.crossover.set_sample_rate_rt(sr);
+        for band in &mut self.bands {
+            band.update_times(sr);
+        }
+        self.limiter.set_sample_rate_rt(sr);
+    }
+
+    /// Set the downward RMS threshold using the extended synth-rack floor (`-120 dBFS`).
+    pub fn set_synth_threshold_db(&mut self, value: f64) {
+        if !value.is_finite() {
+            return;
+        }
+        let threshold = value.clamp(SYNTH_MIN_THRESHOLD_DB, MAX_THRESHOLD_DB);
+        self.set_all_bands(|band| {
+            band.threshold_db = threshold;
+            band.threshold_below_db = band.threshold_below_db.min(threshold);
+        });
+    }
+
+    /// Set the upward RMS threshold using the extended synth-rack floor (`-120 dBFS`).
+    pub fn set_synth_threshold_below_db(&mut self, value: f64) {
+        if !value.is_finite() {
+            return;
+        }
+        let threshold = value.clamp(SYNTH_MIN_THRESHOLD_DB, MAX_THRESHOLD_DB);
+        self.set_all_bands(|band| {
+            band.threshold_below_db = threshold.min(band.threshold_db);
+        });
+    }
+
+    /// Set wet makeup gain using the extended synth-rack ceiling (`+36 dB`).
+    pub fn set_synth_makeup_db(&mut self, value: f64) {
+        if value.is_finite() {
+            self.makeup_db = value.clamp(MIN_MAKEUP_DB, SYNTH_MAX_MAKEUP_DB);
+        }
+    }
+
     /// Process one stereo frame. Never allocates.
     pub fn process_frame(&mut self, left: f64, right: f64) -> (f64, f64) {
         let split = self.crossover.process_frame(left, right);
@@ -363,7 +423,7 @@ impl Compander {
     /// Module latency in samples: the limiter's lookahead when it is enabled.
     pub fn latency_samples(&self) -> usize {
         if self.limiter_enabled {
-            self.limiter.delay_left.len()
+            self.limiter.active_length
         } else {
             0
         }

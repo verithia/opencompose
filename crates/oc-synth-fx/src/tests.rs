@@ -2,6 +2,37 @@ use super::*;
 use std::f64::consts::SQRT_2;
 
 #[test]
+fn filter_drive_is_live_and_leaves_legacy_and_dry_signals_unchanged() {
+    let mut filter = SynthFx::new(SynthFxType::Filter);
+    assert_eq!(filter.param("drive"), Some(0.0));
+    filter.set_param("cutoff", 12_000.0);
+    let mut legacy = filter.clone();
+    legacy.params.retain(|(name, _)| name != "drive");
+    let mut chain = SynthFxChain::new();
+    chain.sync_from_patch(std::slice::from_ref(&filter));
+    let mut legacy_chain = SynthFxChain::new();
+    legacy_chain.sync_from_patch(&[legacy]);
+
+    let input = (0.15, -0.15);
+    let render = |chain: &mut SynthFxChain| chain.process(input.0, input.1, 48_000.0);
+    assert_eq!(render(&mut chain), render(&mut legacy_chain));
+
+    assert!(SynthFxChain::supports_live_parameter(
+        SynthFxType::Filter,
+        "drive"
+    ));
+    chain.set_module_param(0, "drive", 0.8);
+    let driven = render(&mut chain);
+    let linear = render(&mut legacy_chain);
+    assert!(driven[0] > linear[0]);
+    assert_eq!(driven[0], -driven[1]);
+    chain.set_module_param(0, "mix", 0.0);
+    assert_eq!(render(&mut chain), [input.0, input.1]);
+    chain.reset_modulation();
+    assert_eq!(chain.module_value(0, "drive"), Some(0.0));
+}
+
+#[test]
 fn compressor_reports_its_lookahead_latency() {
     let latency = lookahead_samples(48_000.0);
     assert_eq!(latency, 96);
@@ -151,17 +182,19 @@ fn delay_time_matches_seconds_from_the_editor_through_the_wet_tap() {
     fx.set_param("mix", 1.0);
     fx.set_param("feedback", 0.0);
     for rate in [44_100.0, 48_000.0, 96_000.0, 192_000.0] {
-        for seconds in [0.25, MIN_DELAY_SECONDS, MAX_DELAY_SECONDS] {
+        for seconds in [
+            0.25,
+            (MIN_DELAY_SECONDS * rate).ceil() / rate,
+            MAX_DELAY_SECONDS,
+        ] {
             fx.set_param("time", seconds);
             let module = FxModule::from_patch(&fx, 0);
             let mut state = DelayState::new();
             state.prepare(rate);
-            let latency = (0.0625 * rate).round() as usize;
-            assert_eq!(state.latency, latency);
-            let arrival = latency + (seconds * rate).round() as usize;
+            let arrival = (seconds * rate).round() as usize;
             for frame in 0..=arrival {
                 let input = if frame == 0 { 1.0 } else { 0.0 };
-                let (left, right) = state.process(input, -input, &module.values, rate);
+                let (left, right) = state.process(input, -input, &module, rate);
                 let expected = if frame == arrival { 1.0 } else { 0.0 };
                 assert!(
                     (left - expected).abs() < 1e-9 && (right + expected).abs() < 1e-9,
@@ -172,6 +205,87 @@ fn delay_time_matches_seconds_from_the_editor_through_the_wet_tap() {
     }
     assert_eq!(delay_time_seconds(0.0), MIN_DELAY_SECONDS);
     assert_eq!(delay_time_seconds(2.0), MAX_DELAY_SECONDS);
+}
+
+#[test]
+fn stereo_delay_repeats_at_the_tap_period_after_one_alignment() {
+    let rate = 8_000.0;
+    let latency = delay_latency_samples(rate);
+    let left = 320;
+    let right = 560;
+    let feedback = 0.5;
+    for ping_pong in [false, true] {
+        let mut fx = SynthFx::new(SynthFxType::Delay);
+        fx.set_param("time", left as f64 / rate);
+        fx.set_param("time_right", right as f64 / rate);
+        fx.set_param("mix", 1.0);
+        fx.set_param("tone", 1.0);
+        fx.set_param("feedback", feedback);
+        fx.set_param("ping_pong", f64::from(ping_pong));
+        let period = if ping_pong { left + right } else { right };
+        let duration = latency + period * (1 + decay_repeats(feedback));
+        assert_eq!(
+            fx_rack_drain_samples(std::slice::from_ref(&fx), rate),
+            duration
+        );
+        let mut rack = SynthFxChain::new();
+        rack.sync_from_patch(&[fx]);
+        rack.prepare_live(rate);
+        assert_eq!(rack.latency_samples(), latency);
+        let mut peaks = [Vec::with_capacity(8), Vec::with_capacity(8)];
+        let allocations = crate::test_alloc::operations(|| {
+            for frame in 0..latency + 2 * (left + right) + 4 {
+                let input = f64::from(frame == 0);
+                let output = rack.process(input, input, rate);
+                for (channel, events) in output.into_iter().zip(&mut peaks) {
+                    if channel.abs() > 0.1 {
+                        events.push((frame, channel));
+                    }
+                }
+            }
+        });
+        assert_eq!(allocations, 0);
+        let expected = if ping_pong {
+            [[left, 2 * left + right], [left + right, 2 * (left + right)]]
+        } else {
+            [[left, 2 * left], [right, 2 * right]]
+        };
+        for (events, times) in peaks.into_iter().zip(expected) {
+            assert_eq!(events[0], (latency + times[0], 1.0));
+            assert_eq!(events[1].0, latency + times[1]);
+            assert!(events[1].1 > 0.45 && events[1].1 < 0.51);
+        }
+    }
+}
+
+#[test]
+fn tempo_delay_reuses_its_line_and_reports_a_conservative_tail() {
+    let rate = 48_000.0;
+    let mut delay = SynthFx::new(SynthFxType::Delay);
+    delay.set_param("quarters", 2.0);
+    delay.set_param("mix", 1.0);
+    delay.set_param("feedback", 0.0);
+    let mut rack = SynthFxChain::new();
+    rack.sync_from_patch(std::slice::from_ref(&delay));
+    let latency = rack.latency_samples();
+    let drain = fx_rack_drain_samples(&[delay], rate);
+
+    rack.process(1.0, -1.0, rate);
+    for _ in 1..100 {
+        rack.process(0.0, 0.0, rate);
+    }
+    let previous = rack.tail_samples;
+    assert_eq!(crate::test_alloc::operations(|| rack.set_tempo(240.0)), 0);
+    assert_eq!(rack.latency_samples(), latency);
+    assert!(rack.tail_samples < previous);
+    assert!(previous as usize <= drain);
+
+    let arrival = latency + (0.5 * rate) as usize;
+    for frame in 100..=arrival {
+        let expected = f64::from(u8::from(frame == arrival));
+        let [left, right] = rack.process(0.0, 0.0, rate);
+        assert!((left - expected).abs() < 1e-9 && (right + expected).abs() < 1e-9);
+    }
 }
 
 #[test]
@@ -261,9 +375,9 @@ fn delay_feedback_is_linear_in_the_control() {
 }
 
 #[test]
-fn delay_reports_its_latency_and_delays_the_dry_path() {
+fn delay_reports_zero_latency_and_passes_the_dry_path_immediately() {
     let latency = delay_latency_samples(48_000.0);
-    assert_eq!(latency, 3_000);
+    assert_eq!(latency, 0);
     let run = |mix: f64| {
         let mut chain = SynthFxChain::new();
         let mut fx = SynthFx::new(SynthFxType::Delay);
@@ -271,23 +385,21 @@ fn delay_reports_its_latency_and_delays_the_dry_path() {
         fx.set_param("feedback", 0.0);
         fx.set_param("mix", mix);
         chain.sync_from_patch(&[fx]);
-        assert_eq!(chain.latency_samples(), latency);
+        assert_eq!(chain.latency_samples(), 0);
         let mut output = Vec::new();
-        for index in 0..(latency + 24_000 + 8) {
+        for index in 0..(24_000 + 8) {
             let input = if index == 0 { 1.0 } else { 0.0 };
             output.push(chain.process(input, input, 48_000.0)[0]);
         }
         output
     };
     let bypass = run(0.0);
-    assert!(bypass[..latency].iter().all(|sample| *sample == 0.0));
-    assert_eq!(bypass[latency], 1.0);
+    assert_eq!(bypass[0], 1.0);
     let half = run(0.5);
     let dry_gain = (1.0 - 0.5f64.powi(3)).sqrt();
     let wet_gain = 0.5f64.sqrt();
-    assert!((half[latency] - dry_gain).abs() < 1e-9);
-    assert!(half[..latency].iter().all(|sample| *sample == 0.0));
-    assert!((half[latency + 24_000] - wet_gain).abs() < 1e-9);
+    assert!((half[0] - dry_gain).abs() < 1e-9);
+    assert!((half[24_000] - wet_gain).abs() < 1e-9);
 }
 
 #[test]
@@ -1066,13 +1178,13 @@ fn delay_full_wet_is_level_neutral() {
 #[test]
 fn chorus_wet_response_matches_the_measured_staging() {
     let (dry, _) = chorus_probe(0.0);
-    // Expected gain staging: +2.9 / +1.5 / -0.5 dB at 25 / 50 / 75 %.
-    for (mix, expected) in [(0.25, 2.9), (0.5, 1.5), (0.75, -0.5), (1.0, 0.0)] {
+    // Equal-power quarter-sine crossfade stays near unity loudness across mix.
+    for mix in [0.25, 0.5, 0.75, 1.0] {
         let (rms, _) = chorus_probe(mix);
         let gain = 20.0 * (rms / dry).log10();
         assert!(
-            (gain - expected).abs() < 0.9,
-            "mix {mix}: {gain:.2} dB vs {expected} dB"
+            gain.abs() < 1.5,
+            "mix {mix}: equal-power gain {gain:+.2} dB should stay near 0 dB"
         );
     }
     // The dual voice keeps the 50 % sum from notching; a single tap drops
@@ -1305,6 +1417,9 @@ fn level_out_scales_the_whole_module_output() {
 #[test]
 fn omitted_params_use_the_module_defaults() {
     let fx = SynthFx {
+        impulse: None,
+        filter_cutoff: Default::default(),
+        filter_slope: None,
         fx_type: SynthFxType::Eq3,
         enabled: true,
         params: Vec::new(),
@@ -1329,6 +1444,51 @@ fn compressor_makeup_stays_in_decibels() {
     }
     assert!((last.0 - 0.1995).abs() < 1e-3);
     assert!((last.1 + 0.1995).abs() < 1e-3);
+}
+
+#[test]
+fn dynamics_preserve_native_and_imported_gain_ranges() {
+    let fx_type = SynthFxType::Compressor;
+    assert!(!SynthFxChain::supports_live_parameter(
+        fx_type,
+        "import_gain_range"
+    ));
+    let mut fx = SynthFx::new(fx_type);
+    fx.set_param("ratio", 1.0);
+    fx.set_param("limiter", 0.0);
+    fx.set_param("mix", 1.0);
+    let mut chain = SynthFxChain::new();
+    let mut measure = |fx: &SynthFx| {
+        chain.sync_from_patch(std::slice::from_ref(fx));
+        chain.reset();
+        let mut last = [0.0; 2];
+        let operations = crate::test_alloc::operations(|| {
+            for _ in 0..4_800 {
+                last = chain.process(0.01, -0.01, 48_000.0);
+            }
+        });
+        assert_eq!(operations, 0);
+        last[0]
+    };
+    let reference = measure(&fx);
+
+    fx.set_param("makeup", 42.0);
+    let native_db = 20.0 * (measure(&fx) / reference).log10();
+    assert!((native_db - 12.0).abs() < 1e-4);
+    fx.set_param("import_gain_range", 1.0);
+    let imported_db = 20.0 * (measure(&fx) / reference).log10();
+    assert!((imported_db - 36.0).abs() < 1e-4);
+    fx.set_param("makeup", 30.0);
+    let imported_mid_db = 20.0 * (measure(&fx) / reference).log10();
+    assert!((imported_mid_db - 30.0).abs() < 1e-4);
+
+    fx.set_param("makeup", 0.0);
+    fx.set_param("band1_gain", -19.5);
+    let imported_db = 20.0 * (measure(&fx) / reference).log10();
+    assert!((imported_db + 19.5).abs() < 1e-4);
+    fx.set_param("import_gain_range", 0.0);
+    let native_db = 20.0 * (measure(&fx) / reference).log10();
+    assert!((native_db + 12.0).abs() < 1e-4);
 }
 
 fn rms_of(samples: &[f64]) -> f64 {
@@ -1546,6 +1706,29 @@ fn a_splitter_only_processes_its_branch_children() {
 }
 
 #[test]
+fn notch_rejects_the_center_and_passes_both_sides() {
+    let amplitude = |frequency: f64| {
+        let mut filter = SynthFx::new(SynthFxType::Filter);
+        filter.set_param("mode", 3.0);
+        filter.set_param("cutoff", 1000.0);
+        let mut chain = SynthFxChain::new();
+        chain.sync_from_patch(&[filter]);
+        let mut peak = 0.0_f64;
+        for i in 0..4800 {
+            let x = (std::f64::consts::TAU * frequency * i as f64 / 48000.0).sin();
+            let [left, _] = chain.process(x, x, 48000.0);
+            if i >= 2400 {
+                peak = peak.max(left.abs());
+            }
+        }
+        peak
+    };
+    assert!(amplitude(1000.0) < 1e-8);
+    assert!(amplitude(100.0) > 0.9);
+    assert!(amplitude(10000.0) > 0.9);
+}
+
+#[test]
 fn parallel_rack_sums_branches_with_their_gains() {
     // Branch 1 is dry; branch 2 is a pass-through filter scaled by one half.
     let mut parallel = SynthFx::new(SynthFxType::ParallelRack);
@@ -1558,6 +1741,12 @@ fn parallel_rack_sums_branches_with_their_gains() {
     let [left, right] = chain.process(0.2, -0.4, 48_000.0);
     assert!((left - 0.3).abs() < 1e-12, "{left}");
     assert!((right + 0.6).abs() < 1e-12, "{right}");
+
+    parallel.set_param("return2", 0.25);
+    chain.sync_from_patch(&[parallel.clone(), filter.clone()]);
+    let [left, right] = chain.process(0.2, -0.4, 48_000.0);
+    assert!((left - 0.225).abs() < 1e-12);
+    assert!((right + 0.45).abs() < 1e-12);
 
     // A muted branch contributes exactly zero and leaves the dry path.
     parallel.set_param("gain2", 0.0);
@@ -1864,7 +2053,7 @@ fn hyperd_modulation_phase_changes_the_output() {
         fx.set_param("depth", depth);
         let mut chain = SynthFxChain::new();
         chain.sync_from_patch(&[fx]);
-        chain.hyperds[0].phase = phase;
+        chain.hyperds[0].as_mut().unwrap().phase = phase;
         let mut seed = 0x0f0f_1234_5678_9abcu64;
         let mut output = Vec::new();
         for _ in 0..24_000 {
@@ -1930,19 +2119,154 @@ fn hyperd_is_loudness_sane() {
 fn convolution_ir_generation_is_deterministic() {
     let mut first = ConvState::new();
     let mut second = ConvState::new();
-    first.prepare(48_000.0, 2);
-    second.prepare(48_000.0, 2);
+    first.prepare(48_000.0, 2, 1.0);
+    second.prepare(48_000.0, 2, 1.0);
     for channel in 0..2 {
         assert_eq!(first.taps(channel), second.taps(channel));
     }
     // A rate round-trip must not leave state in the generator.
-    first.prepare(96_000.0, 2);
-    first.prepare(48_000.0, 2);
+    first.prepare(96_000.0, 2, 1.0);
+    first.prepare(48_000.0, 2, 1.0);
     assert_eq!(first.taps(0), second.taps(0));
     assert_eq!(first.taps(1), second.taps(1));
     let mut other = ConvState::new();
-    other.prepare(48_000.0, 0);
+    other.prepare(48_000.0, 0, 1.0);
     assert_ne!(first.taps(0), other.taps(0));
+}
+
+#[test]
+fn supplied_convolution_impulses_preserve_channels_gain_and_timing() {
+    let mut fx = SynthFx::new(SynthFxType::Conv);
+    fx.set_param("damp", 0.0);
+    fx.set_param("predelay", 0.0);
+    fx.set_param("width", 1.0);
+    fx.set_param("mix", 1.0);
+    fx.set_param("input_gain", 0.5);
+    let mut chain = SynthFxChain::new();
+    let render = |chain: &mut SynthFxChain, fx: &SynthFx| {
+        chain.sync_from_patch(std::slice::from_ref(fx));
+        assert_eq!(
+            fx_rack_drain_samples(std::slice::from_ref(fx), 48_000.0),
+            CONV_LATENCY + 2
+        );
+        let mut output = [[0.0; 2]; CONV_LATENCY + 4];
+        let operations = crate::test_alloc::operations(|| {
+            chain.reset();
+            for (index, frame) in output.iter_mut().enumerate() {
+                let input = f64::from(index == 0);
+                *frame = chain.process(input, input, 48_000.0);
+            }
+        });
+        assert_eq!(operations, 0);
+        output
+    };
+    fx.impulse = Some(std::sync::Arc::new(
+        ConvolutionImpulse::new(48_000, vec![1.0, 0.0, 0.25], Vec::new()).unwrap(),
+    ));
+    let mono = render(&mut chain, &fx);
+    assert!(mono.iter().all(|frame| frame[0] == frame[1]));
+    assert!((mono[CONV_LATENCY][0] - 0.5).abs() < 1e-9);
+    assert!((mono[CONV_LATENCY + 2][1] - 0.125).abs() < 1e-9);
+    fx.impulse = Some(std::sync::Arc::new(
+        ConvolutionImpulse::new(48_000, vec![1.0, 0.0, 0.25], vec![0.25, 0.0, 0.0]).unwrap(),
+    ));
+    let stereo = render(&mut chain, &fx);
+    assert!((stereo[CONV_LATENCY][0] - 0.5).abs() < 1e-9);
+    assert!((stereo[CONV_LATENCY][1] - 0.125).abs() < 1e-9);
+    fx.set_param("mix", 0.0);
+    chain.sync_from_patch(&[fx.clone()]);
+    let dry = (0..=CONV_LATENCY)
+        .map(|i| chain.process(f64::from(i == 0), f64::from(i == 0), 48_000.0))
+        .last()
+        .unwrap();
+    assert_eq!(dry, [1.0, 1.0]);
+    let restored: SynthFx = serde_json::from_str(&serde_json::to_string(&fx).unwrap()).unwrap();
+    assert_eq!(restored.impulse, fx.impulse);
+}
+
+#[test]
+fn convolution_duration_scale_keeps_tap_timing_and_controls_aliasing() {
+    let mut taps = vec![0.0; 256];
+    taps[64] = 1.0;
+    let impulse = ConvolutionImpulse::new(48_000, taps, Vec::new()).unwrap();
+    let mut state = ConvState::new();
+    for (scale, tap) in [(0.25, 16), (1.0, 64), (2.0, 128)] {
+        let impulse = std::sync::Arc::new(impulse.clone().with_duration_scale(scale));
+        let json = serde_json::to_string(&impulse).unwrap();
+        let restored: ConvolutionImpulse = serde_json::from_str(&json).unwrap();
+        assert_eq!(&restored, &*impulse);
+        let mut fx = SynthFx::new(SynthFxType::Conv);
+        fx.set_param("mix", 1.0);
+        fx.set_param("predelay", 0.0);
+        fx.set_param("damp", 0.0);
+        fx.impulse = Some(impulse.clone());
+        state.set_impulse(Some(&impulse));
+        let operations = crate::test_alloc::operations(|| state.prepare(48_000.0, 0, 1.0));
+        assert_eq!(operations, 0);
+        assert_eq!(
+            fx_rack_drain_samples(&[fx], 48_000.0),
+            CONV_LATENCY + state.taps(0).len() - 1,
+        );
+        let (peak, _) = state
+            .taps(0)
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap();
+        assert_eq!(peak, tap);
+    }
+
+    let measure = |frequency: f64| {
+        let signal: Vec<f32> = (0..256)
+            .map(|i| (TAU * frequency * f64::from(i)).cos() as f32)
+            .collect();
+        (16..48)
+            .map(|i| interpolate_impulse(&signal, f64::from(i) * 4.0, 4.0).powi(2))
+            .sum::<f64>()
+    };
+    assert!(measure(0.05) > 10.0);
+    assert!(measure(0.35) < 0.001);
+}
+
+#[test]
+fn convolution_tone_filters_only_the_wet_return_and_reports_its_tail() {
+    let mut fx = SynthFx::new(SynthFxType::Conv);
+    fx.set_param("predelay", 0.0);
+    fx.set_param("damp", 0.0);
+    fx.set_param("width", 1.0);
+    fx.impulse = Some(std::sync::Arc::new(
+        ConvolutionImpulse::new(48_000, vec![1.0], Vec::new()).unwrap(),
+    ));
+    let mut chain = SynthFxChain::new();
+    let mut run = |tone, mix, hz: f64| {
+        fx.set_param("tone", tone);
+        fx.set_param("mix", mix);
+        chain.sync_from_patch(std::slice::from_ref(&fx));
+        chain.reset();
+        let tail = fx_rack_drain_samples(std::slice::from_ref(&fx), 48_000.0);
+        let mut energy = 0.0;
+        let operations = crate::test_alloc::operations(|| {
+            for index in 0..4_800 {
+                let sample = (TAU * hz * f64::from(index) / 48_000.0).sin();
+                let [left, right] = chain.process(sample, sample, 48_000.0);
+                assert_eq!(left, right);
+                if index >= 2_400 {
+                    energy += left * left;
+                }
+            }
+        });
+        assert_eq!(operations, 0);
+        (energy, tail)
+    };
+    let (neutral, neutral_tail) = run(0.0, 1.0, 200.0);
+    assert_eq!(neutral_tail, CONV_LATENCY);
+    let (darker, dark_tail) = run(-1.0, 1.0, 200.0);
+    assert!(dark_tail > 2 * CONV_LATENCY);
+    assert!(darker < neutral * 0.05);
+    let (brighter_low, _) = run(0.8, 1.0, 200.0);
+    let (brighter_high, _) = run(0.8, 1.0, 8_000.0);
+    assert!(brighter_high > 100.0 * brighter_low);
+    assert_eq!(run(-1.0, 0.0, 200.0), run(1.0, 0.0, 200.0));
 }
 
 #[test]
@@ -2055,34 +2379,30 @@ fn convolution_tail_decays_below_minus_120_db() {
 }
 
 /// Building a rack must not build an IR bank for a module the rack does not
-/// hold: an unprepared slot keeps the one-block placeholder IR.
+/// hold: pools stay empty until a convolution module is synced into the rack.
 #[test]
 fn a_rack_without_a_convolution_module_generates_no_ir() {
     let generated = |slot: &ConvState| slot.taps(0).len() > CONV_BLOCK;
     let mut chain = SynthFxChain::new();
-    for slot in 0..INITIAL_TIME_INSTANCES {
-        assert!(
-            !generated(&chain.convolutions[slot]),
-            "slot {slot} built an IR bank at construction"
-        );
-    }
+    assert!(
+        chain.convolutions.is_empty(),
+        "empty rack must not allocate convolution slots at construction"
+    );
     chain.sync_from_patch(&[SynthFx::new(SynthFxType::Reverb)]);
-    for slot in 0..INITIAL_TIME_INSTANCES {
-        assert!(
-            !generated(&chain.convolutions[slot]),
-            "slot {slot} built an IR bank for a rack with no convolution"
-        );
-    }
+    assert!(
+        chain.convolutions.is_empty(),
+        "a rack with no convolution module must not allocate convolution state"
+    );
     // The module that does exist prepares its own slot and nothing else.
     chain.sync_from_patch(&[SynthFx::new(SynthFxType::Conv)]);
+    assert_eq!(chain.convolutions.len(), 1);
     assert!(generated(&chain.convolutions[0]));
-    assert!(!generated(&chain.convolutions[1]));
 }
 
 #[test]
 fn convolution_reset_is_idempotent() {
     let mut state = ConvState::new();
-    state.prepare(48_000.0, 1);
+    state.prepare(48_000.0, 1, 1.0);
     let mut seed = 0x0102_0304_0506_0708u64;
     for _ in 0..4_096 {
         let input = noise(&mut seed) * 0.2;
@@ -2096,7 +2416,7 @@ fn convolution_reset_is_idempotent() {
         first.push(state.process(input, input, &conv_values(0.5), 48_000.0));
     }
     let mut fresh = ConvState::new();
-    fresh.prepare(48_000.0, 1);
+    fresh.prepare(48_000.0, 1, 1.0);
     let mut second = Vec::new();
     for index in 0..2_048 {
         let input = if index == 0 { 1.0 } else { 0.0 };
@@ -2173,19 +2493,24 @@ fn bode_swap_ab_exchanges_the_two_sidebands() {
 }
 
 #[test]
-fn multiband_global_makeup_is_a_static_gain() {
-    let mut fx = SynthFx::new(SynthFxType::Multiband);
-    fx.set_param("band_count", 1.0);
-    fx.set_param("mix", 1.0);
-    fx.set_param("level_out", 1.0);
-    fx.set_param("makeup", 0.0);
-    let (dry_left, dry_right) = sine_rms(fx.clone(), 440.0, 0.5);
-    fx.set_param("makeup", 6.0);
-    let (wet_left, wet_right) = sine_rms(fx, 440.0, 0.5);
-    let gain = 20.0 * (wet_left / dry_left).log10();
-    assert!((gain - 6.0).abs() < 0.2, "makeup gain {gain:+.2} dB");
-    assert!((wet_left - wet_right).abs() < 1e-9);
-    assert!(dry_right.is_finite());
+fn multiband_global_makeup_applies_only_to_the_wet_path() {
+    for phase_mode in [0.0, 2.0] {
+        let mut fx = SynthFx::new(SynthFxType::Multiband);
+        fx.set_param("phase_mode", phase_mode);
+        for mix in [0.0, 0.5, 1.0] {
+            fx.set_param("mix", mix);
+            fx.set_param("makeup", 0.0);
+            let (plain_left, plain_right) = sine_rms(fx.clone(), 440.0, 0.5);
+            fx.set_param("makeup", 6.0);
+            let (gain_left, gain_right) = sine_rms(fx.clone(), 440.0, 0.5);
+            let expected = 1.0 + mix * (10.0_f64.powf(6.0 / 20.0) - 1.0);
+            assert!(
+                (gain_left / plain_left - expected).abs() < 0.01,
+                "phase {phase_mode}, mix {mix}: gained {gain_left}, plain {plain_left}"
+            );
+            assert!((gain_right / plain_right - expected).abs() < 0.01);
+        }
+    }
 }
 
 /// Pearson correlation of two equal-length windows.
@@ -2225,21 +2550,21 @@ fn noise_band_rt60(size: f64, band: usize) -> f64 {
     let mut chain = reverb_chain(size, 0.0);
     let burst = 24_000usize;
     let total = burst + 48_000 * 8;
-    let low = ReverbLowpass::lowpass(REVERB_BAND_HZ[0], 48_000.0);
-    let high = ReverbLowpass::highpass(REVERB_BAND_HZ[1], 48_000.0);
-    let mut states = [[0.0f64; 2]; 4];
+    let low = low_pass(REVERB_BAND_HZ[0], LR4_STAGE_Q, 48_000.0);
+    let high = high_pass(REVERB_BAND_HZ[1], LR4_STAGE_Q, 48_000.0);
+    let mut states = [BiquadState::default(); 4];
     let mut seed = 0x51ed_270b_9a3c_1f77u64;
     let mut tail = Vec::with_capacity(total - burst);
     for frame in 0..total {
         let mut input = noise(&mut seed);
         for stage in 0..2 {
             input = match band {
-                0 => low.process(&mut states[stage], input),
+                0 => states[stage].process(&low, input),
                 1 => {
-                    let value = low.process(&mut states[stage], input);
-                    high.process(&mut states[stage + 2], value)
+                    let value = states[stage].process(&low, input);
+                    states[stage + 2].process(&high, value)
                 }
-                _ => high.process(&mut states[stage + 2], input),
+                _ => states[stage + 2].process(&high, input),
             };
         }
         let input = if frame < burst { input * 0.35 } else { 0.0 };
@@ -2410,12 +2735,13 @@ fn reverb_damping_filter_does_not_detune_the_tail() {
     // a time-varying read.
     let mut state = ReverbState::new();
     let lengths = state.lengths;
-    let mut values = [0.0; MAX_FX_VALUE_SLOTS];
-    values[0] = 0.6;
-    values[1] = 0.9;
-    values[4] = 1.0;
+    let mut fx = SynthFx::new(SynthFxType::Reverb);
+    fx.set_param("size", 0.6);
+    fx.set_param("damp", 0.9);
+    fx.set_param("mix", 1.0);
+    let module = FxModule::from_patch(&fx, 0);
     for _ in 0..4_800 {
-        state.process(0.25, -0.25, &values, 48_000.0);
+        state.process(0.25, -0.25, &module, 48_000.0);
     }
     assert_eq!(state.lengths, lengths);
 }
@@ -2535,10 +2861,13 @@ fn reverb_buffer_budget_is_pinned() {
     let state = ReverbState::new();
     assert_eq!(state.allocated_bytes(), 1_223_936);
     let chain = SynthFxChain::new();
-    let total: usize = chain.reverbs.iter().map(ReverbState::allocated_bytes).sum();
-    assert_eq!(total, 2 * 1_223_936);
+    assert!(
+        chain.reverbs.is_empty(),
+        "an empty rack allocates no reverb pools until synced"
+    );
     // Processing never resizes the buffers.
     let mut chain = reverb_chain(0.6, 0.4);
+    assert_eq!(chain.reverbs.len(), 1);
     for _ in 0..4_800 {
         chain.process(0.1, -0.1, 48_000.0);
     }
@@ -2638,6 +2967,80 @@ fn reset_restores_fresh_output_for_every_effect_without_heap_operations() {
 }
 
 #[test]
+fn multiband_global_threshold_updates_down_knees_in_place() {
+    let mut routed = SynthFx::new(SynthFxType::Multiband);
+    for (name, value) in [
+        ("band1_threshold", -23.0),
+        ("band1_threshold_below", -36.0),
+        ("band1_ratio", 4.0),
+        ("band1_ratio_below", 2.0),
+        ("band1_range", 60.0),
+        ("band2_threshold", -13.0),
+        ("band2_threshold_below", -28.0),
+        ("band2_ratio", 4.0),
+        ("band2_ratio_below", 2.0),
+        ("band2_range", 60.0),
+    ] {
+        routed.set_param(name, value);
+    }
+    let mut fixed = routed.clone();
+    // A patch without the fader entry still addresses its authored knees.
+    fixed.params.retain(|(name, _)| name != "global_threshold");
+    let ceiling = oc_dsp::multiband::MAX_THRESHOLD_DB;
+    fixed.set_param("band1_threshold", ceiling - 2.25 * (ceiling + 23.0));
+    fixed.set_param("band1_threshold_below", ceiling - 2.25 * (ceiling + 36.0));
+    fixed.set_param("band2_threshold", ceiling - 2.25 * (ceiling + 13.0));
+    fixed.set_param("band2_threshold_below", ceiling - 2.25 * (ceiling + 28.0));
+    let mut live = SynthFxChain::new();
+    live.sync_from_patch(&[routed]);
+    let mut authored = SynthFxChain::new();
+    authored.sync_from_patch(&[fixed]);
+    let operations = crate::test_alloc::operations(|| {
+        live.set_module_param(0, "global_threshold", 0.75);
+        for frame in 0..8_192 {
+            let time = frame as f64 / 48_000.0;
+            let input = 0.2 * (std::f64::consts::TAU * 75.0 * time).sin()
+                + 0.05 * (std::f64::consts::TAU * 800.0 * time).sin();
+            assert_eq!(
+                live.process(input, input, 48_000.0),
+                authored.process(input, input, 48_000.0)
+            );
+        }
+    });
+    assert_eq!(operations, 0);
+
+    // Below midpoint (global_threshold < 0.5), downward knees rise toward the
+    // ceiling while upward knees stay at their authored thresholds instead of
+    // lifting above 0 dBFS.
+    let mut low_routed = SynthFx::new(SynthFxType::Multiband);
+    low_routed.set_param("import_gain_range", 1.0);
+    low_routed.set_param("global_threshold", 0.085);
+    low_routed.set_param("band2_threshold", -15.0);
+    low_routed.set_param("band2_threshold_below", -28.0);
+    low_routed.set_param("band2_ratio", 4.0);
+    low_routed.set_param("band2_ratio_below", 4.0);
+    low_routed.set_param("band2_range", 60.0);
+    low_routed.set_param("band2_knee", 0.0);
+    let mut low_fixed = low_routed.clone();
+    low_fixed
+        .params
+        .retain(|(name, _)| name != "global_threshold");
+    let low_scale = (0.085 / MULTIBAND_THRESHOLD_MIDPOINT).powi(2);
+    low_fixed.set_param("band2_threshold", ceiling - low_scale * (ceiling - (-15.0)));
+    let mut low_live = SynthFxChain::new();
+    low_live.sync_from_patch(&[low_routed]);
+    let mut low_authored = SynthFxChain::new();
+    low_authored.sync_from_patch(&[low_fixed]);
+    for frame in 0..4_096 {
+        let x = 0.08 * (TAU * 800.0 * frame as f64 / 48_000.0).sin();
+        assert_eq!(
+            low_live.process(x, x, 48_000.0),
+            low_authored.process(x, x, 48_000.0)
+        );
+    }
+}
+
+#[test]
 fn reset_discards_an_observed_tail_and_is_idempotent() {
     let mut chain = SynthFxChain::new();
     let fx = [
@@ -2691,9 +3094,10 @@ fn reset_keeps_prepared_storage_and_convolution_ir() {
     let ir_taps = convolution.left.taps.to_vec();
     let ir_spectra: Vec<_> = convolution
         .left
-        .spectra
+        .spectra_re
         .iter()
-        .map(|value| (value.re, value.im))
+        .zip(convolution.left.spectra_im.iter())
+        .map(|(&re, &im)| (re, im))
         .collect();
     let ir_identity = (
         convolution.ir_rate,
@@ -2702,8 +3106,8 @@ fn reset_keeps_prepared_storage_and_convolution_ir() {
     );
     let storage = (
         convolution.left.taps.as_ptr(),
-        convolution.left.spectra.as_ptr(),
-        convolution.left.history.as_ptr(),
+        convolution.left.spectra_re.as_ptr(),
+        convolution.left.history_re.as_ptr(),
         chain.delays[0].left.as_ptr(),
         chain.delays[0].taps.as_deref().unwrap().as_ptr(),
         chain.multibands[2].compressor.as_deref().unwrap() as *const MultibandCompressor,
@@ -2715,8 +3119,8 @@ fn reset_keeps_prepared_storage_and_convolution_ir() {
         storage,
         (
             convolution.left.taps.as_ptr(),
-            convolution.left.spectra.as_ptr(),
-            convolution.left.history.as_ptr(),
+            convolution.left.spectra_re.as_ptr(),
+            convolution.left.history_re.as_ptr(),
             chain.delays[0].left.as_ptr(),
             chain.delays[0].taps.as_deref().unwrap().as_ptr(),
             chain.multibands[2].compressor.as_deref().unwrap() as *const MultibandCompressor,
@@ -2732,8 +3136,14 @@ fn reset_keeps_prepared_storage_and_convolution_ir() {
         )
     );
     assert_eq!(convolution.left.taps.as_ref(), ir_taps.as_slice());
-    for (actual, expected) in convolution.left.spectra.iter().zip(ir_spectra) {
-        assert_eq!((actual.re, actual.im), expected);
+    for ((&re, &im), expected) in convolution
+        .left
+        .spectra_re
+        .iter()
+        .zip(convolution.left.spectra_im.iter())
+        .zip(ir_spectra)
+    {
+        assert_eq!((re, im), expected);
     }
     assert_eq!(chain.sample_rate, 96_000.0);
 }
@@ -2856,7 +3266,12 @@ fn every_rack_slot_can_own_an_independent_time_effect() {
 #[test]
 fn time_state_capacity_is_retained_across_topology_changes() {
     let modules = vec![reset_probe_fx(SynthFxType::Reverb); 3];
+    let mut mixed = modules.clone();
+    mixed[1] = reset_probe_fx(SynthFxType::Chorus);
     let mut chain = SynthFxChain::new();
+    // Pre-warm both pools so the topology-swap check proves retained capacity
+    // is reused without allocating on subsequent swaps.
+    chain.sync_from_patch(&mixed);
     chain.sync_from_patch(&modules);
     for frame in 0..4096 {
         chain.process(if frame == 0 { 1.0 } else { 0.0 }, 0.3, 48_000.0);
@@ -2867,8 +3282,6 @@ fn time_state_capacity_is_retained_across_topology_changes() {
         .map(|state| state.lines[0].as_ptr())
         .collect();
     let capacity = chain.reverbs.capacity();
-    let mut mixed = modules.clone();
-    mixed[1] = reset_probe_fx(SynthFxType::Chorus);
     let allocations = crate::test_alloc::operations(|| {
         chain.sync_from_patch(&modules[..1]);
         chain.sync_from_patch(&mixed);
@@ -3099,4 +3512,1227 @@ fn rack_serial_convolution_keeps_both_predelays_and_complete_impulse_responses()
     });
     assert_eq!(operations, 0);
     assert!(late_peak > 1e-4);
+}
+
+#[test]
+fn direct_output_uses_live_rack_latency_and_reset_discards_pending_samples() {
+    let mut compressor = SynthFx::new(SynthFxType::Compressor);
+    let mut chain = SynthFxChain::new();
+    chain.sync_from_patch(std::slice::from_ref(&compressor));
+    chain.prepare_direct_output(true);
+    chain.prepare_live(48_000.0);
+    let latency = chain.latency_samples();
+    assert!(latency > 0);
+    let silence = [0.0; 2];
+    let sends = [silence; 2];
+    let impulse = [0.25, -0.5];
+    let process = |chain: &mut SynthFxChain, direct: [f64; 2]| {
+        chain.process_with_sends(silence, sends, direct, 48_000.0)
+    };
+
+    let operations = crate::test_alloc::operations(|| {
+        assert_eq!(process(&mut chain, impulse), silence);
+        for _ in 1..latency {
+            assert_eq!(process(&mut chain, silence), silence);
+        }
+        assert_eq!(process(&mut chain, silence), impulse);
+
+        assert_eq!(process(&mut chain, impulse), silence);
+        chain.reset();
+        for _ in 0..=latency {
+            assert_eq!(process(&mut chain, silence), silence);
+        }
+
+        assert_eq!(process(&mut chain, impulse), silence);
+        compressor.set_param("limiter", 0.0);
+        chain.sync_live_parameter(0, "limiter", &compressor);
+        assert_eq!(chain.latency_samples(), 0);
+        assert_eq!(process(&mut chain, impulse), impulse);
+        compressor.set_param("limiter", 1.0);
+        chain.sync_live_parameter(0, "limiter", &compressor);
+        assert_eq!(chain.latency_samples(), latency);
+        for _ in 0..=latency {
+            assert_eq!(process(&mut chain, silence), silence);
+        }
+    });
+    assert_eq!(operations, 0);
+}
+
+#[test]
+fn peak_filter_shapes_its_center_and_passes_both_outer_bands() {
+    let measure = |frequency: f64, resonance: f64| {
+        let mut filter = SynthFx::new(SynthFxType::Filter);
+        filter.set_param("mode", 4.0);
+        filter.set_param("cutoff", 800.0);
+        filter.set_param("resonance", resonance);
+        let mut chain = SynthFxChain::new();
+        chain.sync_from_patch(&[filter]);
+        let mut energy = 0.0;
+        for index in 0..12_000 {
+            let sample = 0.1 * (TAU * frequency * index as f64 / 48_000.0).sin();
+            let [left, right] = chain.process(sample, -sample, 48_000.0);
+            assert_eq!(left, -right);
+            if index >= 6_000 {
+                energy += left * left;
+            }
+        }
+        (energy / 30.0).sqrt()
+    };
+    let low = measure(80.0, 0.0);
+    let center = measure(800.0, 0.0);
+    let high = measure(8_000.0, 0.0);
+    assert!((low - 1.0).abs() < 0.04, "{low}");
+    assert!((center - 0.5).abs() < 0.01, "{center}");
+    assert!((high - 1.0).abs() < 0.04, "{high}");
+    assert!(measure(800.0, 0.5) > 1.9);
+}
+
+#[test]
+fn imported_rack_filter_adds_the_requested_poles_only_to_the_wet_path() {
+    fn level(mode: f64, slope: RackFilterSlope) -> f64 {
+        let mut fx = SynthFx::new(SynthFxType::Filter);
+        fx.filter_slope = Some(slope);
+        let module = FxModule::from_patch(&fx, 0);
+        let mut values = [0.0; MAX_FX_VALUE_SLOTS];
+        values[0] = 1000.0;
+        values[2] = mode;
+        let mut filter = FilterState::default();
+        assert_eq!(
+            filter.process(0.2, -0.4, &values, 48000., &module),
+            (0.2, -0.4)
+        );
+        values[3] = 1.0;
+        let freq = if mode == 0.0 { 4000.0 } else { 250.0 };
+        let mut power = 0.0;
+        for i in 0..4800 {
+            let x = (2.0 * PI * freq * i as f64 / 48000.).sin();
+            let (l, r) = filter.process(x, 0., &values, 48000., &module);
+            if i >= 2400 {
+                assert!(r.abs() < 1e-10);
+                power += l * l;
+            }
+        }
+        10.0 * (power / 1200.0).log10()
+    }
+    use RackFilterSlope::*;
+    for mode in [0., 1.] {
+        let gains = [Db6, Db12, Db18, Db24].map(|s| level(mode, s));
+        for pair in gains.windows(2) {
+            assert!((11.0..14.0).contains(&(pair[0] - pair[1])), "{gains:?}");
+        }
+    }
+}
+
+#[test]
+fn imported_rack_filter_preserves_the_four_pole_corner_and_separate_makeup() {
+    let level = |slope, mode, resonance, variation, freq: f64| {
+        let mut fx = SynthFx::new(SynthFxType::Filter);
+        fx.filter_slope = Some(slope);
+        let module = FxModule::from_patch(&fx, 0);
+        let mut values = [0.0; MAX_FX_VALUE_SLOTS];
+        values[0] = 1000.0;
+        values[1] = resonance;
+        values[2] = mode;
+        values[3] = 1.0;
+        values[6] = variation;
+        let mut filter = FilterState::default();
+        let mut power = 0.0;
+        for i in 0..9600 {
+            let input = 0.1 * (TAU * freq * i as f64 / 48_000.0).sin();
+            let (wet, other) = filter.process(input, -input, &values, 48_000.0, &module);
+            assert_eq!(wet, -other);
+            if i >= 4800 {
+                power += wet * wet;
+            }
+        }
+        power.sqrt()
+    };
+    use RackFilterSlope::{Db12, Db24};
+    for mode in [0., 1.] {
+        let at_corner = |slope, resonance| level(slope, mode, resonance, 0.0, 1000.0);
+        assert!((at_corner(Db24, 0.0) / at_corner(Db12, 0.0) - 0.5).abs() < 1e-6);
+        assert!((at_corner(Db24, 0.65) / at_corner(Db12, 0.65) - 1.0).abs() < 0.02);
+        let stopband = if mode == 0.0 { 4000.0 } else { 250.0 };
+        assert!(
+            level(Db24, mode, 0.65, 0.0, stopband) / level(Db12, mode, 0.65, 0.0, stopband) < 0.08
+        );
+        let low = at_corner(Db24, 0.65);
+        let half = level(Db24, mode, 0.65, 0.5, 1000.0);
+        let high = level(Db24, mode, 0.65, 1.0, 1000.0);
+        assert!((half - 0.5 * (low + high)).abs() < 1e-10);
+        assert!((high / low - 3.6).abs() < 1e-10);
+    }
+}
+
+#[test]
+fn imported_peak_shapes_the_corner_and_passband_independently() {
+    let measure = |slope, freq: f64, resonance, variation| {
+        let mut fx = SynthFx::new(SynthFxType::Filter);
+        fx.filter_slope = Some(slope);
+        let module = FxModule::from_patch(&fx, 0);
+        let mut values = [0.0; MAX_FX_VALUE_SLOTS];
+        values[0] = 1000.0;
+        values[1] = resonance;
+        values[2] = 4.0;
+        values[3] = 1.0;
+        values[6] = variation;
+        let mut filter = FilterState::default();
+        let mut power = 0.0;
+        for i in 0..9600 {
+            let input = 0.1 * (TAU * freq * i as f64 / 48_000.0).sin();
+            let (wet, _) = filter.process(input, 0.0, &values, 48_000.0, &module);
+            if i >= 4800 {
+                power += wet * wet;
+            }
+        }
+        (power / 24.0).sqrt()
+    };
+    use RackFilterSlope::{Db12, Db24};
+    assert!((measure(Db12, 1000.0, 0.0, 0.0) - 0.5).abs() < 1e-9);
+    assert!((measure(Db24, 1000.0, 0.0, 0.0) - 0.25).abs() < 1e-9);
+    for slope in [Db12, Db24] {
+        let center = measure(slope, 1000.0, 0.65, 0.0);
+        assert!((1.3..1.4).contains(&center));
+        for sideband in [100.0, 10_000.0] {
+            assert!((measure(slope, sideband, 0.65, 1.0) - 1.0).abs() < 0.02);
+            assert!((measure(slope, sideband, 0.65, 0.0) - 1.0 / 3.6).abs() < 0.005);
+        }
+    }
+}
+
+#[test]
+fn formant_filter_produces_vowel_resonances_that_move_with_cutoff_and_variation() {
+    let measure_band = |cutoff: f64, resonance: f64, variation: f64, probe_hz: f64| {
+        let mut fx = SynthFx::new(SynthFxType::Filter);
+        fx.filter_cutoff = RackFilterCutoff::FullRange;
+        let module = FxModule::from_patch(&fx, 0);
+        let mut values = [0.0; MAX_FX_VALUE_SLOTS];
+        values[0] = cutoff;
+        values[1] = resonance;
+        values[2] = 5.0; // Formant mode
+        values[3] = 1.0;
+        values[6] = variation;
+        let mut filter = FilterState::default();
+        let mut power = 0.0;
+        for i in 0..9_600 {
+            let input = 0.1 * (TAU * probe_hz * i as f64 / 48_000.0).sin();
+            let (wet, _) = filter.process(input, 0.0, &values, 48_000.0, &module);
+            assert!(wet.is_finite());
+            if i >= 4_800 {
+                power += wet * wet;
+            }
+        }
+        (power / 24.0).sqrt()
+    };
+    // Back vowel (variation = 0.1) keeps F2 near ~850 Hz (low energy at 1950 Hz);
+    // front vowel (variation = 0.9) shifts F2 up near ~1950 Hz.
+    let back_f2_low = measure_band(150.0, 0.5, 0.1, 880.0);
+    let back_f2_high = measure_band(150.0, 0.5, 0.1, 1_950.0);
+    let front_f2_high = measure_band(150.0, 0.5, 0.9, 1_950.0);
+    assert!(
+        back_f2_low > back_f2_high * 1.5,
+        "back vowel should concentrate F2 near 880 Hz: low={back_f2_low} high={back_f2_high}"
+    );
+    assert!(
+        front_f2_high > back_f2_high * 2.0,
+        "front vowel variation should raise 1950 Hz F2 resonance: front={front_f2_high} back={back_f2_high}"
+    );
+    // Even at sub-20 Hz normalized cutoff (e.g. heavy negative modulation),
+    // formant mode stays vocal rather than collapsing like a low-pass filter.
+    let low_cutoff_f1 = measure_band(12.0, 0.3, 0.65, 580.0);
+    assert!(
+        low_cutoff_f1 > 0.5,
+        "formant filter must remain vocal at low normalized cutoff: {low_cutoff_f1}"
+    );
+}
+
+#[test]
+fn fx_schema_matches_default_params_exactly() {
+    use oc_dsp::schema::synth::{self, SupportStatus, SynthValueKind};
+    use std::collections::BTreeMap;
+
+    let catalog = synth::synth_catalog();
+    assert_eq!(SynthFxType::ALL.len(), catalog.fx_types.len());
+    for fx_type in SynthFxType::ALL {
+        let spec = &catalog.fx_types[fx_type.index()];
+        assert_eq!(spec.index, fx_type.index(), "{fx_type:?}");
+        assert_eq!(spec.id, fx_type.label(), "{fx_type:?}");
+        assert_eq!(spec.status, SupportStatus::Working, "{fx_type:?}");
+        assert!(spec.note.is_none(), "{fx_type:?} unexpected note");
+
+        let mut schema_map = BTreeMap::new();
+        for param in spec.params {
+            if param.kind == SynthValueKind::String {
+                assert_eq!(
+                    (fx_type, param.key),
+                    (SynthFxType::Conv, "ir_file"),
+                    "unexpected string FX param {}.{}",
+                    spec.id,
+                    param.key
+                );
+                assert_eq!(param.min, 0.0);
+                assert_eq!(param.max, 0.0);
+                assert_eq!(param.step, 0.0);
+                continue;
+            }
+            assert!(
+                schema_map.insert(param.key, param).is_none(),
+                "duplicate schema key {}.{}",
+                spec.id,
+                param.key
+            );
+        }
+        let mut dsp_map = BTreeMap::new();
+        for &(key, default) in fx_type.default_params() {
+            assert!(
+                dsp_map.insert(key, default).is_none(),
+                "duplicate dsp default key {}.{}",
+                spec.id,
+                key
+            );
+        }
+        assert!(
+            schema_map.keys().eq(dsp_map.keys()),
+            "{} schema keys {:?} != dsp keys {:?}",
+            spec.id,
+            schema_map.keys().collect::<Vec<_>>(),
+            dsp_map.keys().collect::<Vec<_>>()
+        );
+        for (key, dsp_default) in dsp_map {
+            let param = schema_map[key];
+            assert_eq!(param.default, dsp_default, "{}.{key} default", spec.id);
+            assert!(
+                param.min.is_finite()
+                    && param.max.is_finite()
+                    && param.min < param.max
+                    && param.step > 0.0,
+                "{}.{key} bounds",
+                spec.id
+            );
+            assert!(
+                (param.min..=param.max).contains(&param.default),
+                "{}.{key} default outside bounds",
+                spec.id
+            );
+            if param.kind == SynthValueKind::Enum {
+                assert!(!param.options.is_empty(), "{}.{key} enum options", spec.id);
+                assert_eq!(param.min, 0.0, "{}.{key} enum min", spec.id);
+                assert_eq!(
+                    param.max,
+                    (param.options.len() - 1) as f64,
+                    "{}.{key} enum max",
+                    spec.id
+                );
+                assert_eq!(param.step, 1.0, "{}.{key} enum step", spec.id);
+                assert!(
+                    param.options.iter().any(|o| o.id as f64 == param.default),
+                    "{}.{key} enum default",
+                    spec.id
+                );
+            }
+            if param.kind == SynthValueKind::Bool {
+                assert_eq!((param.min, param.max, param.step), (0.0, 1.0, 1.0));
+                assert!(param.default == 0.0 || param.default == 1.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn rack_morph_hp12_dj_band_reject_allpass_phaser_and_comb_responses_and_rt_safety() {
+    let sr = 48_000.0;
+    let measure = |mode: f64,
+                   cutoff: f64,
+                   resonance: f64,
+                   variation: f64,
+                   slope: Option<RackFilterSlope>,
+                   freq: f64| {
+        let mut fx = SynthFx::new(SynthFxType::Filter);
+        fx.filter_cutoff = RackFilterCutoff::FullRange;
+        fx.filter_slope = slope;
+        fx.set_param("mode", mode);
+        fx.set_param("cutoff", cutoff);
+        fx.set_param("resonance", resonance);
+        fx.set_param("variation", variation);
+        fx.set_param("mix", 1.0);
+        let mut chain = SynthFxChain::new();
+        chain.sync_from_patch(&[fx]);
+        chain.prepare_live(sr);
+        let settle = 6_000usize;
+        let window = 6_000usize;
+        let mut energy = 0.0;
+        let ops = crate::test_alloc::operations(|| {
+            for n in 0..settle + window {
+                let x = (TAU * freq * n as f64 / sr).sin();
+                let [y, _] = chain.process(x, x, sr);
+                assert!(y.is_finite());
+                if n >= settle {
+                    energy += y * y;
+                }
+            }
+        });
+        assert_eq!(ops, 0, "rack filter mode {mode} allocated on audio thread");
+        (2.0 * energy / window as f64).sqrt()
+    };
+
+    // LNH24 (mode 8, Db24) @ 100 Hz: LP at var=0 attenuates 1 kHz; Notch (0.5) & HP (1.0) pass 1 kHz.
+    let lp_1k = measure(8.0, 100.0, 0.1, 0.0, Some(RackFilterSlope::Db24), 1_000.0);
+    let notch_1k = measure(8.0, 100.0, 0.1, 0.5, Some(RackFilterSlope::Db24), 1_000.0);
+    let hp_1k = measure(8.0, 100.0, 0.1, 1.0, Some(RackFilterSlope::Db24), 1_000.0);
+    let notch_100 = measure(8.0, 100.0, 0.1, 0.5, Some(RackFilterSlope::Db24), 100.0);
+    assert!(lp_1k < 0.05, "LNH24 var=0 must attenuate 1 kHz: {lp_1k}");
+    assert!(
+        (notch_1k - 1.0).abs() < 0.15,
+        "LNH24 var=0.5 passband: {notch_1k}"
+    );
+    assert!(
+        (hp_1k - 1.0).abs() < 0.15,
+        "LNH24 var=1.0 passband: {hp_1k}"
+    );
+    assert!(
+        notch_100 < 0.25,
+        "LNH24 var=0.5 notch at cutoff: {notch_100}"
+    );
+
+    // HP12 (mode 11): unity 10 kHz passband at r=0.65; secondary peak moves upward with variation.
+    let hp12_pass = measure(11.0, 500.0, 0.65, 0.5, None, 10_000.0);
+    assert!(
+        (hp12_pass - 1.0).abs() < 0.1,
+        "HP12 passband must stay unity: {hp12_pass}"
+    );
+    let peak_hi_at_mid = measure(11.0, 500.0, 0.65, 0.5, None, 2_000.0);
+    let peak_hi_at_75 = measure(11.0, 500.0, 0.65, 0.75, None, 2_000.0);
+    assert!(
+        peak_hi_at_75 > peak_hi_at_mid * 1.25,
+        "HP12 variation=0.75 must boost 2 kHz: mid={peak_hi_at_mid} hi={peak_hi_at_75}"
+    );
+
+    // DJ Mixer (mode 12): center u=0.5 (~442 Hz in FullRange 8.2..22k) is flat unity.
+    let center_hz =
+        (RackFilterCutoff::FullRange.bounds().0 * RackFilterCutoff::FullRange.bounds().1).sqrt();
+    let dj_center_lo = measure(12.0, center_hz, 0.4, 0.0, None, 100.0);
+    let dj_center_hi = measure(12.0, center_hz, 0.4, 0.0, None, 4_000.0);
+    assert!((dj_center_lo - 1.0).abs() < 0.05 && (dj_center_hi - 1.0).abs() < 0.05);
+    let dj_lp_hi = measure(12.0, 40.0, 0.2, 0.0, None, 4_000.0);
+    let dj_hp_lo = measure(12.0, 4_000.0, 0.2, 0.0, None, 100.0);
+    assert!(
+        dj_lp_hi < 0.2,
+        "DJ LP side must attenuate 4 kHz: {dj_lp_hi}"
+    );
+    assert!(
+        dj_hp_lo < 0.2,
+        "DJ HP side must attenuate 100 Hz: {dj_hp_lo}"
+    );
+
+    // BandReject (mode 13): unity passband at 50 Hz & 10 kHz, wider stopband with variation.
+    let br_lo = measure(13.0, 1_000.0, 0.4, 0.35, None, 50.0);
+    let br_hi = measure(13.0, 1_000.0, 0.4, 0.35, None, 10_000.0);
+    assert!((br_lo - 1.0).abs() < 0.1 && (br_hi - 1.0).abs() < 0.1);
+    let br_side_narrow = measure(13.0, 1_000.0, 0.5, 0.0, None, 1_414.0);
+    let br_side_wide = measure(13.0, 1_000.0, 0.5, 0.333, None, 1_414.0);
+    assert!(
+        br_side_wide < br_side_narrow * 0.4,
+        "BandReject variation must widen stopband: narrow={br_side_narrow} wide={br_side_wide}"
+    );
+
+    // All-pass (mode 14), Phaser (mode 15), and Comb + (mode 16) at low cutoffs keep broadband energy.
+    let ap_1k = measure(14.0, 20.0, 0.5, 0.0, None, 1_000.0);
+    assert!(
+        (ap_1k - 1.0).abs() < 0.05,
+        "All-pass must stay unity at 20 Hz cutoff: {ap_1k}"
+    );
+    let ph_1k = measure(15.0, 10.0, 0.4, 0.0, None, 1_000.0);
+    assert!(
+        ph_1k > 0.4,
+        "Phaser at 10 Hz cutoff must not collapse 1 kHz: {ph_1k}"
+    );
+    let comb_1k = measure(16.0, 20.0, 0.5, 0.5, None, 1_000.0);
+    assert!(
+        comb_1k > 0.4,
+        "Comb+ at 20 Hz cutoff must not collapse 1 kHz: {comb_1k}"
+    );
+}
+
+#[test]
+fn process_rate_change_and_live_conv_size_perform_zero_heap_operations() {
+    let fx = [
+        SynthFx::new(SynthFxType::Compressor),
+        SynthFx::new(SynthFxType::Multiband),
+        SynthFx::new(SynthFxType::Delay),
+        SynthFx::new(SynthFxType::Reverb),
+        SynthFx::new(SynthFxType::Conv),
+    ];
+    let mut chain = SynthFxChain::new();
+    chain.sync_from_patch(&fx);
+    chain.prepare_live(48_000.0);
+    let operations = crate::test_alloc::operations(|| {
+        chain.set_module_param(4, "size", 0.9);
+        for rate in [44_100.0, 96_000.0] {
+            for frame in 0..1_024 {
+                let x = 0.2 * (TAU * 330.0 * frame as f64 / rate).sin();
+                let [l, r] = chain.process(x, -x, rate);
+                assert!(l.is_finite() && r.is_finite());
+            }
+        }
+    });
+    assert_eq!(operations, 0, "rate change or live conv size allocated");
+}
+
+#[test]
+fn empty_chain_allocates_minimal_heap_bytes() {
+    let chain = SynthFxChain::new();
+    assert!(chain.reverbs.is_empty());
+    assert!(chain.delays.is_empty());
+    assert!(chain.convolutions.is_empty());
+    assert!(chain.bode_delays.is_empty());
+    assert!(chain.choruses.is_empty());
+    assert!(chain.flangers.is_empty());
+    assert!(chain.distortions.iter().all(Option::is_none));
+    assert!(chain.hyperds.iter().all(Option::is_none));
+}
+
+#[test]
+fn multiband_high_global_threshold_and_hf_peak_detector_stay_accurate() {
+    let rate = 48_000.0;
+    let mut fx = SynthFx::new(SynthFxType::Multiband);
+    fx.set_param("import_gain_range", 1.0);
+    fx.set_param("slope", 2.0);
+    fx.set_param("global_threshold", 1.0);
+    for prefix in ["band1", "band2", "band3"] {
+        fx.set_param(&format!("{prefix}_threshold"), -30.0);
+        fx.set_param(&format!("{prefix}_threshold_below"), -40.0);
+        fx.set_param(&format!("{prefix}_range"), 60.0);
+        fx.set_param(&format!("{prefix}_ratio"), 4.0);
+        fx.set_param(&format!("{prefix}_ratio_below"), 1.0);
+        fx.set_param(&format!("{prefix}_attack"), 2.0);
+        fx.set_param(&format!("{prefix}_release"), 50.0);
+        fx.set_param(&format!("{prefix}_knee"), 0.0);
+    }
+    fx.set_param("mix", 1.0);
+    let mut chain = SynthFxChain::new();
+    chain.sync_from_patch(&[fx]);
+    // At global_threshold = 1.0 with import_gain_range = 1.0, band2 threshold
+    // drops below -100 dBFS, so a -80 dBFS 1 kHz sine is compressed well below -80 dBFS.
+    let amp = 10f64.powf(-80.0 / 20.0);
+    let mut energy = 0.0;
+    for frame in 0..24_000 {
+        let x = amp * (TAU * 1_000.0 * frame as f64 / rate).sin();
+        let [l, _] = chain.process(x, x, rate);
+        if frame >= 12_000 {
+            energy += l * l;
+        }
+    }
+    let out_db = 20.0 * (2.0 * energy / 12_000.0).sqrt().max(1e-20).log10();
+    assert!(
+        out_db < -86.0,
+        "import_gain_range must allow compression below -60 dBFS: got {out_db:+.2} dBFS"
+    );
+
+    // Linear-domain HF peak detector tracks a 6 kHz tone with < 0.8 dB droop vs true peak.
+    let mut hf = SynthFx::new(SynthFxType::Multiband);
+    hf.set_param("slope", 2.0);
+    hf.set_param("band3_threshold", -20.0);
+    hf.set_param("band3_threshold_below", -60.0);
+    hf.set_param("band3_range", 60.0);
+    hf.set_param("band3_ratio", 4.0);
+    hf.set_param("band3_ratio_below", 1.0);
+    hf.set_param("band3_attack", 1.0);
+    hf.set_param("band3_release", 80.0);
+    hf.set_param("band3_knee", 0.0);
+    hf.set_param("mix", 1.0);
+    let mut hf_chain = SynthFxChain::new();
+    hf_chain.sync_from_patch(&[hf]);
+    // 0 dBFS peak sine at 6 kHz -> 20 dB over -20 dB threshold -> at 4:1 ratio
+    // target gain reduction is 15 dB -> expected peak ≈ -15 dBFS.
+    let mut peak = 0.0_f64;
+    for frame in 0..24_000 {
+        let x = (TAU * 6_000.0 * frame as f64 / rate).sin();
+        let [l, _] = hf_chain.process(x, x, rate);
+        if frame >= 16_000 {
+            peak = peak.max(l.abs());
+        }
+    }
+    let peak_db = 20.0 * peak.max(1e-20).log10();
+    assert!(
+        (peak_db - (-15.0)).abs() < 0.8,
+        "6 kHz peak detector should settle near -15 dBFS: got {peak_db:+.2} dBFS"
+    );
+}
+
+#[test]
+fn chorus_mix_zero_transition_has_no_level_step() {
+    let (dry, _) = chorus_probe(0.0);
+    let (tiny, _) = chorus_probe(0.001);
+    let step_db = 20.0 * (tiny / dry).log10();
+    assert!(
+        step_db.abs() < 0.05,
+        "chorus mix 0 -> 0.001 step must be smooth: {step_db:+.4} dB"
+    );
+}
+
+#[test]
+fn split3_close_crossovers_sum_flat_within_a_hundredth_of_a_db() {
+    let rate = 48_000.0;
+    let mut fx = SynthFx::new(SynthFxType::Split3);
+    fx.set_param("freq", 400.0);
+    fx.set_param("freq2", 800.0);
+    fx.set_param("low", 1.0);
+    fx.set_param("mid", 1.0);
+    fx.set_param("high", 1.0);
+    let mut chain = SynthFxChain::new();
+    chain.sync_from_patch(&[fx]);
+    for hz in [100.0, 400.0, 566.0, 800.0, 2_000.0, 4_000.0] {
+        chain.reset();
+        let mut energy = 0.0;
+        let settle = 4_800;
+        let window = 9_600;
+        for frame in 0..(settle + window) {
+            let x = (TAU * hz * frame as f64 / rate).sin();
+            let [l, _] = chain.process(x, x, rate);
+            if frame >= settle {
+                energy += l * l;
+            }
+        }
+        let db = 20.0 * (2.0 * energy / window as f64).sqrt().log10();
+        assert!(
+            db.abs() < 0.05,
+            "Split3 400/800 Hz sum at {hz} Hz deviated: {db:+.4} dB"
+        );
+    }
+}
+
+#[test]
+fn utils_lf_mono_has_flat_mid_and_no_crossover_peak_on_side() {
+    let rate = 48_000.0;
+    let mut fx = SynthFx::new(SynthFxType::Utils);
+    fx.set_param("lf_mono", 1.0);
+    fx.set_param("lf_xover", 120.0);
+    let mut chain = SynthFxChain::new();
+    chain.sync_from_patch(&[fx]);
+    let measure = |chain: &mut SynthFxChain, side: bool| {
+        chain.reset();
+        let mut energy = 0.0;
+        let settle = 12_000;
+        let window = 24_000;
+        for frame in 0..(settle + window) {
+            let x = (TAU * 120.0 * frame as f64 / rate).sin();
+            let r_in = if side { -x } else { x };
+            let [l, r] = chain.process(x, r_in, rate);
+            if frame >= settle {
+                let component = if side { (l - r) * 0.5 } else { (l + r) * 0.5 };
+                energy += component * component;
+            }
+        }
+        20.0 * (2.0 * energy / window as f64).sqrt().log10()
+    };
+    let mid_db = measure(&mut chain, false);
+    let side_db = measure(&mut chain, true);
+    assert!(
+        mid_db.abs() < 0.05,
+        "Utils LF-Mono mid at crossover must stay flat: {mid_db:+.4} dB"
+    );
+    assert!(
+        (side_db - (-6.02)).abs() < 0.15,
+        "Utils LF-Mono side at LR4 crossover must be -6.02 dB: {side_db:+.4} dB"
+    );
+}
+
+#[test]
+fn eq3_biquad_mode_applies_mid_band_gain_at_geometric_center() {
+    let rate = 48_000.0;
+    let measure = |mid_db: f64| {
+        let mut fx = SynthFx::new(SynthFxType::Eq3);
+        fx.set_param("type1", 0.0);
+        fx.set_param("type2", 0.0);
+        fx.set_param("low_freq", 250.0);
+        fx.set_param("high_freq", 4_000.0);
+        fx.set_param("low", 0.0);
+        fx.set_param("mid", mid_db);
+        fx.set_param("high", 0.0);
+        let mut chain = SynthFxChain::new();
+        chain.sync_from_patch(&[fx]);
+        let mut energy = 0.0;
+        for frame in 0..9_600 {
+            let x = (TAU * 1_000.0 * frame as f64 / rate).sin();
+            let [l, _] = chain.process(x, x, rate);
+            if frame >= 4_800 {
+                energy += l * l;
+            }
+        }
+        20.0 * (2.0 * energy / 4_800.0).sqrt().log10()
+    };
+    let flat = measure(0.0);
+    let boosted = measure(6.0);
+    assert!(
+        flat.abs() < 0.05,
+        "Eq3 mid=0 must stay unity: {flat:+.4} dB"
+    );
+    assert!(
+        (boosted - 6.0).abs() < 0.25,
+        "Eq3 biquad mode mid=+6 dB at sqrt(250*4000)=1 kHz: {boosted:+.4} dB"
+    );
+}
+
+#[test]
+fn reverb_extreme_shelf_trims_never_overshoot_unity_loop_gain() {
+    let rate = 48_000.0;
+    let mut fx = SynthFx::new(SynthFxType::Reverb);
+    fx.set_param("size", 1.0);
+    fx.set_param("low", 1.0);
+    fx.set_param("high", 0.0);
+    fx.set_param("damp", 0.0);
+    fx.set_param("predelay", 0.0);
+    fx.set_param("mix", 1.0);
+    let mut chain = SynthFxChain::new();
+    chain.sync_from_patch(&[fx]);
+    let mut early_rms = 0.0;
+    let mut late_rms = 0.0;
+    for frame in 0..(4 * 48_000) {
+        let x = if frame < 4_800 {
+            0.2 * (TAU * 2_700.0 * frame as f64 / rate).sin()
+        } else {
+            0.0
+        };
+        let [l, r] = chain.process(x, -x, rate);
+        assert!(l.is_finite() && r.is_finite());
+        let p = 0.5 * (l * l + r * r);
+        if (24_000..48_000).contains(&frame) {
+            early_rms += p;
+        } else if frame >= 3 * 48_000 {
+            late_rms += p;
+        }
+    }
+    assert!(
+        late_rms < early_rms * 0.6,
+        "extreme low=1/high=0 shelf trims must still decay monotonically: early={early_rms} late={late_rms}"
+    );
+}
+
+#[test]
+fn hyperd_preserves_existing_stereo_width_and_exact_mono_sum() {
+    let rate = 48_000.0;
+    let mut fx = SynthFx::new(SynthFxType::HyperD);
+    fx.set_param("mix", 1.0);
+    let mut chain = SynthFxChain::new();
+    chain.sync_from_patch(&[fx]);
+    let mut seed = 0x55aa_1357_2468_9abcu64;
+    let mut in_energy = 0.0;
+    let mut out_energy = 0.0;
+    for frame in 0..24_000 {
+        let x = noise(&mut seed) * 0.25;
+        let [l, r] = chain.process(x, -x, rate);
+        if frame >= 4_800 {
+            in_energy += x * x;
+            out_energy += 0.5 * (l * l + r * r);
+        }
+    }
+    let ratio = (out_energy / in_energy).sqrt();
+    assert!(
+        (ratio - 1.0).abs() < 0.05,
+        "pure-side input at mix=1 must preserve existing stereo width: ratio={ratio:.4}"
+    );
+
+    chain.reset();
+    let mut max_sum_err = 0.0_f64;
+    for _ in 0..12_000 {
+        let l_in = noise(&mut seed) * 0.3;
+        let r_in = noise(&mut seed) * 0.2;
+        let [l_out, r_out] = chain.process(l_in, r_in, rate);
+        max_sum_err = max_sum_err.max(((l_out + r_out) - (l_in + r_in)).abs());
+    }
+    assert!(
+        max_sum_err < 1e-12,
+        "HyperD mono sum must remain exact on asymmetric stereo: {max_sum_err:e}"
+    );
+}
+
+#[test]
+fn drive_4x_oversampling_rejects_aliasing_and_reports_latency() {
+    let mut fx = SynthFx::new(SynthFxType::Drive);
+    fx.set_param("drive", 1.0);
+    fx.set_param("tone", 1.0);
+    fx.set_param("level", 1.0);
+    fx.set_param("mix", 1.0);
+    let mut chain = SynthFxChain::new();
+    chain.sync_from_patch(&[fx.clone()]);
+    assert_eq!(chain.latency_samples(), DRIVE_LATENCY);
+    assert_eq!(fx_rack_latency(&[fx], 48_000.0), DRIVE_LATENCY);
+
+    let window = 2_400;
+    let mut samples = Vec::with_capacity(window);
+    for index in 0..(4_800 + window) {
+        let input = (TAU * 5_000.0 * index as f64 / 48_000.0).sin() * 0.5;
+        let [l, _] = chain.process(input, input, 48_000.0);
+        if index >= 4_800 {
+            samples.push(l);
+        }
+    }
+    let fundamental = goertzel(&samples, 5_000.0);
+    // 7th harmonic (35 kHz -> 13 kHz) and 9th harmonic (45 kHz -> 3 kHz) fold
+    // straight into the audible band without oversampling; 4x must reject them.
+    let alias_13k = goertzel(&samples, 13_000.0);
+    let alias_3k = goertzel(&samples, 3_000.0);
+    let worst_alias = alias_13k.max(alias_3k);
+    let rejection = 20.0 * (worst_alias / fundamental.max(1e-12)).log10();
+    assert!(
+        rejection < -50.0,
+        "4x oversampled Drive must reject in-band 7th/9th-harmonic aliases: {rejection:+.1} dBc"
+    );
+}
+
+#[test]
+fn delay_bandpass_feedback_and_stereo_link_operate_passively() {
+    let mut fx = SynthFx::new(SynthFxType::Delay);
+    fx.set_param("time", 0.01);
+    fx.set_param("time_right", 0.05);
+    fx.set_param("link", 1.0);
+    fx.set_param("bw", 1.0);
+    fx.set_param("tone", 0.5);
+    fx.set_param("feedback", 0.99);
+    fx.set_param("mix", 1.0);
+    let mut chain = SynthFxChain::new();
+    chain.sync_from_patch(&[fx]);
+    let mut max_diff = 0.0_f64;
+    let mut max_abs = 0.0_f64;
+    for i in 0..8_000 {
+        let x = if i == 0 { 1.0 } else { 0.0 };
+        let [l, r] = chain.process(x, x, 48_000.0);
+        max_diff = max_diff.max((l - r).abs());
+        max_abs = max_abs.max(l.abs().max(r.abs()));
+    }
+    assert!(
+        max_diff < 1e-12,
+        "link=1 must lock R delay time to L: {max_diff:e}"
+    );
+    assert!(
+        max_abs < 1.5,
+        "passive bandpass feedback must stay bounded: {max_abs}"
+    );
+}
+
+#[test]
+fn reverb_modes_feedback_shelves_and_vintage_preserve_buffer_budget() {
+    let mut outputs = Vec::new();
+    for (mode, vintage, fb) in [(0.0, 0.0, 0.5), (1.0, 0.0, 0.5), (2.0, 0.7, 0.85)] {
+        let mut fx = SynthFx::new(SynthFxType::Reverb);
+        fx.set_param("mode", mode);
+        fx.set_param("vintage", vintage);
+        fx.set_param("feedback", fb);
+        fx.set_param("low_freq", 180.0);
+        fx.set_param("high_freq", 5_500.0);
+        fx.set_param("mix", 1.0);
+        fx.set_param("predelay", 0.0);
+        let mut chain = SynthFxChain::new();
+        chain.sync_from_patch(&[fx]);
+        assert_eq!(chain.reverbs[0].allocated_bytes(), 1_223_936);
+        let mut out = Vec::with_capacity(4_800);
+        for i in 0..4_800 {
+            let x = if i == 0 { 1.0 } else { 0.0 };
+            let [l, r] = chain.process(x, x, 48_000.0);
+            assert!(l.is_finite() && r.is_finite());
+            out.push(l);
+        }
+        assert_eq!(chain.reverbs[0].allocated_bytes(), 1_223_936);
+        outputs.push(out);
+    }
+    assert!(
+        rms_difference(&outputs[0], &outputs[1]) > 1e-3,
+        "Plate must differ from Hall"
+    );
+    assert!(
+        rms_difference(&outputs[0], &outputs[2]) > 1e-3,
+        "Vintage must differ from Hall"
+    );
+}
+
+#[test]
+fn distortion_pre_post_svf_and_zero_drive_bypass_align_cleanly() {
+    // High-pass post SVF attenuates 200 Hz while passing 4 kHz.
+    let mut hp = SynthFx::new(SynthFxType::Distortion);
+    hp.set_param("drive", 0.4);
+    hp.set_param("tone", 0.5);
+    hp.set_param("filter_pos", 0.0);
+    hp.set_param("filter_shape", 1.0);
+    hp.set_param("level", 1.0);
+    hp.set_param("mix", 1.0);
+    let (low_rms, _) = sine_rms(hp.clone(), 200.0, 0.25);
+    let (high_rms, _) = sine_rms(hp, 4_000.0, 0.25);
+    assert!(
+        high_rms > low_rms * 3.0,
+        "HP filter_shape=1 must attenuate 200 Hz vs 4 kHz: low={low_rms} high={high_rms}"
+    );
+
+    // Zero-drive bypass preserves exact DISTORTION_LATENCY alignment.
+    let mut zero = SynthFx::new(SynthFxType::Distortion);
+    zero.set_param("drive", 0.0);
+    zero.set_param("filter_pos", 2.0);
+    zero.set_param("level", 1.0);
+    zero.set_param("mix", 1.0);
+    let mut chain = SynthFxChain::new();
+    chain.sync_from_patch(&[zero]);
+    let mut peak_idx = 0;
+    let mut peak_val = 0.0;
+    for i in 0..256 {
+        let x = if i == 0 { 1.0 } else { 0.0 };
+        let [l, _] = chain.process(x, x, 48_000.0);
+        if l.abs() > peak_val {
+            peak_val = l.abs();
+            peak_idx = i;
+        }
+    }
+    assert_eq!(peak_idx, DISTORTION_LATENCY);
+}
+
+#[test]
+fn phaser_flanger_chorus_bode_hyperd_conv_new_controls_work() {
+    // 1. Phaser bipolar feedback, 10 poles and dual-bank depth2 stay finite and bounded.
+    let mut p1 = SynthFx::new(SynthFxType::Phaser);
+    p1.set_param("feedback", -0.8);
+    p1.set_param("poles", 10.0);
+    p1.set_param("depth2", 0.7);
+    p1.set_param("cutoff", 1_400.0);
+    p1.set_param("mix", 1.0);
+    let out_p1 = render_left(p1, 4_800, true);
+    assert!(out_p1.iter().all(|v| v.is_finite() && v.abs() < 4.0));
+
+    // 2. Flanger negative feedback stays bounded and differs from positive feedback.
+    let mut fl_pos = SynthFx::new(SynthFxType::Flanger);
+    fl_pos.set_param("feedback", 0.75);
+    fl_pos.set_param("mix", 0.5);
+    let mut fl_neg = fl_pos.clone();
+    fl_neg.set_param("feedback", -0.75);
+    let a = render_left(fl_pos, 4_800, true);
+    let b = render_left(fl_neg, 4_800, true);
+    assert!(rms_difference(&a, &b) > 1e-2);
+
+    // 3. Chorus LPF darkens wet return.
+    let mut ch_open = SynthFx::new(SynthFxType::Chorus);
+    ch_open.set_param("mix", 1.0);
+    ch_open.set_param("lpf", 20_000.0);
+    let mut ch_dark = ch_open.clone();
+    ch_dark.set_param("lpf", 600.0);
+    let (open_hi, _) = sine_rms(ch_open, 5_000.0, 0.25);
+    let (dark_hi, _) = sine_rms(ch_dark, 5_000.0, 0.25);
+    assert!(dark_hi < open_hi * 0.35, "chorus lpf must attenuate 5 kHz");
+
+    // 4. HyperD Dimension Expander adds pure side while preserving exact mono sum.
+    let mut hd = SynthFx::new(SynthFxType::HyperD);
+    hd.set_param("mix", 0.0);
+    hd.set_param("dim_size", 0.6);
+    hd.set_param("dim_wet", 0.8);
+    hd.set_param("unison", 6.0);
+    let mut chain = SynthFxChain::new();
+    chain.sync_from_patch(&[hd]);
+    let mut seed = 0x1234_5678_9abc_def0u64;
+    let mut side_energy = 0.0;
+    let mut max_mono_err = 0.0_f64;
+    for _ in 0..8_000 {
+        let x = noise(&mut seed) * 0.3;
+        let [l, r] = chain.process(x, x, 48_000.0);
+        side_energy += (l - r).powi(2);
+        max_mono_err = max_mono_err.max(((l + r) - 2.0 * x).abs());
+    }
+    assert!(side_energy > 1.0, "dim_wet must produce stereo width");
+    assert!(
+        max_mono_err < 1e-12,
+        "dim_wet must preserve exact mono sum: {max_mono_err:e}"
+    );
+
+    // 5. Bode blur diffuses feedback return cleanly.
+    let mut bode_dry = SynthFx::new(SynthFxType::Bode);
+    bode_dry.set_param("shift", 15.0);
+    bode_dry.set_param("range", 400.0);
+    bode_dry.set_param("feedback", 0.6);
+    bode_dry.set_param("delay", 0.02);
+    let mut bode_blur = bode_dry.clone();
+    bode_blur.set_param("blur", 0.85);
+    let bd = render_left(bode_dry, 8_000, true);
+    let bb = render_left(bode_blur, 8_000, true);
+    assert!(bb.iter().all(|v| v.is_finite() && v.abs() < 4.0));
+    assert!(
+        rms_difference(&bd, &bb) > 1e-3,
+        "Bode blur must diffuse feedback"
+    );
+
+    // 6. Conv decay shortens IR and prunes silent trailing partitions.
+    let mut full = ConvState::new();
+    full.prepare(48_000.0, 2, 1.0);
+    let mut short = ConvState::new();
+    short.prepare(48_000.0, 2, 0.1);
+    assert!(
+        short.left.partitions < full.left.partitions,
+        "Conv decay=0.1 must prune trailing partitions: {} vs {}",
+        short.left.partitions,
+        full.left.partitions
+    );
+}
+
+#[test]
+fn process_block_matches_per_sample_across_serial_routers_and_sends_without_allocations() {
+    // 1. Nested Split + ParallelRack + serial time/nonlinear FX.
+    let mut split = SynthFx::new(SynthFxType::Split);
+    split.set_param("count_a", 2.0);
+    split.set_param("count_b", 3.0);
+    let mut drive = SynthFx::new(SynthFxType::Drive);
+    drive.set_param("drive", 0.55);
+    drive.set_param("mix", 0.7);
+    let mut delay = SynthFx::new(SynthFxType::Delay);
+    delay.set_param("time", 0.12);
+    delay.set_param("feedback", 0.45);
+    delay.set_param("mix", 0.4);
+    let mut parallel = SynthFx::new(SynthFxType::ParallelRack);
+    parallel.set_param("count_a", 1.0);
+    parallel.set_param("count_b", 1.0);
+    let mut phaser = SynthFx::new(SynthFxType::Phaser);
+    phaser.set_param("mix", 0.6);
+    let mut chorus = SynthFx::new(SynthFxType::Chorus);
+    chorus.set_param("mix", 0.5);
+    let mut reverb = SynthFx::new(SynthFxType::Reverb);
+    reverb.set_param("mix", 0.35);
+    let mut utils = SynthFx::new(SynthFxType::Utils);
+    utils.set_param("level_out", 0.85);
+    let modules = vec![split, drive, delay, parallel, phaser, chorus, reverb, utils];
+
+    let mut per_sample = SynthFxChain::new();
+    per_sample.sync_from_patch(&modules);
+    per_sample.prepare_live(48_000.0);
+    let mut block_chain = SynthFxChain::new();
+    block_chain.sync_from_patch(&modules);
+    block_chain.prepare_live(48_000.0);
+
+    let total_frames = 512;
+    let mut seed = 0xCAFE_BABE_1234_5678u64;
+    let input: Vec<[f64; 2]> = (0..total_frames)
+        .map(|i| {
+            let env = if i < 256 { 0.4 } else { 0.0 };
+            [noise(&mut seed) * env, noise(&mut seed) * env]
+        })
+        .collect();
+    let expected: Vec<[f64; 2]> = input
+        .iter()
+        .map(|&[l, r]| per_sample.process(l, r, 48_000.0))
+        .collect();
+
+    let mut actual = input.clone();
+    let chunk_sizes = [1, 7, 16, 32, 37, 64, 128, 227];
+    let allocs = crate::test_alloc::operations(|| {
+        let mut cursor = 0;
+        for size in chunk_sizes {
+            let end = (cursor + size).min(actual.len());
+            block_chain.process_block(&mut actual[cursor..end], 48_000.0);
+            cursor = end;
+        }
+    });
+    assert_eq!(allocs, 0, "process_block must perform zero heap operations");
+    assert_eq!(
+        actual, expected,
+        "process_block must match per-sample bit-for-bit"
+    );
+
+    // 2. ParallelRack sends + direct-out bypass.
+    let mut top_par = SynthFx::new(SynthFxType::ParallelRack);
+    top_par.set_param("count_a", 1.0);
+    top_par.set_param("count_b", 1.0);
+    top_par.set_param("count_c", 1.0);
+    let send_modules = vec![
+        top_par,
+        SynthFx::new(SynthFxType::Filter),
+        SynthFx::new(SynthFxType::Flanger),
+        SynthFx::new(SynthFxType::Bode),
+        SynthFx::new(SynthFxType::HyperD),
+    ];
+    let mut send_sample = SynthFxChain::new();
+    send_sample.sync_from_patch(&send_modules);
+    send_sample.direct_enabled = true;
+    send_sample.prepare_live(48_000.0);
+    let mut send_block = SynthFxChain::new();
+    send_block.sync_from_patch(&send_modules);
+    send_block.direct_enabled = true;
+    send_block.prepare_live(48_000.0);
+
+    let sends: Vec<[[f64; 2]; 2]> = (0..256)
+        .map(|i| {
+            let s = (i as f64 * 0.09).sin() * 0.2;
+            [[s, -s], [s * 0.5, s * 0.3]]
+        })
+        .collect();
+    let direct: Vec<[f64; 2]> = (0..256)
+        .map(|i| {
+            [
+                (i as f64 * 0.05).cos() * 0.15,
+                (i as f64 * 0.07).sin() * 0.15,
+            ]
+        })
+        .collect();
+    let expected_sends: Vec<[f64; 2]> = (0..256)
+        .map(|i| send_sample.process_with_sends(input[i], sends[i], direct[i], 48_000.0))
+        .collect();
+    let mut actual_sends = input[..256].to_vec();
+    let send_allocs = crate::test_alloc::operations(|| {
+        send_block.process_block_with_sends(&mut actual_sends, &sends, &direct, 48_000.0);
+    });
+    assert_eq!(send_allocs, 0);
+    assert_eq!(actual_sends, expected_sends);
+
+    // 3. Linear-phase Multiband batched block path matches per-sample and performs zero heap ops.
+    let mut mb = SynthFx::new(SynthFxType::Multiband);
+    mb.set_param("phase", 1.0); // Linear phase
+    mb.set_param("mix", 1.0);
+    let mut mb_sample = SynthFxChain::new();
+    mb_sample.sync_from_patch(std::slice::from_ref(&mb));
+    mb_sample.prepare_live(48_000.0);
+    let mut mb_block = SynthFxChain::new();
+    mb_block.sync_from_patch(&[mb]);
+    mb_block.prepare_live(48_000.0);
+    let mb_expected: Vec<[f64; 2]> = input
+        .iter()
+        .map(|&[l, r]| mb_sample.process(l, r, 48_000.0))
+        .collect();
+    let mut mb_actual = input.clone();
+    let mb_allocs = crate::test_alloc::operations(|| {
+        mb_block.process_block(&mut mb_actual, 48_000.0);
+    });
+    assert_eq!(
+        mb_allocs, 0,
+        "linear-phase multiband block must not allocate"
+    );
+    let max_err = mb_actual
+        .iter()
+        .zip(&mb_expected)
+        .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()))
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_err < 1e-12,
+        "linear-phase multiband process_block deviated by {max_err:e}"
+    );
+}
+
+#[test]
+fn parameter_smoothers_suppress_clicks_and_preserve_static_snaps() {
+    // Stepping Drive.mix from 0 to 1 on a DC/steady input glides smoothly instead of jumping in 1 sample.
+    let mut fx = SynthFx::new(SynthFxType::Drive);
+    fx.set_param("drive", 0.9);
+    fx.set_param("mix", 0.0);
+    let mut chain = SynthFxChain::new();
+    chain.sync_from_patch(&[fx]);
+    chain.prepare_live(48_000.0);
+    let mut last = 0.0;
+    for _ in 0..128 {
+        last = chain.process(0.5, 0.5, 48_000.0)[0];
+    }
+    chain.set_module_param(0, "mix", 1.0);
+    let mut max_step = 0.0_f64;
+    let mut final_val = last;
+    for _ in 0..2_048 {
+        let cur = chain.process(0.5, 0.5, 48_000.0)[0];
+        max_step = max_step.max((cur - last).abs());
+        last = cur;
+        final_val = cur;
+    }
+    let total_delta = (final_val - 0.5).abs();
+    assert!(
+        total_delta > 0.05,
+        "drive mix change must audibly move output"
+    );
+    assert!(
+        max_step < total_delta * 0.1,
+        "smoothed mix step jumped {max_step} out of total delta {total_delta}"
+    );
+
+    // Stepping Filter.cutoff from 250 Hz to 10 kHz mid-stream avoids sharp discontinuities.
+    let mut flt = SynthFx::new(SynthFxType::Filter);
+    flt.set_param("cutoff", 250.0);
+    flt.set_param("resonance", 0.4);
+    flt.set_param("mix", 1.0);
+    let mut fchain = SynthFxChain::new();
+    fchain.sync_from_patch(&[flt]);
+    fchain.prepare_live(48_000.0);
+    let mut prev = 0.0;
+    for i in 0..256 {
+        let x = (TAU * 2_000.0 * i as f64 / 48_000.0).sin() * 0.5;
+        prev = fchain.process(x, x, 48_000.0)[0];
+    }
+    fchain.set_module_param(0, "cutoff", 10_000.0);
+    let first_after = {
+        let x = (TAU * 2_000.0 * 256.0 / 48_000.0).sin() * 0.5;
+        fchain.process(x, x, 48_000.0)[0]
+    };
+    assert!(
+        (first_after - prev).abs() < 0.15,
+        "filter cutoff step should glide smoothly: jump={}",
+        (first_after - prev).abs()
+    );
+
+    // Output trim (`level_out`) ramps cleanly over 2 ms and lands bit-exact on target.
+    // Use flat default Eq3 (zero gain change, unity DC pass) to isolate level_out.
+    let mut flat = SynthFx::new(SynthFxType::Eq3);
+    flat.set_param("level_out", 0.0);
+    let mut uchain = SynthFxChain::new();
+    uchain.sync_from_patch(&[flat]);
+    uchain.prepare_live(48_000.0);
+    assert_eq!(uchain.process(1.0, 1.0, 48_000.0), [0.0, 0.0]);
+    uchain.set_module_param(0, "level_out", 1.0);
+    let s1 = uchain.process(1.0, 1.0, 48_000.0)[0];
+    assert!(
+        s1 > 0.0 && s1 < 0.05,
+        "level_out should ramp over 2 ms rather than jumping to 1.0: s1={s1}"
+    );
+    let mut settled = 0.0;
+    for _ in 0..120 {
+        settled = uchain.process(1.0, 1.0, 48_000.0)[0];
+    }
+    assert_eq!(settled, 1.0, "level_out ramp must land bit-exact on target");
+}
+
+#[test]
+fn denormal_and_nan_inputs_stay_finite_and_flush_to_zero() {
+    assert_eq!(flush_denormal(1e-30), 0.0);
+    assert_eq!(flush_denormal(-1e-30), 0.0);
+    assert_eq!(flush_denormal(f64::NAN), 0.0);
+    assert_eq!(flush_denormal(f64::INFINITY), 0.0);
+    assert_eq!(flush_denormal(1e-10), 1e-10);
+
+    for fx_type in [
+        SynthFxType::Drive,
+        SynthFxType::Distortion,
+        SynthFxType::Delay,
+        SynthFxType::Reverb,
+        SynthFxType::Phaser,
+        SynthFxType::Flanger,
+        SynthFxType::Filter,
+        SynthFxType::Eq3,
+        SynthFxType::Bode,
+        SynthFxType::HyperD,
+    ] {
+        let mut fx = reset_probe_fx(fx_type);
+        fx.set_param("mix", 0.7);
+        let mut chain = SynthFxChain::new();
+        chain.sync_from_patch(&[fx]);
+        chain.prepare_live(48_000.0);
+        let mut block = [[0.0; 2]; 128];
+        block[0] = [f64::NAN, f64::INFINITY];
+        block[1] = [f64::NEG_INFINITY, -f64::NAN];
+        block[2] = [0.5, -0.5];
+        chain.process_block(&mut block, 48_000.0);
+        for (i, frame) in block.iter().enumerate() {
+            assert!(
+                frame[0].is_finite() && frame[1].is_finite(),
+                "{fx_type:?} emitted non-finite output at frame {i}: {frame:?}"
+            );
+        }
+        // Long silence tail must stay finite and free of subnormal outputs.
+        let mut tail = [[0.0; 2]; 64];
+        for _ in 0..256 {
+            tail.fill([0.0; 2]);
+            chain.process_block(&mut tail, 48_000.0);
+            for frame in &tail {
+                assert!(frame[0].is_finite() && frame[1].is_finite());
+                assert!(
+                    frame[0] == 0.0 || frame[0].abs() >= 1e-300,
+                    "{fx_type:?} emitted subnormal left sample: {:e}",
+                    frame[0]
+                );
+            }
+        }
+    }
 }

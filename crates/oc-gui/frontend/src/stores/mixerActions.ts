@@ -348,7 +348,8 @@ export function createMixerActions(
     device: string,
   ): Promise<ProjectSnapshot> {
     if (isAuthored?.() && authoredEdit) {
-      await authoredEdit(base => api.editClipEffect(base, target, { kind: "apply_device_preset", index: effectIndex, preset_id: id, device }));
+      const applied = await authoredEdit(base => api.editClipEffect(base, target, { kind: "apply_device_preset", index: effectIndex, preset_id: id, device }));
+      if (!applied) throw new Error(i18n.t("synth.ui.ownerChanged"));
       return { project } as unknown as ProjectSnapshot;
     }
     const snap = await api.applyDevicePreset(id, target, effectIndex, device);

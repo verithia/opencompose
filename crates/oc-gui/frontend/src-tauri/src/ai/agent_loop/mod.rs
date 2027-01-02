@@ -1978,11 +1978,6 @@ impl<H: Host> Turn<'_, H> {
         let content = if name == READ_TOOLCALL {
             shaped.to_string()
         } else {
-            let shaped = if name == "devices_catalog" && !failed {
-                wire::catalog_columns(&shaped)
-            } else {
-                shaped
-            };
             // Providers can hide their native tool-call envelope from the
             // model. The result body supplies the same bounded label on both
             // protocols without exposing opaque provider state.

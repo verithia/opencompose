@@ -6,13 +6,17 @@ import { presetParams } from "../../components/DevicePanel";
 import { DEVICE_CATALOG } from "../../data/deviceCatalog.gen";
 import { TransferCurveEditor } from "../../components/TransferCurveEditor";
 import { store } from "../../stores/project";
-import { captureParameterAdmission } from "../../stores/parameterAdmission";
+import { captureParameterAdmission, withParameterTarget } from "../../stores/parameterAdmission";
 import { i18n } from "../../stores/i18n";
 import type { Effect, ParameterTargetStamp } from "../../types/project";
-vi.mock("../../stores/project", () => ({ store: { parameterRequestOwner: vi.fn(), setEffectParams: vi.fn(async () => {}) } }));
+vi.mock("../../stores/project", () => ({ store: { parameterRequestOwner: vi.fn(), effectRequestOwner: vi.fn(), setEffectParams: vi.fn(async () => {}) } }));
 afterEach(() => { cleanup(); vi.clearAllMocks(); });
 function effect(text = curveAsset().default_json): Effect { return { effect_type: "TransferShaper", params: [["curve", { String: text }]], bypass: false, sidechain_source: null }; }
-function owner() { vi.mocked(store.parameterRequestOwner).mockImplementation(() => captureParameterAdmission("fixture" as ParameterTargetStamp, () => true)); }
+function owner() {
+  const base = () => captureParameterAdmission("fixture" as ParameterTargetStamp, () => true);
+  vi.mocked(store.parameterRequestOwner).mockImplementation(base);
+  vi.mocked(store.effectRequestOwner).mockImplementation((isCurrent: () => boolean) => withParameterTarget(base(), isCurrent));
+}
 it("validates owning bounds and displays large curves without rewriting samples", () => {
  const samples = Array.from({ length: curveAsset().max_samples }, (_, i) => i / (curveAsset().max_samples - 1));
  const c = decodeCurve(JSON.stringify({ version: 1, domain: "odd", samples }));

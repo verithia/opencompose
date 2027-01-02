@@ -13,7 +13,7 @@ pub(super) struct PresetParameterBatch {
     pub(super) name: String,
     pub(super) params: Vec<(String, Option<String>)>,
     pub(super) replace_synth: bool,
-    pub(super) effects: Vec<ast::Effect>,
+    pub(super) effects: Option<Vec<ast::Effect>>,
     pub(super) patch_label: Option<String>,
     pub(super) ticket: Option<u64>,
 }
@@ -43,38 +43,55 @@ pub(super) fn apply_randomize_preset(
     Ok(snapshot(inner))
 }
 
-pub(super) fn apply_macro_learn(
-    inner: &mut AppStateInner,
+/// Stage macro learn off `AppState` so external state file reads never hold the
+/// global app lock, then verify `DocumentBase` (and optional gesture owner)
+/// before committing.
+pub(super) fn apply_macro_learn_off_lock(
+    state: &AppState,
     name: &str,
     macro_index: usize,
     control: &str,
+    token: Option<&UndoGestureToken>,
 ) -> Result<MacroLearnResponse, String> {
-    let root = inner
-        .file_path
-        .as_deref()
-        .and_then(std::path::Path::parent)
-        .map(std::path::Path::to_path_buf);
-    let old_project = inner.project.clone();
+    let (base, media, mut staged_project) = {
+        let inner = state.lock_inner();
+        if let Some(token) = token {
+            require_mutation_owner(&inner, token)?;
+        }
+        (
+            DocumentBase::capture(&inner),
+            ProjectMedia::capture(&inner),
+            inner.project.clone(),
+        )
+    };
     let result = macro_learn_inner(
-        &mut inner.project,
+        &mut staged_project,
         name,
         macro_index,
         control,
-        root.as_deref(),
+        media.root(),
     )?;
+    let mut inner = state.lock_inner();
+    if let Some(token) = token {
+        require_mutation_owner(&inner, token)?;
+    }
+    if !base.matches(&inner) {
+        return Err("The project changed during macro learn. Try again.".into());
+    }
     if matches!(
         result.status,
         MacroLearnStatus::Bound | MacroLearnStatus::Unbound
     ) {
+        let old_project = std::mem::replace(&mut inner.project, staged_project);
         inner.audio.invalidate_live_synth(name);
         resync_with_undo(
-            inner,
+            &mut inner,
             old_project,
             UndoEdit::new("macro learn", UndoScope::Preset),
         )?;
     }
     Ok(MacroLearnResponse {
-        snapshot: snapshot(inner),
+        snapshot: snapshot(&inner),
         result,
     })
 }
@@ -104,18 +121,22 @@ fn randomize_preset_owned_inner(
 
 crate::commands::score_ipc::score_command! {[]
 /// Assign a control to a synth macro under an owned gesture.
-pub fn synth_macro_learn_owned(
+pub async fn synth_macro_learn_owned(
     name: String,
     macro_index: usize,
     control: String,
     token: UndoGestureToken,
-    state: State<AppState>,
+    app: tauri::AppHandle,
 ) -> Result<MacroLearnResponse, String> {
-    let mut inner = state.lock_inner();
-    macro_learn_owned_inner(&mut inner, &name, macro_index, &control, &token)
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        apply_macro_learn_off_lock(&state, &name, macro_index, &control, Some(&token))
+    })
+    .await
 }
 }
 
+#[cfg(test)]
 fn macro_learn_owned_inner(
     inner: &mut AppStateInner,
     name: &str,
@@ -124,7 +145,24 @@ fn macro_learn_owned_inner(
     token: &UndoGestureToken,
 ) -> Result<MacroLearnResponse, String> {
     require_mutation_owner(inner, token)?;
-    apply_macro_learn(inner, name, macro_index, control)
+    let old_project = inner.project.clone();
+    let media = ProjectMedia::capture(inner);
+    let result = macro_learn_inner(&mut inner.project, name, macro_index, control, media.root())?;
+    if matches!(
+        result.status,
+        MacroLearnStatus::Bound | MacroLearnStatus::Unbound
+    ) {
+        inner.audio.invalidate_live_synth(name);
+        resync_with_undo(
+            inner,
+            old_project,
+            UndoEdit::new("macro learn", UndoScope::Preset),
+        )?;
+    }
+    Ok(MacroLearnResponse {
+        snapshot: snapshot(inner),
+        result,
+    })
 }
 
 pub(super) fn apply_single_parameter(
@@ -189,7 +227,7 @@ pub(super) fn apply_parameter_batch(
     oc_diag::diag_info!(
         "cmd: set_preset_params preset={name:?} params={} replace_synth={replace_synth} effects={}",
         params.len(),
-        effects.len()
+        effects.as_ref().map_or(0, Vec::len)
     );
     let current = |inner: &AppStateInner| -> Result<bool, String> {
         if let Some(token) = owner {
@@ -216,7 +254,7 @@ pub(super) fn apply_parameter_batch(
         checked?;
     }
     let old_project = inner.project.clone();
-    if replace_synth {
+    let label_to_record = if replace_synth {
         load_synth_patch_into_project(
             &mut inner.project,
             &name,
@@ -224,14 +262,11 @@ pub(super) fn apply_parameter_batch(
             params,
             effects,
         )?;
-        // A whole-patch load is the moment "recently used" changes; auditions
-        // never take this path.
-        if let Some(label) = patch_label.as_deref() {
-            super::super::patch::record_patch_use(label);
-        }
+        patch_label.clone()
     } else {
         apply_preset_params(&mut inner.project, &name, params)?;
-    }
+        None
+    };
     inner.audio.invalidate_live_synth(&name);
 
     resync_with_undo(
@@ -239,7 +274,14 @@ pub(super) fn apply_parameter_batch(
         old_project,
         UndoEdit::new("preset parameters", UndoScope::Preset),
     )?;
-    Ok(snapshot(&inner))
+    let snap = snapshot(&inner);
+    drop(inner);
+    // Record "recently used" off-lock and only after resync succeeds so a failed
+    // load never writes disk state and disk I/O never stalls `AppState`.
+    if let Some(label) = label_to_record.as_deref() {
+        super::super::patch::record_patch_use(label);
+    }
+    Ok(snap)
 }
 
 crate::commands::score_ipc::score_command! {[]
@@ -292,7 +334,7 @@ pub async fn set_preset_params_owned(
         name,
         params,
         replace_synth,
-        effects: effects.unwrap_or_default(),
+        effects,
         patch_label,
         ticket,
     };

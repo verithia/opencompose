@@ -2255,6 +2255,7 @@ export const zhHans = {
   "synth.param.contiguous_phase": "连续相位",
   "synth.param.ring": "环形调制",
   "synth.param.noise": "噪声",
+  "synth.param.voice_amp": "声部电平",
   "synth.param.gain": "增益",
   "synth.param.velocity": "力度控制音量",
   "synth.param.attack": "起音",

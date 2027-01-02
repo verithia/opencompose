@@ -2122,6 +2122,7 @@ export const zhHant = {
   "synth.param.contiguous_phase": "連續相位",
   "synth.param.ring": "環形調變",
   "synth.param.noise": "雜訊",
+  "synth.param.voice_amp": "聲部電平",
   "synth.param.gain": "增益",
   "synth.param.velocity": "力度控制音量",
   "synth.param.attack": "起音",

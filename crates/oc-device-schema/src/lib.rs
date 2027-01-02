@@ -25,6 +25,7 @@ pub mod automation;
 pub mod automation_curves;
 pub mod clip_controls;
 pub mod delay;
+pub mod discovery;
 mod dynamic_eq;
 pub mod effect_slot;
 pub mod exciter;

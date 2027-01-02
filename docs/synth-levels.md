@@ -24,6 +24,22 @@ instrument measures each patch once, for loudness, on its own.
 The ceiling is a static, memoryless law, not a measurement, so the preview does
 not render the figure to measure its peak. See [Audition preview](#audition-preview).
 
+## Source patch levels
+
+A source patch can carry a full-scale gain distinct from the master fader
+position. The fader stays in 0–1 over its entire travel. Multiply by full scale
+and any runtime loudness trim after the rack, then apply the same output ceiling.
+Changing the fader must not change compressor input or filter drive.
+
+A wide-headroom filter stage trims its input by 10 dB before the cubic and
+restores the trim afterwards. In the four-pole loop, restore it after the loop
+limiter. The two numerator taps share the pole weight. Feedback retains its
+passband loss. The state-variable family uses the same feedback loss at the
+filter input. Only the wet branch changes. Native patches default to the
+compensated response and the drive budget described below. These calibration
+settings live in the source or native state document, outside numeric-only
+exports.
+
 ## Per-stage audit
 
 Levels are measured at `output.gain = 0.1` unless the row says unity, so the
@@ -34,15 +50,15 @@ seconds, 48 kHz.
 | Stage | Raises the level? | Law that bounds it | Measured worst case |
 |---|---|---|---|
 | Wavetable unison (osc A/B/C) | Yes: the stack's coherent peak grows with the voice count | Per-voice gain is a measured level table over count and detune, so the stack renders at one voice's RMS; it is not capped at `1/sqrt(N)`, because a partly coherent stack sums above power | 1 voice -20.13, 2 -19.53, 4 -16.45, 8 -17.04, 16 -16.15 (osc A, 17.1 ct); RMS flat within 0.7 dB over the same sweep |
-| Sampler unison (sample layers) | Yes: the old law was `N^0.68`, +16.4 dB at 16 voices | `1/sqrt(N)`, the incoherent normalisation; total power flat | 1/2/4/8 voices within 0.5 dB on a sine (`unison_law_keeps_the_mono_level_flat`) |
+| Sampler unison (sample layers) | Yes, identical reads add in phase and spread increases stereo power | At zero detune each voice receives `1/N`. Interpolate the gain up to 6 cents, then use `1/sqrt(N + S × width²)` for S side voices. | Coherent output matches one voice in both channels. The detuned sine test checks stereo RMS within 0.5 dB at different widths. |
 | Filter resonance (SVF, SVF3, SVF4) | Yes: the two-pole peak adds `1 / damping` at the corner, up to +18 dB | Damping is floored at `1 / MAX_RESONANT_GAIN` with `MAX_RESONANT_GAIN = 2.0`, so the peak gain never exceeds +6 dB; the passband is untouched | Peak at the corner minus the passband ≤ +6.0 dB over res 0..1 (test `resonance_peak_stays_inside_the_stage_budget`) |
 | Filter resonance (Ladder, DirtyLadder, Moog taps) | Yes, in principle | The ladder's saturator bounds the loop and the Moog input gain `1 + feedback` restores the passband; measured peak rise is small, so no extra law | Moog12 +3.9 dB from res 0 to 1; Ladder and DirtyLadder peak fall as resonance rises |
 | Filter drive | Yes: the input gain is `(1 + drive)^4`, +24 dB at full | The cubic saturator clamps its input at ±1.5 and its output at 1.0, so the stage's peak cannot pass 0 dBFS; the master ceiling bounds the patch | Drive sweep at unity peaks -6.20 dBFS (`drive_input_sweep_stays_bounded`); at 0.1 gain drive 1 raises RMS by 5.4 dB and peak by 3.5 dB |
 | Warp modes | Yes, slightly: the distortion family adds harmonics that raise the peak | The shaper clamps and the master ceiling | Largest raise +2.2 dB (`DistSoftClip` at full amount); phase and readout modes stay within ±1 dB; PWM and quantize at full amount render silence |
-| Compressor make-up | Yes: `makeup` reaches +24 dB | `makeup` and the band gains are clamped to ±12 dB, and the module's own lookahead limiter holds its output at -0.3 dBFS | At 0.1 gain the module at full make-up peaks -14.28 dBFS |
-| Compressor band gain | Yes: ±24 dB | Same ±12 dB clamp | Included above |
+| Compressor make-up | Yes: `makeup` reaches +24 dB | The native rack clamps make-up to ±12 dB and enables its −0.3 dBFS lookahead limiter. Imported single-band presets use the ±24 dB range and start with the module limiter off. | At 0.1 gain the native module at full make-up peaks -14.28 dBFS |
+| Compressor band gain | Yes: ±24 dB | Native rack band trims are bounded to ±12 dB. Imported rack band trims use the ±24 dB range. | Included above |
 | Multiband make-up | Yes: global `makeup` plus three band make-ups | Global make-up clamped to +12 dB; band make-ups and band gains clamped to ±12 dB | At 0.1 gain the module at full make-up peaks -6.20 dBFS |
-| Reverb, delay, chorus, phaser, flanger wet | Yes: a wet path adds energy and `level_out` reaches +6 dB | `mix` is bounded 0..1, `level_out` 0..2 by the palette; the master ceiling bounds the sum | Each module alone at 0.1 gain peaks at or below -6.20 dBFS (reverb, chorus, phaser and flanger reach the ceiling; delay -11.13) |
+| Reverb, delay, chorus, phaser, flanger wet | Yes: a wet path adds energy and `level_out` reaches +6 dB | `mix` is bounded 0..1, `level_out` 0..2 by the palette; the master ceiling bounds the sum | Each module alone at 0.1 gain peaks at or below -6.20 dBFS (reverb, phaser and flanger reach the ceiling, chorus peaks at -7.59 and delay at -11.09) |
 | EQ3 bands | Yes: ±18 dB per band, three bands | Not normalised: the bands are a deliberate tone control. The master ceiling bounds the module | Full boost at 0.1 gain reaches the ceiling (-6.20 dBFS) |
 | Polyphony summing | Yes: the voice sum is a plain sum | No per-voice normalisation: a dynamic `1/sqrt(N)` law would change every chord patch's level. The master ceiling is the normalisation for this node | 1..16 distinct notes at unity all peak -6.20 dBFS; RMS rises 2.15 dB from one to sixteen notes |
 | Macro extremes | Yes, through their destinations | Macros are sources, not gains. Their level destinations are `VoiceAmp` (clamped to `MAX_VOICE_AMP = 2.0`, +6 dB) and the FX gains (capped above) | Four macros at full into `VoiceAmp` at unity peak -6.20 dBFS |

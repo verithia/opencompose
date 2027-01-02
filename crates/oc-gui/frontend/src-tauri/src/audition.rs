@@ -242,6 +242,7 @@ enum PreparedAudition {
 
 struct RequestSnapshot {
     project: Project,
+    authored_preset_injected: bool,
     media: crate::commands::shared::ProjectMedia,
     revision: u64,
     epoch: u64,
@@ -524,17 +525,33 @@ fn apply_audition_level(buffer: &mut [f32], sample_rate: u32) -> f64 {
     applied_db
 }
 
-fn snapshot(state: &AppState, _preset_name: &str) -> RequestSnapshot {
+fn snapshot(state: &AppState, preset_name: &str) -> Result<RequestSnapshot, String> {
     let inner = state.lock_inner();
-    let project = inner.project.clone();
-    RequestSnapshot {
+    let mut project = inner.project.clone();
+    // Authored clip projects lower presets under per-performance keys and omit
+    // unplaced presets from `inner.project`; inject the authored preset under
+    // its declared name so `preview_preset` auditions it accurately.
+    let authored_preset_injected = if inner
+        .authored
+        .as_ref()
+        .is_some_and(|doc| doc.project.presets.iter().any(|p| p.name == preset_name))
+    {
+        let authored = crate::commands::resolve_audition_preset(&inner, preset_name)?;
+        project.presets.retain(|preset| preset.name != preset_name);
+        project.presets.push(authored);
+        true
+    } else {
+        false
+    };
+    Ok(RequestSnapshot {
         project,
+        authored_preset_injected,
         media: crate::commands::shared::ProjectMedia::capture(&inner),
         revision: inner.revision,
         epoch: state.audition.epoch(),
         soundfont_path: inner.audio.soundfont_path.clone(),
         spec: inner.audio.audio_io.spec(),
-    }
+    })
 }
 
 fn prepare(
@@ -544,7 +561,7 @@ fn prepare(
 ) -> Result<Option<PreparedAudition>, String> {
     #[cfg(test)]
     let phase = Instant::now();
-    let request = snapshot(state, preset_name);
+    let request = snapshot(state, preset_name)?;
     #[cfg(test)]
     crate::profile_phase("audition_snapshot", phase);
     if !state.audition.is_current(generation) || state.audition.epoch() != request.epoch {
@@ -552,14 +569,26 @@ fn prepare(
     }
     #[cfg(test)]
     let phase = Instant::now();
-    let resolved = state.audition.resolve(request.revision, &request.project)?;
+    // Authored presets are already resolved without `extends:`; skip the
+    // revision-only resolve cache so previewing preset A then B at the same
+    // revision never returns A's cached snapshot.
+    let preset = if request.authored_preset_injected {
+        request
+            .project
+            .presets
+            .iter()
+            .find(|preset| preset.name == preset_name)
+            .cloned()
+    } else {
+        let resolved = state.audition.resolve(request.revision, &request.project)?;
+        resolved
+            .presets
+            .iter()
+            .find(|preset| preset.name == preset_name)
+            .cloned()
+    };
     #[cfg(test)]
     crate::profile_phase("audition_resolve", phase);
-    let preset = resolved
-        .presets
-        .iter()
-        .find(|preset| preset.name == preset_name)
-        .cloned();
     let preset = preset.ok_or_else(|| format!("Preset '{preset_name}' not found"))?;
     let mut project = request.project.clone();
     // Live CLAP edits belong to the audition snapshot, never to the saved project.
@@ -2236,6 +2265,77 @@ mod tests {
             loudest.1,
             loudest.0,
             bank.len()
+        );
+    }
+
+    #[test]
+    fn preview_preset_auditions_unplaced_authored_opensynth_preset() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("unplaced-audition.ocp");
+        let source = r#"@ocp "0.1.0"
+@project "Unplaced Preview"
+@preset SoloLead | source: builtin, plugin: "builtin.open_synth"
+  params: {osc.a.waveform: saw, osc.a.level: 70%, fx.count: 1, fx.1.type: delay, fx.1.time: 375ms}
+"#;
+        let state = AppState::new();
+        {
+            let mut inner = state.lock_inner();
+            crate::commands::install_clip_project(
+                &mut inner,
+                path,
+                crate::state::clip_document::Candidate::parse(source.into()).expect("parse"),
+                true,
+            )
+            .expect("install clip project");
+        }
+        let generation = state.audition.begin("SoloLead");
+        let prepared = prepare(&state, "SoloLead", generation)
+            .expect("prepare authored preset audition")
+            .expect("audition remained current");
+        let PreparedAudition::Stream { project, .. } = prepared;
+        let preset = project
+            .presets
+            .iter()
+            .find(|p| p.name == "SoloLead")
+            .expect("injected authored preset in audition project");
+        assert_eq!(preset.plugin.as_deref(), Some(oc_synth::synth::PLUGIN_ID));
+    }
+
+    #[test]
+    fn preview_preset_authored_switches_presets_at_same_revision() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("two-unplaced.ocp");
+        let source = r#"@ocp "0.1.0"
+@project "Two Unplaced"
+@preset LeadA | source: builtin, plugin: "builtin.open_synth"
+  params: {osc.a.waveform: saw, filter.cutoff: 800Hz}
+@preset LeadB | source: builtin, plugin: "builtin.open_synth"
+  params: {osc.a.waveform: square, filter.cutoff: 4000Hz}
+"#;
+        let state = AppState::new();
+        {
+            let mut inner = state.lock_inner();
+            crate::commands::install_clip_project(
+                &mut inner,
+                path,
+                crate::state::clip_document::Candidate::parse(source.into()).expect("parse"),
+                true,
+            )
+            .expect("install clip project");
+        }
+        let gen_a = state.audition.begin("LeadA");
+        let PreparedAudition::Stream {
+            project: proj_a, ..
+        } = prepare(&state, "LeadA", gen_a).unwrap().unwrap();
+        assert!(proj_a.presets.iter().any(|p| p.name == "LeadA"));
+
+        let gen_b = state.audition.begin("LeadB");
+        let PreparedAudition::Stream {
+            project: proj_b, ..
+        } = prepare(&state, "LeadB", gen_b).unwrap().unwrap();
+        assert!(
+            proj_b.presets.iter().any(|p| p.name == "LeadB"),
+            "switching authored preset previews at the same revision must not reuse LeadA's snapshot"
         );
     }
 }

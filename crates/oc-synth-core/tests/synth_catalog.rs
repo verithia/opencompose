@@ -33,6 +33,15 @@ fn every_catalog_key_is_accepted_by_set_param() {
         "open_synth_state_file",
         "serum_file",
         "serum_root",
+        "osc.a.wavetable_file",
+        "osc.b.wavetable_file",
+        "osc.c.wavetable_file",
+        "osc.a.granular.sample",
+        "osc.b.granular.sample",
+        "osc.c.granular.sample",
+        "osc.a.spectral.sample",
+        "osc.b.spectral.sample",
+        "osc.c.spectral.sample",
     ];
     for key in synth::parameter_keys() {
         // Test one key against a valid baseline. Reusing the last patch would
@@ -124,6 +133,9 @@ fn catalog_enums_match_the_engine_numeric_abi() {
     assert_enum_ids("filter.model", &catalog.filter_models, |json| {
         json["filter_model"].clone()
     });
+    assert_enum_ids("filter2.model", &catalog.filter_models, |json| {
+        json["filter2_model"].clone()
+    });
     assert_enum_ids("filter.mode", &catalog.filter_modes, |json| {
         json["filter_mode"].clone()
     });
@@ -132,6 +144,15 @@ fn catalog_enums_match_the_engine_numeric_abi() {
     });
     assert_enum_ids("lfo.shape", &catalog.lfo_shapes, |json| {
         json["lfo_shape_type"].clone()
+    });
+    assert_enum_ids("lfo.division", &catalog.sync_divisions, |json| {
+        json["lfo_division"].clone()
+    });
+    assert_enum_ids("lfo.sync_div", &catalog.lfo_sync_divisions, |json| {
+        json["lfo_sync_div"].clone()
+    });
+    assert_enum_ids("step.division", &catalog.sync_divisions, |json| {
+        json["step_division"].clone()
     });
     assert_enum_ids("sub.waveform", &catalog.sub_shapes, |json| {
         json["sub_waveform"].clone()
@@ -148,24 +169,59 @@ fn catalog_enums_match_the_engine_numeric_abi() {
     assert_enum_ids("fxmod.1.parameter", &catalog.fx_param_kinds, |json| {
         json["fx_mod_routes"][0]["parameter"].clone()
     });
+    assert_enum_ids("osc.a.granular.window", &catalog.grain_windows, |json| {
+        json["granular"][0]["window"].clone()
+    });
+    assert_enum_ids(
+        "osc.a.granular.channel_mode",
+        &catalog.source_channel_modes,
+        |json| json["granular"][0]["channel_mode"].clone(),
+    );
+    assert_enum_ids("osc.a.granular.pitch_mode", &catalog.pitch_modes, |json| {
+        json["granular"][0]["pitch_mode"].clone()
+    });
+    assert_enum_ids("osc.a.granular.read_mode", &catalog.read_modes, |json| {
+        json["granular"][0]["read_mode"].clone()
+    });
+    assert_enum_ids("osc.a.spectral.warp", &catalog.spectral_warps, |json| {
+        json["spectral"][0]["warp"].clone()
+    });
+    assert_enum_ids("osc.a.spectral.warp2", &catalog.spectral_warps, |json| {
+        json["spectral"][0]["warp2"].clone()
+    });
 }
 
 #[test]
 fn fx_type_labels_match_their_numeric_ids() {
-    for fx in synth::synth_catalog().fx_types {
+    let catalog = synth::synth_catalog();
+    assert_eq!(catalog.fx_type_enum.options.len(), catalog.fx_types.len());
+    for (fx, option) in catalog.fx_types.iter().zip(catalog.fx_type_enum.options) {
         let resolved = oc_synth_core::synth::SynthFxType::from_label(fx.id)
             .unwrap_or_else(|| panic!("{} is not an engine FX label", fx.id));
         assert_eq!(resolved.index(), fx.index, "{} index", fx.id);
+        assert_eq!(option.id, fx.index, "{} enum id", fx.id);
+        assert_eq!(option.label, fx.label, "{} enum label", fx.id);
     }
 }
 
-/// Every voice destination (0..=39) is mapped; ids past the catalog fall back
+/// Every voice destination is mapped. IDs past the catalog fall back
 /// to Filter Cutoff. Pin the boundary so extending the engine forces a catalog update.
 #[test]
 fn destination_abi_stops_where_the_catalog_says() {
     let ids = synth::synth_catalog().mod_destinations.options.len();
-    assert_eq!(ids, 40);
-    for id in ids..45 {
+    assert_eq!(ids, 125);
+    for (id, expected) in [
+        (92.0, "SubPan"),
+        (93.0, "NoisePan"),
+        (94.0, "NoiseColor"),
+        (95.0, "Lfo1Phase"),
+        (124.0, "Lfo10Delay"),
+    ] {
+        let mut patch = SynthPatch::default();
+        patch.set_param("mod.1.destination", id);
+        assert_eq!(as_json(&patch)["mod_routes"][0]["destination"], expected);
+    }
+    for id in ids..ids + 5 {
         let mut patch = SynthPatch::default();
         patch.set_param("mod.1.destination", id as f64);
         let value = as_json(&patch)["mod_routes"][0]["destination"].clone();

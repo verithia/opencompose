@@ -17,36 +17,62 @@ use oc_dsp::biquad::{BiquadCoefficients, BiquadState};
 use oc_dsp::compander::{Compander, lookahead_samples};
 use oc_dsp::fft::{Complex, Fft};
 use oc_dsp::frequency_shift::{QUADRATURE_LATENCY, StereoQuadrature};
-use oc_dsp::kernel::{HALF_BAND_CENTER, HALF_BAND_TAPS, half_band_kernel, kaiser, sinc};
+use oc_dsp::kernel::{
+    HALF_BAND_CENTER, HALF_BAND_TAPS, half_band_kernel, kaiser, sinc, true_half_band_kernel,
+};
 use oc_dsp::multiband::MultibandCompressor;
+use oc_dsp::oversampler::{LATENCY as DRIVE_LATENCY, Oversampler4x};
 use serde::{Deserialize, Serialize};
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::{LN_2, PI, SQRT_2, TAU};
 
 /// Largest number of modules one synth rack can hold.
 pub const MAX_SYNTH_FX: usize = 16;
-pub(crate) const MAX_FX_VALUE_SLOTS: usize = 40;
+/// Sub-block frame count processed per module in block mode, matching the
+/// synth's 32-sample FX modulation control tick.
+pub const FX_BLOCK_SIZE: usize = 32;
+pub(crate) const MAX_FX_VALUE_SLOTS: usize = 44;
+/// Neutral position of the rack multiband downward threshold fader.
+pub const MULTIBAND_THRESHOLD_MIDPOINT: f64 = 0.5;
 /// Largest sample rate the preallocated time-effect buffers are sized for.
 pub const MAX_FX_SAMPLE_RATE: f64 = 96_000.0;
 /// Shortest rack Delay time exposed in seconds.
-pub const MIN_DELAY_SECONDS: f64 = 0.01;
+pub const MIN_DELAY_SECONDS: f64 = oc_dsp::schema::delay::SYNTH_MIN_SECONDS;
 /// Longest rack Delay time exposed in seconds.
-pub const MAX_DELAY_SECONDS: f64 = 1.2;
-const INITIAL_TIME_INSTANCES: usize = 2;
+pub const MAX_DELAY_SECONDS: f64 = oc_dsp::schema::delay::SYNTH_MAX_SECONDS;
 const MAX_DELAY_SAMPLES: usize = 115_204; // 1.2 s at 96 kHz
 /// Cover the highest export rate without allocating when the rate changes.
 const DELAY_MAX_RATE: usize = 192_000;
-/// Reported delay latency in seconds, rounded to whole samples.
-const DELAY_LATENCY_SECONDS: f64 = 0.0625;
-const DELAY_LATENCY_MAX_SAMPLES: usize = (DELAY_LATENCY_SECONDS * DELAY_MAX_RATE as f64) as usize;
 const DELAY_INTERP_TAPS: usize = 8;
-const DELAY_LINE_SAMPLES: usize = (MAX_DELAY_SECONDS * DELAY_MAX_RATE as f64) as usize
-    + DELAY_LATENCY_MAX_SAMPLES
-    + DELAY_INTERP_TAPS;
+const DELAY_QUARTERS_SLOT: usize = 5;
+const DELAY_RIGHT_TIME_SLOT: usize = 6;
+const DELAY_RIGHT_QUARTERS_SLOT: usize = 7;
+const DELAY_LEFT_SCALE_SLOT: usize = 8;
+const DELAY_RIGHT_SCALE_SLOT: usize = 9;
+const DELAY_PING_PONG_SLOT: usize = 10;
+const DELAY_BW_SLOT: usize = 11;
+const DELAY_LINK_SLOT: usize = 12;
+const REVERB_PREDELAY_QUARTERS_SLOT: usize = 8;
+const REVERB_LOW_FREQ_SLOT: usize = 9;
+const REVERB_HIGH_FREQ_SLOT: usize = 10;
+const REVERB_FEEDBACK_SLOT: usize = 11;
+const REVERB_MODE_SLOT: usize = 12;
+const REVERB_VINTAGE_SLOT: usize = 13;
+const CHORUS_LPF_SLOT: usize = 7;
+const PHASER_CUTOFF_SLOT: usize = 5;
+const PHASER_POLES_SLOT: usize = 6;
+const PHASER_DEPTH2_SLOT: usize = 7;
+const HYPERD_DIM_SIZE_SLOT: usize = 6;
+const HYPERD_DIM_WET_SLOT: usize = 7;
+const HYPERD_UNISON_SLOT: usize = 8;
+const CONV_DECAY_SLOT: usize = 8;
+const DEFAULT_DELAY_TEMPO: f64 = 120.0;
+const DELAY_LINE_SAMPLES: usize =
+    (MAX_DELAY_SECONDS * DELAY_MAX_RATE as f64) as usize + DELAY_INTERP_TAPS;
 const DELAY_INTERP_PHASES: usize = 256;
 const MAX_PREDELAY_SAMPLES: usize = 19_204; // 0.2 s at 96 kHz
 const MAX_CHORUS_SAMPLES: usize = 5_764; // 60 ms at 96 kHz
 const MAX_FLANGER_SAMPLES: usize = 1_536; // 16 ms at 96 kHz
-const PHASER_STAGES: usize = 4;
+const MAX_PHASER_STAGES: usize = 12;
 const TAIL_CAP_SECONDS: f64 = 30.0;
 /// Highest single-band threshold the measured import law produces, in dB.
 pub const COMPRESSOR_KNEE_OFFSET_DB: f64 = 13.50;
@@ -235,6 +261,7 @@ impl SynthFxType {
                 ("mix", 1.0),
                 ("limiter", 1.0),
                 ("level_out", 1.0),
+                ("import_gain_range", 0.0),
             ],
             SynthFxType::Eq3 => &[
                 ("low_freq", 250.0),
@@ -255,6 +282,15 @@ impl SynthFxType {
                 ("tone", 0.55),
                 ("mix", 0.3),
                 ("level_out", 1.0),
+                ("quarters", 0.0),
+                ("time_right", 0.0),
+                ("quarters_right", 0.0),
+                ("time_scale", 1.0),
+                ("time_scale_right", 1.0),
+                ("ping_pong", 0.0),
+                // Feedback bandpass bandwidth in octaves; 0 keeps the one-pole tone.
+                ("bw", 0.0),
+                ("link", 0.0),
             ],
             SynthFxType::Reverb => &[
                 ("size", 0.5),
@@ -265,6 +301,12 @@ impl SynthFxType {
                 ("low", 0.5),
                 ("high", 0.5),
                 ("level_out", 1.0),
+                ("predelay_quarters", 0.0),
+                ("low_freq", 250.0),
+                ("high_freq", 4_000.0),
+                ("feedback", 0.5),
+                ("mode", 0.0),
+                ("vintage", 0.0),
             ],
             SynthFxType::Chorus => &[
                 ("rate", 0.6),
@@ -274,6 +316,7 @@ impl SynthFxType {
                 ("level_out", 1.0),
                 ("delay", 7.0),
                 ("delay2", 13.0),
+                ("lpf", 20_000.0),
             ],
             SynthFxType::Distortion => &[
                 ("drive", 0.4),
@@ -287,6 +330,9 @@ impl SynthFxType {
                 // Shaper family (0 = soft clip) and cascade length 2..=16.
                 ("mode", 0.0),
                 ("stages", 2.0),
+                // Filter position (0 = post, 1 = pre, 2 = off) and LP->BP->HP morph.
+                ("filter_pos", 0.0),
+                ("filter_shape", 0.0),
             ],
             SynthFxType::Phaser => &[
                 ("rate", 0.5),
@@ -294,6 +340,9 @@ impl SynthFxType {
                 ("feedback", 0.35),
                 ("mix", 0.5),
                 ("level_out", 1.0),
+                ("cutoff", 700.0),
+                ("poles", 4.0),
+                ("depth2", 0.0),
             ],
             SynthFxType::Flanger => &[
                 ("rate", 0.25),
@@ -308,6 +357,8 @@ impl SynthFxType {
                 ("mode", 0.0),
                 ("mix", 1.0),
                 ("level_out", 1.0),
+                ("drive", 0.0),
+                ("variation", 0.5),
             ],
             // HPF is 24 dB/oct (LR4), LPF 12 dB/oct (Butterworth); see
             // docs/fx-utils-split-bode.md. Width is a percentage, 100 = neutral.
@@ -368,6 +419,8 @@ impl SynthFxType {
                 ("gain2", 0.0),
                 ("gain3", 0.0),
                 ("level_out", 1.0),
+                ("return2", 1.0),
+                ("return3", 1.0),
             ],
             // `shift` is a percentage of `range`; both sidebands are summed at
             // output mix 0 and output width spreads them across the stereo field.
@@ -383,6 +436,7 @@ impl SynthFxType {
                 ("level_out", 1.0),
                 // Swap the two single-sideband outputs.
                 ("swap_ab", 0.0),
+                ("blur", 0.0),
             ],
             // `spread` scales the short allpass network; `feedback` is the
             // allpass coefficient (diffusion depth), not a delay loop.
@@ -393,6 +447,9 @@ impl SynthFxType {
                 ("spread", 1.0),
                 ("mix", 0.5),
                 ("level_out", 1.0),
+                ("dim_size", 0.5),
+                ("dim_wet", 0.0),
+                ("unison", 4.0),
             ],
             // `size` selects one of four generated rooms/plates; `damp` is a
             // one-pole low-pass on the wet path, `predelay` is pre-convolution.
@@ -403,9 +460,12 @@ impl SynthFxType {
                 ("width", 0.8),
                 ("mix", 0.25),
                 ("level_out", 1.0),
+                ("input_gain", 1.0),
+                ("tone", 0.0),
+                ("decay", 1.0),
             ],
             // Three-band compander over the oc-dsp device. `range` stays 0 so a
-            // freshly inserted band is neutral; each band's makeup is static.
+            // freshly inserted band is neutral.
             SynthFxType::Multiband => &[
                 ("band_count", 1.0),
                 ("slope", 1.0),
@@ -446,6 +506,8 @@ impl SynthFxType {
                 ("band3_release", 100.0),
                 ("band3_knee", 6.0),
                 ("band3_makeup", 0.0),
+                ("global_threshold", MULTIBAND_THRESHOLD_MIDPOINT),
+                ("import_gain_range", 0.0),
             ],
         }
     }
@@ -453,6 +515,203 @@ impl SynthFxType {
 
 fn default_enabled() -> bool {
     true
+}
+
+/// A user-supplied response for a convolution effect.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "ImpulseData")]
+pub struct ConvolutionImpulse {
+    rate: u32,
+    left: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    right: Vec<f32>,
+    #[serde(skip_serializing_if = "impulse_scale_is_unity")]
+    duration_scale: f64,
+}
+
+fn unit_impulse_scale() -> f64 {
+    1.0
+}
+
+fn impulse_scale_is_unity(scale: &f64) -> bool {
+    *scale == 1.0
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImpulseData {
+    rate: u32,
+    #[serde(deserialize_with = "impulse_channel")]
+    left: Vec<f32>,
+    #[serde(default, deserialize_with = "impulse_channel")]
+    right: Vec<f32>,
+    #[serde(default = "unit_impulse_scale")]
+    duration_scale: f64,
+}
+
+fn impulse_channel<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<f32>, D::Error> {
+    struct ChannelVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for ChannelVisitor {
+        type Value = Vec<f32>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                formatter,
+                "an impulse channel of at most {MAX_IR_SAMPLES} samples"
+            )
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut values: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut result =
+                Vec::with_capacity(values.size_hint().unwrap_or(0).min(MAX_IR_SAMPLES));
+            while let Some(sample) = values.next_element()? {
+                if result.len() == MAX_IR_SAMPLES {
+                    return Err(serde::de::Error::invalid_length(result.len() + 1, &self));
+                }
+                result.push(sample);
+            }
+            Ok(result)
+        }
+    }
+
+    d.deserialize_seq(ChannelVisitor)
+}
+
+impl TryFrom<ImpulseData> for ConvolutionImpulse {
+    type Error = &'static str;
+
+    fn try_from(data: ImpulseData) -> Result<Self, Self::Error> {
+        if !data.duration_scale.is_finite() {
+            return Err("invalid convolution impulse duration scale");
+        }
+        Ok(Self::new(data.rate, data.left, data.right)?.with_duration_scale(data.duration_scale))
+    }
+}
+
+impl ConvolutionImpulse {
+    /// Maximum stored samples per channel, matching the prepared convolution.
+    pub const MAX_FRAMES: usize = MAX_IR_SAMPLES;
+
+    /// An empty right channel uses the left response for both inputs.
+    pub fn new(rate: u32, left: Vec<f32>, right: Vec<f32>) -> Result<Self, &'static str> {
+        if !(1..=384_000).contains(&rate)
+            || !(1..=MAX_IR_SAMPLES).contains(&left.len())
+            || (!right.is_empty() && right.len() != left.len())
+            || left
+                .iter()
+                .chain(&right)
+                .any(|sample| !sample.is_finite() || sample.abs() > 1.0)
+        {
+            return Err("invalid convolution impulse sample rate, channels, or samples");
+        }
+        Ok(Self {
+            rate,
+            left,
+            right,
+            duration_scale: 1.0,
+        })
+    }
+
+    /// Scale playback duration without replacing or duplicating the stored samples.
+    pub fn with_duration_scale(mut self, scale: f64) -> Self {
+        if scale.is_finite() {
+            self.duration_scale = scale.clamp(0.1, 5.0);
+        }
+        self
+    }
+
+    /// Total stored mono/stereo samples retained by this impulse response.
+    pub fn sample_count(&self) -> usize {
+        self.left.len() + self.right.len()
+    }
+
+    fn timing(&self) -> ImpulseTiming {
+        ImpulseTiming {
+            effective_rate: f64::from(self.rate) / self.duration_scale,
+            frames: self.left.len(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ImpulseTiming {
+    effective_rate: f64,
+    frames: usize,
+}
+
+impl ImpulseTiming {
+    fn frames_at(self, rate: f64) -> usize {
+        ((self.frames as f64 * rate / self.effective_rate).ceil() as usize).clamp(1, MAX_IR_SAMPLES)
+    }
+}
+
+/// Modulation control domain prepared with a rack filter or EQ.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RackFilterCutoff {
+    #[default]
+    Native,
+    FullRange,
+}
+
+impl RackFilterCutoff {
+    const MIN_HZ: f64 = 8.175_798_915_643_707;
+    const MAX_HZ: f64 = 22_050.0;
+
+    fn is_native(&self) -> bool {
+        *self == Self::Native
+    }
+
+    fn bounds(self) -> (f64, f64) {
+        match self {
+            Self::Native => (20.0, 20_000.0),
+            Self::FullRange => (Self::MIN_HZ, Self::MAX_HZ),
+        }
+    }
+
+    /// Modulate in logarithmic fader coordinates and clamp the final sum.
+    pub fn modulated_cutoff(self, base: f64, offset: f64) -> f64 {
+        let (min, max) = self.bounds();
+        let ratio = match self {
+            Self::Native => 16.0,
+            Self::FullRange => max / min,
+        };
+        (base.clamp(min, max) * ratio.powf(offset)).clamp(min, max)
+    }
+}
+
+/// Loop feedback at the knob position. Four times resonance is the oscillation
+/// threshold; the margin keeps even the full-resonance loop strictly decaying.
+#[inline]
+pub fn moog_feedback(resonance: f64) -> f64 {
+    4.0 * resonance.clamp(0.0, 1.0) * MOOG_FEEDBACK_MARGIN
+}
+
+/// Fraction of the four-times-resonance oscillation threshold we allow; the
+/// same margin as the TPT ladder, so the full-resonance loop strictly decays.
+const MOOG_FEEDBACK_MARGIN: f64 = 0.875;
+
+/// Wet passband loss for a resonant imported response. Variation blends in
+/// makeup without changing the filter poles or the dry path.
+#[inline]
+pub fn resonant_passband_gain(resonance: f64, variation: f64) -> f64 {
+    let loss = (1.0 + 4.0 * resonance.clamp(0.0, 1.0)).recip();
+    loss + (1.0 - loss) * variation.clamp(0.0, 1.0)
+}
+
+/// Linear amplitude ratio for the wide-headroom voice and rack drive stages.
+pub const FILTER_HEADROOM: f64 = 3.162_277_660_168_379_5;
+
+/// Imported low-pass, high-pass or peak order. Native modules keep their own Q law.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RackFilterSlope {
+    Db6,
+    Db12,
+    Db18,
+    Db24,
 }
 
 /// One configured module in a patch's FX tree.
@@ -464,6 +723,12 @@ pub struct SynthFx {
     pub enabled: bool,
     #[serde(default)]
     pub params: Vec<(String, f64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impulse: Option<std::sync::Arc<ConvolutionImpulse>>,
+    #[serde(default, skip_serializing_if = "RackFilterCutoff::is_native")]
+    pub filter_cutoff: RackFilterCutoff,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_slope: Option<RackFilterSlope>,
 }
 
 impl SynthFx {
@@ -472,6 +737,9 @@ impl SynthFx {
         Self {
             fx_type,
             enabled: true,
+            impulse: None,
+            filter_cutoff: RackFilterCutoff::Native,
+            filter_slope: None,
             params: fx_type
                 .default_params()
                 .iter()
@@ -513,8 +781,12 @@ struct FxModule {
     timing_modulated: bool,
     /// Occurrence index in this type's retained pool of prepared time-effect states.
     time_slot: usize,
+    seconds_per_quarter: f64,
     /// Slot of the post-mix imported output trim; [`usize::MAX`] means unity.
     level_out_slot: usize,
+    impulse_timing: Option<ImpulseTiming>,
+    filter_cutoff: RackFilterCutoff,
+    filter_slope: Option<RackFilterSlope>,
 }
 
 impl FxModule {
@@ -542,8 +814,55 @@ impl FxModule {
             base_values: values,
             timing_modulated: false,
             time_slot,
+            seconds_per_quarter: 60.0 / DEFAULT_DELAY_TEMPO,
             level_out_slot: fx_param_slot(fx.fx_type, "level_out").unwrap_or(usize::MAX),
+            impulse_timing: fx.impulse.as_deref().map(ConvolutionImpulse::timing),
+            filter_cutoff: fx.filter_cutoff,
+            filter_slope: fx.filter_slope,
         }
+    }
+
+    fn delay_samples(&self, sr: f64) -> [f64; 2] {
+        let quarters = self.values[DELAY_QUARTERS_SLOT];
+        let right_quarters = self.values[DELAY_RIGHT_QUARTERS_SLOT];
+        let seconds = |quarters: f64| {
+            quarters.min(oc_dsp::schema::delay::MAX_QUARTERS) * self.seconds_per_quarter
+        };
+        let left = if quarters > 0.0 {
+            seconds(quarters)
+        } else {
+            self.values[0]
+        };
+        let scaled_samples = |time, slot: usize| {
+            let scale = self.values[slot].clamp(0.0, oc_dsp::schema::delay::SYNTH_MAX_SCALE);
+            delay_time_samples(time * scale, sr)
+        };
+        let left_samples = scaled_samples(left, DELAY_LEFT_SCALE_SLOT);
+        if self.values[DELAY_LINK_SLOT] >= 0.5 {
+            return [left_samples, left_samples];
+        }
+        let right = if right_quarters > 0.0 {
+            seconds(right_quarters)
+        } else if self.values[DELAY_RIGHT_TIME_SLOT] > 0.0 {
+            self.values[DELAY_RIGHT_TIME_SLOT]
+        } else {
+            left
+        };
+        [left_samples, scaled_samples(right, DELAY_RIGHT_SCALE_SLOT)]
+    }
+
+    fn delay_ping_pong(&self) -> bool {
+        self.values[DELAY_PING_PONG_SLOT] >= 0.5
+    }
+
+    fn reverb_predelay_seconds(&self) -> f64 {
+        let quarters = self.values[REVERB_PREDELAY_QUARTERS_SLOT];
+        let raw = if quarters > 0.0 {
+            quarters.clamp(0.0, 1.0) * self.seconds_per_quarter
+        } else {
+            self.values[2]
+        };
+        raw.clamp(0.0, REVERB_PREDELAY_SECONDS)
     }
 }
 
@@ -560,7 +879,11 @@ impl Default for FxModule {
             base_values: values,
             timing_modulated: false,
             time_slot: 0,
+            seconds_per_quarter: 60.0 / DEFAULT_DELAY_TEMPO,
             level_out_slot: usize::MAX,
+            impulse_timing: None,
+            filter_cutoff: RackFilterCutoff::Native,
+            filter_slope: None,
         }
     }
 }
@@ -585,12 +908,12 @@ fn live_fx_parameter(fx_type: SynthFxType, name: &str) -> Option<LiveFxParameter
 
     if matches!(
         (fx_type, name),
-        (SynthFxType::Conv, "size")
+        (SynthFxType::Conv, "size" | "decay")
             | (
                 SynthFxType::Multiband,
                 "band_count" | "slope" | "phase_mode" | "crossover_1" | "crossover_2"
             )
-            | (_, "count1" | "count2" | "count3")
+            | (_, "count1" | "count2" | "count3" | "import_gain_range")
     ) {
         return None;
     }
@@ -614,6 +937,8 @@ fn patch_timing(fx: &[SynthFx], sample_rate: f64) -> FxTiming {
     let count = fx.len().min(MAX_SYNTH_FX);
     for (module, source) in modules.iter_mut().zip(fx) {
         *module = FxModule::from_patch(source, 0);
+        // Source admission needs a tail bound before transport tempo is known.
+        module.seconds_per_quarter = 60.0 / oc_dsp::schema::PROJECT_TEMPO_BPM.start();
     }
     let modules = &modules[..count];
     RackLayout::new(modules)
@@ -635,13 +960,232 @@ fn branch_size(module: &FxModule, band: usize) -> usize {
     (module.values[*slot].round().max(0.0) as usize).min(MAX_SYNTH_FX)
 }
 
+/// Fast sine over turns (`turns = phase` in `[0, 1)`, period 1.0): quarter-turn
+/// fold onto `[-0.25, 0.25]` followed by a 9th-order odd Taylor polynomial
+/// (max error < 3.5e-6, pure function of phase, zero LUT memory).
+#[inline]
+fn fast_sin_turns(turns: f64) -> f64 {
+    let wrapped = turns - turns.floor();
+    let u = if wrapped <= 0.25 {
+        wrapped
+    } else if wrapped <= 0.75 {
+        0.5 - wrapped
+    } else {
+        wrapped - 1.0
+    };
+    let x = TAU * u;
+    let x2 = x * x;
+    x * (1.0 + x2 * (-1.0 / 6.0 + x2 * (1.0 / 120.0 + x2 * (-1.0 / 5_040.0 + x2 / 362_880.0))))
+}
+
+/// 4-point Catmull-Rom cubic Hermite fractional delay read (Smith 2010 §4.2).
+/// Exact at integer delays and eliminates high-frequency linear-interpolation droop.
+#[inline]
+fn hermite_read(buffer: &[f64], write: usize, delay: f64) -> f64 {
+    let len = buffer.len();
+    let wrapped = (write as f64 - delay).rem_euclid(len as f64);
+    let i1 = wrapped.floor() as usize;
+    let t = wrapped - i1 as f64;
+    if t == 0.0 {
+        return buffer[i1];
+    }
+    let i0 = if i1 == 0 { len - 1 } else { i1 - 1 };
+    let i2 = if i1 + 1 == len { 0 } else { i1 + 1 };
+    let i3 = if i2 + 1 == len { 0 } else { i2 + 1 };
+    let y0 = buffer[i0];
+    let y1 = buffer[i1];
+    let y2 = buffer[i2];
+    let y3 = buffer[i3];
+    let c0 = y1;
+    let c1 = 0.5 * (y2 - y0);
+    let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+    let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+    ((c3 * t + c2) * t + c1) * t + c0
+}
+
+/// Flush IEEE-754 subnormals and non-finite values to exact zero so decaying
+/// IIR/feedback states never stall CPU pipelines or propagate NaN.
+#[inline]
+fn flush_denormal(x: f64) -> f64 {
+    if x.is_finite() && x.abs() >= 1e-25 {
+        x
+    } else {
+        0.0
+    }
+}
+
+/// One-pole exponential parameter smoother that snaps on the first processed
+/// frame after construction or reset so static settings and note onsets start
+/// bit-exact, while live automation or modulation glides without zipper noise.
 #[derive(Debug, Clone, Copy, Default)]
+struct ParamSmoother {
+    current: f64,
+    initialized: bool,
+}
+
+impl ParamSmoother {
+    #[inline]
+    fn reset(&mut self) {
+        self.current = 0.0;
+        self.initialized = false;
+    }
+
+    #[inline]
+    fn next(&mut self, target: f64, tau_s: f64, sr: f64) -> f64 {
+        if !self.initialized || !self.current.is_finite() {
+            self.current = target;
+            self.initialized = true;
+            return target;
+        }
+        let diff = target - self.current;
+        if diff.abs() <= 1e-12 * target.abs().max(1.0) {
+            self.current = target;
+            return target;
+        }
+        let alpha = 1.0 - (-1.0 / (tau_s * sr.max(8_000.0))).exp();
+        self.current += alpha * diff;
+        self.current
+    }
+
+    #[inline]
+    fn next_log(&mut self, target: f64, tau_s: f64, sr: f64) -> f64 {
+        let target = target.max(1.0);
+        if !self.initialized || !self.current.is_finite() || self.current <= 0.0 {
+            self.current = target;
+            self.initialized = true;
+            return target;
+        }
+        let ratio = target / self.current;
+        if (ratio - 1.0).abs() <= 1e-12 {
+            self.current = target;
+            return target;
+        }
+        let alpha = 1.0 - (-1.0 / (tau_s * sr.max(8_000.0))).exp();
+        self.current *= ratio.powf(alpha);
+        self.current
+    }
+}
+
+/// Fixed-duration linear ramp smoother for output trims (`level_out`).
+/// Snaps on frame 0 after construction or reset so static settings stay exact,
+/// de-zippers abrupt steps over 2 ms, and reaches the exact target without an
+/// exponential tail so envelope-driven VCA modulation preserves fast attacks.
+#[derive(Debug, Clone, Copy, Default)]
+struct LinearSmoother {
+    current: f64,
+    target: f64,
+    step: f64,
+    remaining: u32,
+    initialized: bool,
+}
+
+impl LinearSmoother {
+    #[inline]
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    #[inline]
+    fn is_settled(&self, target: f64) -> bool {
+        self.initialized && self.remaining == 0 && target == self.target
+    }
+
+    #[inline]
+    fn next(&mut self, target: f64, ramp_s: f64, sr: f64) -> f64 {
+        if !target.is_finite() {
+            return self.current;
+        }
+        if !self.initialized || !self.current.is_finite() {
+            self.current = target;
+            self.target = target;
+            self.step = 0.0;
+            self.remaining = 0;
+            self.initialized = true;
+            return target;
+        }
+        if target != self.target {
+            let samples = (ramp_s * sr.max(8_000.0)).round().clamp(1.0, 4096.0) as u32;
+            self.target = target;
+            self.step = (target - self.current) / f64::from(samples);
+            self.remaining = samples;
+        }
+        if self.remaining > 0 {
+            self.remaining -= 1;
+            if self.remaining == 0 {
+                self.current = self.target;
+            } else {
+                self.current += self.step;
+            }
+        }
+        self.current
+    }
+}
+
+/// Replace non-finite samples with silence at rack boundaries so a single
+/// upstream NaN or infinity cannot latch inside delay lines or IIR states.
+#[inline]
+fn sanitize_frame(frame: [f64; 2]) -> [f64; 2] {
+    [
+        if frame[0].is_finite() { frame[0] } else { 0.0 },
+        if frame[1].is_finite() { frame[1] } else { 0.0 },
+    ]
+}
+
+/// Time constants for click-free live modulation smoothing.
+/// Gains and dry/wet mixes use a 2 ms linear ramp so transitions settle to exact
+/// endpoints without lingering wet bleed; filter cutoffs and delay times use
+/// exponential glides matching classic analog/tape motion.
+const SMOOTH_GAIN_S: f64 = 0.002;
+const SMOOTH_CUTOFF_S: f64 = 0.005;
+const SMOOTH_DELAY_S: f64 = 0.015;
+
 struct DriveState {
+    oversampler: Oversampler4x,
+    dry_left: [f64; DRIVE_LATENCY],
+    dry_right: [f64; DRIVE_LATENCY],
+    dry_write: usize,
     tone_left: f64,
     tone_right: f64,
+    mix_smooth: LinearSmoother,
+    cached_drive_param: f64,
+    cached_tone_param: f64,
+    cached_sr: f64,
+    cached_drive: f64,
+    cached_compensation: f64,
+    cached_tone_coeff: f64,
+    cached: bool,
 }
 
 impl DriveState {
+    fn new() -> Self {
+        Self {
+            oversampler: Oversampler4x::new(),
+            dry_left: [0.0; DRIVE_LATENCY],
+            dry_right: [0.0; DRIVE_LATENCY],
+            dry_write: 0,
+            tone_left: 0.0,
+            tone_right: 0.0,
+            mix_smooth: LinearSmoother::default(),
+            cached_drive_param: 0.0,
+            cached_tone_param: 0.0,
+            cached_sr: 0.0,
+            cached_drive: 1.0,
+            cached_compensation: 1.0,
+            cached_tone_coeff: 0.0,
+            cached: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.oversampler.reset();
+        self.dry_left.fill(0.0);
+        self.dry_right.fill(0.0);
+        self.dry_write = 0;
+        self.tone_left = 0.0;
+        self.tone_right = 0.0;
+        self.mix_smooth.reset();
+    }
+
     fn process(
         &mut self,
         left: f64,
@@ -649,19 +1193,49 @@ impl DriveState {
         values: &[f64; MAX_FX_VALUE_SLOTS],
         sr: f64,
     ) -> (f64, f64) {
-        let drive = 1.0 + values[0].clamp(0.0, 1.0) * 24.0;
-        let cutoff = 250.0 * (20_000.0_f64 / 250.0).powf(values[1].clamp(0.0, 1.0));
-        let coeff = (1.0 - (-TAU * cutoff / sr).exp()).clamp(0.0, 1.0);
+        let drive_param = values[0].clamp(0.0, 1.0);
+        let tone_param = values[1].clamp(0.0, 1.0);
+        if !self.cached
+            || self.cached_drive_param != drive_param
+            || self.cached_tone_param != tone_param
+            || self.cached_sr != sr
+        {
+            let drive = 1.0 + drive_param * 24.0;
+            let cutoff = 250.0 * (20_000.0_f64 / 250.0).powf(tone_param);
+            self.cached_drive_param = drive_param;
+            self.cached_tone_param = tone_param;
+            self.cached_sr = sr;
+            self.cached_drive = drive;
+            self.cached_compensation = drive.sqrt().max(1.0);
+            self.cached_tone_coeff = (1.0 - (-TAU * cutoff / sr).exp()).clamp(0.0, 1.0);
+            self.cached = true;
+        }
+        let drive = self.cached_drive;
+        let coeff = self.cached_tone_coeff;
         let level = values[2].clamp(0.0, 2.0);
-        let mix = values[3].clamp(0.0, 1.0);
-        let compensation = drive.sqrt().max(1.0);
-        let wet_left = (left * drive).tanh() / compensation;
-        let wet_right = (right * drive).tanh() / compensation;
-        self.tone_left += coeff * (wet_left - self.tone_left);
-        self.tone_right += coeff * (wet_right - self.tone_right);
+        let mix = self
+            .mix_smooth
+            .next(values[3].clamp(0.0, 1.0), SMOOTH_GAIN_S, sr);
+        let compensation = self.cached_compensation;
+        // 4x oversampling suppresses harmonic aliasing from the hard-driven tanh
+        // shaper while keeping dry/wet phase-aligned via the 16-sample dry ring.
+        let [shaped_left, shaped_right] = self.oversampler.process([left, right], |[l, r]| {
+            [
+                (l * drive).tanh() / compensation,
+                (r * drive).tanh() / compensation,
+            ]
+        });
+        self.tone_left = flush_denormal(self.tone_left + coeff * (shaped_left - self.tone_left));
+        self.tone_right =
+            flush_denormal(self.tone_right + coeff * (shaped_right - self.tone_right));
         let wet_left = self.tone_left * level;
         let wet_right = self.tone_right * level;
-        mix_stereo(left, right, wet_left, wet_right, mix)
+        let dry_left = self.dry_left[self.dry_write];
+        let dry_right = self.dry_right[self.dry_write];
+        self.dry_left[self.dry_write] = left;
+        self.dry_right[self.dry_write] = right;
+        self.dry_write = (self.dry_write + 1) % DRIVE_LATENCY;
+        mix_stereo(dry_left, dry_right, wet_left, wet_right, mix)
     }
 }
 
@@ -670,6 +1244,11 @@ const DISTORTION_BW: usize = 5;
 /// `mode` and `stages` slots of the distortion palette.
 const DISTORTION_MODE: usize = 6;
 const DISTORTION_STAGES: usize = 7;
+/// Pre/post/off filter placement and LP->BP->HP morph shape.
+const DISTORTION_FILTER_POS: usize = 8;
+const DISTORTION_FILTER_SHAPE: usize = 9;
+/// Crossfade length when entering or leaving the zero-drive FIR bypass.
+const DISTORTION_BYPASS_XFADE: usize = 64;
 /// Eight-times oversampling through three half-band stages each way adds 97
 /// base-rate samples of nominal delay.
 const DISTORTION_LATENCY: usize = 97;
@@ -706,39 +1285,46 @@ fn table_lerp(table: &[f64; 11], amount: f64) -> f64 {
 /// half-band kernel. The same kernel decimates back to the base rate.
 const HALF_BAND_HISTORY: usize = HALF_BAND_TAPS;
 
+/// Mirrored ring buffers allow contiguous symmetric-pair FIR reads with zero
+/// modulo divisions and half the multiplications of a naive convolution.
 struct HalfBandUp {
-    history: [f64; HALF_BAND_HISTORY],
+    history: [f64; 2 * HALF_BAND_HISTORY],
     write: usize,
 }
 
 impl HalfBandUp {
     fn new() -> Self {
         Self {
-            history: [0.0; HALF_BAND_HISTORY],
+            history: [0.0; 2 * HALF_BAND_HISTORY],
             write: 0,
         }
     }
 
     /// Push one sample at the input rate; return its two interpolated samples.
     fn push(&mut self, input: f64) -> [f64; 2] {
-        self.history[self.write] = input;
+        let w = self.write;
+        self.history[w] = input;
+        self.history[w + HALF_BAND_HISTORY] = input;
+        let base = w + HALF_BAND_HISTORY;
         let kernel = half_band_kernel();
-        let mut even = 0.0;
+        let mut even = kernel[HALF_BAND_CENTER] * self.history[base - HALF_BAND_CENTER / 2];
         let mut odd = 0.0;
-        for index in 0..=HALF_BAND_CENTER {
-            let sample = self.history[(self.write + HALF_BAND_HISTORY - index) % HALF_BAND_HISTORY];
-            even += kernel[2 * index] * sample;
-            if index < HALF_BAND_CENTER {
-                odd += kernel[2 * index + 1] * sample;
-            }
+        // Kernel symmetry (`kernel[k] == kernel[112 - k]`) pairs even indices
+        // `i` with `56 - i` and odd indices `i` with `55 - i`.
+        for index in 0..(HALF_BAND_CENTER / 2) {
+            even += kernel[2 * index]
+                * (self.history[base - index] + self.history[base - (HALF_BAND_CENTER - index)]);
+            odd += kernel[2 * index + 1]
+                * (self.history[base - index]
+                    + self.history[base - (HALF_BAND_CENTER - 1 - index)]);
         }
-        self.write = (self.write + 1) % HALF_BAND_HISTORY;
+        self.write = if w + 1 == HALF_BAND_HISTORY { 0 } else { w + 1 };
         [2.0 * even, 2.0 * odd]
     }
 }
 
 struct HalfBandDown {
-    history: [f64; HALF_BAND_HISTORY],
+    history: [f64; 2 * HALF_BAND_HISTORY],
     write: usize,
     next: bool,
 }
@@ -746,7 +1332,7 @@ struct HalfBandDown {
 impl HalfBandDown {
     fn new() -> Self {
         Self {
-            history: [0.0; HALF_BAND_HISTORY],
+            history: [0.0; 2 * HALF_BAND_HISTORY],
             write: 0,
             next: false,
         }
@@ -754,14 +1340,18 @@ impl HalfBandDown {
 
     /// Push one sample at the input rate; return every second sample.
     fn push(&mut self, input: f64) -> Option<f64> {
-        self.history[self.write] = input;
-        self.write = (self.write + 1) % HALF_BAND_HISTORY;
+        let w = self.write;
+        self.history[w] = input;
+        self.history[w + HALF_BAND_HISTORY] = input;
+        self.write = if w + 1 == HALF_BAND_HISTORY { 0 } else { w + 1 };
         let output = self.next.then(|| {
+            let base = w + HALF_BAND_HISTORY;
             let kernel = half_band_kernel();
-            let mut sum = 0.0;
-            for (tap, &coefficient) in kernel.iter().enumerate().take(HALF_BAND_HISTORY) {
-                let index = (self.write + HALF_BAND_HISTORY - 1 - tap) % HALF_BAND_HISTORY;
-                sum += coefficient * self.history[index];
+            let mut sum = kernel[HALF_BAND_CENTER] * self.history[base - HALF_BAND_CENTER];
+            for (tap, &coeff) in kernel.iter().enumerate().take(HALF_BAND_CENTER) {
+                sum += coeff
+                    * (self.history[base - tap]
+                        + self.history[base - (HALF_BAND_HISTORY - 1 - tap)]);
             }
             sum
         });
@@ -770,14 +1360,92 @@ impl HalfBandDown {
     }
 }
 
-/// 8x shaper path: three half-band stages up, the nonlinearity at 8x, three
-/// stages down. Fixed [`DISTORTION_LATENCY`] samples of nominal latency.
+/// Fast 2x interpolator using [`true_half_band_kernel`], where every non-center
+/// even tap is identically zero. Used on outer oversampling stages (2x->4x->8x)
+/// whose wide transition bands keep alias rejection well below -90 dB while
+/// halving FIR work and preserving the 56-sample half-band group delay.
+struct FastHalfBandUp {
+    history: [f64; 2 * HALF_BAND_HISTORY],
+    write: usize,
+}
+
+impl FastHalfBandUp {
+    fn new() -> Self {
+        Self {
+            history: [0.0; 2 * HALF_BAND_HISTORY],
+            write: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, input: f64) -> [f64; 2] {
+        let w = self.write;
+        self.history[w] = input;
+        self.history[w + HALF_BAND_HISTORY] = input;
+        let base = w + HALF_BAND_HISTORY;
+        let kernel = true_half_band_kernel();
+        // Center tap is 0.5 and all other even taps are 0, so `2 * even` is
+        // an exact pass-through of the center history sample.
+        let even = self.history[base - HALF_BAND_CENTER / 2];
+        let mut odd = 0.0;
+        for index in 0..(HALF_BAND_CENTER / 2) {
+            odd += kernel[2 * index + 1]
+                * (self.history[base - index]
+                    + self.history[base - (HALF_BAND_CENTER - 1 - index)]);
+        }
+        self.write = if w + 1 == HALF_BAND_HISTORY { 0 } else { w + 1 };
+        [even, 2.0 * odd]
+    }
+}
+
+/// Fast 2x decimator paired with [`FastHalfBandUp`]: skips zero even taps.
+struct FastHalfBandDown {
+    history: [f64; 2 * HALF_BAND_HISTORY],
+    write: usize,
+    next: bool,
+}
+
+impl FastHalfBandDown {
+    fn new() -> Self {
+        Self {
+            history: [0.0; 2 * HALF_BAND_HISTORY],
+            write: 0,
+            next: false,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, input: f64) -> Option<f64> {
+        let w = self.write;
+        self.history[w] = input;
+        self.history[w + HALF_BAND_HISTORY] = input;
+        self.write = if w + 1 == HALF_BAND_HISTORY { 0 } else { w + 1 };
+        let output = self.next.then(|| {
+            let base = w + HALF_BAND_HISTORY;
+            let kernel = true_half_band_kernel();
+            let mut sum = 0.5 * self.history[base - HALF_BAND_CENTER];
+            for index in 0..(HALF_BAND_CENTER / 2) {
+                let tap = 2 * index + 1;
+                sum += kernel[tap]
+                    * (self.history[base - tap]
+                        + self.history[base - (HALF_BAND_HISTORY - 1 - tap)]);
+            }
+            sum
+        });
+        self.next = !self.next;
+        output
+    }
+}
+
+/// 8x shaper path: Stage 1 uses the steep 0.239 fs kernel for base-rate alias
+/// rejection, while Stages 2 and 3 use the zero-even-tap Nyquist half-band
+/// kernel. Preserves exact [`DISTORTION_LATENCY`] samples of nominal latency.
 struct Oversampler8x {
     up_first: HalfBandUp,
-    up_second: HalfBandUp,
-    up_third: HalfBandUp,
-    down_first: HalfBandDown,
-    down_second: HalfBandDown,
+    up_second: FastHalfBandUp,
+    up_third: FastHalfBandUp,
+    down_first: FastHalfBandDown,
+    down_second: FastHalfBandDown,
     down_third: HalfBandDown,
 }
 
@@ -785,28 +1453,29 @@ impl Oversampler8x {
     fn new() -> Self {
         Self {
             up_first: HalfBandUp::new(),
-            up_second: HalfBandUp::new(),
-            up_third: HalfBandUp::new(),
-            down_first: HalfBandDown::new(),
-            down_second: HalfBandDown::new(),
+            up_second: FastHalfBandUp::new(),
+            up_third: FastHalfBandUp::new(),
+            down_first: FastHalfBandDown::new(),
+            down_second: FastHalfBandDown::new(),
             down_third: HalfBandDown::new(),
         }
     }
 
     fn reset(&mut self) {
-        for state in [&mut self.up_first, &mut self.up_second, &mut self.up_third] {
+        self.up_first.history.fill(0.0);
+        self.up_first.write = 0;
+        for state in [&mut self.up_second, &mut self.up_third] {
             state.history.fill(0.0);
             state.write = 0;
         }
-        for state in [
-            &mut self.down_first,
-            &mut self.down_second,
-            &mut self.down_third,
-        ] {
+        for state in [&mut self.down_first, &mut self.down_second] {
             state.history.fill(0.0);
             state.write = 0;
             state.next = false;
         }
+        self.down_third.history.fill(0.0);
+        self.down_third.write = 0;
+        self.down_third.next = false;
     }
 
     fn process(&mut self, input: f64, mut shape: impl FnMut(f64) -> f64) -> f64 {
@@ -917,9 +1586,9 @@ struct DcBlocker {
 }
 
 impl DcBlocker {
-    fn process(&mut self, input: f64, sr: f64) -> f64 {
-        let pole = (-TAU * 10.0 / sr.max(8_000.0)).exp();
-        let output = input - self.input + pole * self.output;
+    #[inline]
+    fn process_with_pole(&mut self, input: f64, pole: f64) -> f64 {
+        let output = flush_denormal(input - self.input + pole * self.output);
         self.input = input;
         self.output = output;
         output
@@ -929,6 +1598,8 @@ impl DcBlocker {
 struct DistortionState {
     tone_left: f64,
     tone_right: f64,
+    svf_ic1: [f64; 2],
+    svf_ic2: [f64; 2],
     shaper_left: Box<Oversampler8x>,
     shaper_right: Box<Oversampler8x>,
     dc_left: DcBlocker,
@@ -936,14 +1607,32 @@ struct DistortionState {
     dry_left: [f64; DISTORTION_LATENCY],
     dry_right: [f64; DISTORTION_LATENCY],
     dry_write: usize,
+    /// True while the 8x oversampler is bypassed at zero drive (and empty).
+    shaper_idle: bool,
+    /// Remaining crossfade samples after waking the oversampler from idle.
+    wake_fade: usize,
     /// Program peak for the level-compensated drive, 50 ms release.
     peak: f64,
+    mix_smooth: LinearSmoother,
+    cached_sr: f64,
+    cached_tone: f64,
+    cached_bw: f64,
+    peak_attack_coeff: f64,
+    peak_release_coeff: f64,
+    dc_pole: f64,
+    tone_coeff: f64,
+    svf_a1: f64,
+    svf_a2: f64,
+    svf_a3: f64,
+    svf_k: f64,
 }
 
 impl DistortionState {
     fn reset(&mut self) {
         self.tone_left = 0.0;
         self.tone_right = 0.0;
+        self.svf_ic1 = [0.0; 2];
+        self.svf_ic2 = [0.0; 2];
         self.shaper_left.reset();
         self.shaper_right.reset();
         self.dc_left = DcBlocker::default();
@@ -951,13 +1640,18 @@ impl DistortionState {
         self.dry_left.fill(0.0);
         self.dry_right.fill(0.0);
         self.dry_write = 0;
+        self.shaper_idle = true;
+        self.wake_fade = 0;
         self.peak = 0.0;
+        self.mix_smooth.reset();
     }
 
     fn new() -> Self {
         Self {
             tone_left: 0.0,
             tone_right: 0.0,
+            svf_ic1: [0.0; 2],
+            svf_ic2: [0.0; 2],
             shaper_left: Box::new(Oversampler8x::new()),
             shaper_right: Box::new(Oversampler8x::new()),
             dc_left: DcBlocker::default(),
@@ -965,8 +1659,45 @@ impl DistortionState {
             dry_left: [0.0; DISTORTION_LATENCY],
             dry_right: [0.0; DISTORTION_LATENCY],
             dry_write: 0,
+            shaper_idle: true,
+            wake_fade: 0,
             peak: 0.0,
+            mix_smooth: LinearSmoother::default(),
+            cached_sr: 0.0,
+            cached_tone: f64::NAN,
+            cached_bw: f64::NAN,
+            peak_attack_coeff: 0.0,
+            peak_release_coeff: 0.0,
+            dc_pole: 0.0,
+            tone_coeff: 0.0,
+            svf_a1: 1.0,
+            svf_a2: 0.0,
+            svf_a3: 0.0,
+            svf_k: SQRT_2,
         }
+    }
+
+    #[inline]
+    fn step_svf(&mut self, channel: usize, input: f64, shape: f64) -> f64 {
+        let (lp, bp, hp) = FilterState::step_tpt(
+            &mut self.svf_ic1[channel],
+            &mut self.svf_ic2[channel],
+            input,
+            self.svf_a1,
+            self.svf_a2,
+            self.svf_a3,
+            self.svf_k,
+        );
+        // Scale bandpass by `k` so the center of `LpBpHp` stays at 0 dB peak.
+        svf_morph_blend(
+            lp,
+            self.svf_k * bp,
+            hp,
+            input,
+            self.svf_k,
+            shape,
+            SvfMorphKind::LpBpHp,
+        )
     }
 
     fn process(
@@ -976,17 +1707,59 @@ impl DistortionState {
         values: &[f64; MAX_FX_VALUE_SLOTS],
         sr: f64,
     ) -> (f64, f64) {
+        let rate = sr.max(1.0);
+        let tone = values[1].clamp(0.0, 1.0);
+        let bw = values[DISTORTION_BW].clamp(0.0, 8.0);
+        let filter_pos = values[DISTORTION_FILTER_POS].round() as i32;
+        let filter_shape = values[DISTORTION_FILTER_SHAPE].clamp(0.0, 1.0);
+        if self.cached_sr != rate {
+            self.cached_sr = rate;
+            self.peak_attack_coeff = 1.0 - (-1.0 / (0.001 * rate)).exp();
+            self.peak_release_coeff = 1.0 - (-1.0 / (0.05 * rate)).exp();
+            self.dc_pole = (-TAU * 10.0 / sr.max(8_000.0)).exp();
+            self.cached_tone = f64::NAN;
+        }
+        if self.cached_tone != tone || self.cached_bw != bw {
+            self.cached_tone = tone;
+            self.cached_bw = bw;
+            let cutoff = (250.0 * (18_000.0_f64 / 250.0).powf(tone)).min(sr * 0.45);
+            self.tone_coeff = (1.0 - (-TAU * cutoff / sr).exp()).clamp(0.0, 1.0);
+            let g = (PI * cutoff / sr).tan();
+            // `bw = 0` keeps a flat Butterworth SVF (`k = sqrt(2)`), and higher
+            // values tighten focus monotonically without self-oscillating on small
+            // imported default values (`~0.075`).
+            let k = (SQRT_2 / (1.0 + 0.25 * bw)).clamp(0.5, SQRT_2);
+            let a1 = 1.0 / (1.0 + g * (g + k));
+            let a2 = g * a1;
+            self.svf_a1 = a1;
+            self.svf_a2 = a2;
+            self.svf_a3 = g * a2;
+            self.svf_k = k;
+        }
+        let dry_left = self.dry_left[self.dry_write];
+        let dry_right = self.dry_right[self.dry_write];
+        self.dry_left[self.dry_write] = left;
+        self.dry_right[self.dry_write] = right;
+        self.dry_write = (self.dry_write + 1) % DISTORTION_LATENCY;
+
         let amount = values[0].clamp(0.0, 1.0);
         let linear = amount <= f64::EPSILON;
-        let sample_peak = left.abs().max(right.abs());
-        let rate = sr.max(1.0);
+        let (in_left, in_right) = if filter_pos == 1 {
+            (
+                self.step_svf(0, left, filter_shape),
+                self.step_svf(1, right, filter_shape),
+            )
+        } else {
+            (left, right)
+        };
+        let sample_peak = in_left.abs().max(in_right.abs());
         if linear {
             self.peak = 0.0;
         } else {
             let coefficient = if sample_peak > self.peak {
-                1.0 - (-1.0 / (0.001 * rate)).exp()
+                self.peak_attack_coeff
             } else {
-                1.0 - (-1.0 / (0.05 * rate)).exp()
+                self.peak_release_coeff
             };
             self.peak += coefficient * (sample_peak - self.peak);
         }
@@ -1000,90 +1773,127 @@ impl DistortionState {
         };
         let mode = ShaperMode::from_value(values[DISTORTION_MODE]);
         let stages = values[DISTORTION_STAGES].round().clamp(2.0, 16.0) as usize;
-        // Drive 0 is the documented harmonic null: a linear gain through the
-        // same 8x path, so the module latency does not change with the knob.
-        let shaped_left = self.shaper_left.process(left * drive, |input| {
-            if linear {
-                input
-            } else {
-                shaper_cascade(mode, stages, input)
+        // Bypass the 8x FIR bank when drive is zero and no pre-filter alters the
+        // dry path, reusing the latency-aligned dry ring so latency stays exact.
+        let (shaped_left, shaped_right) = if linear && filter_pos != 1 && self.shaper_idle {
+            (dry_left * drive, dry_right * drive)
+        } else {
+            if self.shaper_idle {
+                self.shaper_left.reset();
+                self.shaper_right.reset();
+                self.shaper_idle = false;
+                self.wake_fade = DISTORTION_BYPASS_XFADE;
             }
-        });
-        let shaped_right = self.shaper_right.process(right * drive, |input| {
-            if linear {
-                input
-            } else {
-                shaper_cascade(mode, stages, input)
+            let mut sl = self.shaper_left.process(in_left * drive, |input| {
+                if linear {
+                    input
+                } else {
+                    shaper_cascade(mode, stages, input)
+                }
+            });
+            let mut sr_out = self.shaper_right.process(in_right * drive, |input| {
+                if linear {
+                    input
+                } else {
+                    shaper_cascade(mode, stages, input)
+                }
+            });
+            if self.wake_fade > 0 {
+                let u = 1.0 - self.wake_fade as f64 / DISTORTION_BYPASS_XFADE as f64;
+                sl = dry_left * drive + (sl - dry_left * drive) * u;
+                sr_out = dry_right * drive + (sr_out - dry_right * drive) * u;
+                self.wake_fade -= 1;
             }
-        });
-        let cutoff = 250.0 * (18_000.0_f64 / 250.0).powf(values[1].clamp(0.0, 1.0));
-        let coeff = (1.0 - (-TAU * cutoff / sr).exp()).clamp(0.0, 1.0);
-        self.tone_left += coeff * (shaped_left - self.tone_left);
-        self.tone_right += coeff * (shaped_right - self.tone_right);
-        // BW runs the shaper's tone filter from fully applied (0) to wide open
-        // (8); the blend amount is ours because the reference topology is not
-        // established.
-        let bw = values[DISTORTION_BW].clamp(0.0, 8.0);
-        let filter_amount = (1.0 - bw / 8.0).clamp(0.0, 1.0);
+            (sl, sr_out)
+        };
+        let (filtered_left, filtered_right) = if filter_pos == 2 || filter_pos == 1 {
+            (shaped_left, shaped_right)
+        } else if filter_shape > 1e-9 {
+            (
+                self.step_svf(0, shaped_left, filter_shape),
+                self.step_svf(1, shaped_right, filter_shape),
+            )
+        } else {
+            let coeff = self.tone_coeff;
+            self.tone_left =
+                flush_denormal(self.tone_left + coeff * (shaped_left - self.tone_left));
+            self.tone_right =
+                flush_denormal(self.tone_right + coeff * (shaped_right - self.tone_right));
+            let filter_amount = (1.0 - bw / 8.0).clamp(0.0, 1.0);
+            (
+                shaped_left + (self.tone_left - shaped_left) * filter_amount,
+                shaped_right + (self.tone_right - shaped_right) * filter_amount,
+            )
+        };
         let level = values[2].clamp(0.0, 2.0);
         let trim = distortion_gain(amount) / drive;
-        let wet_left = self.dc_left.process(
-            shaped_left + (self.tone_left - shaped_left) * filter_amount,
-            sr,
-        ) * level
-            * trim;
-        let wet_right = self.dc_right.process(
-            shaped_right + (self.tone_right - shaped_right) * filter_amount,
-            sr,
-        ) * level
+        let wet_left = self.dc_left.process_with_pole(filtered_left, self.dc_pole) * level * trim;
+        let wet_right = self
+            .dc_right
+            .process_with_pole(filtered_right, self.dc_pole)
+            * level
             * trim;
 
-        let dry_left = self.dry_left[self.dry_write];
-        let dry_right = self.dry_right[self.dry_write];
-        self.dry_left[self.dry_write] = left;
-        self.dry_right[self.dry_write] = right;
-        self.dry_write = (self.dry_write + 1) % DISTORTION_LATENCY;
-        mix_stereo(
-            dry_left,
-            dry_right,
-            wet_left,
-            wet_right,
-            values[3].clamp(0.0, 1.0),
-        )
+        let mix = self
+            .mix_smooth
+            .next(values[3].clamp(0.0, 1.0), SMOOTH_GAIN_S, sr);
+        mix_stereo(dry_left, dry_right, wet_left, wet_right, mix)
     }
 }
 
+const PHASER_CONTROL_INTERVAL: usize = 8;
+
 #[derive(Debug, Clone, Copy, Default)]
 struct PhaserState {
-    x1: [[f64; PHASER_STAGES]; 2],
-    y1: [[f64; PHASER_STAGES]; 2],
+    x1: [[f64; MAX_PHASER_STAGES]; 2],
+    y1: [[f64; MAX_PHASER_STAGES]; 2],
     feedback: [f64; 2],
     phase: f64,
+    coeff: [f64; 2],
+    coeff_step: [f64; 2],
+    coeff2: [f64; 2],
+    coeff2_step: [f64; 2],
+    countdown: usize,
+    initialized: bool,
+    mix_smooth: LinearSmoother,
 }
 
 impl PhaserState {
+    #[inline]
+    fn target_coeff(base_hz: f64, depth: f64, lfo: f64, sr: f64) -> f64 {
+        let frequency = (base_hz * 8.0_f64.powf(depth * lfo)).clamp(20.0, sr * 0.45);
+        let tangent = (PI * frequency / sr).tan();
+        (tangent - 1.0) / (tangent + 1.0)
+    }
+
     fn process_channel(
         &mut self,
         channel: usize,
         input: f64,
-        depth: f64,
         feedback: f64,
-        lfo: f64,
-        sr: f64,
+        poles: usize,
+        dual_bank: bool,
+        coeffs: [f64; 2],
     ) -> f64 {
-        let frequency = (700.0 * 8.0_f64.powf(depth * lfo)).clamp(80.0, sr * 0.45);
-        let tangent = (PI * frequency / sr).tan();
-        let coefficient = (tangent - 1.0) / (tangent + 1.0);
-        let mut signal = input + self.feedback[channel] * feedback;
-        for stage in 0..PHASER_STAGES {
+        // Inverting feedback prevents DC and even-order 0-degree passband
+        // blowups (`1/(1 - fb)`) while sharpening the 180-degree notch pairs.
+        // Negative `feedback` values flip to non-inverting feedback.
+        let mut signal = feedback_guard(input - self.feedback[channel] * feedback);
+        for stage in 0..poles {
+            let coefficient = if dual_bank && stage % 2 == 1 {
+                coeffs[1]
+            } else {
+                coeffs[0]
+            };
             let x = signal;
-            let y =
-                coefficient * x + self.x1[channel][stage] - coefficient * self.y1[channel][stage];
+            let y = flush_denormal(
+                coefficient * x + self.x1[channel][stage] - coefficient * self.y1[channel][stage],
+            );
             self.x1[channel][stage] = x;
             self.y1[channel][stage] = y;
             signal = y;
         }
-        self.feedback[channel] = signal;
+        self.feedback[channel] = flush_denormal(signal);
         signal
     }
 
@@ -1096,13 +1906,85 @@ impl PhaserState {
     ) -> (f64, f64) {
         let rate = values[0].clamp(0.05, 8.0);
         let depth = values[1].clamp(0.0, 1.0);
-        let feedback = values[2].clamp(0.0, 0.85);
-        let mix = values[3].clamp(0.0, 1.0);
-        self.phase = (self.phase + rate / sr).fract();
-        let lfo_left = 0.5 + 0.5 * (TAU * self.phase).sin();
-        let lfo_right = 0.5 + 0.5 * (TAU * (self.phase + 0.25)).sin();
-        let wet_left = self.process_channel(0, left, depth, feedback, lfo_left, sr);
-        let wet_right = self.process_channel(1, right, depth, feedback, lfo_right, sr);
+        let feedback = values[2].clamp(-0.95, 0.95);
+        let mix = self
+            .mix_smooth
+            .next(values[3].clamp(0.0, 1.0), SMOOTH_GAIN_S, sr);
+        let cutoff = values[PHASER_CUTOFF_SLOT].clamp(20.0, 20_000.0);
+        let poles = (values[PHASER_POLES_SLOT].round() as usize).clamp(2, MAX_PHASER_STAGES);
+        let depth2 = values[PHASER_DEPTH2_SLOT].clamp(0.0, 1.0);
+        let dual_bank = depth2 > 0.0;
+        // Secondary notch bank tracks the same LFO shifted upward by up to 2 octaves.
+        let cutoff2 = (cutoff * 2.0_f64.powf(depth2 * 2.0)).clamp(20.0, 20_000.0);
+        let step_phase = rate / sr;
+        self.phase = (self.phase + step_phase).fract();
+        // Refresh all-pass coefficients every 8 samples (6 kHz at 48 kHz) and
+        // linearly ramp across the span so sweeps stay zipper-free with 8x less trig.
+        if !self.initialized {
+            let lfo_l = 0.5 + 0.5 * fast_sin_turns(self.phase);
+            let lfo_r = 0.5 + 0.5 * fast_sin_turns(self.phase + 0.25);
+            self.coeff = [
+                Self::target_coeff(cutoff, depth, lfo_l, sr),
+                Self::target_coeff(cutoff, depth, lfo_r, sr),
+            ];
+            self.coeff2 = [
+                Self::target_coeff(cutoff2, depth, lfo_l, sr),
+                Self::target_coeff(cutoff2, depth, lfo_r, sr),
+            ];
+            let next_phase = (self.phase + step_phase * PHASER_CONTROL_INTERVAL as f64).fract();
+            let nl = 0.5 + 0.5 * fast_sin_turns(next_phase);
+            let nr = 0.5 + 0.5 * fast_sin_turns(next_phase + 0.25);
+            let inv = 1.0 / PHASER_CONTROL_INTERVAL as f64;
+            self.coeff_step = [
+                (Self::target_coeff(cutoff, depth, nl, sr) - self.coeff[0]) * inv,
+                (Self::target_coeff(cutoff, depth, nr, sr) - self.coeff[1]) * inv,
+            ];
+            self.coeff2_step = [
+                (Self::target_coeff(cutoff2, depth, nl, sr) - self.coeff2[0]) * inv,
+                (Self::target_coeff(cutoff2, depth, nr, sr) - self.coeff2[1]) * inv,
+            ];
+            self.countdown = PHASER_CONTROL_INTERVAL;
+            self.initialized = true;
+        } else if self.countdown == 0 {
+            let next_phase = (self.phase + step_phase * PHASER_CONTROL_INTERVAL as f64).fract();
+            let nl = 0.5 + 0.5 * fast_sin_turns(next_phase);
+            let nr = 0.5 + 0.5 * fast_sin_turns(next_phase + 0.25);
+            let inv = 1.0 / PHASER_CONTROL_INTERVAL as f64;
+            self.coeff_step = [
+                (Self::target_coeff(cutoff, depth, nl, sr) - self.coeff[0]) * inv,
+                (Self::target_coeff(cutoff, depth, nr, sr) - self.coeff[1]) * inv,
+            ];
+            if dual_bank {
+                self.coeff2_step = [
+                    (Self::target_coeff(cutoff2, depth, nl, sr) - self.coeff2[0]) * inv,
+                    (Self::target_coeff(cutoff2, depth, nr, sr) - self.coeff2[1]) * inv,
+                ];
+            }
+            self.countdown = PHASER_CONTROL_INTERVAL;
+        }
+        let wet_left = self.process_channel(
+            0,
+            left,
+            feedback,
+            poles,
+            dual_bank,
+            [self.coeff[0], self.coeff2[0]],
+        );
+        let wet_right = self.process_channel(
+            1,
+            right,
+            feedback,
+            poles,
+            dual_bank,
+            [self.coeff[1], self.coeff2[1]],
+        );
+        self.coeff[0] += self.coeff_step[0];
+        self.coeff[1] += self.coeff_step[1];
+        if dual_bank {
+            self.coeff2[0] += self.coeff2_step[0];
+            self.coeff2[1] += self.coeff2_step[1];
+        }
+        self.countdown -= 1;
         mix_stereo(left, right, wet_left, wet_right, mix)
     }
 }
@@ -1113,6 +1995,7 @@ struct FlangerState {
     write: usize,
     phase: f64,
     staging: PowerSplit,
+    mix_smooth: LinearSmoother,
 }
 
 impl FlangerState {
@@ -1122,6 +2005,7 @@ impl FlangerState {
         self.write = 0;
         self.phase = 0.0;
         self.staging.reset();
+        self.mix_smooth.reset();
     }
 
     fn new() -> Self {
@@ -1131,20 +2015,8 @@ impl FlangerState {
             write: 0,
             phase: 0.0,
             staging: PowerSplit::new(48_000.0),
+            mix_smooth: LinearSmoother::default(),
         }
-    }
-
-    fn read(buffer: &[f64], write: usize, delay: f64) -> f64 {
-        let len = buffer.len();
-        let mut position = write as f64 - delay;
-        while position < 0.0 {
-            position += len as f64;
-        }
-        let position = position % len as f64;
-        let index = position.floor() as usize;
-        let fraction = position - index as f64;
-        let next = (index + 1) % len;
-        buffer[index] + (buffer[next] - buffer[index]) * fraction
     }
 
     fn process(
@@ -1156,18 +2028,22 @@ impl FlangerState {
     ) -> (f64, f64) {
         let rate = values[0].clamp(0.05, 8.0);
         let depth = values[1].clamp(0.0, 1.0);
-        let feedback = values[2].clamp(0.0, 0.85);
-        let mix = values[3].clamp(0.0, 1.0);
+        let feedback = values[2].clamp(-0.95, 0.95);
+        let mix = self
+            .mix_smooth
+            .next(values[3].clamp(0.0, 1.0), SMOOTH_GAIN_S, sr);
         self.phase = (self.phase + rate / sr).fract();
-        let lfo_left = 0.5 + 0.5 * (TAU * self.phase).sin();
-        let lfo_right = 0.5 + 0.5 * (TAU * (self.phase + 0.25)).sin();
-        let max_delay = (self.left.len() - 2) as f64;
-        let delay_left = ((0.0005 + depth * 0.0045 * lfo_left) * sr).clamp(1.0, max_delay);
-        let delay_right = ((0.0005 + depth * 0.0045 * lfo_right) * sr).clamp(1.0, max_delay);
-        let delayed_left = Self::read(&self.left, self.write, delay_left);
-        let delayed_right = Self::read(&self.right, self.write, delay_right);
-        self.left[self.write] = left + delayed_left * feedback;
-        self.right[self.write] = right + delayed_right * feedback;
+        let lfo_left = 0.5 + 0.5 * fast_sin_turns(self.phase);
+        let lfo_right = 0.5 + 0.5 * fast_sin_turns(self.phase + 0.25);
+        // Hermite interpolation reads up to `i1 + 2`; clamping delay >= 2.0
+        // keeps `i3` strictly behind the unwritten `write` slot.
+        let max_delay = (self.left.len() - 3) as f64;
+        let delay_left = ((0.0005 + depth * 0.0045 * lfo_left) * sr).clamp(2.0, max_delay);
+        let delay_right = ((0.0005 + depth * 0.0045 * lfo_right) * sr).clamp(2.0, max_delay);
+        let delayed_left = hermite_read(&self.left, self.write, delay_left);
+        let delayed_right = hermite_read(&self.right, self.write, delay_right);
+        self.left[self.write] = feedback_guard(left + delayed_left * feedback);
+        self.right[self.write] = feedback_guard(right + delayed_right * feedback);
         self.write = (self.write + 1) % self.left.len();
         self.staging.prepare(sr);
         let share = self
@@ -1182,35 +2058,574 @@ impl FlangerState {
     }
 }
 
+/// Signed contribution of the normalized band in a peak filter.
+pub fn peak_band_gain(resonance: f64) -> f64 {
+    4.0 * resonance.clamp(0.0, 1.0) - 1.0
+}
+
+/// Parallel vocal-tract resonator weights (0 dB, -3 dB, -9 dB) with alternating
+/// polarity (`+F1 - F2 + F3`) to avoid phase-cancellation notches between
+/// adjacent second-order bandpass sections (Klatt 1980 Section II.B).
+pub const FORMANT_WEIGHTS: [f64; 3] = [
+    1.0,
+    -std::f64::consts::FRAC_1_SQRT_2,
+    0.5 * std::f64::consts::FRAC_1_SQRT_2,
+];
+
+/// Precomputed TPT SVF bandpass coefficients and Parseval constant-energy scale
+/// for one vocal-tract formant resonator.
 #[derive(Debug, Clone, Copy, Default)]
+pub struct FormantBandCoeffs {
+    pub a1: f64,
+    pub a2: f64,
+    pub a3: f64,
+    pub k: f64,
+    pub norm: f64,
+}
+
+/// Three-formant vowel tract frequencies (F1, F2, F3 in Hz) parameterized over
+/// the two-dimensional IPA vowel quadrilateral (Peterson & Barney 1952;
+/// Fant 1960; Klatt 1980):
+///
+/// - `u` in `[0, 1]` (normalized cutoff) sweeps the primary jaw-opening axis
+///   `F1` from close-mid vowels (~360 Hz) through open vowels (~740 Hz) and
+///   back toward close vowels, with mild F2 coupling.
+/// - `variation` in `[0, 1]` sweeps the tongue-fronting / tract-brightness axis
+///   `F2` logarithmically from back vowels (~720 Hz) to front vowels (~2150 Hz)
+///   and scales `F3` across the natural 2.4..3.1 kHz vocal presence region.
+fn formant_frequencies(u: f64, variation: f64) -> [f64; 3] {
+    let u = u.clamp(0.0, 1.0);
+    let v = variation.clamp(0.0, 1.0);
+    let openness = (PI * (0.2 + 0.7 * u)).sin().max(0.0);
+    let f1 = 360.0 + 380.0 * openness;
+    let f2 = 720.0 * (2_150.0 / 720.0_f64).powf(v) * (1.12 - 0.24 * u);
+    let f3 = 2_400.0 + 680.0 * v;
+    [f1, f2.max(f1 * 1.35), f3.max(f2 * 1.2)]
+}
+
+/// Compute Klatt three-formant parallel TPT bandpass coefficients shared by
+/// both voice and rack formant filters.
+pub fn formant_band_coeffs(
+    u: f64,
+    variation: f64,
+    resonance: f64,
+    sample_rate: f64,
+) -> [FormantBandCoeffs; 3] {
+    let freqs = formant_frequencies(u, variation);
+    let r = resonance.clamp(0.0, 0.95);
+    // Human vowel formants span Q ~= 4..18 with progressively narrower relative
+    // bandwidth at F2 and F3 (Klatt 1980 Table I).
+    let base_k = 0.28 - 0.22 * r;
+    let dampings = [
+        base_k.max(0.07),
+        (base_k * 0.78).max(0.06),
+        (base_k * 0.65).max(0.05),
+    ];
+    std::array::from_fn(|band| {
+        let f = freqs[band].clamp(60.0, sample_rate * 0.45);
+        let g = (PI * f / sample_rate).tan();
+        let k = dampings[band];
+        let a1 = 1.0 / (1.0 + g * (g + k));
+        let a2 = g * a1;
+        // TPT SVF bandpass peak gain is 1/k = Q while equivalent noise bandwidth
+        // scales with k; scaling by sqrt(k) preserves constant broadband energy
+        // across resonance sweeps (Parseval normalization).
+        FormantBandCoeffs {
+            a1,
+            a2,
+            a3: g * a2,
+            k,
+            norm: k.sqrt(),
+        }
+    })
+}
+
+/// Continuous SVF response morph families shared by voice and rack filters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SvfMorphKind {
+    LpHp,
+    LpBpHp,
+    LpNotchHp,
+    LpPeakHp,
+    BpPeakNotch,
+}
+
+/// Linearly blend simultaneous TPT SVF outputs along a 2-way or 3-way morph
+/// path parameterized by `variation` in `[0, 1]`.
+#[inline]
+pub fn svf_morph_blend(
+    low: f64,
+    band: f64,
+    high: f64,
+    input: f64,
+    damping: f64,
+    variation: f64,
+    kind: SvfMorphKind,
+) -> f64 {
+    let v = variation.clamp(0.0, 1.0);
+    let notch = low + high;
+    let peak = input + (1.0 - damping) * band;
+    let three_way = |a: f64, b: f64, c: f64| {
+        if v <= 0.5 {
+            let t = 2.0 * v;
+            a + (b - a) * t
+        } else {
+            let t = 2.0 * (v - 0.5);
+            b + (c - b) * t
+        }
+    };
+    match kind {
+        SvfMorphKind::LpHp => low + (high - low) * v,
+        SvfMorphKind::LpBpHp => three_way(low, band, high),
+        SvfMorphKind::LpNotchHp => three_way(low, notch, high),
+        SvfMorphKind::LpPeakHp => three_way(low, peak, high),
+        SvfMorphKind::BpPeakNotch => three_way(band, peak, notch),
+    }
+}
+
+/// Bipolar DJ crossover filter mapping over normalized log cutoff `u` in `[0, 1]`:
+/// below 0.5 sweeps a 12 dB/oct low-pass up to `max_hz`, at 0.5 fades smoothly
+/// through a flat unity deadband, and above 0.5 sweeps a 12 dB/oct high-pass
+/// from `min_hz` up to `max_hz`.
+#[inline]
+pub fn dj_mixer_remap(u: f64, min_hz: f64, max_hz: f64) -> (bool, f64, f64) {
+    let u = u.clamp(0.0, 1.0);
+    let dist = (u - 0.5).abs();
+    // Narrow linear crossfade around center guarantees click-free flat bypass at u = 0.5.
+    let wet_blend = (dist / 0.02).clamp(0.0, 1.0);
+    let ratio = (max_hz / min_hz.max(1.0)).max(1.0);
+    if u < 0.5 {
+        (false, min_hz * ratio.powf(2.0 * u), wet_blend)
+    } else {
+        (true, min_hz * ratio.powf(2.0 * (u - 0.5)), wet_blend)
+    }
+}
+
+const RACK_COMB_HISTORY_LEN: usize = 32_768;
+const RACK_COMB_HISTORY_MASK: usize = RACK_COMB_HISTORY_LEN - 1;
+const RACK_COMB_MAX_FEEDBACK: f64 = 0.96;
+const RACK_COMB_HEADROOM: f64 = 16.0;
+
+#[derive(Debug, Clone)]
+struct RackCombState {
+    history: Box<[[f32; 2]]>,
+    cursor: usize,
+    written: usize,
+    low_edge: [f64; 2],
+    high_edge: [f64; 2],
+    delay: f64,
+}
+
+impl RackCombState {
+    fn new() -> Self {
+        Self {
+            history: vec![[0.0; 2]; RACK_COMB_HISTORY_LEN].into_boxed_slice(),
+            cursor: 0,
+            written: 0,
+            low_edge: [0.0; 2],
+            high_edge: [0.0; 2],
+            delay: 0.0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.written = 0;
+        self.cursor = 0;
+        self.delay = 0.0;
+        self.low_edge = [0.0; 2];
+        self.high_edge = [0.0; 2];
+    }
+
+    #[inline]
+    fn read(&self, offset: usize) -> [f64; 2] {
+        if offset <= self.written {
+            let frame = self.history[(self.cursor.wrapping_sub(offset)) & RACK_COMB_HISTORY_MASK];
+            [f64::from(frame[0]), f64::from(frame[1])]
+        } else {
+            [0.0; 2]
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn process(
+        &mut self,
+        left: f64,
+        right: f64,
+        target_delay: f64,
+        feedback: f64,
+        direct: f64,
+        tap: f64,
+        highpass: f64,
+        lowpass: f64,
+        smooth: f64,
+    ) -> (f64, f64) {
+        if self.delay == 0.0 {
+            self.delay = target_delay;
+        }
+        self.delay += (target_delay - self.delay) * smooth;
+        let offset = self.delay as usize;
+        let frac = self.delay - offset as f64;
+        let a = self.read(offset);
+        let b = self.read(offset + 1);
+        let inputs = [left, right];
+        let mut out = [0.0; 2];
+        let mut write = [0.0_f32; 2];
+        for ch in 0..2 {
+            let delayed = a[ch] + frac * (b[ch] - a[ch]);
+            self.low_edge[ch] += (delayed - self.low_edge[ch]) * highpass;
+            let hp = delayed - self.low_edge[ch];
+            self.high_edge[ch] += (hp - self.high_edge[ch]) * lowpass;
+            let fb = self.high_edge[ch];
+            let loop_sample = inputs[ch] + feedback * fb;
+            write[ch] = loop_sample.clamp(-RACK_COMB_HEADROOM, RACK_COMB_HEADROOM) as f32;
+            out[ch] = direct * loop_sample + tap * fb;
+        }
+        self.history[self.cursor] = write;
+        self.cursor = (self.cursor + 1) & RACK_COMB_HISTORY_MASK;
+        self.written = (self.written + 1).min(RACK_COMB_HISTORY_MASK);
+        (out[0], out[1])
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RackFilterCachedKind {
+    Svf {
+        g: f64,
+        k: f64,
+        a1: f64,
+        a2: f64,
+        a3: f64,
+        skirt: Option<(f64, f64, f64, f64)>,
+        trim: f64,
+    },
+    Formant([FormantBandCoeffs; 3]),
+    DualSvf {
+        a1: f64,
+        a2: f64,
+        a3: f64,
+        k: f64,
+        aux_a1: f64,
+        aux_a2: f64,
+        aux_a3: f64,
+        aux_k: f64,
+        aux_gain: f64,
+    },
+    Dj {
+        a1: f64,
+        a2: f64,
+        a3: f64,
+        k: f64,
+        is_hp: bool,
+        wet: f64,
+    },
+    Phase {
+        reflection: f64,
+        transmission: f64,
+        resonance: f64,
+        sign: f64,
+        trim: f64,
+    },
+    Comb {
+        delay: f64,
+        feedback: f64,
+        direct: f64,
+        tap: f64,
+        hp: f64,
+        lp: f64,
+        smooth: f64,
+    },
+}
+
+impl Default for RackFilterCachedKind {
+    fn default() -> Self {
+        Self::Svf {
+            g: 0.0,
+            k: 2.0,
+            a1: 1.0,
+            a2: 0.0,
+            a3: 0.0,
+            skirt: None,
+            trim: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct FilterCoeffsCache {
+    valid: bool,
+    cutoff: f64,
+    resonance: f64,
+    variation: f64,
+    mode: i32,
+    slope: Option<RackFilterSlope>,
+    sr: f64,
+    min: f64,
+    max: f64,
+    kind: RackFilterCachedKind,
+}
+
+#[derive(Debug, Clone, Default)]
 struct FilterState {
+    extra: [[f64; 2]; 2],
+    /// Third resonator state for formant mode (also stages 4..5 of lattice phaser).
+    formant3: [[f64; 2]; 2],
     ic1: [f64; 2],
     ic2: [f64; 2],
+    phase_feedback: [f64; 2],
+    /// Optional stereo comb delay line, prepared on the control plane only for modes 16..=19.
+    comb: Option<Box<RackCombState>>,
+    cutoff_smooth: ParamSmoother,
+    cache: FilterCoeffsCache,
 }
 
 impl FilterState {
+    fn reset(&mut self) {
+        self.extra = [[0.0; 2]; 2];
+        self.formant3 = [[0.0; 2]; 2];
+        self.ic1 = [0.0; 2];
+        self.ic2 = [0.0; 2];
+        self.phase_feedback = [0.0; 2];
+        if let Some(comb) = self.comb.as_mut() {
+            comb.reset();
+        }
+        self.cutoff_smooth.reset();
+        self.cache.valid = false;
+    }
+
+    fn prepare_comb(&mut self) {
+        if self.comb.is_none() {
+            self.comb = Some(Box::new(RackCombState::new()));
+        }
+    }
+
+    #[inline]
+    fn step_tpt(
+        ic1: &mut f64,
+        ic2: &mut f64,
+        input: f64,
+        a1: f64,
+        a2: f64,
+        a3: f64,
+        k: f64,
+    ) -> (f64, f64, f64) {
+        let v3 = input - *ic2;
+        let v1 = a1 * *ic1 + a2 * v3;
+        let v2 = *ic2 + a2 * *ic1 + a3 * v3;
+        *ic1 = flush_denormal(2.0 * v1 - *ic1);
+        *ic2 = flush_denormal(2.0 * v2 - *ic2);
+        let hp = input - k * v1 - v2;
+        (v2, v1, hp)
+    }
+
     // DSP hot path; a parameter struct would be rebuilt per call.
     #[allow(clippy::too_many_arguments)]
-    fn process_channel(
-        &mut self,
-        channel: usize,
+    fn process_section(
+        ic1: &mut f64,
+        ic2: &mut f64,
         input: f64,
         a1: f64,
         a2: f64,
         a3: f64,
         k: f64,
         mode: i32,
+        variation: f64,
     ) -> f64 {
-        let v3 = input - self.ic2[channel];
-        let v1 = a1 * self.ic1[channel] + a2 * v3;
-        let v2 = self.ic2[channel] + a2 * self.ic1[channel] + a3 * v3;
-        self.ic1[channel] = 2.0 * v1 - self.ic1[channel];
-        self.ic2[channel] = 2.0 * v2 - self.ic2[channel];
+        let (lp, bp, hp) = Self::step_tpt(ic1, ic2, input, a1, a2, a3, k);
         match mode {
-            1 => input - k * v1 - v2,
-            2 => v1,
-            _ => v2,
+            1 => hp,
+            2 | 4 => bp,
+            3 => lp + hp,
+            6 => svf_morph_blend(lp, bp, hp, input, k, variation, SvfMorphKind::LpHp),
+            7 => svf_morph_blend(lp, bp, hp, input, k, variation, SvfMorphKind::LpBpHp),
+            8 => svf_morph_blend(lp, bp, hp, input, k, variation, SvfMorphKind::LpNotchHp),
+            9 => svf_morph_blend(lp, bp, hp, input, k, variation, SvfMorphKind::LpPeakHp),
+            10 => svf_morph_blend(lp, bp, hp, input, k, variation, SvfMorphKind::BpPeakNotch),
+            _ => lp,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn refresh_cache(
+        &mut self,
+        cutoff: f64,
+        resonance: f64,
+        variation: f64,
+        mode: i32,
+        slope: Option<RackFilterSlope>,
+        sr: f64,
+        min: f64,
+        max: f64,
+    ) {
+        let c = &mut self.cache;
+        if c.valid
+            && c.cutoff == cutoff
+            && c.resonance == resonance
+            && c.variation == variation
+            && c.mode == mode
+            && c.slope == slope
+            && c.sr == sr
+            && c.min == min
+            && c.max == max
+        {
+            return;
+        }
+        c.valid = true;
+        c.cutoff = cutoff;
+        c.resonance = resonance;
+        c.variation = variation;
+        c.mode = mode;
+        c.slope = slope;
+        c.sr = sr;
+        c.min = min;
+        c.max = max;
+
+        let u = ((cutoff / min).max(1.0).ln() / (max / min).ln()).clamp(0.0, 1.0);
+        c.kind = match mode {
+            5 => RackFilterCachedKind::Formant(formant_band_coeffs(u, variation, resonance, sr)),
+            11 => {
+                // Dual-band HP12: 12 dB resonant HP at `cutoff` with unity passband
+                // followed by a variation-swept secondary peaking biquad.
+                let g = (PI * cutoff / sr).tan();
+                let k = (2.0 - 2.0 * resonance.sqrt().sqrt()).max(0.1);
+                let a1 = 1.0 / (1.0 + g * (g + k));
+                let a2 = g * a1;
+                let f_peak = (cutoff * 2f64.powf(8.0 * (variation - 0.5))).clamp(20.0, sr * 0.45);
+                let gp = (PI * f_peak / sr).tan();
+                let kp = (2.0 - 1.5 * resonance.sqrt()).max(0.25);
+                let pa1 = 1.0 / (1.0 + gp * (gp + kp));
+                let pa2 = gp * pa1;
+                RackFilterCachedKind::DualSvf {
+                    a1,
+                    a2,
+                    a3: g * a2,
+                    k,
+                    aux_a1: pa1,
+                    aux_a2: pa2,
+                    aux_a3: gp * pa2,
+                    aux_k: kp,
+                    // Zero boost at r = 0 preserves pure 12 dB HP; +4.7 dB at r = 0.65.
+                    aux_gain: 1.1 * resonance,
+                }
+            }
+            12 => {
+                let (is_hp, f_eff, wet) = dj_mixer_remap(u, min, max);
+                let f_eff = f_eff.clamp(20.0, sr * 0.45);
+                let g = (PI * f_eff / sr).tan();
+                let k = (2.0 - 1.9 * resonance).max(0.15);
+                let a1 = 1.0 / (1.0 + g * (g + k));
+                let a2 = g * a1;
+                RackFilterCachedKind::Dj {
+                    a1,
+                    a2,
+                    a3: g * a2,
+                    k,
+                    is_hp,
+                    wet,
+                }
+            }
+            13 => {
+                // 4-pole spread band-reject: two cascaded 2-pole notches spaced
+                // symmetrically around `cutoff` by +/-1.5 * variation octaves.
+                let spread = 2f64.powf(1.5 * variation);
+                let f1 = (cutoff / spread).clamp(20.0, sr * 0.45);
+                let f2 = (cutoff * spread).clamp(20.0, sr * 0.45);
+                let k = (2.0 - 1.8 * resonance).max(0.15);
+                let g1 = (PI * f1 / sr).tan();
+                let a1 = 1.0 / (1.0 + g1 * (g1 + k));
+                let a2 = g1 * a1;
+                let g2 = (PI * f2 / sr).tan();
+                let b1 = 1.0 / (1.0 + g2 * (g2 + k));
+                let b2 = g2 * b1;
+                RackFilterCachedKind::DualSvf {
+                    a1,
+                    a2,
+                    a3: g1 * a2,
+                    k,
+                    aux_a1: b1,
+                    aux_a2: b2,
+                    aux_a3: g2 * b2,
+                    aux_k: k,
+                    aux_gain: 0.0,
+                }
+            }
+            14 | 15 => {
+                // Normalized Givens-rotation lattice all-pass / phaser: strictly
+                // unity magnitude across all frequencies for mode 14 (all-pass)
+                // and dry+shifted cancellation notches for mode 15 (phaser).
+                let angle = PI * cutoff / sr;
+                let pivot = if mode == 14 { angle } else { angle * 0.5 };
+                let g = pivot.tan();
+                let reflection = (g - 1.0) / (g + 1.0);
+                let res = if mode == 14 { 0.0 } else { resonance };
+                RackFilterCachedKind::Phase {
+                    reflection,
+                    transmission: (1.0 - reflection * reflection).max(0.0).sqrt(),
+                    resonance: res,
+                    sign: if variation >= 0.5 { -1.0 } else { 1.0 },
+                    trim: (1.0 + res).recip(),
+                }
+            }
+            16..=19 => {
+                let sign = if matches!(mode, 16 | 18) { 1.0 } else { -1.0 };
+                let damped = matches!(mode, 18 | 19);
+                let one_pole = |hz: f64| -(-TAU * hz / sr).exp_m1();
+                let (hp, lp) = if damped {
+                    let high_edge = 180.0 * 2f64.powf(-10.0 * variation);
+                    let low_edge = (2400.0 * 2f64.powf(6.0 * variation)).min(sr * 0.45);
+                    (one_pole(high_edge), one_pole(low_edge))
+                } else {
+                    (0.0, 1.0)
+                };
+                let fb = (resonance * (1.0 + resonance * (0.6 - 0.6 * resonance)))
+                    .min(RACK_COMB_MAX_FEEDBACK);
+                RackFilterCachedKind::Comb {
+                    delay: (sr / cutoff).clamp(2.0, (RACK_COMB_HISTORY_LEN - 2) as f64),
+                    feedback: sign * fb,
+                    direct: 0.5 / (1.0 + resonance),
+                    tap: sign * (0.34 * resonance * (1.0 - resonance)),
+                    hp,
+                    lp,
+                    smooth: one_pole(125.0),
+                }
+            }
+            _ => {
+                let g = (PI * cutoff / sr).tan();
+                let k = if slope.is_some() {
+                    (2.0 - 2.0 * resonance.sqrt().sqrt()).max(0.1)
+                } else if mode == 4 {
+                    (2.0 * (1.0 - resonance).powi(2)).max(0.10)
+                } else {
+                    2.0 - 1.9 * resonance
+                };
+                let a1 = 1.0 / (1.0 + g * (g + k));
+                let a2 = g * a1;
+                let a3 = g * a2;
+                let skirt = (slope == Some(RackFilterSlope::Db24)).then(|| {
+                    let skirt_damping = 1.0 + (0.5 * k).powi(2);
+                    let sa1 = 1.0 / (1.0 + g * (g + skirt_damping));
+                    let sa2 = g * sa1;
+                    (sa1, sa2, g * sa2, skirt_damping)
+                });
+                let trim = if slope.is_some()
+                    && slope != Some(RackFilterSlope::Db6)
+                    && matches!(mode, 0 | 1 | 4)
+                {
+                    resonant_passband_gain(resonance, variation)
+                } else {
+                    1.0
+                };
+                RackFilterCachedKind::Svf {
+                    g,
+                    k,
+                    a1,
+                    a2,
+                    a3,
+                    skirt,
+                    trim,
+                }
+            }
+        };
     }
 
     fn process(
@@ -1219,19 +2634,247 @@ impl FilterState {
         right: f64,
         values: &[f64; MAX_FX_VALUE_SLOTS],
         sr: f64,
+        module: &FxModule,
     ) -> (f64, f64) {
-        let cutoff = values[0].clamp(20.0, 20_000.0).min(sr * 0.45);
+        let (min, max) = module.filter_cutoff.bounds();
+        let target_cutoff = values[0].clamp(min, max).min(sr * 0.45);
+        let cutoff = self
+            .cutoff_smooth
+            .next_log(target_cutoff, SMOOTH_CUTOFF_S, sr)
+            .clamp(min, max)
+            .min(sr * 0.45);
         let resonance = values[1].clamp(0.0, 0.95);
         let mode = values[2].round() as i32;
         let mix = values[3].clamp(0.0, 1.0);
-        let g = (PI * cutoff / sr).tan();
-        let k = 2.0 - 1.9 * resonance;
-        let a1 = 1.0 / (1.0 + g * (g + k));
-        let a2 = g * a1;
-        let a3 = g * a2;
-        let wet_left = self.process_channel(0, left, a1, a2, a3, k, mode);
-        let wet_right = self.process_channel(1, right, a1, a2, a3, k, mode);
-        mix_stereo(left, right, wet_left, wet_right, mix)
+        let drive = values[5].clamp(0.0, 1.0);
+        let variation = values[6].clamp(0.0, 1.0);
+        let slope = module
+            .filter_slope
+            .filter(|_| matches!(mode, 0 | 1 | 4 | 6..=10));
+        let imported_peak = mode == 4 && slope.is_some();
+        let headroom = if slope.is_some() && !imported_peak {
+            FILTER_HEADROOM
+        } else {
+            1.0
+        };
+        // Match the voice filter's bounded cubic input stage. Apply it only to
+        // the wet path and keep legacy zero-drive patches transparent here.
+        let (driven_left, driven_right) = if drive > f64::EPSILON {
+            let gain = (1.0 + drive).powi(4);
+            let shape = |input: f64| {
+                let x = (input * gain / headroom).clamp(-1.5, 1.5);
+                headroom * (x - (4.0 / 27.0) * x * x * x)
+            };
+            (shape(left), shape(right))
+        } else {
+            (left, right)
+        };
+        self.refresh_cache(cutoff, resonance, variation, mode, slope, sr, min, max);
+        match self.cache.kind {
+            RackFilterCachedKind::Formant(formant) => {
+                let mut formant_ch = |ch: usize, input: f64| {
+                    let b0 = formant[0];
+                    let f1 = b0.norm
+                        * Self::step_tpt(
+                            &mut self.ic1[ch],
+                            &mut self.ic2[ch],
+                            input,
+                            b0.a1,
+                            b0.a2,
+                            b0.a3,
+                            b0.k,
+                        )
+                        .1;
+                    let b1 = formant[1];
+                    let [e1, e2] = &mut self.extra[ch];
+                    let f2 = b1.norm * Self::step_tpt(e1, e2, input, b1.a1, b1.a2, b1.a3, b1.k).1;
+                    let b2 = formant[2];
+                    let [t1, t2] = &mut self.formant3[ch];
+                    let f3 = b2.norm * Self::step_tpt(t1, t2, input, b2.a1, b2.a2, b2.a3, b2.k).1;
+                    FORMANT_WEIGHTS[0] * f1 + FORMANT_WEIGHTS[1] * f2 + FORMANT_WEIGHTS[2] * f3
+                };
+                let (wet_left, wet_right) =
+                    (formant_ch(0, driven_left), formant_ch(1, driven_right));
+                mix_stereo(left, right, wet_left, wet_right, mix)
+            }
+            RackFilterCachedKind::DualSvf {
+                a1,
+                a2,
+                a3,
+                k,
+                aux_a1,
+                aux_a2,
+                aux_a3,
+                aux_k,
+                aux_gain,
+            } => {
+                let mut dual = |ch: usize, input: f64| {
+                    let (lp1, _, hp1) =
+                        Self::step_tpt(&mut self.ic1[ch], &mut self.ic2[ch], input, a1, a2, a3, k);
+                    let [e1, e2] = &mut self.extra[ch];
+                    if mode == 11 {
+                        let bp2 = Self::step_tpt(e1, e2, hp1, aux_a1, aux_a2, aux_a3, aux_k).1;
+                        hp1 + aux_gain * aux_k * bp2
+                    } else {
+                        let (lp2, _, hp2) =
+                            Self::step_tpt(e1, e2, lp1 + hp1, aux_a1, aux_a2, aux_a3, aux_k);
+                        lp2 + hp2
+                    }
+                };
+                let (wet_left, wet_right) = (dual(0, driven_left), dual(1, driven_right));
+                mix_stereo(left, right, wet_left, wet_right, mix)
+            }
+            RackFilterCachedKind::Dj {
+                a1,
+                a2,
+                a3,
+                k,
+                is_hp,
+                wet,
+            } => {
+                let mut dj = |ch: usize, input: f64| {
+                    let (lp, _, hp) =
+                        Self::step_tpt(&mut self.ic1[ch], &mut self.ic2[ch], input, a1, a2, a3, k);
+                    let filtered = if is_hp { hp } else { lp };
+                    input + wet * (filtered - input)
+                };
+                let (wet_left, wet_right) = (dj(0, driven_left), dj(1, driven_right));
+                mix_stereo(left, right, wet_left, wet_right, mix)
+            }
+            RackFilterCachedKind::Phase {
+                reflection,
+                transmission,
+                resonance: phase_res,
+                sign,
+                trim,
+            } => {
+                let stages = if mode == 14 { 4 } else { 6 };
+                let mut lattice = |ch: usize, input: f64| {
+                    let scaled = input * trim;
+                    let dry = if mode == 14 {
+                        scaled
+                    } else {
+                        scaled + phase_res * self.phase_feedback[ch]
+                    };
+                    let mut wet = dry;
+                    let mut step = |state: &mut f64| {
+                        let next = reflection * wet + transmission * *state;
+                        *state = transmission * wet - reflection * *state;
+                        wet = next;
+                    };
+                    step(&mut self.ic1[ch]);
+                    step(&mut self.ic2[ch]);
+                    step(&mut self.extra[ch][0]);
+                    step(&mut self.extra[ch][1]);
+                    if stages == 6 {
+                        step(&mut self.formant3[ch][0]);
+                        step(&mut self.formant3[ch][1]);
+                    }
+                    if mode == 14 {
+                        wet
+                    } else {
+                        self.phase_feedback[ch] = sign * wet;
+                        0.5 * (dry + self.phase_feedback[ch])
+                    }
+                };
+                let (wet_left, wet_right) = (lattice(0, driven_left), lattice(1, driven_right));
+                mix_stereo(left, right, wet_left, wet_right, mix)
+            }
+            RackFilterCachedKind::Comb {
+                delay,
+                feedback,
+                direct,
+                tap,
+                hp,
+                lp,
+                smooth,
+            } => {
+                let (wet_left, wet_right) = if let Some(comb) = self.comb.as_mut() {
+                    comb.process(
+                        driven_left,
+                        driven_right,
+                        delay,
+                        feedback,
+                        direct,
+                        tap,
+                        hp,
+                        lp,
+                        smooth,
+                    )
+                } else {
+                    (driven_left, driven_right)
+                };
+                mix_stereo(left, right, wet_left, wet_right, mix)
+            }
+            RackFilterCachedKind::Svf {
+                g,
+                k,
+                a1,
+                a2,
+                a3,
+                skirt,
+                trim,
+            } => {
+                let mut channel = |ch: usize, input: f64| {
+                    let mut wet = if slope == Some(RackFilterSlope::Db6) {
+                        input
+                    } else {
+                        let response = Self::process_section(
+                            &mut self.ic1[ch],
+                            &mut self.ic2[ch],
+                            input,
+                            a1,
+                            a2,
+                            a3,
+                            k,
+                            mode,
+                            variation,
+                        );
+                        if imported_peak {
+                            input + (1.0 - k) * response
+                        } else {
+                            response
+                        }
+                    };
+                    if let Some((sa1, sa2, sa3, sk)) = skirt {
+                        let [ic1, ic2] = &mut self.extra[ch];
+                        let response = Self::process_section(
+                            ic1, ic2, wet, sa1, sa2, sa3, sk, mode, variation,
+                        );
+                        wet = if imported_peak {
+                            wet + (1.0 - sk) * response
+                        } else {
+                            response
+                        };
+                    } else if matches!(slope, Some(RackFilterSlope::Db6 | RackFilterSlope::Db18)) {
+                        let state = &mut self.extra[ch][0];
+                        let delta = (wet - *state) * (g / (1.0 + g));
+                        let low = *state + delta;
+                        *state = low + delta;
+                        wet = if mode == 1 {
+                            wet - low
+                        } else if mode == 6 {
+                            low + ((wet - low) - low) * variation
+                        } else {
+                            low
+                        };
+                    }
+                    wet * trim
+                };
+                let (wet_left, wet_right) = (channel(0, driven_left), channel(1, driven_right));
+                let (wet_left, wet_right) = if mode == 4 && !imported_peak {
+                    let passband = 1.0 - 0.95 * resonance.sqrt() * (1.0 - variation);
+                    let band_gain = peak_band_gain(resonance);
+                    (
+                        passband * (driven_left + band_gain * wet_left),
+                        passband * (driven_right + band_gain * wet_right),
+                    )
+                } else {
+                    (wet_left, wet_right)
+                };
+                mix_stereo(left, right, wet_left, wet_right, mix)
+            }
+        }
     }
 }
 
@@ -1257,9 +2900,25 @@ impl Default for CompressorState {
 
 impl CompressorState {
     fn prepare(&mut self, sr: u32) {
-        if self.compander.is_none() || self.cached_sr != sr {
+        if let Some(compander) = self.compander.as_mut() {
+            if self.cached_sr != sr {
+                self.cached_sr = sr;
+                compander.set_sample_rate_rt(sr);
+                self.configured = false;
+            }
+        } else {
             self.cached_sr = sr;
             self.compander = Some(Box::new(Compander::new(sr)));
+            self.configured = false;
+        }
+    }
+
+    fn set_sample_rate_rt(&mut self, sr: u32) {
+        if let Some(compander) = self.compander.as_mut()
+            && self.cached_sr != sr
+        {
+            self.cached_sr = sr;
+            compander.set_sample_rate_rt(sr);
             self.configured = false;
         }
     }
@@ -1273,11 +2932,22 @@ impl CompressorState {
         }
         self.cached = *values;
         self.configured = true;
+        let imported = uses_imported_gain_range(SynthFxType::Compressor, values);
         for (slot, (name, _)) in SynthFxType::Compressor.default_params().iter().enumerate() {
-            if *name == "level_out" {
+            if matches!(*name, "level_out" | "import_gain_range") {
                 continue;
             }
-            compander.set_param(name, clamp_static_gain(name, values[slot]));
+            let value = values[slot];
+            if imported {
+                match *name {
+                    "threshold" => compander.set_synth_threshold_db(value),
+                    "threshold_below" => compander.set_synth_threshold_below_db(value),
+                    "makeup" => compander.set_synth_makeup_db(value),
+                    _ => compander.set_param(name, value),
+                }
+            } else {
+                compander.set_param(name, clamp_static_gain(name, value));
+            }
         }
     }
 
@@ -1289,6 +2959,20 @@ impl CompressorState {
             return (left, right);
         };
         compander.process_frame(left, right)
+    }
+
+    fn process_block(&mut self, block: &mut [[f64; 2]], values: &[f64; MAX_FX_VALUE_SLOTS]) {
+        if !self.configured || self.cached != *values {
+            self.configure(values);
+        }
+        let Some(compander) = self.compander.as_mut() else {
+            return;
+        };
+        for frame in block.iter_mut() {
+            let (l, r) = compander.process_frame(frame[0], frame[1]);
+            frame[0] = l;
+            frame[1] = r;
+        }
     }
 }
 
@@ -1315,9 +2999,29 @@ impl Default for MultibandState {
 
 impl MultibandState {
     fn ensure(&mut self, sr: u32) {
-        if self.compressor.is_none() || self.cached_sr != sr {
+        if let Some(compressor) = self.compressor.as_mut() {
+            if self.cached_sr != sr {
+                self.cached_sr = sr;
+                compressor.set_sample_rate_rt(sr);
+                self.configured = false;
+            }
+        } else {
             self.cached_sr = sr;
-            self.compressor = Some(Box::new(MultibandCompressor::new(sr)));
+            let mut compressor = MultibandCompressor::new(sr);
+            // Linear-domain peak envelope avoids log-domain zero-crossing droop
+            // on high-crest HF bands (Giannoulis et al. 2012 Fig. 7).
+            compressor.set_linear_peak_detector(true);
+            self.compressor = Some(Box::new(compressor));
+            self.configured = false;
+        }
+    }
+
+    fn set_sample_rate_rt(&mut self, sr: u32) {
+        if let Some(compressor) = self.compressor.as_mut()
+            && self.cached_sr != sr
+        {
+            self.cached_sr = sr;
+            compressor.set_sample_rate_rt(sr);
             self.configured = false;
         }
     }
@@ -1333,11 +3037,91 @@ impl MultibandState {
         }
         self.cached = *values;
         self.configured = true;
-        for (slot, (name, _)) in SynthFxType::Multiband.default_params().iter().enumerate() {
-            if *name == "level_out" || *name == "makeup" {
-                continue;
+        let imported = uses_imported_gain_range(SynthFxType::Multiband, values);
+        let threshold_slot = fx_param_slot(SynthFxType::Multiband, "global_threshold")
+            .expect("multiband defines a global threshold");
+        // Scale downward knees across the full fader range. Scale upward knees
+        // downward alongside them only above midpoint (threshold_scale > 1.0);
+        // below midpoint, keep upward knees at their authored thresholds so
+        // backing off global threshold toward zero never lifts upward expansion
+        // above 0 dBFS.
+        let threshold_scale =
+            (values[threshold_slot].clamp(0.0, 1.0) / MULTIBAND_THRESHOLD_MIDPOINT).powi(2);
+        let threshold_ceiling = oc_dsp::multiband::MAX_THRESHOLD_DB;
+        let scale_down_knee = |knee: f64| {
+            if threshold_scale == 1.0 {
+                knee
+            } else {
+                threshold_ceiling - (threshold_ceiling - knee) * threshold_scale
             }
-            compressor.set_param(name, clamp_static_gain(name, values[slot]));
+        };
+        let scale_up_knee = |knee: f64| {
+            if threshold_scale > 1.0 {
+                threshold_ceiling - (threshold_ceiling - knee) * threshold_scale
+            } else {
+                knee
+            }
+        };
+        for (slot, (name, _)) in SynthFxType::Multiband.default_params().iter().enumerate() {
+            match *name {
+                "level_out"
+                | "global_threshold"
+                | "import_gain_range"
+                | "band1_threshold"
+                | "band1_threshold_below"
+                | "band2_threshold"
+                | "band2_threshold_below"
+                | "band3_threshold"
+                | "band3_threshold_below" => {}
+                "makeup" => {
+                    let limit = if imported {
+                        36.0
+                    } else {
+                        MAX_FX_STATIC_GAIN_DB
+                    };
+                    let floor = if imported {
+                        -24.0
+                    } else {
+                        -MAX_FX_STATIC_GAIN_DB
+                    };
+                    compressor.set_wet_makeup_db(values[slot].clamp(floor, limit));
+                }
+                "band1_ratio" | "band2_ratio" | "band3_ratio" | "band1_ratio_below"
+                | "band2_ratio_below" | "band3_ratio_below" | "band1_makeup" | "band2_makeup"
+                | "band3_makeup"
+                    if imported => {}
+                _ => compressor.set_param(name, clamp_static_gain(name, values[slot])),
+            }
+        }
+        // Apply per-band thresholds (and imported extended ratios/makeups) after
+        // general params so global scaling and extended bounds win.
+        const BAND_SLOTS: [(usize, usize, usize, usize, usize); 3] = [
+            (10, 11, 13, 14, 18),
+            (20, 21, 23, 24, 28),
+            (30, 31, 33, 34, 38),
+        ];
+        const BAND_THRESHOLD_NAMES: [(&str, &str); 3] = [
+            ("band1_threshold", "band1_threshold_below"),
+            ("band2_threshold", "band2_threshold_below"),
+            ("band3_threshold", "band3_threshold_below"),
+        ];
+        for (band, (down_slot, up_slot, ratio_slot, ratio_below_slot, makeup_slot)) in
+            BAND_SLOTS.into_iter().enumerate()
+        {
+            let down = scale_down_knee(values[down_slot]);
+            let up = scale_up_knee(values[up_slot]).min(down);
+            if imported {
+                compressor.set_synth_band_thresholds_db(band, down, up);
+                compressor.set_synth_band_ratio(band, values[ratio_slot], values[ratio_below_slot]);
+                compressor.set_synth_band_makeup_db(band, values[makeup_slot]);
+            } else {
+                let (down_name, up_name) = BAND_THRESHOLD_NAMES[band];
+                let min_t = oc_dsp::multiband::MIN_THRESHOLD_DB;
+                let down_c = down.clamp(min_t, threshold_ceiling);
+                let up_c = up.clamp(min_t, down_c);
+                compressor.set_param(down_name, down_c);
+                compressor.set_param(up_name, up_c);
+            }
         }
     }
 
@@ -1349,25 +3133,44 @@ impl MultibandState {
         sr: f64,
     ) -> (f64, f64) {
         let rate = sr.max(8_000.0).round() as u32;
-        self.ensure(rate);
-        self.configure(values);
+        if self.cached_sr != rate {
+            self.set_sample_rate_rt(rate);
+        }
+        if !self.configured || self.cached != *values {
+            self.configure(values);
+        }
         let Some(compressor) = self.compressor.as_mut() else {
             return (left, right);
         };
-        let mut buffer = [left as f32, right as f32];
-        compressor.process(&mut buffer, rate);
-        // Global make-up is a linear gain; the preset stores it as an amplitude.
-        let makeup = 10f64.powf(values[MB_MAKEUP].min(MAX_FX_STATIC_GAIN_DB) / 20.0);
-        (f64::from(buffer[0]) * makeup, f64::from(buffer[1]) * makeup)
+        compressor.process_frame(left, right)
+    }
+
+    fn process_block(
+        &mut self,
+        block: &mut [[f64; 2]],
+        values: &[f64; MAX_FX_VALUE_SLOTS],
+        sr: f64,
+    ) {
+        let rate = sr.max(8_000.0).round() as u32;
+        if self.cached_sr != rate {
+            self.set_sample_rate_rt(rate);
+        }
+        if !self.configured || self.cached != *values {
+            self.configure(values);
+        }
+        let Some(compressor) = self.compressor.as_mut() else {
+            return;
+        };
+        compressor.process_block_f64(block);
     }
 }
 
-const MB_MAKEUP: usize = 7;
+fn uses_imported_gain_range(fx_type: SynthFxType, values: &[f64; MAX_FX_VALUE_SLOTS]) -> bool {
+    fx_param_slot(fx_type, "import_gain_range").is_some_and(|slot| values[slot] >= 0.5)
+}
 
-/// Largest static gain a compressor make-up or band-gain control may add
-/// (+12 dB). A make-up beyond the compression it compensates only raises the
-/// module output, so the stage carries a ceiling of its own; every import this
-/// bank pins sits below it. See `docs/synth-levels.md`.
+/// Largest static gain a native rack compressor may add per gain control
+/// (+12 dB). The ceiling bounds what each stage adds to a series of effects.
 const MAX_FX_STATIC_GAIN_DB: f64 = 12.0;
 
 /// Clamp the gain-bearing compressor parameters. `makeup` is a make-up gain and
@@ -1510,6 +3313,7 @@ struct EqChannelState {
     legacy_low: f64,
     legacy_high_lowpass: f64,
     band1: BiquadState,
+    mid: BiquadState,
     band2: BiquadState,
 }
 
@@ -1518,7 +3322,14 @@ struct EqState {
     left: EqChannelState,
     right: EqChannelState,
     band1: BiquadCoefficients,
+    mid_band: BiquadCoefficients,
+    mid_active: bool,
     band2: BiquadCoefficients,
+    legacy_low_coeff: f64,
+    legacy_high_coeff: f64,
+    legacy_low_gain: f64,
+    legacy_mid_gain: f64,
+    legacy_high_gain: f64,
     cached: [f64; MAX_FX_VALUE_SLOTS],
     cached_sr: f64,
     configured: bool,
@@ -1530,7 +3341,14 @@ impl Default for EqState {
             left: EqChannelState::default(),
             right: EqChannelState::default(),
             band1: BiquadCoefficients::default(),
+            mid_band: BiquadCoefficients::default(),
+            mid_active: false,
             band2: BiquadCoefficients::default(),
+            legacy_low_coeff: 0.0,
+            legacy_high_coeff: 0.0,
+            legacy_low_gain: 1.0,
+            legacy_mid_gain: 1.0,
+            legacy_high_gain: 1.0,
             cached: [0.0; MAX_FX_VALUE_SLOTS],
             cached_sr: 0.0,
             configured: false,
@@ -1564,6 +3382,13 @@ impl EqState {
         self.cached = *values;
         self.cached_sr = sr;
         self.configured = true;
+        let low_freq = values[EQ_LOW_FREQ].clamp(20.0, 20_000.0);
+        let high_freq = values[EQ_HIGH_FREQ].clamp(20.0, 20_000.0);
+        self.legacy_low_coeff = 1.0 - (-TAU * low_freq / sr).exp();
+        self.legacy_high_coeff = 1.0 - (-TAU * high_freq / sr).exp();
+        self.legacy_low_gain = db_to_gain(values[EQ_LOW_GAIN]);
+        self.legacy_mid_gain = db_to_gain(values[EQ_MID_GAIN]);
+        self.legacy_high_gain = db_to_gain(values[EQ_HIGH_GAIN]);
         self.band1 = Self::band_coefficients(
             0,
             values[EQ_LOW_FREQ],
@@ -1580,49 +3405,75 @@ impl EqState {
             values[EQ_RESO2],
             sr,
         );
+        let kind1 = values[EQ_TYPE1].round() as i32;
+        let kind2 = values[EQ_TYPE2].round() as i32;
+        let mid_db = values[EQ_MID_GAIN];
+        // In biquad mode, insert a geometric-center peaking bell only when mid
+        // gain is nonzero so 2-band imported FXEQ presets stay bit-identical.
+        self.mid_active = (kind1 >= 0 || kind2 >= 0) && mid_db.abs() > 1e-9;
+        if self.mid_active {
+            let f_lo = low_freq.min(high_freq).max(20.0);
+            let f_hi = low_freq.max(high_freq).max(f_lo * 1.05);
+            let f_mid = (f_lo * f_hi).sqrt().clamp(20.0, sr * 0.45);
+            let bw_oct = (f_hi / f_lo).log2().max(0.25);
+            let q = (1.0 / (2.0 * (0.5 * std::f64::consts::LN_2 * bw_oct).sinh())).clamp(0.4, 2.0);
+            self.mid_band = peaking(f_mid, mid_db, q, sr);
+        } else {
+            self.mid_band = BiquadCoefficients::default();
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn process_channel(
         state: &mut EqChannelState,
         band1: &BiquadCoefficients,
+        mid_band: &BiquadCoefficients,
+        mid_active: bool,
         band2: &BiquadCoefficients,
+        legacy_low_coeff: f64,
+        legacy_high_coeff: f64,
+        legacy_low_gain: f64,
+        legacy_mid_gain: f64,
+        legacy_high_gain: f64,
         input: f64,
         values: &[f64; MAX_FX_VALUE_SLOTS],
-        sr: f64,
     ) -> f64 {
         let kind1 = values[EQ_TYPE1].round() as i32;
         let kind2 = values[EQ_TYPE2].round() as i32;
         if kind1 < 0 && kind2 < 0 {
-            let low_freq = values[EQ_LOW_FREQ].clamp(20.0, 20_000.0);
-            let high_freq = values[EQ_HIGH_FREQ].clamp(20.0, 20_000.0);
-            let low_coeff = 1.0 - (-TAU * low_freq / sr).exp();
-            let high_coeff = 1.0 - (-TAU * high_freq / sr).exp();
-            state.legacy_low += low_coeff * (input - state.legacy_low);
-            state.legacy_high_lowpass += high_coeff * (input - state.legacy_high_lowpass);
+            state.legacy_low =
+                flush_denormal(state.legacy_low + legacy_low_coeff * (input - state.legacy_low));
+            state.legacy_high_lowpass = flush_denormal(
+                state.legacy_high_lowpass + legacy_high_coeff * (input - state.legacy_high_lowpass),
+            );
             let low = state.legacy_low;
             let high = input - state.legacy_high_lowpass;
             let mid = input - low - high;
-            return low * db_to_gain(values[EQ_LOW_GAIN])
-                + mid * db_to_gain(values[EQ_MID_GAIN])
-                + high * db_to_gain(values[EQ_HIGH_GAIN]);
+            return low * legacy_low_gain + mid * legacy_mid_gain + high * legacy_high_gain;
         }
         let mut signal = input;
         if (EQ_TYPE_SHELF..=EQ_TYPE_CUT).contains(&kind1) {
             signal = state.band1.process(band1, signal);
+            state.band1.flush_denormals();
         } else {
-            let low_freq = values[EQ_LOW_FREQ].clamp(20.0, 20_000.0);
-            let coeff = 1.0 - (-TAU * low_freq / sr).exp();
-            state.legacy_low += coeff * (signal - state.legacy_low);
-            signal += (db_to_gain(values[EQ_LOW_GAIN]) - 1.0) * state.legacy_low;
+            state.legacy_low =
+                flush_denormal(state.legacy_low + legacy_low_coeff * (signal - state.legacy_low));
+            signal += (legacy_low_gain - 1.0) * state.legacy_low;
+        }
+        if mid_active {
+            signal = state.mid.process(mid_band, signal);
+            state.mid.flush_denormals();
         }
         if (EQ_TYPE_SHELF..=EQ_TYPE_CUT).contains(&kind2) {
             signal = state.band2.process(band2, signal);
+            state.band2.flush_denormals();
         } else {
-            let high_freq = values[EQ_HIGH_FREQ].clamp(20.0, 20_000.0);
-            let coeff = 1.0 - (-TAU * high_freq / sr).exp();
-            state.legacy_high_lowpass += coeff * (signal - state.legacy_high_lowpass);
+            state.legacy_high_lowpass = flush_denormal(
+                state.legacy_high_lowpass
+                    + legacy_high_coeff * (signal - state.legacy_high_lowpass),
+            );
             let high = signal - state.legacy_high_lowpass;
-            signal += (db_to_gain(values[EQ_HIGH_GAIN]) - 1.0) * high;
+            signal += (legacy_high_gain - 1.0) * high;
         }
         signal
     }
@@ -1636,8 +3487,34 @@ impl EqState {
     ) -> (f64, f64) {
         self.update(values, sr);
         (
-            Self::process_channel(&mut self.left, &self.band1, &self.band2, left, values, sr),
-            Self::process_channel(&mut self.right, &self.band1, &self.band2, right, values, sr),
+            Self::process_channel(
+                &mut self.left,
+                &self.band1,
+                &self.mid_band,
+                self.mid_active,
+                &self.band2,
+                self.legacy_low_coeff,
+                self.legacy_high_coeff,
+                self.legacy_low_gain,
+                self.legacy_mid_gain,
+                self.legacy_high_gain,
+                left,
+                values,
+            ),
+            Self::process_channel(
+                &mut self.right,
+                &self.band1,
+                &self.mid_band,
+                self.mid_active,
+                &self.band2,
+                self.legacy_low_coeff,
+                self.legacy_high_coeff,
+                self.legacy_low_gain,
+                self.legacy_mid_gain,
+                self.legacy_high_gain,
+                right,
+                values,
+            ),
         )
     }
 }
@@ -1743,17 +3620,16 @@ fn delay_time_seconds(seconds: f64) -> f64 {
     seconds.clamp(MIN_DELAY_SECONDS, MAX_DELAY_SECONDS)
 }
 
-/// Time control in samples, clamped to the preallocated line and the latency.
+/// Time control in samples, leaving room for the fractional read kernel.
 fn delay_time_samples(control: f64, sr: f64) -> f64 {
-    let latency = delay_latency_samples(sr) as f64;
-    let maximum = (DELAY_LINE_SAMPLES - DELAY_INTERP_TAPS) as f64 - latency;
-    (delay_time_seconds(control) * sr).clamp(1.0, maximum)
+    let maximum = (DELAY_LINE_SAMPLES - DELAY_INTERP_TAPS) as f64;
+    (delay_time_seconds(control) * sr).clamp(DELAY_INTERP_TAPS as f64, maximum)
 }
 
-/// Reported module latency in samples: 62.5 ms, rounded and capped at the
-/// preallocated dry ring.
-fn delay_latency_samples(sr: f64) -> usize {
-    ((DELAY_LATENCY_SECONDS * sr).round() as usize).min(DELAY_LATENCY_MAX_SAMPLES)
+/// Reported module latency in samples: zero, because the 8-tap sinc read
+/// operates strictly inside the >= 1 ms delay line without buffering dry audio.
+fn delay_latency_samples(_sr: f64) -> usize {
+    0
 }
 
 /// ZDF one-pole low-pass coefficient `k = g / (1 + g)` with
@@ -1773,7 +3649,7 @@ impl ZdfDamping {
     fn process(&mut self, input: f64, coefficient: f64) -> f64 {
         let v = (input - self.state) * coefficient;
         let output = v + self.state;
-        self.state = output + v;
+        self.state = flush_denormal(output + v);
         output
     }
 }
@@ -1804,9 +3680,16 @@ fn sinc_read(
 ) -> f64 {
     let len = buffer.len();
     let wrapped = position.rem_euclid(len as f64);
-    let base = wrapped.floor() as usize;
-    let phase = ((wrapped - base as f64) * DELAY_INTERP_PHASES as f64).round() as usize;
-    let row = &taps[phase.min(DELAY_INTERP_PHASES - 1)];
+    // Tiny negative positions can round up to `len as f64` in IEEE-754 rem_euclid.
+    let base = (wrapped.floor() as usize) % len;
+    let phase = ((wrapped - wrapped.floor()) * DELAY_INTERP_PHASES as f64).round() as usize;
+    if phase == 0 {
+        return buffer[base];
+    }
+    if phase >= DELAY_INTERP_PHASES {
+        return buffer[(base + 1) % len];
+    }
+    let row = &taps[phase];
     let mut sum = 0.0;
     for (tap, coefficient) in row.iter().enumerate() {
         let index = (base + len + tap - 3) % len;
@@ -1815,17 +3698,40 @@ fn sinc_read(
     sum
 }
 
+/// Transparent C1 soft guard above +/-2.0 (asymptotic ceiling +/-4.0) so linear
+/// feedback loops remain exact while high or inverted feedback stays finite.
+#[inline]
+fn feedback_guard(x: f64) -> f64 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    let a = x.abs();
+    if a <= 2.0 {
+        x
+    } else {
+        x.signum() * (2.0 + 2.0 * ((a - 2.0) * 0.5).tanh())
+    }
+}
+
 struct DelayState {
     left: Box<[f64]>,
     right: Box<[f64]>,
     write: usize,
-    dry_left: Box<[f64]>,
-    dry_right: Box<[f64]>,
-    dry_write: usize,
-    latency: usize,
     sample_rate: f64,
+    cached_tone: f64,
+    cached_bw: f64,
+    cached_sr: f64,
+    cached_damping_coeff: f64,
+    bp_a1: f64,
+    bp_a2: f64,
+    bp_a3: f64,
+    bp_k: f64,
+    bp_ic1: [f64; 2],
+    bp_ic2: [f64; 2],
     damping_left: ZdfDamping,
     damping_right: ZdfDamping,
+    time_smooth: [ParamSmoother; 2],
+    mix_smooth: LinearSmoother,
     taps: Option<Box<[[f64; DELAY_INTERP_TAPS]; DELAY_INTERP_PHASES]>>,
     staging: PowerSplit,
 }
@@ -1835,11 +3741,12 @@ impl DelayState {
         self.left.fill(0.0);
         self.right.fill(0.0);
         self.write = 0;
-        self.dry_left.fill(0.0);
-        self.dry_right.fill(0.0);
-        self.dry_write = 0;
+        self.bp_ic1 = [0.0; 2];
+        self.bp_ic2 = [0.0; 2];
         self.damping_left = ZdfDamping::default();
         self.damping_right = ZdfDamping::default();
+        self.time_smooth = [ParamSmoother::default(); 2];
+        self.mix_smooth.reset();
         self.staging.reset();
     }
 
@@ -1848,83 +3755,139 @@ impl DelayState {
             left: Vec::new().into_boxed_slice(),
             right: Vec::new().into_boxed_slice(),
             write: 0,
-            dry_left: Vec::new().into_boxed_slice(),
-            dry_right: Vec::new().into_boxed_slice(),
-            dry_write: 0,
-            latency: 0,
             sample_rate: 48_000.0,
+            cached_tone: f64::NAN,
+            cached_bw: f64::NAN,
+            cached_sr: 0.0,
+            cached_damping_coeff: 0.0,
+            bp_a1: 1.0,
+            bp_a2: 0.0,
+            bp_a3: 0.0,
+            bp_k: 1.0,
+            bp_ic1: [0.0; 2],
+            bp_ic2: [0.0; 2],
             damping_left: ZdfDamping::default(),
             damping_right: ZdfDamping::default(),
+            time_smooth: [ParamSmoother::default(); 2],
+            mix_smooth: LinearSmoother::default(),
             taps: None,
             staging: PowerSplit::new(48_000.0),
         }
     }
 
-    /// Allocate the line and size the latency. Called from the load path; the
-    /// audio path only updates the latency when the sample rate changes.
+    /// Allocate the delay line on the load path.
     fn prepare(&mut self, sr: f64) {
-        self.latency = delay_latency_samples(sr);
+        self.sample_rate = sr;
         self.staging.prepare(sr);
         if self.left.is_empty() {
             self.taps = Some(Box::new(delay_interpolation_taps()));
             self.left = vec![0.0; DELAY_LINE_SAMPLES].into_boxed_slice();
             self.right = vec![0.0; DELAY_LINE_SAMPLES].into_boxed_slice();
-            self.dry_left = vec![0.0; DELAY_LATENCY_MAX_SAMPLES].into_boxed_slice();
-            self.dry_right = vec![0.0; DELAY_LATENCY_MAX_SAMPLES].into_boxed_slice();
         }
     }
 
-    fn process(
-        &mut self,
-        left: f64,
-        right: f64,
-        values: &[f64; MAX_FX_VALUE_SLOTS],
-        sr: f64,
-    ) -> (f64, f64) {
+    fn set_sample_rate_rt(&mut self, sr: f64) {
+        self.sample_rate = sr;
+        self.staging.prepare(sr);
+    }
+
+    fn process(&mut self, left: f64, right: f64, module: &FxModule, sr: f64) -> (f64, f64) {
         if self.left.is_empty() {
             return (left, right);
         }
         if (self.sample_rate - sr).abs() > 0.5 {
             self.sample_rate = sr;
-            self.latency = delay_latency_samples(sr);
+            self.staging.prepare(sr);
         }
         let len = self.left.len();
-        let delay = delay_time_samples(values[0], sr);
-        let read = self.write as f64 - delay - self.latency as f64;
+        let values = &module.values;
+        let [target_left, target_right] = module.delay_samples(sr);
+        let time_left = self.time_smooth[0].next(target_left, SMOOTH_DELAY_S, sr);
+        let time_right = self.time_smooth[1].next(target_right, SMOOTH_DELAY_S, sr);
         let taps = self.taps.as_deref().expect("prepared delay table");
-        let delayed_left = sinc_read(&self.left, read, taps);
-        let delayed_right = sinc_read(&self.right, read, taps);
+        let delayed_left = sinc_read(&self.left, self.write as f64 - time_left, taps);
+        let delayed_right = sinc_read(&self.right, self.write as f64 - time_right, taps);
 
         let tone = values[2].clamp(0.0, 1.0);
-        let cutoff = 250.0 * (18_000.0_f64 / 250.0).powf(tone);
-        let coefficient = damping_coefficient(cutoff, sr);
-        let damped_left = self.damping_left.process(delayed_left, coefficient);
-        let damped_right = self.damping_right.process(delayed_right, coefficient);
+        let bw = values[DELAY_BW_SLOT].clamp(0.0, 8.0);
+        if self.cached_tone != tone || self.cached_bw != bw || self.cached_sr != sr {
+            self.cached_tone = tone;
+            self.cached_bw = bw;
+            self.cached_sr = sr;
+            let cutoff = 250.0 * (18_000.0_f64 / 250.0).powf(tone);
+            self.cached_damping_coeff = damping_coefficient(cutoff, sr);
+            if bw > 0.0 {
+                // Passive unity-peak TPT SVF bandpass (`|k * H_bp| <= 1`) keeps
+                // feedback <= 1.0 strictly non-expanding at every frequency.
+                let g = (PI * cutoff.min(sr * 0.45) / sr).tan();
+                let k = (2.0 * (0.5 * LN_2 * bw).sinh()).clamp(0.05, 8.0);
+                let a1 = 1.0 / (1.0 + g * (g + k));
+                let a2 = g * a1;
+                self.bp_a1 = a1;
+                self.bp_a2 = a2;
+                self.bp_a3 = g * a2;
+                self.bp_k = k;
+            }
+        }
+        let coefficient = self.cached_damping_coeff;
         let feedback = values[1].clamp(0.0, 1.0);
-        self.left[self.write] = left + damped_left * feedback;
-        self.right[self.write] = right + damped_right * feedback;
+        let filter_fb = |ch: usize,
+                         sample: f64,
+                         damping: &mut ZdfDamping,
+                         ic1: &mut [f64; 2],
+                         ic2: &mut [f64; 2]| {
+            if bw > 0.0 {
+                let (_, bp, _) = FilterState::step_tpt(
+                    &mut ic1[ch],
+                    &mut ic2[ch],
+                    sample,
+                    self.bp_a1,
+                    self.bp_a2,
+                    self.bp_a3,
+                    self.bp_k,
+                );
+                self.bp_k * bp
+            } else {
+                damping.process(sample, coefficient)
+            }
+        };
+        let damped_right = filter_fb(
+            1,
+            delayed_right,
+            &mut self.damping_right,
+            &mut self.bp_ic1,
+            &mut self.bp_ic2,
+        );
+        if module.delay_ping_pong() {
+            self.left[self.write] = feedback_guard((left + right) * 0.5 + damped_right * feedback);
+            self.right[self.write] = delayed_left;
+        } else {
+            let damped_left = filter_fb(
+                0,
+                delayed_left,
+                &mut self.damping_left,
+                &mut self.bp_ic1,
+                &mut self.bp_ic2,
+            );
+            self.left[self.write] = feedback_guard(left + damped_left * feedback);
+            self.right[self.write] = feedback_guard(right + damped_right * feedback);
+        }
         self.write = (self.write + 1) % len;
 
-        let dry_len = self.dry_left.len();
-        let dry_read = (self.dry_write + dry_len - self.latency) % dry_len;
-        let dry_left = self.dry_left[dry_read];
-        let dry_right = self.dry_right[dry_read];
-        self.dry_left[self.dry_write] = left;
-        self.dry_right[self.dry_write] = right;
-        self.dry_write = (self.dry_write + 1) % dry_len;
-
-        let mix = values[3].clamp(0.0, 1.0);
+        let mix = self
+            .mix_smooth
+            .next(values[3].clamp(0.0, 1.0), SMOOTH_GAIN_S, sr);
         if mix <= 0.0 {
-            return (dry_left, dry_right);
+            return (left, right);
         }
         let share = self
             .staging
-            .share([dry_left, dry_right], [delayed_left, delayed_right], mix);
+            .share([left, right], [delayed_left, delayed_right], mix);
         let dry_gain = (1.0 - share).sqrt();
         let wet_gain = mix.sqrt();
         (
-            dry_left * dry_gain + delayed_left * wet_gain,
-            dry_right * dry_gain + delayed_right * wet_gain,
+            left * dry_gain + delayed_left * wet_gain,
+            right * dry_gain + delayed_right * wet_gain,
         )
     }
 }
@@ -1957,9 +3920,9 @@ const REVERB_DAMP_HZ: f64 = 1_500.0;
 const REVERB_PREDELAY_SECONDS: f64 = 0.2;
 /// Wet tap gain; a steady noise at the default size reads -6 dB against dry.
 const REVERB_WET_GAIN: f64 = 4.0;
-/// Measured gain calibration: the tank decays 1.11x slower than the target
-/// RT60 before this factor is applied.
-const REVERB_DECAY_CALIBRATION: f64 = 0.90;
+/// Unit decay calibration: Jot's monotonic 1st-order bilinear shelves have no
+/// mid-band overshoot, so the analytical RT60 law applies directly.
+const REVERB_DECAY_CALIBRATION: f64 = 1.0;
 /// Safety cap: every band gain stays below one at every setting.
 const REVERB_MAX_GAIN: f64 = 0.999;
 
@@ -2029,8 +3992,12 @@ fn reverb_band_gain(rt60: f64, line_delay: f64) -> f64 {
     (10f64.powf(-3.0 * line_delay / decay)).min(REVERB_MAX_GAIN)
 }
 
-fn reverb_tail_seconds(size: f64, predelay: f64) -> f64 {
-    reverb_rt60_mid(size) * REVERB_LOW_RATIO + predelay
+fn reverb_feedback_scale(feedback: f64) -> f64 {
+    2.0_f64.powf(2.0 * (feedback.clamp(0.0, 1.0) - 0.5))
+}
+
+fn reverb_tail_seconds(size: f64, predelay: f64, feedback: f64) -> f64 {
+    reverb_rt60_mid(size) * reverb_feedback_scale(feedback) * REVERB_LOW_RATIO + predelay
 }
 
 fn hadamard8(values: &mut [f64; REVERB_LINES]) {
@@ -2065,75 +4032,49 @@ fn hadamard4(values: &mut [f64; REVERB_TANKS]) {
     values[3] = (a - b - c + d) * 0.5;
 }
 
-/// Butterworth section used by the shelf pair that shapes the band decay.
-#[derive(Clone, Copy, Default)]
-struct ReverbLowpass {
-    b0: f64,
-    b1: f64,
-    b2: f64,
-    a1: f64,
-    a2: f64,
-}
-
-impl ReverbLowpass {
-    fn lowpass(freq: f64, sr: f64) -> Self {
-        let freq = freq.min(sr * 0.45);
-        let omega = TAU * freq / sr;
-        let alpha = omega.sin() / (2.0 * std::f64::consts::FRAC_1_SQRT_2);
-        let a0 = 1.0 + alpha;
-        let cos = omega.cos();
-        Self {
-            b0: (1.0 - cos) * 0.5 / a0,
-            b1: (1.0 - cos) / a0,
-            b2: (1.0 - cos) * 0.5 / a0,
-            a1: -2.0 * cos / a0,
-            a2: (1.0 - alpha) / a0,
-        }
-    }
-
-    fn highpass(freq: f64, sr: f64) -> Self {
-        let freq = freq.min(sr * 0.45);
-        let omega = TAU * freq / sr;
-        let alpha = omega.sin() / (2.0 * std::f64::consts::FRAC_1_SQRT_2);
-        let a0 = 1.0 + alpha;
-        let cos = omega.cos();
-        Self {
-            b0: (1.0 + cos) * 0.5 / a0,
-            b1: -(1.0 + cos) / a0,
-            b2: (1.0 + cos) * 0.5 / a0,
-            a1: -2.0 * cos / a0,
-            a2: (1.0 - alpha) / a0,
-        }
-    }
-
-    fn process(&self, state: &mut [f64; 2], input: f64) -> f64 {
-        let output = self.b0 * input + state[0];
-        state[0] = self.b1 * input - self.a1 * output + state[1];
-        state[1] = self.b2 * input - self.a2 * output;
-        output
-    }
-}
+/// Low-rate incommensurate tank modulation rates (Hz) across 8 lines (2 per
+/// tank), keeping pitch deviation below 0.08 cents while dispersing metallic modes.
+const REVERB_MOD_RATES_HZ: [f64; 8] = [0.17, 0.21, 0.23, 0.27, 0.29, 0.31, 0.35, 0.37];
 
 struct ReverbState {
     lines: [Box<[f64]>; REVERB_TOTAL_LINES],
     positions: [usize; REVERB_TOTAL_LINES],
     damping: [f64; REVERB_TOTAL_LINES],
     lengths: [usize; REVERB_TOTAL_LINES],
-    shelf_low: [[f64; 2]; REVERB_TOTAL_LINES],
-    shelf_high: [[f64; 2]; REVERB_TOTAL_LINES],
-    low_filter: ReverbLowpass,
-    high_filter: ReverbLowpass,
+    /// Jot (1991) 1st-order bilinear shelf states: strictly monotonic magnitude
+    /// guarantees |g_mid * H_LS1 * H_HS1| <= max(g_low, g_mid, g_high) < 1.
+    shelf_low: [f64; REVERB_TOTAL_LINES],
+    shelf_high: [f64; REVERB_TOTAL_LINES],
+    low_k: f64,
+    low_inv: f64,
+    low_a1: f64,
+    high_k: f64,
+    high_inv: f64,
+    high_a1: f64,
+    low_b0: [f64; REVERB_TOTAL_LINES],
+    low_b1: [f64; REVERB_TOTAL_LINES],
+    high_b0: [f64; REVERB_TOTAL_LINES],
+    high_b1: [f64; REVERB_TOTAL_LINES],
+    damp_base_pole: f64,
+    mod_phases: [f64; 8],
     cached_size: f64,
     cached_low: f64,
     cached_high: f64,
+    cached_low_freq: f64,
+    cached_high_freq: f64,
+    cached_feedback: f64,
+    cached_mode: i32,
+    vintage_lp: [f64; 2],
+    vintage_dc: [DcBlocker; 2],
+    vintage_dc_pole: f64,
     line_gain_low: [f64; REVERB_TOTAL_LINES],
     line_gain_mid: [f64; REVERB_TOTAL_LINES],
     line_gain_high: [f64; REVERB_TOTAL_LINES],
-    line_shelf_low: [f64; REVERB_TOTAL_LINES],
-    line_shelf_high: [f64; REVERB_TOTAL_LINES],
     predelay_left: Box<[f64]>,
     predelay_right: Box<[f64]>,
     predelay_write: usize,
+    predelay_smooth: ParamSmoother,
+    mix_smooth: LinearSmoother,
     sample_rate: f64,
     staging: PowerSplit,
 }
@@ -2145,11 +4086,16 @@ impl ReverbState {
         }
         self.positions.fill(0);
         self.damping.fill(0.0);
-        self.shelf_low.fill([0.0; 2]);
-        self.shelf_high.fill([0.0; 2]);
+        self.shelf_low.fill(0.0);
+        self.shelf_high.fill(0.0);
+        self.mod_phases.fill(0.0);
+        self.vintage_lp = [0.0; 2];
+        self.vintage_dc = [DcBlocker::default(); 2];
         self.predelay_left.fill(0.0);
         self.predelay_right.fill(0.0);
         self.predelay_write = 0;
+        self.predelay_smooth.reset();
+        self.mix_smooth.reset();
         self.staging.reset();
     }
 
@@ -2161,21 +4107,38 @@ impl ReverbState {
             positions: [0; REVERB_TOTAL_LINES],
             damping: [0.0; REVERB_TOTAL_LINES],
             lengths: REVERB_LINE_SAMPLES_48K,
-            shelf_low: [[0.0; 2]; REVERB_TOTAL_LINES],
-            shelf_high: [[0.0; 2]; REVERB_TOTAL_LINES],
-            low_filter: ReverbLowpass::lowpass(REVERB_BAND_HZ[0], 48_000.0),
-            high_filter: ReverbLowpass::highpass(REVERB_BAND_HZ[1], 48_000.0),
+            shelf_low: [0.0; REVERB_TOTAL_LINES],
+            shelf_high: [0.0; REVERB_TOTAL_LINES],
+            low_k: 0.0,
+            low_inv: 1.0,
+            low_a1: 0.0,
+            high_k: 0.0,
+            high_inv: 1.0,
+            high_a1: 0.0,
+            low_b0: [1.0; REVERB_TOTAL_LINES],
+            low_b1: [0.0; REVERB_TOTAL_LINES],
+            high_b0: [1.0; REVERB_TOTAL_LINES],
+            high_b1: [0.0; REVERB_TOTAL_LINES],
+            damp_base_pole: 0.0,
+            mod_phases: [0.0; 8],
             cached_size: f64::NAN,
             cached_low: f64::NAN,
             cached_high: f64::NAN,
+            cached_low_freq: f64::NAN,
+            cached_high_freq: f64::NAN,
+            cached_feedback: f64::NAN,
+            cached_mode: 0,
+            vintage_lp: [0.0; 2],
+            vintage_dc: [DcBlocker::default(); 2],
+            vintage_dc_pole: 0.0,
             line_gain_low: [0.0; REVERB_TOTAL_LINES],
             line_gain_mid: [0.0; REVERB_TOTAL_LINES],
             line_gain_high: [0.0; REVERB_TOTAL_LINES],
-            line_shelf_low: [0.0; REVERB_TOTAL_LINES],
-            line_shelf_high: [0.0; REVERB_TOTAL_LINES],
             predelay_left: vec![0.0; MAX_PREDELAY_SAMPLES].into_boxed_slice(),
             predelay_right: vec![0.0; MAX_PREDELAY_SAMPLES].into_boxed_slice(),
             predelay_write: 0,
+            predelay_smooth: ParamSmoother::default(),
+            mix_smooth: LinearSmoother::default(),
             sample_rate: 48_000.0,
             staging: PowerSplit::new(48_000.0),
         };
@@ -2183,11 +4146,9 @@ impl ReverbState {
         state
     }
 
-    /// Snap every line to a prime length for the current rate and clear it if
-    /// the geometry changed. Called from the load path only.
-    fn prepare(&mut self, sr: f64) {
-        let sr = sr.max(8_000.0);
-        let scale = sr / 48_000.0;
+    fn update_line_lengths(&mut self, sr: f64, mode: i32) {
+        let mode_scale = if mode == 1 { 0.65 } else { 1.0 };
+        let scale = (sr / 48_000.0) * mode_scale;
         for (line, &samples) in REVERB_LINE_SAMPLES_48K.iter().enumerate() {
             let target = (samples as f64 * scale).round() as usize;
             let length = nearest_prime(target.max(16)).min(self.lines[line].len());
@@ -2197,13 +4158,30 @@ impl ReverbState {
                 self.positions[line] = 0;
             }
         }
+    }
+
+    /// Snap every line to a prime length for the current rate and update cached
+    /// bilinear shelf and damping constants without heap allocations.
+    fn prepare(&mut self, sr: f64) {
+        let sr = sr.max(8_000.0);
+        self.update_line_lengths(sr, self.cached_mode);
         if (self.sample_rate - sr).abs() > 0.5 {
-            self.shelf_low = [[0.0; 2]; REVERB_TOTAL_LINES];
-            self.shelf_high = [[0.0; 2]; REVERB_TOTAL_LINES];
+            self.shelf_low = [0.0; REVERB_TOTAL_LINES];
+            self.shelf_high = [0.0; REVERB_TOTAL_LINES];
             self.damping = [0.0; REVERB_TOTAL_LINES];
+            self.vintage_lp = [0.0; 2];
+            self.vintage_dc = [DcBlocker::default(); 2];
         }
-        self.low_filter = ReverbLowpass::lowpass(REVERB_BAND_HZ[0], sr);
-        self.high_filter = ReverbLowpass::highpass(REVERB_BAND_HZ[1], sr);
+        self.low_k = (PI * REVERB_BAND_HZ[0].min(sr * 0.45) / sr).tan();
+        self.low_inv = 1.0 / (1.0 + self.low_k);
+        self.low_a1 = (self.low_k - 1.0) * self.low_inv;
+        self.high_k = (PI * REVERB_BAND_HZ[1].min(sr * 0.45) / sr).tan();
+        self.high_inv = 1.0 / (1.0 + self.high_k);
+        self.high_a1 = (self.high_k - 1.0) * self.high_inv;
+        self.cached_low_freq = REVERB_BAND_HZ[0];
+        self.cached_high_freq = REVERB_BAND_HZ[1];
+        self.damp_base_pole = (-TAU * REVERB_DAMP_HZ / sr).exp();
+        self.vintage_dc_pole = (-TAU * 40.0 / sr).exp();
         self.cached_size = f64::NAN;
         self.sample_rate = sr;
         self.staging.prepare(sr);
@@ -2217,53 +4195,144 @@ impl ReverbState {
         samples * std::mem::size_of::<f64>()
     }
 
-    fn process(
-        &mut self,
-        left: f64,
-        right: f64,
-        values: &[f64; MAX_FX_VALUE_SLOTS],
-        sr: f64,
-    ) -> (f64, f64) {
+    fn process(&mut self, left: f64, right: f64, module: &FxModule, sr: f64) -> (f64, f64) {
+        let values = &module.values;
         let size = values[0].clamp(0.0, 1.0);
         let damp = values[1].clamp(0.0, 1.0);
-        let predelay = values[2].clamp(0.0, REVERB_PREDELAY_SECONDS);
+        let predelay = module.reverb_predelay_seconds();
         let width = values[3].clamp(0.0, 1.0);
-        let mix = values[4].clamp(0.0, 1.0);
+        let mix = self
+            .mix_smooth
+            .next(values[4].clamp(0.0, 1.0), SMOOTH_GAIN_S, sr);
+        let mode = (values[REVERB_MODE_SLOT].round() as i32).clamp(0, 2);
+        let feedback = values[REVERB_FEEDBACK_SLOT].clamp(0.0, 1.0);
+        let low_freq = values[REVERB_LOW_FREQ_SLOT].clamp(20.0, 2_000.0);
+        let high_freq = values[REVERB_HIGH_FREQ_SLOT].clamp(1_000.0, 20_000.0);
+        let vintage = values[REVERB_VINTAGE_SLOT].clamp(0.0, 1.0);
+        let eff_vintage = if mode == 2 { vintage.max(0.5) } else { vintage };
+        let high_boost = if mode == 1 { 1.2 } else { 1.0 };
         let low_ratio = REVERB_LOW_RATIO - 0.40 + 0.80 * values[5].clamp(0.0, 1.0);
-        let high_ratio = REVERB_HIGH_RATIO - 0.35 + 0.70 * values[6].clamp(0.0, 1.0);
+        let high_ratio = (REVERB_HIGH_RATIO - 0.35 + 0.70 * values[6].clamp(0.0, 1.0)) * high_boost;
 
+        if self.cached_mode != mode {
+            self.cached_mode = mode;
+            self.update_line_lengths(sr, mode);
+            self.cached_size = f64::NAN;
+        }
+        if self.cached_low_freq != low_freq {
+            self.cached_low_freq = low_freq;
+            self.low_k = (PI * low_freq.min(sr * 0.45) / sr).tan();
+            self.low_inv = 1.0 / (1.0 + self.low_k);
+            self.low_a1 = (self.low_k - 1.0) * self.low_inv;
+            self.cached_size = f64::NAN;
+        }
+        if self.cached_high_freq != high_freq {
+            self.cached_high_freq = high_freq;
+            self.high_k = (PI * high_freq.min(sr * 0.45) / sr).tan();
+            self.high_inv = 1.0 / (1.0 + self.high_k);
+            self.high_a1 = (self.high_k - 1.0) * self.high_inv;
+            self.cached_size = f64::NAN;
+        }
         if self.cached_size != size
             || self.cached_low != low_ratio
             || self.cached_high != high_ratio
+            || self.cached_feedback != feedback
         {
-            let mid_rt60 = reverb_rt60_mid(size);
+            let mid_rt60 = reverb_rt60_mid(size) * reverb_feedback_scale(feedback);
             for line in 0..REVERB_TOTAL_LINES {
                 let delay = self.lengths[line] as f64 / sr;
                 self.line_gain_mid[line] = reverb_band_gain(mid_rt60, delay);
                 self.line_gain_low[line] = reverb_band_gain(mid_rt60 * low_ratio, delay);
                 self.line_gain_high[line] = reverb_band_gain(mid_rt60 * high_ratio, delay);
-                self.line_shelf_low[line] = self.line_gain_low[line] / self.line_gain_mid[line];
-                self.line_shelf_high[line] = self.line_gain_high[line] / self.line_gain_mid[line];
+                let g_l = self.line_gain_low[line] / self.line_gain_mid[line];
+                let g_h = self.line_gain_high[line] / self.line_gain_mid[line];
+                // 1st-order bilinear low-shelf: DC gain g_l, Nyquist gain 1.0.
+                self.low_b0[line] = (1.0 + self.low_k * g_l) * self.low_inv;
+                self.low_b1[line] = (self.low_k * g_l - 1.0) * self.low_inv;
+                // 1st-order bilinear high-shelf: DC gain 1.0, Nyquist gain g_h.
+                self.high_b0[line] = (g_h + self.high_k) * self.high_inv;
+                self.high_b1[line] = (self.high_k - g_h) * self.high_inv;
             }
             self.cached_size = size;
             self.cached_low = low_ratio;
             self.cached_high = high_ratio;
+            self.cached_feedback = feedback;
         }
-        let damp_pole = damp * (-TAU * REVERB_DAMP_HZ / sr).exp();
+        let damp_pole = damp * self.damp_base_pole;
         let inject = 1.0 / (REVERB_TOTAL_LINES as f64).sqrt();
 
         let prelen = self.predelay_left.len();
-        let predelay_samples = ((predelay * sr).round() as usize).min(prelen - 2);
+        let target_pre = (predelay * sr).round().clamp(0.0, (prelen - 2) as f64);
+        let smooth_pre = self.predelay_smooth.next(target_pre, SMOOTH_DELAY_S, sr);
         self.predelay_left[self.predelay_write] = left;
         self.predelay_right[self.predelay_write] = right;
-        let read = (self.predelay_write + prelen - predelay_samples) % prelen;
-        let input_left = self.predelay_left[read];
-        let input_right = self.predelay_right[read];
+        let whole = (smooth_pre.floor() as usize).min(prelen - 2);
+        let frac = smooth_pre - whole as f64;
+        let r0 = (self.predelay_write + prelen - whole) % prelen;
+        let (mut input_left, mut input_right) = if frac == 0.0 {
+            (self.predelay_left[r0], self.predelay_right[r0])
+        } else {
+            let r1 = (self.predelay_write + prelen - (whole + 1)) % prelen;
+            (
+                self.predelay_left[r0] + frac * (self.predelay_left[r1] - self.predelay_left[r0]),
+                self.predelay_right[r0]
+                    + frac * (self.predelay_right[r1] - self.predelay_right[r0]),
+            )
+        };
         self.predelay_write = (self.predelay_write + 1) % prelen;
+        if eff_vintage > 0.0 {
+            // Vintage pre-tank bandwidth limiting (20 kHz -> 6 kHz LP + 40 Hz HP).
+            let cutoff = (20_000.0 * (6_000.0 / 20_000.0_f64).powf(eff_vintage)).min(sr * 0.45);
+            let lp_c = 1.0 - (-TAU * cutoff / sr).exp();
+            self.vintage_lp[0] =
+                flush_denormal(self.vintage_lp[0] + lp_c * (input_left - self.vintage_lp[0]));
+            self.vintage_lp[1] =
+                flush_denormal(self.vintage_lp[1] + lp_c * (input_right - self.vintage_lp[1]));
+            input_left =
+                self.vintage_dc[0].process_with_pole(self.vintage_lp[0], self.vintage_dc_pole);
+            input_right =
+                self.vintage_dc[1].process_with_pole(self.vintage_lp[1], self.vintage_dc_pole);
+        }
 
+        // Excursion stays strictly inside REVERB_LINE_GUARD (16 samples) so
+        // Vintage modulation never grows the pinned tank buffer budget.
+        let mod_depth = 1.5 + 4.5 * eff_vintage;
         let mut taps = [[0.0f64; REVERB_LINES]; REVERB_TANKS];
+        let mut active = input_left != 0.0 || input_right != 0.0;
         for line in 0..REVERB_TOTAL_LINES {
-            taps[line / REVERB_LINES][line % REVERB_LINES] = self.lines[line][self.positions[line]];
+            let pos = self.positions[line];
+            let sample = if line % 4 == 0 {
+                let slot = line / 4;
+                let phase = self.mod_phases[slot];
+                // Starts at 0.0 (exact prime delay on impulse onset) and sweeps
+                // gently over [0, 2 * mod_depth] samples.
+                let offset = mod_depth * (1.0 - fast_sin_turns(phase + 0.25));
+                let len = self.lengths[line];
+                let whole = (offset as usize).min(len - 2);
+                let frac = offset - whole as f64;
+                let mut i0 = pos + whole;
+                if i0 >= len {
+                    i0 -= len;
+                }
+                let i1 = if i0 + 1 == len { 0 } else { i0 + 1 };
+                let a = self.lines[line][i0];
+                a + frac * (self.lines[line][i1] - a)
+            } else {
+                self.lines[line][pos]
+            };
+            if sample != 0.0 {
+                active = true;
+            }
+            taps[line / REVERB_LINES][line % REVERB_LINES] = sample;
+        }
+        // Only advance modulation phases while energy is present so an idle
+        // reset tank remains identical to a freshly constructed instance.
+        if active {
+            let mod_rate_scale = 1.0 + 1.5 * eff_vintage;
+            for (slot, &rate_hz) in REVERB_MOD_RATES_HZ.iter().enumerate() {
+                self.mod_phases[slot] =
+                    (self.mod_phases[slot] + rate_hz * mod_rate_scale / sr).fract();
+            }
         }
 
         let mut wet_left = 0.0;
@@ -2295,22 +4364,28 @@ impl ReverbState {
             *r3 = column[3];
         }
 
+        let low_a1 = self.low_a1;
+        let high_a1 = self.high_a1;
         for (tank, tap_row) in taps.iter_mut().enumerate() {
             for (offset, &value) in tap_row.iter().enumerate() {
                 let line = tank * REVERB_LINES + offset;
-                let mid_gain = self.line_gain_mid[line];
-                let low_shelf = self.line_shelf_low[line];
-                let high_shelf = self.line_shelf_high[line];
-                let low = self.low_filter.process(&mut self.shelf_low[line], value);
-                let shaped = value + (low_shelf - 1.0) * low;
-                let high = self.high_filter.process(&mut self.shelf_high[line], shaped);
-                let shaped = shaped + (high_shelf - 1.0) * high;
-                let decayed = mid_gain * shaped;
-                let damped = decayed * (1.0 - damp_pole) + self.damping[line] * damp_pole;
+                let y_low = self.low_b0[line] * value + self.shelf_low[line];
+                self.shelf_low[line] = flush_denormal(self.low_b1[line] * value - low_a1 * y_low);
+                let y_high = self.high_b0[line] * y_low + self.shelf_high[line];
+                self.shelf_high[line] =
+                    flush_denormal(self.high_b1[line] * y_low - high_a1 * y_high);
+                let decayed = self.line_gain_mid[line] * y_high;
+                let damped =
+                    flush_denormal(decayed * (1.0 - damp_pole) + self.damping[line] * damp_pole);
                 self.damping[line] = damped;
                 let position = self.positions[line];
                 let injected = input_left * REVERB_IN_L[line] + input_right * REVERB_IN_R[line];
-                self.lines[line][position] = damped + injected * inject;
+                let written = damped + injected * inject;
+                self.lines[line][position] = if eff_vintage > 0.0 {
+                    feedback_guard(written)
+                } else {
+                    written
+                };
                 self.positions[line] = if position + 1 == self.lengths[line] {
                     0
                 } else {
@@ -2321,12 +4396,13 @@ impl ReverbState {
 
         let mid = (wet_left + wet_right) * 0.5;
         let side = (wet_left - wet_right) * 0.5 * width;
-        let share = self.staging.share([left, right], [mid, mid], mix);
+        let out_wet = [mid + side, mid - side];
+        let share = self.staging.share([left, right], out_wet, mix);
         let dry_gain = (1.0 - share).sqrt();
         let wet_gain = mix.sqrt();
         (
-            left * dry_gain + (mid + side) * wet_gain,
-            right * dry_gain + (mid - side) * wet_gain,
+            left * dry_gain + out_wet[0] * wet_gain,
+            right * dry_gain + out_wet[1] * wet_gain,
         )
     }
 }
@@ -2411,11 +4487,13 @@ impl IrRng {
     }
 }
 
-/// One channel of a partitioned convolver: frequency-domain delay line, IR
-/// spectra, overlap-add block and the one-block output queue.
+/// One channel of a partitioned convolver: SoA frequency-domain delay line and
+/// IR spectra for contiguous SIMD multiply-adds, plus overlap-add queues.
 struct ConvolutionChannel {
-    history: Box<[Complex]>,
-    spectra: Box<[Complex]>,
+    history_re: Box<[f64]>,
+    history_im: Box<[f64]>,
+    spectra_re: Box<[f64]>,
+    spectra_im: Box<[f64]>,
     taps: Box<[f64]>,
     partitions: usize,
     ir_samples: usize,
@@ -2433,8 +4511,10 @@ struct ConvolutionChannel {
 impl ConvolutionChannel {
     fn new() -> Self {
         Self {
-            history: vec![Complex::default(); MAX_CONV_PARTITIONS * CONV_BINS].into_boxed_slice(),
-            spectra: vec![Complex::default(); MAX_CONV_PARTITIONS * CONV_BINS].into_boxed_slice(),
+            history_re: vec![0.0; MAX_CONV_PARTITIONS * CONV_BINS].into_boxed_slice(),
+            history_im: vec![0.0; MAX_CONV_PARTITIONS * CONV_BINS].into_boxed_slice(),
+            spectra_re: vec![0.0; MAX_CONV_PARTITIONS * CONV_BINS].into_boxed_slice(),
+            spectra_im: vec![0.0; MAX_CONV_PARTITIONS * CONV_BINS].into_boxed_slice(),
             taps: vec![0.0; MAX_IR_SAMPLES].into_boxed_slice(),
             partitions: 1,
             ir_samples: CONV_BLOCK,
@@ -2464,7 +4544,10 @@ impl ConvolutionChannel {
             }
             fft.forward(&mut self.spectrum);
             let base = partition * CONV_BINS;
-            self.spectra[base..base + CONV_BINS].copy_from_slice(&self.spectrum[..CONV_BINS]);
+            for bin in 0..CONV_BINS {
+                self.spectra_re[base + bin] = self.spectrum[bin].re;
+                self.spectra_im[base + bin] = self.spectrum[bin].im;
+            }
         }
         self.valid_partitions = 0;
         self.overlap.fill(0.0);
@@ -2515,32 +4598,48 @@ impl ConvolutionChannel {
         }
         fft.forward(&mut self.spectrum);
         let base = self.write_partition * CONV_BINS;
-        self.history[base..base + CONV_BINS].copy_from_slice(&self.spectrum[..CONV_BINS]);
+        for bin in 0..CONV_BINS {
+            self.history_re[base + bin] = self.spectrum[bin].re;
+            self.history_im[base + bin] = self.spectrum[bin].im;
+        }
         // The ring's true prefix after reset grows by one partition per
         // hop. Walk the two contiguous runs from newest to oldest, so the
         // inner products keep the original summation order without modulo.
         self.valid_partitions = (self.valid_partitions + 1).min(self.partitions);
-        let active = &self.history[..self.partitions * CONV_BINS];
-        let (newer, older) = active.split_at(base + CONV_BINS);
-        let history = newer
+        let active_len = self.partitions * CONV_BINS;
+        let (newer_re, older_re) = self.history_re[..active_len].split_at(base + CONV_BINS);
+        let (newer_im, older_im) = self.history_im[..active_len].split_at(base + CONV_BINS);
+        let hist_re = newer_re
             .rchunks_exact(CONV_BINS)
-            .chain(older.rchunks_exact(CONV_BINS));
-        let accum = &mut self.accum[..CONV_BINS];
-        accum.fill(Complex::default());
-        for (ir, input) in self
-            .spectra
+            .chain(older_re.rchunks_exact(CONV_BINS));
+        let hist_im = newer_im
+            .rchunks_exact(CONV_BINS)
+            .chain(older_im.rchunks_exact(CONV_BINS));
+        let mut acc_re = [0.0f64; CONV_BINS];
+        let mut acc_im = [0.0f64; CONV_BINS];
+        for (((ir_re, ir_im), in_re), in_im) in self
+            .spectra_re
             .chunks_exact(CONV_BINS)
-            .zip(history)
+            .zip(self.spectra_im.chunks_exact(CONV_BINS))
+            .zip(hist_re)
+            .zip(hist_im)
             .take(self.valid_partitions)
         {
-            for ((sum, a), b) in accum.iter_mut().zip(ir).zip(input) {
-                *sum += *a * *b;
+            for bin in 0..CONV_BINS {
+                let ar = ir_re[bin];
+                let ai = ir_im[bin];
+                let br = in_re[bin];
+                let bi = in_im[bin];
+                acc_re[bin] += ar * br - ai * bi;
+                acc_im[bin] += ar * bi + ai * br;
             }
         }
-        self.accum[0].im = 0.0;
-        self.accum[CONV_BLOCK].im = 0.0;
+        self.accum[0] = Complex::new(acc_re[0], 0.0);
+        self.accum[CONV_BLOCK] = Complex::new(acc_re[CONV_BLOCK], 0.0);
         for bin in 1..CONV_BLOCK {
-            self.accum[2 * CONV_BLOCK - bin] = self.accum[bin].conj();
+            let c = Complex::new(acc_re[bin], acc_im[bin]);
+            self.accum[bin] = c;
+            self.accum[2 * CONV_BLOCK - bin] = c.conj();
         }
         fft.inverse(&mut self.accum);
         for index in 0..CONV_BLOCK {
@@ -2565,7 +4664,74 @@ fn conv_damping_coefficient(damping: f64, sr: f64) -> f64 {
     1.0 - (-TAU * cutoff / sr).exp()
 }
 
-/// Conv: true-stereo partitioned convolution of two generated IR channels.
+// A centred tone control selects a first-order high-pass or low-pass. Use
+// bilinear coefficients so the high-frequency endpoint tracks Nyquist.
+fn conv_tone_coefficients(tone: f64, sr: f64) -> (BiquadCoefficients, f64) {
+    let amount = tone.abs().min(1.0).powi(10);
+    if amount == 0.0 {
+        return (
+            BiquadCoefficients::from_raw(1.0, 0.0, 0.0, 1.0, 0.0, 0.0),
+            0.0,
+        );
+    }
+    // As cutoff leaves the usable band, fade the limiting filter to unity.
+    // This keeps near-centre settings continuous with a bounded settling time.
+    let (warped, blend, high_pass) = if tone > 0.0 {
+        let minimum = (PI * 20.0 / sr).tan();
+        let maximum = (PI * 20_000.0_f64.min(0.42 * sr) / sr).tan();
+        let target = maximum * amount;
+        (target.max(minimum), (target / minimum).min(1.0), true)
+    } else {
+        let maximum = (PI * 0.45).tan();
+        let target = (PI * 40.0 / sr).tan() / amount;
+        (target.min(maximum), (maximum / target).min(1.0), false)
+    };
+    let a0 = 1.0 + warped;
+    let a1 = warped - 1.0;
+    let (b0, b1) = if high_pass {
+        (1.0, -1.0)
+    } else {
+        (warped, warped)
+    };
+    (
+        BiquadCoefficients::from_raw(
+            a0 + blend * (b0 - a0),
+            a1 + blend * (b1 - a1),
+            0.0,
+            a0,
+            a1,
+            0.0,
+        ),
+        (a1 / a0).abs(),
+    )
+}
+
+fn interpolate_impulse(source: &[f32], position: f64, step: f64) -> f64 {
+    if step <= 1.0 {
+        let first = position as usize;
+        let fraction = position.fract();
+        let current = f64::from(source.get(first).copied().unwrap_or(0.0));
+        let next = f64::from(source.get(first + 1).copied().unwrap_or(0.0));
+        return current + (next - current) * fraction;
+    }
+
+    // Low-pass before downsampling. A finite Lanczos window bounds the work
+    // even for a large rate mismatch or a sharply shortened impulse.
+    let radius = (8.0 * step).ceil().min(32.0);
+    let first = ((position - radius).ceil() as usize).min(source.len());
+    let end = ((position + radius).ceil() as usize).min(source.len());
+    let sinc = |x: f64| if x == 0.0 { 1.0 } else { x.sin() / x };
+    source[first..end]
+        .iter()
+        .enumerate()
+        .map(|(offset, sample)| {
+            let distance = (first + offset) as f64 - position;
+            f64::from(*sample) * sinc(PI * distance / step) * sinc(PI * distance / radius) / step
+        })
+        .sum()
+}
+
+/// Conv: true-stereo partitioned convolution of generated or supplied IR channels.
 struct ConvState {
     fft: Fft,
     left: ConvolutionChannel,
@@ -2578,8 +4744,18 @@ struct ConvState {
     dry_write: usize,
     damp_left: f64,
     damp_right: f64,
+    cached_damping: f64,
+    cached_damping_sr: f64,
+    cached_damping_coeff: f64,
+    tone_value: f64,
+    tone_sr: f64,
+    tone_coefficients: BiquadCoefficients,
+    tone: [BiquadState; 2],
+    mix_smooth: LinearSmoother,
     ir_rate: f64,
     ir_preset: usize,
+    ir_decay: f64,
+    impulse: Option<std::sync::Arc<ConvolutionImpulse>>,
     diffusion_lines: Box<[f64]>,
 }
 
@@ -2600,8 +4776,18 @@ impl ConvState {
             dry_write: 0,
             damp_left: 0.0,
             damp_right: 0.0,
+            cached_damping: f64::NAN,
+            cached_damping_sr: 0.0,
+            cached_damping_coeff: 0.0,
+            tone_value: f64::NAN,
+            tone_sr: 0.0,
+            tone_coefficients: BiquadCoefficients::default(),
+            tone: [BiquadState::default(); 2],
+            mix_smooth: LinearSmoother::default(),
             ir_rate: 0.0,
             ir_preset: usize::MAX,
+            ir_decay: 1.0,
+            impulse: None,
             diffusion_lines: vec![0.0; 3 * 320].into_boxed_slice(),
         }
     }
@@ -2617,34 +4803,102 @@ impl ConvState {
         self.dry_write = 0;
         self.damp_left = 0.0;
         self.damp_right = 0.0;
+        self.tone_value = f64::NAN;
+        self.tone = [BiquadState::default(); 2];
+        self.mix_smooth.reset();
         self.diffusion_lines.fill(0.0);
     }
 
-    /// Regenerate the IR bank at a new rate or size. Bounded, allocation-free,
-    /// and only runs when the cached rate/preset changes.
-    fn prepare(&mut self, sr: f64, preset: usize) {
-        if (self.ir_rate - sr).abs() < 0.5 && self.ir_preset == preset {
+    fn set_impulse(&mut self, impulse: Option<&std::sync::Arc<ConvolutionImpulse>>) {
+        let changed = match (self.impulse.as_ref(), impulse) {
+            (Some(current), Some(next)) => !std::sync::Arc::ptr_eq(current, next),
+            (None, None) => false,
+            _ => true,
+        };
+        if changed {
+            self.impulse = impulse.cloned();
+            self.ir_rate = 0.0;
+        }
+    }
+
+    /// Regenerate taps within the prepared buffers when the effective IR changes.
+    fn prepare(&mut self, sr: f64, preset: usize, decay: f64) {
+        let decay = decay.clamp(0.0, 1.0);
+        if (self.ir_rate - sr).abs() < 0.5
+            && (self.ir_decay - decay).abs() < 1e-9
+            && (self.impulse.is_some() || self.ir_preset == preset)
+        {
             return;
         }
         self.ir_rate = sr;
         self.ir_preset = preset;
-        let samples = conv_ir_frames(preset, sr);
-        self.left.ir_samples = samples;
-        self.right.ir_samples = samples;
-        generate_ir(
-            preset,
-            sr,
-            0,
-            &mut self.left.taps,
-            &mut self.diffusion_lines,
-        );
-        generate_ir(
-            preset,
-            sr,
-            1,
-            &mut self.right.taps,
-            &mut self.diffusion_lines,
-        );
+        self.ir_decay = decay;
+        if let Some(impulse) = &self.impulse {
+            let left = impulse.left.as_slice();
+            let right = if impulse.right.is_empty() {
+                left
+            } else {
+                impulse.right.as_slice()
+            };
+            let timing = impulse.timing();
+            let frames = timing.frames_at(sr);
+            let step = timing.effective_rate / sr;
+            // Keep the response's calibration across rate changes. Energy
+            // compensation keeps stretching from adding wet gain by itself.
+            let gain = step * impulse.duration_scale.sqrt();
+            for (channel, source) in [(&mut self.left, left), (&mut self.right, right)] {
+                channel.ir_samples = frames;
+                for (index, tap) in channel.taps[..frames].iter_mut().enumerate() {
+                    *tap = interpolate_impulse(source, index as f64 * step, step) * gain;
+                }
+            }
+        } else {
+            let samples = conv_ir_frames(preset, sr);
+            self.left.ir_samples = samples;
+            self.right.ir_samples = samples;
+            generate_ir(
+                preset,
+                sr,
+                0,
+                &mut self.left.taps,
+                &mut self.diffusion_lines,
+            );
+            generate_ir(
+                preset,
+                sr,
+                1,
+                &mut self.right.taps,
+                &mut self.diffusion_lines,
+            );
+        }
+        // Apply exponential IR decay envelope and prune silent trailing
+        // partitions when `decay < 1.0`. Default `decay == 1.0` leaves the IR untouched.
+        if decay < 0.999_9 {
+            let tau = 0.015 * (2.0 / 0.015_f64).powf(decay);
+            let frames = self.left.ir_samples.max(self.right.ir_samples);
+            let mut active_end = CONV_BLOCK.min(frames);
+            for index in 0..frames {
+                let env = (-(index as f64) / (sr * tau)).exp();
+                let l = self.left.taps[index] * env;
+                let r = self.right.taps[index] * env;
+                self.left.taps[index] = l;
+                self.right.taps[index] = r;
+                if l.abs() > 1e-7 || r.abs() > 1e-7 {
+                    active_end = index + 1;
+                }
+            }
+            let fade = ((0.005 * sr).round() as usize).min(active_end / 2);
+            if fade > 1 {
+                for index in 0..fade {
+                    let pos = active_end - fade + index;
+                    let w = 0.5 + 0.5 * (PI * index as f64 / fade as f64).cos();
+                    self.left.taps[pos] *= w;
+                    self.right.taps[pos] *= w;
+                }
+            }
+            self.left.ir_samples = active_end.max(1);
+            self.right.ir_samples = active_end.max(1);
+        }
         self.left.load(&self.fft);
         self.right.load(&self.fft);
         self.reset();
@@ -2657,11 +4911,24 @@ impl ConvState {
         values: &[f64; MAX_FX_VALUE_SLOTS],
         sr: f64,
     ) -> (f64, f64) {
-        self.prepare(sr, conv_preset_for_size(values[0]));
+        // Both paths carry the same one-block delay, so the crossfade aligns.
+        let dry_left = self.dry_left[self.dry_write];
+        let dry_right = self.dry_right[self.dry_write];
+        self.dry_left[self.dry_write] = left;
+        self.dry_right[self.dry_write] = right;
+        self.dry_write = (self.dry_write + 1) % CONV_LATENCY;
+
+        // IR generation runs only on the control plane (`prepare`); never build
+        // an impulse response or run setup FFTs inside the real-time callback.
+        if self.ir_rate == 0.0 {
+            return (dry_left, dry_right);
+        }
+
         let delay = conv_predelay_frames(values[2], sr);
         let len = self.predelay_left.len();
-        self.predelay_left[self.predelay_write] = left;
-        self.predelay_right[self.predelay_write] = right;
+        let input_gain = values[6].clamp(0.0, 16.0);
+        self.predelay_left[self.predelay_write] = left * input_gain;
+        self.predelay_right[self.predelay_write] = right * input_gain;
         let read = (self.predelay_write + len - delay) % len;
         let pre_left = self.predelay_left[read];
         let pre_right = self.predelay_right[read];
@@ -2671,25 +4938,38 @@ impl ConvState {
         let wet_right = self.right.push(&self.fft, pre_right);
         let damping = values[1].clamp(0.0, 1.0);
         if damping > 0.0 {
-            let coefficient = conv_damping_coefficient(damping, sr);
-            self.damp_left += coefficient * (wet_left - self.damp_left);
-            self.damp_right += coefficient * (wet_right - self.damp_right);
+            if self.cached_damping != damping || self.cached_damping_sr != sr {
+                self.cached_damping = damping;
+                self.cached_damping_sr = sr;
+                self.cached_damping_coeff = conv_damping_coefficient(damping, sr);
+            }
+            let coefficient = self.cached_damping_coeff;
+            self.damp_left =
+                flush_denormal(self.damp_left + coefficient * (wet_left - self.damp_left));
+            self.damp_right =
+                flush_denormal(self.damp_right + coefficient * (wet_right - self.damp_right));
         } else {
             self.damp_left = wet_left;
             self.damp_right = wet_right;
         }
+        let tone = values[7];
+        if tone != self.tone_value || self.tone_sr != sr {
+            self.tone_value = tone;
+            self.tone_sr = sr;
+            self.tone_coefficients = conv_tone_coefficients(tone, sr).0;
+        }
+        let wet_left = self.tone[0].process(&self.tone_coefficients, self.damp_left);
+        let wet_right = self.tone[1].process(&self.tone_coefficients, self.damp_right);
+        self.tone[0].flush_denormals();
+        self.tone[1].flush_denormals();
         let width = values[3].clamp(0.0, 2.0);
-        let mid = (self.damp_left + self.damp_right) * 0.5;
-        let side = (self.damp_left - self.damp_right) * 0.5 * width;
+        let mid = (wet_left + wet_right) * 0.5;
+        let side = (wet_left - wet_right) * 0.5 * width;
 
-        // Both paths carry the same one-block delay, so the crossfade aligns.
-        let dry_left = self.dry_left[self.dry_write];
-        let dry_right = self.dry_right[self.dry_write];
-        self.dry_left[self.dry_write] = left;
-        self.dry_right[self.dry_write] = right;
-        self.dry_write = (self.dry_write + 1) % CONV_LATENCY;
-
-        mix_stereo(dry_left, dry_right, mid + side, mid - side, values[4])
+        let mix = self
+            .mix_smooth
+            .next(values[4].clamp(0.0, 1.0), SMOOTH_GAIN_S, sr);
+        mix_stereo(dry_left, dry_right, mid + side, mid - side, mix)
     }
 
     #[cfg(test)]
@@ -2776,6 +5056,12 @@ struct ChorusState {
     right: Box<[f64]>,
     write: usize,
     phase: f64,
+    lpf_left: ZdfDamping,
+    lpf_right: ZdfDamping,
+    mix_smooth: LinearSmoother,
+    cached_lpf: f64,
+    cached_sr: f64,
+    cached_lpf_coeff: f64,
 }
 
 impl ChorusState {
@@ -2784,6 +5070,9 @@ impl ChorusState {
         self.right.fill(0.0);
         self.write = 0;
         self.phase = 0.0;
+        self.lpf_left = ZdfDamping::default();
+        self.lpf_right = ZdfDamping::default();
+        self.mix_smooth.reset();
     }
 
     fn new() -> Self {
@@ -2792,20 +5081,13 @@ impl ChorusState {
             right: vec![0.0; MAX_CHORUS_SAMPLES].into_boxed_slice(),
             write: 0,
             phase: 0.0,
+            lpf_left: ZdfDamping::default(),
+            lpf_right: ZdfDamping::default(),
+            mix_smooth: LinearSmoother::default(),
+            cached_lpf: f64::NAN,
+            cached_sr: 0.0,
+            cached_lpf_coeff: 0.0,
         }
-    }
-
-    fn read(buffer: &[f64], write: usize, delay: f64) -> f64 {
-        let len = buffer.len();
-        let mut position = write as f64 - delay;
-        while position < 0.0 {
-            position += len as f64;
-        }
-        let position = position % len as f64;
-        let index = position.floor() as usize;
-        let fraction = position - index as f64;
-        let next = (index + 1) % len;
-        buffer[index] + (buffer[next] - buffer[index]) * fraction
     }
 
     fn process(
@@ -2823,58 +5105,82 @@ impl ChorusState {
         // changing the wet signal or the low feedback settings.
         let excess = (feedback - CHORUS_FEEDBACK_KNEE).max(0.0);
         let feedback = feedback - CHORUS_FEEDBACK_CURVATURE * excess * excess;
-        let mix = values[3].clamp(0.0, 1.0);
+        let mix = self
+            .mix_smooth
+            .next(values[3].clamp(0.0, 1.0), SMOOTH_GAIN_S, sr);
         let base = values[5].clamp(0.5, 40.0) * 0.001;
         let base2 = values[6].clamp(0.5, 40.0) * 0.001;
+        let lpf = values[CHORUS_LPF_SLOT].clamp(20.0, 20_000.0);
         self.phase = (self.phase + rate / sr).fract();
         let swing = (0.001 + depth * 0.012) * sr;
-        let lfo = (TAU * self.phase).sin();
-        let lfo_right = (TAU * (self.phase + 0.25)).sin();
-        let left_a =
-            (base * sr + swing * (0.5 + 0.5 * lfo)).clamp(1.0, (self.left.len() - 2) as f64);
-        let left_b =
-            (base2 * sr + swing * (0.5 - 0.5 * lfo)).clamp(1.0, (self.left.len() - 2) as f64);
-        let right_a =
-            (base * sr + swing * (0.5 + 0.5 * lfo_right)).clamp(1.0, (self.right.len() - 2) as f64);
-        let right_b = (base2 * sr + swing * (0.5 - 0.5 * lfo_right))
-            .clamp(1.0, (self.right.len() - 2) as f64);
-        let delayed_left = (Self::read(&self.left, self.write, left_a)
-            + Self::read(&self.left, self.write, left_b))
+        let lfo = fast_sin_turns(self.phase);
+        let lfo_right = fast_sin_turns(self.phase + 0.25);
+        let max_delay = (self.left.len() - 3) as f64;
+        let left_a = (base * sr + swing * (0.5 + 0.5 * lfo)).clamp(2.0, max_delay);
+        let left_b = (base2 * sr + swing * (0.5 - 0.5 * lfo)).clamp(2.0, max_delay);
+        let right_a = (base * sr + swing * (0.5 + 0.5 * lfo_right)).clamp(2.0, max_delay);
+        let right_b = (base2 * sr + swing * (0.5 - 0.5 * lfo_right)).clamp(2.0, max_delay);
+        let mut delayed_left = (hermite_read(&self.left, self.write, left_a)
+            + hermite_read(&self.left, self.write, left_b))
             * std::f64::consts::FRAC_1_SQRT_2;
-        let delayed_right = (Self::read(&self.right, self.write, right_a)
-            + Self::read(&self.right, self.write, right_b))
+        let mut delayed_right = (hermite_read(&self.right, self.write, right_a)
+            + hermite_read(&self.right, self.write, right_b))
             * std::f64::consts::FRAC_1_SQRT_2;
-        self.left[self.write] = left + delayed_left * feedback;
-        self.right[self.write] = right + delayed_right * feedback;
+        if lpf < 19_999.0 {
+            if self.cached_lpf != lpf || self.cached_sr != sr {
+                self.cached_lpf = lpf;
+                self.cached_sr = sr;
+                self.cached_lpf_coeff = damping_coefficient(lpf, sr);
+            }
+            delayed_left = self.lpf_left.process(delayed_left, self.cached_lpf_coeff);
+            delayed_right = self.lpf_right.process(delayed_right, self.cached_lpf_coeff);
+        }
+        self.left[self.write] = feedback_guard(left + delayed_left * feedback);
+        self.right[self.write] = feedback_guard(right + delayed_right * feedback);
         self.write = (self.write + 1) % self.left.len();
-        // Measured chorus staging: the dry keeps its body until the wet is
-        // substantial, with a +3 dB makeup that vanishes at full wet.
+        // Smooth quarter-sine equal-power crossfade (`cos^2 + sin^2 == 1`) avoids
+        // any level jump at mix = 0 -> >0 while keeping uncorrelated wet neutral.
         if mix <= 0.0 {
             return (left, right);
         }
-        let dry_gain = std::f64::consts::SQRT_2 * (1.0 - mix * mix);
+        let angle = std::f64::consts::FRAC_PI_2 * mix;
+        let dry_gain = angle.cos();
+        let wet_gain = angle.sin();
         (
-            left * dry_gain + delayed_left * mix,
-            right * dry_gain + delayed_right * mix,
+            left * dry_gain + delayed_left * wet_gain,
+            right * dry_gain + delayed_right * wet_gain,
         )
     }
 }
 
-/// HyperD: two decorrelated four-stage modulated allpass diffusers. The mono
-/// sum stays the mid signal, so the side path vanishes on a mono sum.
-const HYPERD_STAGES: usize = 4;
-/// 10.7 ms at 96 kHz; the longest tap is 3.5 ms * 2.0 spread + modulation.
+/// HyperD: two decorrelated modulated allpass diffusers (1..=7 stages via
+/// `unison`, default 4) plus a 4-tap Walsh pure-side dimension expander.
+/// The mono sum stays the mid signal, so both side paths vanish on a mono sum.
+const HYPERD_STAGES: usize = 7;
+/// 10.7 ms at 96 kHz; the longest tap is 4.8 ms * 2.0 spread + modulation.
 const HYPERD_BUFFER: usize = 1_024;
-const HYPERD_BASE_MS: [[f64; HYPERD_STAGES]; 2] = [[0.9, 1.5, 2.2, 3.1], [1.1, 1.8, 2.6, 3.5]];
-const HYPERD_MOD_SCALE: [f64; HYPERD_STAGES] = [1.0, 0.8, 0.6, 0.45];
-const HYPERD_LFO_MULT: [[f64; HYPERD_STAGES]; 2] =
-    [[1.0, 1.31, 1.73, 2.17], [1.17, 1.53, 1.91, 2.39]];
-const HYPERD_LFO_OFFSET: [[f64; HYPERD_STAGES]; 2] =
-    [[0.0, 0.17, 0.41, 0.66], [0.5, 0.71, 0.93, 0.19]];
+/// 42.6 ms at 96 kHz for the 4-tap golden-ratio dimension expander.
+const HYPERD_DIM_BUFFER: usize = 4_096;
+const HYPERD_BASE_MS: [[f64; HYPERD_STAGES]; 2] = [
+    [0.9, 1.5, 2.2, 3.1, 3.7, 4.1, 4.6],
+    [1.1, 1.8, 2.6, 3.5, 3.9, 4.4, 4.8],
+];
+const HYPERD_MOD_SCALE: [f64; HYPERD_STAGES] = [1.0, 0.8, 0.6, 0.45, 0.35, 0.28, 0.22];
+const HYPERD_LFO_MULT: [[f64; HYPERD_STAGES]; 2] = [
+    [1.0, 1.31, 1.73, 2.17, 2.51, 2.83, 3.11],
+    [1.17, 1.53, 1.91, 2.39, 2.69, 2.97, 3.27],
+];
+const HYPERD_LFO_OFFSET: [[f64; HYPERD_STAGES]; 2] = [
+    [0.0, 0.17, 0.41, 0.66, 0.29, 0.58, 0.83],
+    [0.5, 0.71, 0.93, 0.19, 0.43, 0.77, 0.11],
+];
+/// Golden-ratio tap spacing for the 4-tap Walsh dimension expander.
+const HYPERD_DIM_TAPS: [f64; 4] = [0.618_033_988_7, 0.786_151_377_8, 1.0, 1.272_019_649_5];
 /// Side gain after the diffusers: measured side/mid lands near -2 dB.
 const HYPERD_SIDE_GAIN: f64 = 1.8;
 /// The side path is kept out of the sub band so the image stays grounded.
 const HYPERD_SIDE_HPF_HZ: f64 = 150.0;
+const HYPERD_DIM_LPF_HZ: f64 = 10_000.0;
 
 struct HyperDStage {
     buffer: Box<[f64]>,
@@ -2913,16 +5219,32 @@ impl HyperDStage {
 
 struct HyperDState {
     chains: [[HyperDStage; HYPERD_STAGES]; 2],
+    dim_buf: Box<[f64]>,
+    dim_write: usize,
+    dim_hpf_state: f64,
+    dim_lpf_state: f64,
     phase: f64,
     side_lowpass: f64,
+    mix_smooth: LinearSmoother,
+    cached_sr: f64,
+    side_hpf_coeff: f64,
+    dim_lpf_coeff: f64,
 }
 
 impl HyperDState {
     fn new() -> Self {
         Self {
             chains: std::array::from_fn(|_| std::array::from_fn(|_| HyperDStage::new())),
+            dim_buf: vec![0.0; HYPERD_DIM_BUFFER].into_boxed_slice(),
+            dim_write: 0,
+            dim_hpf_state: 0.0,
+            dim_lpf_state: 0.0,
             phase: 0.0,
             side_lowpass: 0.0,
+            mix_smooth: LinearSmoother::default(),
+            cached_sr: 0.0,
+            side_hpf_coeff: 0.0,
+            dim_lpf_coeff: 0.0,
         }
     }
 
@@ -2933,8 +5255,13 @@ impl HyperDState {
                 stage.write = 0;
             }
         }
+        self.dim_buf.fill(0.0);
+        self.dim_write = 0;
+        self.dim_hpf_state = 0.0;
+        self.dim_lpf_state = 0.0;
         self.phase = 0.0;
         self.side_lowpass = 0.0;
+        self.mix_smooth.reset();
     }
 
     fn process(
@@ -2948,7 +5275,19 @@ impl HyperDState {
         let depth = values[1].clamp(0.0, 1.0);
         let coefficient = 0.35 + values[2].clamp(0.0, 0.95) * 0.4;
         let spread = values[3].clamp(0.25, 2.0);
-        let mix = values[4].clamp(0.0, 1.0);
+        let mix = self
+            .mix_smooth
+            .next(values[4].clamp(0.0, 1.0), SMOOTH_GAIN_S, sr);
+        let dim_size = values[HYPERD_DIM_SIZE_SLOT].clamp(0.0, 1.0);
+        let dim_wet = values[HYPERD_DIM_WET_SLOT].clamp(0.0, 1.0);
+        let stages = (values[HYPERD_UNISON_SLOT].round() as usize).clamp(1, HYPERD_STAGES);
+        if self.cached_sr != sr {
+            self.cached_sr = sr;
+            let cutoff = HYPERD_SIDE_HPF_HZ.min(sr * 0.45);
+            self.side_hpf_coeff = 1.0 - (-TAU * cutoff / sr).exp();
+            let dim_lp = HYPERD_DIM_LPF_HZ.min(sr * 0.45);
+            self.dim_lpf_coeff = 1.0 - (-TAU * dim_lp / sr).exp();
+        }
         self.phase = (self.phase + rate / sr).fract();
         let modulation = 0.000_8 * depth;
         let max_delay = (HYPERD_BUFFER - 2) as f64;
@@ -2956,12 +5295,12 @@ impl HyperDState {
         let mut outputs = [0.0; 2];
         for (channel, output) in outputs.iter_mut().enumerate() {
             let mut signal = mono;
-            for stage in 0..HYPERD_STAGES {
+            for stage in 0..stages {
                 let base = HYPERD_BASE_MS[channel][stage] * 0.001 * spread;
-                let lfo = (TAU
-                    * (self.phase * HYPERD_LFO_MULT[channel][stage]
-                        + HYPERD_LFO_OFFSET[channel][stage]))
-                    .sin();
+                let lfo = fast_sin_turns(
+                    self.phase * HYPERD_LFO_MULT[channel][stage]
+                        + HYPERD_LFO_OFFSET[channel][stage],
+                );
                 let delay = ((base + modulation * HYPERD_MOD_SCALE[stage] * lfo) * sr)
                     .clamp(1.0, max_delay);
                 signal = self.chains[channel][stage].process(signal, delay, coefficient);
@@ -2969,13 +5308,54 @@ impl HyperDState {
             *output = signal;
         }
         let mut side = (outputs[0] - outputs[1]) * 0.5 * HYPERD_SIDE_GAIN;
-        // Mono guard: remove the sub band from the side image only.
-        let cutoff = HYPERD_SIDE_HPF_HZ.min(sr * 0.45);
-        let lowpass = 1.0 - (-TAU * cutoff / sr).exp();
-        self.side_lowpass += lowpass * (side - self.side_lowpass);
+        // Mono guard: remove the sub band from the generated side image only.
+        self.side_lowpass =
+            flush_denormal(self.side_lowpass + self.side_hpf_coeff * (side - self.side_lowpass));
         side -= self.side_lowpass;
-        let mid = (left + right) * 0.5;
-        mix_stereo(left, right, mid + side, mid - side, mix)
+        // Add diffused side onto `(left, right)` directly: preserves existing
+        // stereo width at full wet while keeping `(L' + R') == (L + R)` exact.
+        let (mut out_left, mut out_right) = mix_stereo(left, right, left + side, right - side, mix);
+        if dim_wet > 0.0 {
+            let dim_mono = (out_left + out_right) * 0.5;
+            let base_s = (1.5 + 18.5 * dim_size) * 0.001 * sr;
+            let max_dim = (HYPERD_DIM_BUFFER - 3) as f64;
+            let t0 = hermite_read(
+                &self.dim_buf,
+                self.dim_write,
+                (base_s * HYPERD_DIM_TAPS[0]).clamp(2.0, max_dim),
+            );
+            let t1 = hermite_read(
+                &self.dim_buf,
+                self.dim_write,
+                (base_s * HYPERD_DIM_TAPS[1]).clamp(2.0, max_dim),
+            );
+            let t2 = hermite_read(
+                &self.dim_buf,
+                self.dim_write,
+                (base_s * HYPERD_DIM_TAPS[2]).clamp(2.0, max_dim),
+            );
+            let t3 = hermite_read(
+                &self.dim_buf,
+                self.dim_write,
+                (base_s * HYPERD_DIM_TAPS[3]).clamp(2.0, max_dim),
+            );
+            self.dim_buf[self.dim_write] = dim_mono;
+            self.dim_write = (self.dim_write + 1) % HYPERD_DIM_BUFFER;
+            // Walsh pure-side sum is zero-mean on DC and decorrelates L/R while
+            // leaving `(L + R)` bit-identical on mono fold-down.
+            let mut dim_side = 0.5 * (t0 - t1 + t2 - t3);
+            self.dim_hpf_state = flush_denormal(
+                self.dim_hpf_state + self.side_hpf_coeff * (dim_side - self.dim_hpf_state),
+            );
+            dim_side -= self.dim_hpf_state;
+            self.dim_lpf_state = flush_denormal(
+                self.dim_lpf_state + self.dim_lpf_coeff * (dim_side - self.dim_lpf_state),
+            );
+            let add = dim_wet * self.dim_lpf_state;
+            out_left += add;
+            out_right -= add;
+        }
+        (out_left, out_right)
     }
 }
 
@@ -3021,6 +5401,7 @@ const PARALLEL_COUNT1: usize = 0;
 const PARALLEL_COUNT2: usize = 1;
 const PARALLEL_COUNT3: usize = 2;
 const PARALLEL_GAINS: [usize; 3] = [3, 4, 5];
+const PARALLEL_RETURNS: [usize; 2] = [7, 8];
 const PARALLEL_BRANCHES: usize = 3;
 const MAX_FX_BRANCHES: usize = 3;
 
@@ -3033,6 +5414,10 @@ const BODE_OUTPUT_WIDTH: usize = 5;
 const BODE_MONO_INPUT: usize = 6;
 const BODE_MIX: usize = 7;
 const BODE_SWAP_AB: usize = 9;
+const BODE_BLUR: usize = 10;
+const BODE_BLUR_L_48K: [usize; 2] = [113, 197];
+const BODE_BLUR_R_48K: [usize; 2] = [131, 223];
+const BODE_BLUR_CAP: [usize; 2] = [288, 512];
 
 /// One Butterworth biquad per stage; two cascaded stages are a 4th-order
 /// Linkwitz-Riley section (-6 dB at the corner, allpass sum).
@@ -3058,15 +5443,42 @@ fn run_biquads(
     input: f64,
 ) -> f64 {
     let first = stages[0].process(&coefficients[0], input);
-    stages[1].process(&coefficients[1], first)
+    stages[0].flush_denormals();
+    let out = stages[1].process(&coefficients[1], first);
+    stages[1].flush_denormals();
+    out
 }
 
-/// Utils: HPF (LR4), LPF (2-pole), LF mono, stereo width, balance, polarity.
+/// Exact 2nd-order Butterworth all-pass complementary to an LR4 split
+/// (`LR4_LP(z) + LR4_HP(z) = allpass_lr4(z)` with strictly unity magnitude).
+fn allpass_lr4(freq: f64, sr: f64) -> BiquadCoefficients {
+    let (sin, cos) = eq_angle(freq, sr);
+    let alpha = sin * std::f64::consts::FRAC_1_SQRT_2;
+    normalized_biquad(
+        1.0 - alpha,
+        -2.0 * cos,
+        1.0 + alpha,
+        1.0 + alpha,
+        -2.0 * cos,
+        1.0 - alpha,
+    )
+}
+
+/// Utils: HPF (LR4), LPF (2-pole), complementary LR4 LF mono, width, balance, polarity.
 #[derive(Debug, Clone, Copy, Default)]
 struct UtilsState {
     hpf: [[BiquadState; 2]; 2],
     lpf: [BiquadState; 2],
     lf_low: [[BiquadState; 2]; 2],
+    lf_high: [[BiquadState; 2]; 2],
+    cached_hpf: f64,
+    cached_lpf: f64,
+    cached_xover: f64,
+    cached_sr: f64,
+    hpf_coeffs: [BiquadCoefficients; 2],
+    lpf_coeff: BiquadCoefficients,
+    lf_low_coeffs: [BiquadCoefficients; 2],
+    lf_high_coeffs: [BiquadCoefficients; 2],
 }
 
 impl UtilsState {
@@ -3079,26 +5491,49 @@ impl UtilsState {
     ) -> (f64, f64) {
         let hpf = values[UTILS_HPF].clamp(1.0, 400.0);
         let lpf = values[UTILS_LPF].clamp(50.0, 20_000.0).min(sr * 0.45);
-        let high_pass = lr4_high_pass(hpf, sr);
-        let low_pass = low_pass(lpf, LR4_STAGE_Q, sr);
+        let xover = values[UTILS_LF_XOVER].clamp(20.0, 400.0).min(sr * 0.45);
+        if self.cached_sr != sr
+            || self.cached_hpf != hpf
+            || self.cached_lpf != lpf
+            || self.cached_xover != xover
+        {
+            self.cached_sr = sr;
+            self.cached_hpf = hpf;
+            self.cached_lpf = lpf;
+            self.cached_xover = xover;
+            self.hpf_coeffs = lr4_high_pass(hpf, sr);
+            self.lpf_coeff = low_pass(lpf, LR4_STAGE_Q, sr);
+            self.lf_low_coeffs = lr4_low_pass(xover, sr);
+            self.lf_high_coeffs = lr4_high_pass(xover, sr);
+        }
         let mut filtered = [0.0; 2];
         for (channel, input) in [left, right].into_iter().enumerate() {
-            let mut signal = run_biquads(&mut self.hpf[channel], &high_pass, input);
-            signal = self.lpf[channel].process(&low_pass, signal);
+            let mut signal = run_biquads(&mut self.hpf[channel], &self.hpf_coeffs, input);
+            signal = self.lpf[channel].process(&self.lpf_coeff, signal);
             filtered[channel] = signal;
         }
         let mut output = filtered;
         if values[UTILS_LF_MONO] >= 0.5 {
-            let xover = values[UTILS_LF_XOVER].clamp(20.0, 400.0).min(sr * 0.45);
-            let low_pass = lr4_low_pass(xover, sr);
+            // Complementary LR4 LP + HP keeps mid exactly magnitude-flat (L4 + H4 = A2)
+            // and gives side a monotonic 24 dB/oct rolloff without the +3.52 dB
+            // subtractive (1 - L4) crossover peak.
             let mut lows = [0.0; 2];
+            let mut highs = [0.0; 2];
             for channel in 0..2 {
-                lows[channel] =
-                    run_biquads(&mut self.lf_low[channel], &low_pass, filtered[channel]);
+                lows[channel] = run_biquads(
+                    &mut self.lf_low[channel],
+                    &self.lf_low_coeffs,
+                    filtered[channel],
+                );
+                highs[channel] = run_biquads(
+                    &mut self.lf_high[channel],
+                    &self.lf_high_coeffs,
+                    filtered[channel],
+                );
             }
             let mono_low = (lows[0] + lows[1]) * 0.5;
-            output[0] = (filtered[0] - lows[0]) + mono_low;
-            output[1] = (filtered[1] - lows[1]) + mono_low;
+            output[0] = highs[0] + mono_low;
+            output[1] = highs[1] + mono_low;
         }
         let width = (values[UTILS_WIDTH] / 100.0).clamp(0.0, 8.0);
         let mid = (output[0] + output[1]) * 0.5;
@@ -3121,25 +5556,49 @@ impl UtilsState {
     }
 }
 
-/// Crossover filters for one splitter. Bands are adjacent LR4 sections, so an
-/// empty or bypassed splitter sums back to a magnitude-flat allpass.
+/// Crossover filters for one splitter. Progressive LR4 bands with complementary
+/// all-pass alignment on the low band sum to `A2(z) * A1(z)` (exact unity magnitude).
 #[derive(Debug, Clone, Copy, Default)]
 struct CrossoverState {
     low: [[BiquadState; 2]; 2],
+    low_ap: [BiquadState; 2],
     high: [[BiquadState; 2]; 2],
     mid_hp: [[BiquadState; 2]; 2],
     mid_lp: [[BiquadState; 2]; 2],
+    cached_freq1: f64,
+    cached_freq2: f64,
+    cached_sr: f64,
+    low1_coeffs: [BiquadCoefficients; 2],
+    high1_coeffs: [BiquadCoefficients; 2],
+    low2_coeffs: [BiquadCoefficients; 2],
+    high2_coeffs: [BiquadCoefficients; 2],
+    low_ap_coeff: BiquadCoefficients,
 }
 
 impl CrossoverState {
+    fn refresh(&mut self, freq1: f64, freq2: f64, sr: f64) {
+        if self.cached_sr == sr && self.cached_freq1 == freq1 && self.cached_freq2 == freq2 {
+            return;
+        }
+        self.cached_sr = sr;
+        self.cached_freq1 = freq1;
+        self.cached_freq2 = freq2;
+        self.low1_coeffs = lr4_low_pass(freq1, sr);
+        self.high1_coeffs = lr4_high_pass(freq1, sr);
+        if freq2 > 0.0 {
+            self.low2_coeffs = lr4_low_pass(freq2, sr);
+            self.high2_coeffs = lr4_high_pass(freq2, sr);
+            self.low_ap_coeff = allpass_lr4(freq2, sr);
+        }
+    }
+
     fn split_2(&mut self, left: f64, right: f64, freq: f64, sr: f64) -> ([f64; 2], [f64; 2]) {
-        let low = lr4_low_pass(freq, sr);
-        let high = lr4_high_pass(freq, sr);
+        self.refresh(freq, 0.0, sr);
         let mut lows = [0.0; 2];
         let mut highs = [0.0; 2];
         for (channel, input) in [left, right].into_iter().enumerate() {
-            lows[channel] = run_biquads(&mut self.low[channel], &low, input);
-            highs[channel] = run_biquads(&mut self.high[channel], &high, input);
+            lows[channel] = run_biquads(&mut self.low[channel], &self.low1_coeffs, input);
+            highs[channel] = run_biquads(&mut self.high[channel], &self.high1_coeffs, input);
         }
         (lows, highs)
     }
@@ -3152,29 +5611,36 @@ impl CrossoverState {
         freq2: f64,
         sr: f64,
     ) -> ([f64; 2], [f64; 2], [f64; 2]) {
-        let high1 = lr4_high_pass(freq1, sr);
-        let low1 = lr4_low_pass(freq1, sr);
-        let high2 = lr4_high_pass(freq2, sr);
-        let low2 = lr4_low_pass(freq2, sr);
+        self.refresh(freq1, freq2, sr);
         let mut lows = [0.0; 2];
         let mut mids = [0.0; 2];
         let mut highs = [0.0; 2];
         for (channel, input) in [left, right].into_iter().enumerate() {
-            lows[channel] = run_biquads(&mut self.low[channel], &low1, input);
-            let mut mid = run_biquads(&mut self.mid_hp[channel], &high1, input);
-            mid = run_biquads(&mut self.mid_lp[channel], &low2, mid);
-            mids[channel] = mid;
-            highs[channel] = run_biquads(&mut self.high[channel], &high2, input);
+            // Progressive LR4 split with complementary all-pass A2 on the low band:
+            // A2*L1 + (L2 + H2)*H1 = A2*(L1 + H1) = A2*A1 => |H_sum| == 1 everywhere.
+            let low_raw = run_biquads(&mut self.low[channel], &self.low1_coeffs, input);
+            lows[channel] = self.low_ap[channel].process(&self.low_ap_coeff, low_raw);
+            let upper = run_biquads(&mut self.mid_hp[channel], &self.high1_coeffs, input);
+            mids[channel] = run_biquads(&mut self.mid_lp[channel], &self.low2_coeffs, upper);
+            highs[channel] = run_biquads(&mut self.high[channel], &self.high2_coeffs, upper);
         }
         (lows, mids, highs)
     }
 }
 
-/// Feedback delay shared by the Bode instances (two preallocated slots).
+/// Feedback delay and Schroeder blur diffuser owned per Bode instance.
 struct BodeDelay {
     left: Box<[f64]>,
     right: Box<[f64]>,
     write: usize,
+    blur_l: [Box<[f64]>; 2],
+    blur_r: [Box<[f64]>; 2],
+    blur_pos_l: [usize; 2],
+    blur_pos_r: [usize; 2],
+    dc_left: DcBlocker,
+    dc_right: DcBlocker,
+    cached_sr: f64,
+    dc_pole: f64,
 }
 
 impl BodeDelay {
@@ -3182,6 +5648,13 @@ impl BodeDelay {
         self.left.fill(0.0);
         self.right.fill(0.0);
         self.write = 0;
+        for buf in self.blur_l.iter_mut().chain(self.blur_r.iter_mut()) {
+            buf.fill(0.0);
+        }
+        self.blur_pos_l = [0; 2];
+        self.blur_pos_r = [0; 2];
+        self.dc_left = DcBlocker::default();
+        self.dc_right = DcBlocker::default();
     }
 
     fn new() -> Self {
@@ -3189,19 +5662,62 @@ impl BodeDelay {
             left: vec![0.0; MAX_DELAY_SAMPLES].into_boxed_slice(),
             right: vec![0.0; MAX_DELAY_SAMPLES].into_boxed_slice(),
             write: 0,
+            blur_l: std::array::from_fn(|s| vec![0.0; BODE_BLUR_CAP[s]].into_boxed_slice()),
+            blur_r: std::array::from_fn(|s| vec![0.0; BODE_BLUR_CAP[s]].into_boxed_slice()),
+            blur_pos_l: [0; 2],
+            blur_pos_r: [0; 2],
+            dc_left: DcBlocker::default(),
+            dc_right: DcBlocker::default(),
+            cached_sr: 0.0,
+            dc_pole: 0.0,
         }
     }
 
     fn read(&self, delay: f64, sr: f64) -> (f64, f64) {
-        let len = self.left.len();
-        let samples = Self::delay_frames(delay, sr);
-        let read = (self.write + len - samples) % len;
-        (self.left[read], self.right[read])
+        let max_delay = (self.left.len() - 3) as f64;
+        let samples = (delay.clamp(0.0, MAX_DELAY_SECONDS) * sr).clamp(2.0, max_delay);
+        (
+            hermite_read(&self.left, self.write, samples),
+            hermite_read(&self.right, self.write, samples),
+        )
     }
 
     fn delay_frames(delay: f64, sr: f64) -> usize {
         ((delay.clamp(0.0, MAX_DELAY_SECONDS) * sr).round() as usize)
-            .clamp(1, MAX_DELAY_SAMPLES - 2)
+            .clamp(2, MAX_DELAY_SAMPLES - 3)
+    }
+
+    fn diffuse_feedback(&mut self, left: f64, right: f64, blur: f64, sr: f64) -> (f64, f64) {
+        if self.cached_sr != sr {
+            self.cached_sr = sr;
+            self.dc_pole = (-TAU * 10.0 / sr.max(8_000.0)).exp();
+        }
+        let mut l = self.dc_left.process_with_pole(left, self.dc_pole);
+        let mut r = self.dc_right.process_with_pole(right, self.dc_pole);
+        if blur > 0.0 {
+            let g = 0.7 * blur.clamp(0.0, 1.0);
+            let scale = (sr / 48_000.0).clamp(0.25, 2.0);
+            for stage in 0..2 {
+                let len_l = ((BODE_BLUR_L_48K[stage] as f64 * scale).round() as usize)
+                    .clamp(8, BODE_BLUR_CAP[stage]);
+                let pos_l = self.blur_pos_l[stage] % len_l;
+                let dl = self.blur_l[stage][pos_l];
+                let sl = l + g * dl;
+                self.blur_l[stage][pos_l] = sl;
+                l = -g * sl + dl;
+                self.blur_pos_l[stage] = if pos_l + 1 == len_l { 0 } else { pos_l + 1 };
+
+                let len_r = ((BODE_BLUR_R_48K[stage] as f64 * scale).round() as usize)
+                    .clamp(8, BODE_BLUR_CAP[stage]);
+                let pos_r = self.blur_pos_r[stage] % len_r;
+                let dr = self.blur_r[stage][pos_r];
+                let sr_in = r + g * dr;
+                self.blur_r[stage][pos_r] = sr_in;
+                r = -g * sr_in + dr;
+                self.blur_pos_r[stage] = if pos_r + 1 == len_r { 0 } else { pos_r + 1 };
+            }
+        }
+        (l, r)
     }
 
     fn write(&mut self, left: f64, right: f64) {
@@ -3217,6 +5733,8 @@ struct BodeState {
     dry: [[f64; 2]; QUADRATURE_LATENCY],
     dry_write: usize,
     phase: f64,
+    delay_smooth: ParamSmoother,
+    mix_smooth: LinearSmoother,
 }
 
 impl BodeState {
@@ -3225,6 +5743,8 @@ impl BodeState {
         self.dry.fill([0.0; 2]);
         self.dry_write = 0;
         self.phase = 0.0;
+        self.delay_smooth.reset();
+        self.mix_smooth.reset();
     }
 
     fn process(
@@ -3238,10 +5758,17 @@ impl BodeState {
         let shift =
             (values[BODE_SHIFT] / 100.0).clamp(-1.0, 1.0) * values[BODE_RANGE].clamp(0.0, 5_000.0);
         let feedback = values[BODE_FEEDBACK].clamp(0.0, 0.95);
-        let delay_time = values[BODE_DELAY].clamp(0.0, MAX_DELAY_SECONDS);
+        let delay_time = self.delay_smooth.next(
+            values[BODE_DELAY].clamp(0.0, MAX_DELAY_SECONDS),
+            SMOOTH_DELAY_S,
+            sr,
+        );
+        let blur = values[BODE_BLUR].clamp(0.0, 1.0);
         let output_mix = (values[BODE_OUTPUT_MIX] / 100.0).clamp(-1.0, 1.0);
         let output_width = (values[BODE_OUTPUT_WIDTH] / 100.0).clamp(0.0, 2.0);
-        let mix = values[BODE_MIX].clamp(0.0, 1.0);
+        let mix = self
+            .mix_smooth
+            .next(values[BODE_MIX].clamp(0.0, 1.0), SMOOTH_GAIN_S, sr);
         self.phase = (self.phase + TAU * shift / sr).rem_euclid(TAU);
 
         let (mut input_left, mut input_right) = (left, right);
@@ -3250,9 +5777,16 @@ impl BodeState {
             input_left = mono;
             input_right = mono;
         }
-        let (delayed_left, delayed_right) = delay.read(delay_time, sr);
-        let fed_left = input_left + feedback * delayed_left;
-        let fed_right = input_right + feedback * delayed_right;
+        let (fed_left, fed_right) = if feedback > 0.0 {
+            let (raw_l, raw_r) = delay.read(delay_time, sr);
+            let (delayed_left, delayed_right) = delay.diffuse_feedback(raw_l, raw_r, blur, sr);
+            (
+                feedback_guard(input_left + feedback * delayed_left),
+                feedback_guard(input_right + feedback * delayed_right),
+            )
+        } else {
+            (input_left, input_right)
+        };
         let (sine, cosine) = self.phase.sin_cos();
         // Combining the two sidebands at their midpoint yields ring modulation.
         let [[mut down_left, mut up_left], [mut down_right, mut up_right]] = self
@@ -3468,6 +6002,7 @@ fn module_timing(module: &FxModule, sr: f64, mode: TimingMode) -> FxTiming {
     let capacity = matches!(mode, TimingMode::Capacity);
     let values = &module.values;
     let latency = match module.fx_type {
+        SynthFxType::Drive => DRIVE_LATENCY,
         SynthFxType::Delay => delay_latency_samples(sr),
         SynthFxType::Distortion => DISTORTION_LATENCY,
         SynthFxType::Compressor if capacity || prepared_value(module, "limiter") >= 0.5 => {
@@ -3487,34 +6022,51 @@ fn module_timing(module: &FxModule, sr: f64, mode: TimingMode) -> FxTiming {
     } else {
         match module.fx_type {
             SynthFxType::Delay if values[3] > 0.0 => {
-                let tap = delay_time_samples(values[0], sr).ceil() as usize;
+                let [left, right] = module.delay_samples(sr);
+                let period = if module.delay_ping_pong() {
+                    left.ceil() + right.ceil()
+                } else {
+                    left.max(right).ceil()
+                } as usize;
                 let feedback = values[1].clamp(0.0, 1.0);
                 if feedback == 1.0 {
                     (TAIL_CAP_SECONDS * sr).ceil() as usize
                 } else {
-                    tap + (tap + latency) * decay_repeats(feedback)
+                    period * (1 + decay_repeats(feedback))
                 }
             }
-            SynthFxType::Reverb if values[4] > 0.0 => {
-                (reverb_tail_seconds(values[0], values[2]) * sr).ceil() as usize
-            }
+            SynthFxType::Reverb if values[4] > 0.0 => (reverb_tail_seconds(
+                values[0],
+                module.reverb_predelay_seconds(),
+                values[REVERB_FEEDBACK_SLOT],
+            ) * sr)
+                .ceil() as usize,
             SynthFxType::Chorus if values[3] > 0.0 => (0.08 * sr).ceil() as usize,
             SynthFxType::Flanger if values[3] > 0.0 => {
                 let depth = values[1].clamp(0.0, 1.0);
                 let tap = ((0.0005 + depth * 0.0045) * sr).ceil() as usize;
-                tap * (1 + decay_repeats(values[2].clamp(0.0, 0.85)))
+                tap * (1 + decay_repeats(values[2].abs().clamp(0.0, 0.95)))
             }
-            SynthFxType::HyperD if values[4] > 0.0 => (0.15 * sr).ceil() as usize,
+            SynthFxType::HyperD if values[4] > 0.0 || values[HYPERD_DIM_WET_SLOT] > 0.0 => {
+                (0.15 * sr).ceil() as usize
+            }
             SynthFxType::Conv if values[4] > 0.0 => {
                 let damping = values[1].clamp(0.0, 1.0);
-                let filter = if damping > 0.0 {
-                    let pole = 1.0 - conv_damping_coefficient(damping, sr);
-                    (1e-6_f64.ln() / pole.ln()).ceil() as usize
+                let damping_pole = if damping > 0.0 {
+                    1.0 - conv_damping_coefficient(damping, sr)
                 } else {
-                    0
+                    0.0
                 };
+                let tone_pole = conv_tone_coefficients(values[7], sr).1;
+                let filter = [damping_pole, tone_pole]
+                    .into_iter()
+                    .map(|pole| (1e-6_f64.ln() / pole.ln()).ceil() as usize)
+                    .sum::<usize>();
                 conv_predelay_frames(values[2], sr)
-                    + conv_ir_frames(conv_preset_for_size(values[0]), sr)
+                    + module.impulse_timing.map_or_else(
+                        || conv_ir_frames(conv_preset_for_size(values[0]), sr),
+                        |impulse| impulse.frames_at(sr),
+                    )
                     - 1
                     + filter
             }
@@ -3549,11 +6101,21 @@ fn affects_rack_timing(name: &str) -> bool {
             | "phase_mode"
             | "mix"
             | "time"
+            | "quarters"
+            | "time_right"
+            | "quarters_right"
+            | "time_scale"
+            | "time_scale_right"
+            | "ping_pong"
+            | "link"
             | "feedback"
             | "size"
             | "predelay"
+            | "predelay_quarters"
+            | "dim_wet"
             | "depth"
             | "damp"
+            | "tone"
             | "delay"
     )
 }
@@ -3611,8 +6173,11 @@ pub struct SynthFxChain {
     timing: RackTiming,
     branch_delays: [[BranchDelay; MAX_FX_BRANCHES]; MAX_SYNTH_FX],
     timing_dirty: bool,
-    drives: [DriveState; MAX_SYNTH_FX],
-    distortions: [DistortionState; MAX_SYNTH_FX],
+    direct_delay: BranchDelay,
+    direct_enabled: bool,
+    level_out_smoothers: [LinearSmoother; MAX_SYNTH_FX],
+    drives: [Option<Box<DriveState>>; MAX_SYNTH_FX],
+    distortions: [Option<Box<DistortionState>>; MAX_SYNTH_FX],
     compressors: [CompressorState; MAX_SYNTH_FX],
     equalizers: [EqState; MAX_SYNTH_FX],
     phasers: [PhaserState; MAX_SYNTH_FX],
@@ -3620,7 +6185,7 @@ pub struct SynthFxChain {
     utils: [UtilsState; MAX_SYNTH_FX],
     crossovers: [CrossoverState; MAX_SYNTH_FX],
     bodes: [BodeState; MAX_SYNTH_FX],
-    hyperds: [HyperDState; MAX_SYNTH_FX],
+    hyperds: [Option<Box<HyperDState>>; MAX_SYNTH_FX],
     multibands: [MultibandState; MAX_SYNTH_FX],
     delays: Vec<DelayState>,
     reverbs: Vec<ReverbState>,
@@ -3631,6 +6196,7 @@ pub struct SynthFxChain {
     input_silence: u64,
     tail_samples: u64,
     sample_rate: f64,
+    tempo: f64,
 }
 
 impl Default for SynthFxChain {
@@ -3648,43 +6214,56 @@ impl SynthFxChain {
             timing: RackTiming::default(),
             branch_delays: std::array::from_fn(|_| std::array::from_fn(|_| BranchDelay::default())),
             timing_dirty: false,
-            drives: [DriveState::default(); MAX_SYNTH_FX],
-            distortions: std::array::from_fn(|_| DistortionState::new()),
+            direct_delay: BranchDelay::default(),
+            direct_enabled: false,
+            level_out_smoothers: [LinearSmoother::default(); MAX_SYNTH_FX],
+            drives: [const { None }; MAX_SYNTH_FX],
+            distortions: [const { None }; MAX_SYNTH_FX],
             compressors: std::array::from_fn(|_| CompressorState::default()),
             equalizers: [EqState::default(); MAX_SYNTH_FX],
             phasers: [PhaserState::default(); MAX_SYNTH_FX],
-            filters: [FilterState::default(); MAX_SYNTH_FX],
+            filters: std::array::from_fn(|_| FilterState::default()),
             utils: [UtilsState::default(); MAX_SYNTH_FX],
             crossovers: [CrossoverState::default(); MAX_SYNTH_FX],
             bodes: std::array::from_fn(|_| BodeState::default()),
-            hyperds: std::array::from_fn(|_| HyperDState::new()),
+            hyperds: [const { None }; MAX_SYNTH_FX],
             multibands: std::array::from_fn(|_| MultibandState::default()),
-            delays: (0..INITIAL_TIME_INSTANCES)
-                .map(|_| DelayState::new())
-                .collect(),
-            reverbs: (0..INITIAL_TIME_INSTANCES)
-                .map(|_| ReverbState::new())
-                .collect(),
-            choruses: (0..INITIAL_TIME_INSTANCES)
-                .map(|_| ChorusState::new())
-                .collect(),
-            flangers: (0..INITIAL_TIME_INSTANCES)
-                .map(|_| FlangerState::new())
-                .collect(),
-            bode_delays: (0..INITIAL_TIME_INSTANCES)
-                .map(|_| BodeDelay::new())
-                .collect(),
-            convolutions: (0..INITIAL_TIME_INSTANCES)
-                .map(|_| ConvState::new())
-                .collect(),
+            delays: Vec::new(),
+            reverbs: Vec::new(),
+            choruses: Vec::new(),
+            flangers: Vec::new(),
+            bode_delays: Vec::new(),
+            convolutions: Vec::new(),
             input_silence: u64::MAX,
             tail_samples: 0,
             sample_rate: 48_000.0,
+            tempo: DEFAULT_DELAY_TEMPO,
         }
     }
 
     pub fn is_active(&self) -> bool {
         self.count > 0
+    }
+
+    /// Update tempo-synced delay taps and their tail bounds without rebuilding
+    /// or clearing the rack. Free-time effects retain their stored durations.
+    pub fn set_tempo(&mut self, tempo: f64) {
+        if self.tempo == tempo || !oc_dsp::schema::PROJECT_TEMPO_BPM.contains(&tempo) {
+            return;
+        }
+        self.tempo = tempo;
+        let mut timed = false;
+        for module in &mut self.modules[..self.count] {
+            module.seconds_per_quarter = 60.0 / tempo;
+            timed |= (module.fx_type == SynthFxType::Delay
+                && (module.values[DELAY_QUARTERS_SLOT] > 0.0
+                    || module.values[DELAY_RIGHT_QUARTERS_SLOT] > 0.0))
+                || (module.fx_type == SynthFxType::Reverb
+                    && module.values[REVERB_PREDELAY_QUARTERS_SLOT] > 0.0);
+        }
+        if timed {
+            self.refresh_timing();
+        }
     }
 
     pub fn tail_active(&self) -> bool {
@@ -3708,12 +6287,17 @@ impl SynthFxChain {
     /// is cleared in place; this operation performs no allocation or I/O.
     pub fn reset(&mut self) {
         self.reset_modulation();
-        self.drives.fill(DriveState::default());
+        self.level_out_smoothers.fill(LinearSmoother::default());
+        for state in self.drives.iter_mut().flatten() {
+            state.reset();
+        }
         self.phasers.fill(PhaserState::default());
-        self.filters.fill(FilterState::default());
+        for state in &mut self.filters {
+            state.reset();
+        }
         self.utils.fill(UtilsState::default());
         self.crossovers.fill(CrossoverState::default());
-        for state in &mut self.distortions {
+        for state in self.distortions.iter_mut().flatten() {
             state.reset();
         }
         for state in &mut self.equalizers {
@@ -3739,7 +6323,7 @@ impl SynthFxChain {
         for state in &mut self.bodes {
             state.reset();
         }
-        for state in &mut self.hyperds {
+        for state in self.hyperds.iter_mut().flatten() {
             state.reset();
         }
         for state in &mut self.delays {
@@ -3763,6 +6347,7 @@ impl SynthFxChain {
         for delay in self.branch_delays.iter_mut().flatten() {
             delay.reset();
         }
+        self.direct_delay.reset();
         self.input_silence = u64::MAX;
         self.refresh_timing();
     }
@@ -3778,14 +6363,16 @@ impl SynthFxChain {
         Some(module.values[slot])
     }
 
-    /// Update one live parameter without touching its base value. The module
-    /// palette is fixed, so this never grows a vector on the audio thread.
+    /// Update one live parameter without touching its base value. Structural
+    /// parameters (convolution IR size, crossover geometry, router counts,
+    /// import range flags) are rejected so audio-thread modulation never
+    /// triggers allocations or IR rebuilds.
     pub fn set_module_param(&mut self, index: usize, name: &str, value: f64) {
         if !value.is_finite() || index >= self.count {
             return;
         }
         let module = &mut self.modules[index];
-        let Some(slot) = fx_param_slot(module.fx_type, name) else {
+        let Some(LiveFxParameter::Scalar(slot)) = live_fx_parameter(module.fx_type, name) else {
             return;
         };
         if module.values[slot] != value && affects_rack_timing(name) {
@@ -3870,11 +6457,33 @@ impl SynthFxChain {
                     None => 0,
                 };
                 if self.modules[index].fx_type != module.fx_type {
-                    self.hyperds[index].reset();
+                    if let Some(drive) = self.drives[index].as_mut() {
+                        drive.reset();
+                    }
+                    if let Some(hyperd) = self.hyperds[index].as_mut() {
+                        hyperd.reset();
+                    }
+                    if let Some(distortion) = self.distortions[index].as_mut() {
+                        distortion.reset();
+                    }
                     self.multibands[index].compressor = None;
                     self.compressors[index].compander = None;
                 }
+                match module.fx_type {
+                    SynthFxType::Drive => {
+                        self.drives[index].get_or_insert_with(|| Box::new(DriveState::new()));
+                    }
+                    SynthFxType::Distortion => {
+                        self.distortions[index]
+                            .get_or_insert_with(|| Box::new(DistortionState::new()));
+                    }
+                    SynthFxType::HyperD => {
+                        self.hyperds[index].get_or_insert_with(|| Box::new(HyperDState::new()));
+                    }
+                    _ => {}
+                }
                 self.modules[index] = FxModule::from_patch(module, time_slot);
+                self.modules[index].seconds_per_quarter = 60.0 / self.tempo;
             } else {
                 self.modules[index] = FxModule::default();
             }
@@ -3893,11 +6502,21 @@ impl SynthFxChain {
             .resize_with(time_counts[4].max(self.bode_delays.len()), BodeDelay::new);
         self.convolutions
             .resize_with(time_counts[5].max(self.convolutions.len()), ConvState::new);
+        for (index, module) in fx.iter().take(count).enumerate() {
+            if module.fx_type == SynthFxType::Conv {
+                self.convolutions[self.modules[index].time_slot]
+                    .set_impulse(module.impulse.as_ref());
+            }
+        }
+        for convolution in &mut self.convolutions[time_counts[5]..] {
+            convolution.set_impulse(None);
+        }
         self.count = count;
         let layout = RackLayout::new(&self.modules[..count]);
         let topology_changed = topology_changed || self.layout != layout;
         self.layout = layout;
         self.prepare_branch_delays();
+        self.prepare_filters();
         self.prepare_convolutions();
         self.prepare_multibands();
         self.prepare_compressors();
@@ -3906,6 +6525,19 @@ impl SynthFxChain {
             self.reset();
         } else {
             self.refresh_timing();
+        }
+    }
+
+    /// Allocate comb delay lines on the control plane only for rack filter
+    /// slots configured in a comb mode (modes 16..=19).
+    fn prepare_filters(&mut self) {
+        for index in 0..self.count {
+            let module = self.modules[index];
+            if module.fx_type == SynthFxType::Filter
+                && matches!(module.values[2].round() as i32, 16..=19)
+            {
+                self.filters[index].prepare_comb();
+            }
         }
     }
 
@@ -3933,7 +6565,8 @@ impl SynthFxChain {
             let module = self.modules[index];
             if module.fx_type == SynthFxType::Conv {
                 let preset = conv_preset_for_size(module.values[0]);
-                self.convolutions[module.time_slot].prepare(sr, preset);
+                let decay = module.values[CONV_DECAY_SLOT];
+                self.convolutions[module.time_slot].prepare(sr, preset, decay);
             }
         }
     }
@@ -3979,6 +6612,15 @@ impl SynthFxChain {
         }
     }
 
+    /// Reserve latency alignment for a direct path at configuration time.
+    pub fn prepare_direct_output(&mut self, enabled: bool) {
+        self.direct_enabled = enabled;
+        self.direct_delay.reset();
+        if enabled {
+            self.prepare_branch_delays();
+        }
+    }
+
     fn prepare_branch_delays(&mut self) {
         // Export supports up to 192 kHz. Larger negotiated rates are prepared
         // at their actual rate on the same control-plane path.
@@ -3986,6 +6628,9 @@ impl SynthFxChain {
         let capacity = self
             .layout
             .measure(&self.modules[..self.count], sr, TimingMode::Capacity);
+        if self.direct_enabled {
+            self.direct_delay.prepare(capacity.total.latency);
+        }
         for (delay, branch) in self
             .branch_delays
             .iter_mut()
@@ -4013,6 +6658,9 @@ impl SynthFxChain {
                 delay.reset();
             }
         }
+        if timing.total.latency != self.timing.total.latency {
+            self.direct_delay.reset();
+        }
         self.tail_samples = timing.total.bounded_duration(self.sample_rate) as u64;
         self.timing = timing;
         self.timing_dirty = false;
@@ -4021,6 +6669,7 @@ impl SynthFxChain {
     /// Prepare the rack for the output rate before publishing a live instrument.
     pub fn prepare_live(&mut self, sample_rate: f64) {
         self.prepare_sample_rate(sample_rate);
+        self.prepare_filters();
         self.prepare_branch_delays();
         self.prepare_time_effects(false);
     }
@@ -4037,27 +6686,197 @@ impl SynthFxChain {
         }
     }
 
+    /// Real-time sample-rate update: updates prepared processors in place with
+    /// zero heap allocations, never constructing missing boxes or regenerating IRs.
+    fn update_sample_rate_rt(&mut self, sample_rate: f64) {
+        let sr = sample_rate.max(8_000.0);
+        if (self.sample_rate - sr).abs() <= 0.5 {
+            return;
+        }
+        self.sample_rate = sr;
+        let rate = sr.round() as u32;
+        for index in 0..self.count {
+            let module = self.modules[index];
+            match module.fx_type {
+                SynthFxType::Reverb => self.reverbs[module.time_slot].prepare(sr),
+                SynthFxType::Delay => self.delays[module.time_slot].set_sample_rate_rt(sr),
+                SynthFxType::Compressor => self.compressors[index].set_sample_rate_rt(rate),
+                SynthFxType::Multiband => self.multibands[index].set_sample_rate_rt(rate),
+                _ => {}
+            }
+        }
+        self.refresh_timing();
+    }
+
     /// Process one stereo sample. Returns the input untouched when the chain is
     /// empty so a patch without FX is bit-identical to the pre-rack engine.
     pub fn process(&mut self, left: f64, right: f64, sample_rate: f64) -> [f64; 2] {
-        if self.count == 0 {
-            return [left, right];
+        self.process_frame([left, right], None, [0.0; 2], sample_rate)
+    }
+
+    /// Feed independent stereo signals into the first parallel rack's send branches.
+    pub fn process_with_sends(
+        &mut self,
+        main: [f64; 2],
+        sends: [[f64; 2]; 2],
+        direct: [f64; 2],
+        sample_rate: f64,
+    ) -> [f64; 2] {
+        self.process_frame(main, Some(sends), direct, sample_rate)
+    }
+
+    /// Process a stereo block in place without heap allocation. Sub-blocks up
+    /// to [`FX_BLOCK_SIZE`] keep each effect's state hot in cache and batch
+    /// linear-phase multiband crossovers.
+    pub fn process_block(&mut self, frames: &mut [[f64; 2]], sample_rate: f64) {
+        if frames.is_empty() || self.count == 0 {
+            return;
         }
         let sr = sample_rate.max(8_000.0);
-        self.prepare_sample_rate(sr);
+        self.update_sample_rate_rt(sr);
         if self.timing_dirty {
             self.refresh_timing();
         }
-        if left != 0.0 || right != 0.0 {
+        for chunk in frames.chunks_mut(FX_BLOCK_SIZE) {
+            for frame in chunk.iter_mut() {
+                *frame = sanitize_frame(*frame);
+                if *frame != [0.0; 2] {
+                    self.input_silence = 0;
+                } else {
+                    self.input_silence = self.input_silence.saturating_add(1);
+                }
+            }
+            self.process_range_block(0, self.count, chunk, sr, 0);
+        }
+    }
+
+    /// Process a stereo block with parallel send buses and direct-out bypass.
+    pub fn process_block_with_sends(
+        &mut self,
+        main: &mut [[f64; 2]],
+        sends: &[[[f64; 2]; 2]],
+        direct: &[[f64; 2]],
+        sample_rate: f64,
+    ) {
+        debug_assert_eq!(main.len(), sends.len());
+        debug_assert_eq!(main.len(), direct.len());
+        if main.is_empty() {
+            return;
+        }
+        if self.count == 0 {
+            if self.direct_enabled {
+                for (m, d) in main.iter_mut().zip(direct) {
+                    m[0] += d[0];
+                    m[1] += d[1];
+                }
+            }
+            return;
+        }
+        let sr = sample_rate.max(8_000.0);
+        self.update_sample_rate_rt(sr);
+        if self.timing_dirty {
+            self.refresh_timing();
+        }
+        let mut offset = 0;
+        while offset < main.len() {
+            let len = (main.len() - offset).min(FX_BLOCK_SIZE);
+            let main_chunk = &mut main[offset..offset + len];
+            let sends_chunk = &sends[offset..offset + len];
+            let direct_chunk = &direct[offset..offset + len];
+            for i in 0..len {
+                main_chunk[i] = sanitize_frame(main_chunk[i]);
+                let s0 = sanitize_frame(sends_chunk[i][0]);
+                let s1 = sanitize_frame(sends_chunk[i][1]);
+                let d = sanitize_frame(direct_chunk[i]);
+                if main_chunk[i] != [0.0; 2] || d != [0.0; 2] || s0 != [0.0; 2] || s1 != [0.0; 2] {
+                    self.input_silence = 0;
+                } else {
+                    self.input_silence = self.input_silence.saturating_add(1);
+                }
+            }
+            let start = if self.modules[0].fx_type == SynthFxType::ParallelRack {
+                if self.modules[0].enabled {
+                    let mut branch_inputs = [[[0.0; 2]; FX_BLOCK_SIZE]; PARALLEL_BRANCHES];
+                    for i in 0..len {
+                        branch_inputs[0][i] = main_chunk[i];
+                        branch_inputs[1][i] = sanitize_frame(sends_chunk[i][0]);
+                        branch_inputs[2][i] = sanitize_frame(sends_chunk[i][1]);
+                    }
+                    self.process_parallel_block(0, &mut branch_inputs, main_chunk, sr, 0);
+                }
+                self.layout.0[0].end
+            } else {
+                0
+            };
+            self.process_range_block(start, self.count, main_chunk, sr, 0);
+            if self.direct_enabled {
+                let delay = self.timing.total.latency;
+                for (m, &d) in main_chunk.iter_mut().zip(direct_chunk) {
+                    let d = sanitize_frame(d);
+                    let delayed = self.direct_delay.process((d[0], d[1]), delay);
+                    m[0] += delayed.0;
+                    m[1] += delayed.1;
+                }
+            }
+            offset += len;
+        }
+    }
+
+    fn process_frame(
+        &mut self,
+        main: [f64; 2],
+        sends: Option<[[f64; 2]; 2]>,
+        direct: [f64; 2],
+        sample_rate: f64,
+    ) -> [f64; 2] {
+        if self.count == 0 {
+            return if self.direct_enabled {
+                [main[0] + direct[0], main[1] + direct[1]]
+            } else {
+                main
+            };
+        }
+        let sr = sample_rate.max(8_000.0);
+        self.update_sample_rate_rt(sr);
+        if self.timing_dirty {
+            self.refresh_timing();
+        }
+        let main = sanitize_frame(main);
+        let direct = sanitize_frame(direct);
+        let sends = sends.map(|[s0, s1]| [sanitize_frame(s0), sanitize_frame(s1)]);
+        if main != [0.0; 2]
+            || direct != [0.0; 2]
+            || sends.is_some_and(|sends| sends != [[0.0; 2]; 2])
+        {
             self.input_silence = 0;
         } else {
             self.input_silence = self.input_silence.saturating_add(1);
         }
-        let (left, right) = self.process_range(0, self.count, left, right, sr);
-        [left, right]
+        let (start, left, right) = if let Some([send1, send2]) = sends
+            && self.modules[0].fx_type == SynthFxType::ParallelRack
+        {
+            let (left, right) = if self.modules[0].enabled {
+                self.process_parallel(0, [main, send1, send2], sr)
+            } else {
+                (main[0], main[1])
+            };
+            (self.layout.0[0].end, left, right)
+        } else {
+            (0, main[0], main[1])
+        };
+        let (left, right) = self.process_range(start, self.count, left, right, sr);
+        if self.direct_enabled {
+            let direct = self
+                .direct_delay
+                .process((direct[0], direct[1]), self.timing.total.latency);
+            [left + direct.0, right + direct.1]
+        } else {
+            [left, right]
+        }
     }
 
-    fn level_out(module: &FxModule) -> f64 {
+    #[inline]
+    fn raw_level_out(module: &FxModule) -> f64 {
         if module.level_out_slot < MAX_FX_VALUE_SLOTS {
             module.values[module.level_out_slot]
         } else {
@@ -4065,44 +6884,395 @@ impl SynthFxChain {
         }
     }
 
-    /// Run one non-splitter module, including its post-mix output trim.
+    #[inline]
+    fn smoothed_level_out(&mut self, index: usize, sr: f64) -> f64 {
+        let target = Self::raw_level_out(&self.modules[index]);
+        self.level_out_smoothers[index].next(target, SMOOTH_GAIN_S, sr)
+    }
+
+    fn apply_level_out_block(&mut self, index: usize, block: &mut [[f64; 2]], sr: f64) {
+        let target = Self::raw_level_out(&self.modules[index]);
+        let smoother = &mut self.level_out_smoothers[index];
+        if !smoother.initialized {
+            let g = smoother.next(target, SMOOTH_GAIN_S, sr);
+            if g != 1.0 {
+                for frame in block.iter_mut() {
+                    frame[0] *= g;
+                    frame[1] *= g;
+                }
+            }
+            return;
+        }
+        if smoother.is_settled(target) {
+            if target != 1.0 {
+                for frame in block.iter_mut() {
+                    frame[0] *= target;
+                    frame[1] *= target;
+                }
+            }
+            return;
+        }
+        for frame in block.iter_mut() {
+            let g = smoother.next(target, SMOOTH_GAIN_S, sr);
+            frame[0] *= g;
+            frame[1] *= g;
+        }
+    }
+
+    /// Run one non-splitter module by disjoint field borrows (avoiding per-sample
+    /// copies of `FxModule`), including its post-mix output trim.
     fn process_module(&mut self, index: usize, left: f64, right: f64, sr: f64) -> (f64, f64) {
-        let module = self.modules[index];
+        let module = &self.modules[index];
         let values = &module.values;
+        let time_slot = module.time_slot;
         let (next_left, next_right) = match module.fx_type {
-            SynthFxType::Drive => self.drives[index].process(left, right, values, sr),
-            SynthFxType::Distortion => self.distortions[index].process(left, right, values, sr),
+            SynthFxType::Drive => match self.drives[index].as_mut() {
+                Some(state) => state.process(left, right, values, sr),
+                None => (left, right),
+            },
+            SynthFxType::Distortion => match self.distortions[index].as_mut() {
+                Some(state) => state.process(left, right, values, sr),
+                None => (left, right),
+            },
             SynthFxType::Compressor => self.compressors[index].process(left, right, values),
             SynthFxType::Eq3 => self.equalizers[index].process(left, right, values, sr),
             SynthFxType::Phaser => self.phasers[index].process(left, right, values, sr),
-            SynthFxType::Filter => self.filters[index].process(left, right, values, sr),
+            SynthFxType::Filter => self.filters[index].process(left, right, values, sr, module),
             SynthFxType::Utils => self.utils[index].process(left, right, values, sr),
-            SynthFxType::Delay => self.delays[module.time_slot].process(left, right, values, sr),
-            SynthFxType::Reverb => self.reverbs[module.time_slot].process(left, right, values, sr),
-            SynthFxType::Chorus => self.choruses[module.time_slot].process(left, right, values, sr),
-            SynthFxType::Flanger => {
-                self.flangers[module.time_slot].process(left, right, values, sr)
-            }
-            SynthFxType::HyperD => self.hyperds[index].process(left, right, values, sr),
-            SynthFxType::Conv => {
-                self.convolutions[module.time_slot].process(left, right, values, sr)
-            }
+            SynthFxType::Delay => self.delays[time_slot].process(left, right, module, sr),
+            SynthFxType::Reverb => self.reverbs[time_slot].process(left, right, module, sr),
+            SynthFxType::Chorus => self.choruses[time_slot].process(left, right, values, sr),
+            SynthFxType::Flanger => self.flangers[time_slot].process(left, right, values, sr),
+            SynthFxType::HyperD => match self.hyperds[index].as_mut() {
+                Some(state) => state.process(left, right, values, sr),
+                None => (left, right),
+            },
+            SynthFxType::Conv => self.convolutions[time_slot].process(left, right, values, sr),
             SynthFxType::Multiband => self.multibands[index].process(left, right, values, sr),
-            SynthFxType::Bode => self.bodes[index].process(
-                &mut self.bode_delays[module.time_slot],
-                left,
-                right,
-                values,
-                sr,
-            ),
+            SynthFxType::Bode => {
+                self.bodes[index].process(&mut self.bode_delays[time_slot], left, right, values, sr)
+            }
             // Routers are consumed by `process_range`, never here.
             SynthFxType::Split
             | SynthFxType::Split3
             | SynthFxType::SplitMs
             | SynthFxType::ParallelRack => (left, right),
         };
-        let level_out = Self::level_out(&module);
+        let level_out = self.smoothed_level_out(index, sr);
         (next_left * level_out, next_right * level_out)
+    }
+
+    fn process_module_block(&mut self, index: usize, block: &mut [[f64; 2]], sr: f64) {
+        let module = &self.modules[index];
+        let values = &module.values;
+        let time_slot = module.time_slot;
+        match module.fx_type {
+            SynthFxType::Drive => {
+                if let Some(state) = self.drives[index].as_mut() {
+                    for frame in block.iter_mut() {
+                        let (l, r) = state.process(frame[0], frame[1], values, sr);
+                        frame[0] = l;
+                        frame[1] = r;
+                    }
+                }
+            }
+            SynthFxType::Distortion => {
+                if let Some(state) = self.distortions[index].as_mut() {
+                    for frame in block.iter_mut() {
+                        let (l, r) = state.process(frame[0], frame[1], values, sr);
+                        frame[0] = l;
+                        frame[1] = r;
+                    }
+                }
+            }
+            SynthFxType::Compressor => self.compressors[index].process_block(block, values),
+            SynthFxType::Eq3 => {
+                let eq = &mut self.equalizers[index];
+                for frame in block.iter_mut() {
+                    let (l, r) = eq.process(frame[0], frame[1], values, sr);
+                    frame[0] = l;
+                    frame[1] = r;
+                }
+            }
+            SynthFxType::Phaser => {
+                let phaser = &mut self.phasers[index];
+                for frame in block.iter_mut() {
+                    let (l, r) = phaser.process(frame[0], frame[1], values, sr);
+                    frame[0] = l;
+                    frame[1] = r;
+                }
+            }
+            SynthFxType::Filter => {
+                let filter = &mut self.filters[index];
+                for frame in block.iter_mut() {
+                    let (l, r) = filter.process(frame[0], frame[1], values, sr, module);
+                    frame[0] = l;
+                    frame[1] = r;
+                }
+            }
+            SynthFxType::Utils => {
+                let utils = &mut self.utils[index];
+                for frame in block.iter_mut() {
+                    let (l, r) = utils.process(frame[0], frame[1], values, sr);
+                    frame[0] = l;
+                    frame[1] = r;
+                }
+            }
+            SynthFxType::Delay => {
+                let delay = &mut self.delays[time_slot];
+                for frame in block.iter_mut() {
+                    let (l, r) = delay.process(frame[0], frame[1], module, sr);
+                    frame[0] = l;
+                    frame[1] = r;
+                }
+            }
+            SynthFxType::Reverb => {
+                let reverb = &mut self.reverbs[time_slot];
+                for frame in block.iter_mut() {
+                    let (l, r) = reverb.process(frame[0], frame[1], module, sr);
+                    frame[0] = l;
+                    frame[1] = r;
+                }
+            }
+            SynthFxType::Chorus => {
+                let chorus = &mut self.choruses[time_slot];
+                for frame in block.iter_mut() {
+                    let (l, r) = chorus.process(frame[0], frame[1], values, sr);
+                    frame[0] = l;
+                    frame[1] = r;
+                }
+            }
+            SynthFxType::Flanger => {
+                let flanger = &mut self.flangers[time_slot];
+                for frame in block.iter_mut() {
+                    let (l, r) = flanger.process(frame[0], frame[1], values, sr);
+                    frame[0] = l;
+                    frame[1] = r;
+                }
+            }
+            SynthFxType::HyperD => {
+                if let Some(state) = self.hyperds[index].as_mut() {
+                    for frame in block.iter_mut() {
+                        let (l, r) = state.process(frame[0], frame[1], values, sr);
+                        frame[0] = l;
+                        frame[1] = r;
+                    }
+                }
+            }
+            SynthFxType::Conv => {
+                let conv = &mut self.convolutions[time_slot];
+                for frame in block.iter_mut() {
+                    let (l, r) = conv.process(frame[0], frame[1], values, sr);
+                    frame[0] = l;
+                    frame[1] = r;
+                }
+            }
+            SynthFxType::Multiband => self.multibands[index].process_block(block, values, sr),
+            SynthFxType::Bode => {
+                let bode = &mut self.bodes[index];
+                let delay = &mut self.bode_delays[time_slot];
+                for frame in block.iter_mut() {
+                    let (l, r) = bode.process(delay, frame[0], frame[1], values, sr);
+                    frame[0] = l;
+                    frame[1] = r;
+                }
+            }
+            SynthFxType::Split
+            | SynthFxType::Split3
+            | SynthFxType::SplitMs
+            | SynthFxType::ParallelRack => {}
+        }
+        self.apply_level_out_block(index, block, sr);
+    }
+
+    fn process_range_block(
+        &mut self,
+        start: usize,
+        end: usize,
+        block: &mut [[f64; 2]],
+        sr: f64,
+        depth: usize,
+    ) {
+        if depth >= 8 {
+            for frame in block.iter_mut() {
+                let (l, r) = self.process_range(start, end, frame[0], frame[1], sr);
+                frame[0] = l;
+                frame[1] = r;
+            }
+            return;
+        }
+        let mut index = start;
+        while index < end {
+            let next = self.layout.0[index].end;
+            let module = &self.modules[index];
+            if module.enabled {
+                match module.fx_type {
+                    SynthFxType::Split => self.process_split_block(index, block, sr, depth),
+                    SynthFxType::Split3 => self.process_split3_block(index, block, sr, depth),
+                    SynthFxType::SplitMs => self.process_split_ms_block(index, block, sr, depth),
+                    SynthFxType::ParallelRack => {
+                        let len = block.len();
+                        let mut inputs = [[[0.0; 2]; FX_BLOCK_SIZE]; PARALLEL_BRANCHES];
+                        for branch in &mut inputs {
+                            branch[..len].copy_from_slice(block);
+                        }
+                        self.process_parallel_block(index, &mut inputs, block, sr, depth);
+                    }
+                    _ => self.process_module_block(index, block, sr),
+                }
+            }
+            index = next;
+        }
+    }
+
+    fn process_branch_block(
+        &mut self,
+        index: usize,
+        band: usize,
+        block: &mut [[f64; 2]],
+        sr: f64,
+        depth: usize,
+    ) {
+        let timing = self.timing.branches[index][band];
+        if !timing.audible {
+            block.fill([0.0; 2]);
+            return;
+        }
+        let module = &self.modules[index];
+        let (_, gain) = branch_controls(module, band);
+        let is_send = module.fx_type == SynthFxType::ParallelRack;
+        if is_send && gain != 1.0 {
+            for frame in block.iter_mut() {
+                frame[0] *= gain;
+                frame[1] *= gain;
+            }
+        }
+        let branch = self.layout.0[index].branches[band];
+        if !timing.bypass {
+            self.process_range_block(branch.start, branch.end, block, sr, depth + 1);
+        }
+        let delay = &mut self.branch_delays[index][band];
+        if timing.delay > 0 {
+            for frame in block.iter_mut() {
+                let (l, r) = delay.process((frame[0], frame[1]), timing.delay);
+                frame[0] = l;
+                frame[1] = r;
+            }
+        }
+        if !is_send && gain != 1.0 {
+            for frame in block.iter_mut() {
+                frame[0] *= gain;
+                frame[1] *= gain;
+            }
+        }
+    }
+
+    fn process_split_block(&mut self, index: usize, block: &mut [[f64; 2]], sr: f64, depth: usize) {
+        let len = block.len();
+        let freq = self.modules[index].values[SPLIT_FREQ]
+            .clamp(20.0, 20_000.0)
+            .min(sr * 0.45);
+        let mut low = [[0.0; 2]; FX_BLOCK_SIZE];
+        let mut high = [[0.0; 2]; FX_BLOCK_SIZE];
+        let xover = &mut self.crossovers[index];
+        for i in 0..len {
+            let (l, h) = xover.split_2(block[i][0], block[i][1], freq, sr);
+            low[i] = l;
+            high[i] = h;
+        }
+        self.process_branch_block(index, 0, &mut low[..len], sr, depth);
+        self.process_branch_block(index, 1, &mut high[..len], sr, depth);
+        for i in 0..len {
+            block[i] = [low[i][0] + high[i][0], low[i][1] + high[i][1]];
+        }
+        self.apply_level_out_block(index, block, sr);
+    }
+
+    fn process_split3_block(
+        &mut self,
+        index: usize,
+        block: &mut [[f64; 2]],
+        sr: f64,
+        depth: usize,
+    ) {
+        let len = block.len();
+        let values = &self.modules[index].values;
+        let freq1 = values[SPLIT3_FREQ].clamp(20.0, 20_000.0).min(sr * 0.45);
+        let freq2 = values[SPLIT3_FREQ2].clamp(20.0, 20_000.0).min(sr * 0.45);
+        let freq2 = if freq2 <= freq1 {
+            (freq1 * 1.01).min(sr * 0.45)
+        } else {
+            freq2
+        };
+        let mut low = [[0.0; 2]; FX_BLOCK_SIZE];
+        let mut mid = [[0.0; 2]; FX_BLOCK_SIZE];
+        let mut high = [[0.0; 2]; FX_BLOCK_SIZE];
+        let xover = &mut self.crossovers[index];
+        for i in 0..len {
+            let (l, m, h) = xover.split_3(block[i][0], block[i][1], freq1, freq2, sr);
+            low[i] = l;
+            mid[i] = m;
+            high[i] = h;
+        }
+        self.process_branch_block(index, 0, &mut low[..len], sr, depth);
+        self.process_branch_block(index, 1, &mut mid[..len], sr, depth);
+        self.process_branch_block(index, 2, &mut high[..len], sr, depth);
+        for i in 0..len {
+            block[i] = [
+                low[i][0] + mid[i][0] + high[i][0],
+                low[i][1] + mid[i][1] + high[i][1],
+            ];
+        }
+        self.apply_level_out_block(index, block, sr);
+    }
+
+    fn process_split_ms_block(
+        &mut self,
+        index: usize,
+        block: &mut [[f64; 2]],
+        sr: f64,
+        depth: usize,
+    ) {
+        let len = block.len();
+        let mut mid = [[0.0; 2]; FX_BLOCK_SIZE];
+        let mut side = [[0.0; 2]; FX_BLOCK_SIZE];
+        for i in 0..len {
+            let m = (block[i][0] + block[i][1]) * 0.5;
+            let s = (block[i][0] - block[i][1]) * 0.5;
+            mid[i] = [m, m];
+            side[i] = [s, s];
+        }
+        self.process_branch_block(index, 0, &mut mid[..len], sr, depth);
+        self.process_branch_block(index, 1, &mut side[..len], sr, depth);
+        for i in 0..len {
+            block[i] = [mid[i][0] + side[i][0], mid[i][1] - side[i][1]];
+        }
+        self.apply_level_out_block(index, block, sr);
+    }
+
+    fn process_parallel_block(
+        &mut self,
+        index: usize,
+        inputs: &mut [[[f64; 2]; FX_BLOCK_SIZE]; PARALLEL_BRANCHES],
+        output: &mut [[f64; 2]],
+        sr: f64,
+        depth: usize,
+    ) {
+        let len = output.len();
+        output.fill([0.0; 2]);
+        for (band, branch_buf) in inputs.iter_mut().enumerate() {
+            self.process_branch_block(index, band, &mut branch_buf[..len], sr, depth);
+            let trim = if band == 0 {
+                1.0
+            } else {
+                self.modules[index].values[PARALLEL_RETURNS[band - 1]]
+            };
+            for i in 0..len {
+                output[i][0] += branch_buf[i][0] * trim;
+                output[i][1] += branch_buf[i][1] * trim;
+            }
+        }
+        self.apply_level_out_block(index, output, sr);
     }
 
     /// Walk a prepared serial span. Skipping a disabled router also skips its
@@ -4126,7 +7296,9 @@ impl SynthFxChain {
                     SynthFxType::Split => self.process_split(index, left, right, sr),
                     SynthFxType::Split3 => self.process_split3(index, left, right, sr),
                     SynthFxType::SplitMs => self.process_split_ms(index, left, right, sr),
-                    SynthFxType::ParallelRack => self.process_parallel(index, left, right, sr),
+                    SynthFxType::ParallelRack => {
+                        self.process_parallel(index, [[left, right]; 3], sr)
+                    }
                     _ => self.process_module(index, left, right, sr),
                 };
             }
@@ -4175,7 +7347,7 @@ impl SynthFxChain {
         let (lows, highs) = self.crossovers[index].split_2(left, right, freq, sr);
         let low = self.process_branch(index, 0, (lows[0], lows[1]), sr);
         let high = self.process_branch(index, 1, (highs[0], highs[1]), sr);
-        let level_out = Self::level_out(&self.modules[index]);
+        let level_out = self.smoothed_level_out(index, sr);
         ((low.0 + high.0) * level_out, (low.1 + high.1) * level_out)
     }
 
@@ -4192,7 +7364,7 @@ impl SynthFxChain {
         let low = self.process_branch(index, 0, (lows[0], lows[1]), sr);
         let mid = self.process_branch(index, 1, (mids[0], mids[1]), sr);
         let high = self.process_branch(index, 2, (highs[0], highs[1]), sr);
-        let level_out = Self::level_out(&self.modules[index]);
+        let level_out = self.smoothed_level_out(index, sr);
         (
             (low.0 + mid.0 + high.0) * level_out,
             (low.1 + mid.1 + high.1) * level_out,
@@ -4204,18 +7376,30 @@ impl SynthFxChain {
         let side = (left - right) * 0.5;
         let mid = self.process_branch(index, 0, (mid, mid), sr);
         let side = self.process_branch(index, 1, (side, side), sr);
-        let level_out = Self::level_out(&self.modules[index]);
+        let level_out = self.smoothed_level_out(index, sr);
         ((mid.0 + side.0) * level_out, (mid.1 - side.1) * level_out)
     }
 
-    fn process_parallel(&mut self, index: usize, left: f64, right: f64, sr: f64) -> (f64, f64) {
+    fn process_parallel(
+        &mut self,
+        index: usize,
+        inputs: [[f64; 2]; PARALLEL_BRANCHES],
+        sr: f64,
+    ) -> (f64, f64) {
         let mut out = (0.0, 0.0);
-        for band in 0..PARALLEL_BRANCHES {
+        for (band, [left, right]) in inputs.into_iter().enumerate() {
             let branch = self.process_branch(index, band, (left, right), sr);
-            out.0 += branch.0;
-            out.1 += branch.1;
+            // Trim the return after the effects. Moving this gain to the
+            // send would change the drive into nonlinear processors.
+            let trim = if band == 0 {
+                1.0
+            } else {
+                self.modules[index].values[PARALLEL_RETURNS[band - 1]]
+            };
+            out.0 += branch.0 * trim;
+            out.1 += branch.1 * trim;
         }
-        let level_out = Self::level_out(&self.modules[index]);
+        let level_out = self.smoothed_level_out(index, sr);
         (out.0 * level_out, out.1 * level_out)
     }
 }

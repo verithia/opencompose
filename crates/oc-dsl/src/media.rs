@@ -200,10 +200,11 @@ pub fn visit_preset_samples(
         if let Value::Text(path) = value
             && !path.trim().is_empty()
         {
-            let key = normalized(&key.canonical_text());
-            if key == SAMPLER_FILE {
+            let canonical = key.canonical_text();
+            let norm = normalized(&canonical);
+            if norm == SAMPLER_FILE {
                 sample(path);
-            } else if normalized_param_kind(&key).is_some() {
+            } else if instrument_parameter_media(&canonical).is_some() {
                 additional = true;
             }
         }
@@ -218,15 +219,24 @@ pub fn visit_preset_samples(
 }
 
 /// How the engine reads one instrument parameter, including kit layer
-/// samples. A parameter without a file or directory dependency returns `None`.
+/// samples and OpenSynth FX impulse responses. A parameter without a file or
+/// directory dependency returns `None`.
 pub fn instrument_parameter_media(key: &str) -> Option<MediaKind> {
     normalized_param_kind(&normalized(key))
+        .or_else(|| {
+            oc_device_schema::synth::parse_fx_key(key)
+                .is_some_and(|(_, field)| field == "ir_file")
+                .then_some(MediaKind::File)
+        })
         .or_else(|| is_kit_layer_sample(key).then_some(MediaKind::File))
 }
 
 fn normalized_param_kind(key: &str) -> Option<MediaKind> {
     match key {
-        "wavetablefile" | "samplersfzfile" | SAMPLER_FILE => Some(MediaKind::File),
+        "wavetablefile" | "oscawavetablefile" | "oscbwavetablefile" | "osccwavetablefile"
+        | "oscagranularsample" | "oscbgranularsample" | "osccgranularsample"
+        | "oscaspectralsample" | "oscbspectralsample" | "osccspectralsample" | "samplersfzfile"
+        | SAMPLER_FILE => Some(MediaKind::File),
         "audioregionstatefile" => Some(MediaKind::Document),
         "opensynthstatefile" => Some(MediaKind::SynthDocument),
         "samplerroot" => Some(MediaKind::Directory),
@@ -701,5 +711,29 @@ mod tests {
         // is not a validation error while its sample is absent.
         assert!(missing(&project, &dir).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opensynth_per_osc_sources_and_fx_ir_file_are_declared_as_files() {
+        for key in [
+            "osc.a.wavetable_file",
+            "osc.b.wavetable_file",
+            "osc.c.wavetable_file",
+            "osc.a.granular.sample",
+            "osc.b.granular.sample",
+            "osc.c.granular.sample",
+            "osc.a.spectral.sample",
+            "osc.b.spectral.sample",
+            "osc.c.spectral.sample",
+            "fx.1.ir_file",
+            "fx.16.ir_file",
+        ] {
+            assert_eq!(
+                instrument_parameter_media(key),
+                Some(MediaKind::File),
+                "{key} must register as MediaKind::File"
+            );
+        }
+        assert_eq!(instrument_parameter_media("fx.17.ir_file"), None);
     }
 }

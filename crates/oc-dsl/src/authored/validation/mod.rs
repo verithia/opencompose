@@ -355,6 +355,8 @@ pub enum FindingKind {
         parameter: String,
         waveform: &'static str,
     },
+    #[error("OpenSynth fxmod.{slot} {detail}")]
+    IncompatibleSynthFxMod { slot: usize, detail: String },
     #[error("effect '{effect}' parameter '{parameter}' expects {expected}")]
     InvalidEffectValue {
         effect: String,
@@ -549,7 +551,12 @@ impl Finding {
             MissingSynthSource { .. } => (
                 "authored.synth_missing_source",
                 Performance,
-                "Load an OpenSynth patch with source data for this oscillator or choose a waveform that can sound on its own.",
+                "Set osc.<slot>.granular.sample or osc.<slot>.spectral.sample, load a patch with source data, or choose a standalone waveform.",
+            ),
+            IncompatibleSynthFxMod { .. } => (
+                "authored.synth_fxmod_target",
+                Performance,
+                "fxmod.N.fx_index is 0-based (0 targets fx.1) and fxmod.N.parameter must match a control supported by that slot's FX module.",
             ),
             InvalidValue { domain, .. } => ("authored.invalid_value", Automation, domain.hint()),
             DuplicateParameter { .. } => (
@@ -619,6 +626,7 @@ impl Finding {
                 | OutputFacts { .. }
                 | UnsupportedSynthControl { .. }
                 | MissingSynthSource { .. }
+                | IncompatibleSynthFxMod { .. }
         ) {
             rule.severity = Severity::Warning;
         }

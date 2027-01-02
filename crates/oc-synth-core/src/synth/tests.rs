@@ -527,11 +527,14 @@ fn offline_lfo_selection_matches_full_runtime_with_routes_and_automation() {
         release: 0.5,
         fx: vec![SynthFx::new(SynthFxType::Flanger)],
         fx_mod_routes: vec![FxModRoute {
+            input_curve: None,
+            auxiliary: None,
             source: ModSource::Lfo4,
             fx_index: 0,
             parameter: FxParam::Depth,
             amount: 0.5,
             bipolar: false,
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -827,6 +830,7 @@ fn normalized_discrete_controls_reach_full_domain() {
         "osc.b.warp_mode",
         "osc.c.warp_mode",
         "filter.mode",
+        "filter2.mode",
         "filter.model",
         "filter2.model",
         "quality.oversampling",
@@ -854,9 +858,10 @@ fn normalized_discrete_controls_reach_full_domain() {
     assert_eq!(patch.oscillator_b_warp_mode, super::WarpMode::RmFilt2);
     assert_eq!(patch.oscillator_c_warp_mode, super::WarpMode::RmFilt2);
     assert_eq!(patch.lfo_shape_type, super::LfoShapeType::RandomHold);
-    assert_eq!(patch.filter_mode, super::FilterMode::Notch);
-    assert_eq!(patch.filter_model, super::FilterModel::Moog24);
-    assert_eq!(patch.filter2_model, super::FilterModel::Moog24);
+    assert_eq!(patch.filter_mode, super::FilterMode::BandReject);
+    assert_eq!(patch.filter2_mode, super::FilterMode::BandReject);
+    assert_eq!(patch.filter_model, super::FilterModel::Wasp);
+    assert_eq!(patch.filter2_model, super::FilterModel::Wasp);
     assert_eq!(patch.oscillator_quality, 2);
     assert_eq!(patch.unison_voices, MAX_UNISON_VOICES);
     assert_eq!((patch.step_division, patch.lfo_division), (5, 5));
@@ -871,12 +876,12 @@ fn normalized_discrete_controls_reach_full_domain() {
     assert_eq!(patch.extra_lfos[0].division, 5);
     assert_eq!(
         patch.mod_routes[0].source,
-        super::ModSource::Timbre,
+        super::ModSource::NoteNumber,
         "normalized source domain reaches the last appended source"
     );
     assert_eq!(
         patch.mod_routes[0].destination,
-        super::ModDestination::Filter2Wet
+        *super::MOD_DESTINATION_TABLE.last().unwrap()
     );
     // B/C detune and unison gained normalized arms.
     patch.set_normalized_param("osc.b.detune", 0.5);
@@ -911,7 +916,7 @@ fn nonfinite_automation_preserves_patch_and_audio() {
             "voice.polyphony",
         ] {
             actual.set_param(key, value);
-            actual.set_normalized_param(key, value);
+            actual.set_normalized_param(key, value).unwrap();
         }
     }
     for _ in 0..4800 {
@@ -999,7 +1004,7 @@ fn voice_count_is_bounded_and_deterministic() {
     synth.set_param("voice.polyphony", 4.0);
     assert_eq!(synth.voices.len(), 4);
     assert_eq!(synth.voices.first().unwrap().note, 96);
-    synth.set_normalized_param("voice.polyphony", 1.0);
+    synth.set_normalized_param("voice.polyphony", 1.0).unwrap();
     assert_eq!(synth.patch.polyphony, MAX_VOICES);
     for note in 20..100 {
         synth.note_on(0, note, 100);
@@ -1166,13 +1171,14 @@ fn svf_prewarp_is_sine_and_the_applied_damping_is_capped() {
     for cutoff in [100.0, 1_000.0, 10_000.0] {
         let coefficients = FilterCoefficients::new(FilterModel::Svf, cutoff, 0.0, rate);
         let g = (std::f64::consts::PI * cutoff / rate).sin();
-        assert!((coefficients.g - g).abs() < 1e-15, "cutoff {cutoff}");
-        assert!((coefficients.damping - svf_damping(0.0, g)).abs() < 1e-15);
+        assert!((coefficients.g() - g).abs() < 1e-15, "cutoff {cutoff}");
+        assert!((coefficients.damping() - svf_damping(0.0, g)).abs() < 1e-15);
     }
     for cutoff in [20.0, 425.0, 4_000.0] {
         let coefficients = FilterCoefficients::new(FilterModel::Svf, cutoff, 1.0, rate);
         assert_eq!(
-            coefficients.damping, SVF_MIN_DAMPING,
+            coefficients.damping(),
+            SVF_MIN_DAMPING,
             "cutoff {cutoff}: full resonance must hit the linear ceiling"
         );
     }
@@ -1241,8 +1247,8 @@ fn moog_stage_has_a_fixed_zero_at_minus_029() {
     let rate = 48_000.0;
     for cutoff in [129.9, 425.0, 4_000.0] {
         let coefficients = FilterCoefficients::new(FilterModel::Moog24, cutoff, 0.0, rate);
-        let g = coefficients.moog_g;
-        let k = coefficients.moog_k;
+        let g = coefficients.moog_g();
+        let k = coefficients.moog_k();
         let decay = 1.0 - g - k;
         let amplitude = 1e-4;
         let mut moog = MoogLadder::default();
@@ -1270,9 +1276,9 @@ fn moog_decimator_has_unity_dc_gain() {
     for _ in 0..48_000 {
         last = moog.process(
             0.25,
-            coefficients.moog_g,
-            coefficients.moog_k,
-            coefficients.moog_feedback,
+            coefficients.moog_g(),
+            coefficients.moog_k(),
+            coefficients.moog_feedback(),
             4,
         );
     }
@@ -1343,19 +1349,17 @@ fn filter_model_params_round_trip_through_physical_and_normalized_values() {
     assert_eq!(patch.filter_model, FilterModel::Ladder);
     assert_eq!(patch.filter2_model, FilterModel::DirtyLadder);
     // Every physical model id is reachable at its normalized position.
-    for model in 0..=11 {
-        patch.set_normalized_param("filter.model", model as f64 / 11.0);
-        assert_eq!(
-            patch.filter_model,
-            super::FilterModel::from_value(model as f64),
-            "model {model}"
-        );
-        patch.set_normalized_param("filter2.model", model as f64 / 11.0);
-        assert_eq!(
-            patch.filter2_model,
-            super::FilterModel::from_value(model as f64),
-            "filter 2 model {model}"
-        );
+    let highest_model = (oc_device_schema::synth::synth_catalog()
+        .filter_models
+        .options
+        .len()
+        - 1) as u8;
+    for model in 0..=highest_model {
+        let normalized = f64::from(model) / f64::from(highest_model);
+        patch.set_normalized_param("filter.model", normalized);
+        assert_eq!(patch.filter_model as u8, model, "model {model}");
+        patch.set_normalized_param("filter2.model", normalized);
+        assert_eq!(patch.filter2_model as u8, model, "filter 2 model {model}");
     }
     patch.set_param("filter.model", 99.0);
     assert_eq!(patch.filter_model, FilterModel::Svf);
@@ -1680,6 +1684,7 @@ fn source_patch(waveform: Waveform, sample: &std::path::Path) -> SynthPatch {
                 random_gain: 0.1,
                 reverse: false,
                 pitch_track: true,
+                gain: 1.0,
                 seed: 12_345,
             };
             patch.granular[0] = Some(settings);
@@ -1687,24 +1692,11 @@ fn source_patch(waveform: Waveform, sample: &std::path::Path) -> SynthPatch {
         Waveform::Spectral => {
             let settings = spectral::SpectralPatch {
                 sample: sample.to_path_buf(),
-                root_note: 60.0,
                 position: 0.1,
-                loop_start: 0.0,
-                loop_end: 0.0,
-                ping_pong: false,
-                scan_rate: 0.0,
-                pitch_track: true,
                 warp: spectral::SpectralWarp::Comb,
                 morph: 0.5,
-                warp2: spectral::SpectralWarp::Off,
-                morph2: 0.0,
-                bend: 0.0,
                 phase_lock: 1.0,
-                transients: false,
-                low_hz: 0.0,
-                high_hz: 0.0,
-                band_smooth: false,
-                seed: 1,
+                ..Default::default()
             };
             patch.spectral[0] = Some(settings);
         }
@@ -1901,7 +1893,7 @@ fn normalized_automation_maps_to_physical_parameter_ranges() {
     patch.set_normalized_param("filter.cutoff", 1.0);
     assert_eq!(patch.filter_cutoff, 20_000.0);
     patch.set_normalized_param("osc.b.semitones", 0.0);
-    assert_eq!(patch.oscillator_b_semitones, -24.0);
+    assert_eq!(patch.oscillator_b_semitones, -48.0);
     patch.set_normalized_param("mod.1.amount", 0.25);
     assert_eq!(patch.mod_routes[0].amount, -0.5);
 }
@@ -3828,11 +3820,9 @@ fn envelope_curves_change_shape_without_changing_stage_duration() {
     let mut fast_stage = EnvStage::Attack;
     let mut fast_level = 0.0;
     let mut fast_phase = 0.0;
-    let mut slow_curve = EnvelopeCurve::default();
-    slow_curve.rebuild(-1.0);
-    let mut fast_curve = EnvelopeCurve::default();
-    fast_curve.rebuild(1.0);
-    let steps = EnvelopeStageSteps::new(1.0, 0.1, 0.5, 0.2, 100.0);
+    let slow_curve = EnvelopeCurves::new(-1.0, None);
+    let fast_curve = EnvelopeCurves::new(1.0, None);
+    let steps = EnvelopeStageSteps::new(1.0, 0.0, 0.1, 0.5, 0.2, 100.0);
     for _ in 0..50 {
         assert!(tick_envelope(
             &mut slow_stage,
@@ -3875,6 +3865,87 @@ fn envelope_curves_change_shape_without_changing_stage_duration() {
     assert_eq!(fast_stage, EnvStage::Decay);
     assert_eq!(slow_level, 1.0);
     assert_eq!(fast_level, 1.0);
+}
+
+#[test]
+fn independent_envelope_curves_shape_decay_and_release_without_affecting_attack() {
+    let native = SynthPatch {
+        oscillator_a_waveform: Waveform::Sine,
+        oscillator_a_level: 1.0,
+        unison_voices: 1,
+        filter_wet: 0.0,
+        attack: 0.125,
+        decay: 0.25,
+        sustain: 0.25,
+        release: 0.25,
+        amp_curve: 0.0,
+        amp_damping: 0.0,
+        ..Default::default()
+    };
+    let serialized = serde_json::to_value(&native).unwrap();
+    assert!(serialized.get("envelope_stage_curves").is_none());
+    let mut split = native.clone();
+    split.envelope_stage_curves[0] = Some(EnvelopeStageCurves {
+        attack: 0.0,
+        decay: 0.8,
+        release: -0.8,
+    });
+    let serialized = serde_json::to_value(&split).unwrap();
+    let split: SynthPatch = serde_json::from_value(serialized).unwrap();
+    assert_eq!(split.envelope_stage_curves[0].unwrap().release, -0.8);
+
+    const SAMPLE_RATE: u32 = 8192;
+    let mut shared = OpenSynth::new(native.clone());
+    let mut independent = OpenSynth::new(split.clone());
+    for synth in [&mut shared, &mut independent] {
+        synth.note_on(0, 72, 127);
+    }
+    for _ in 0..1024 {
+        assert_eq!(
+            independent.next_stereo(SAMPLE_RATE),
+            shared.next_stereo(SAMPLE_RATE)
+        );
+    }
+    for synth in [&shared, &independent] {
+        assert_eq!(synth.voices[0].amplitude_stage, EnvStage::Decay);
+        assert_eq!(synth.voices[0].amplitude_level, 1.0);
+    }
+
+    let mut energy_ratio = |frames, releases: bool| {
+        let mut shared_energy = 0.0;
+        let mut independent_energy = 0.0;
+        for _ in 0..frames {
+            shared_energy += f64::from(shared.next_stereo(SAMPLE_RATE)[0]).powi(2);
+            independent_energy += f64::from(independent.next_stereo(SAMPLE_RATE)[0]).powi(2);
+        }
+        for synth in [&mut shared, &mut independent] {
+            if releases {
+                assert!(synth.voices.is_empty());
+            } else {
+                assert_eq!(synth.voices[0].amplitude_stage, EnvStage::Sustain);
+                assert_eq!(synth.voices[0].amplitude_level, 0.25);
+                synth.note_off(0, 72);
+            }
+        }
+        independent_energy / shared_energy
+    };
+    assert!(energy_ratio(2048, false) < 0.5);
+    assert!(energy_ratio(2048, true) > 1.5);
+
+    let mut edited = OpenSynth::new(split);
+    let mut shared = OpenSynth::new(native);
+    edited.set_param("amp.curve", -0.25);
+    shared.set_param("amp.curve", -0.25);
+    assert!(edited.patch.envelope_stage_curves[0].is_none());
+    for synth in [&mut shared, &mut edited] {
+        synth.note_on(0, 72, 127);
+    }
+    for _ in 0..3072 {
+        assert_eq!(
+            edited.next_stereo(SAMPLE_RATE),
+            shared.next_stereo(SAMPLE_RATE)
+        );
+    }
 }
 
 #[test]
@@ -4380,7 +4451,7 @@ fn unison_coefficient_cache_tracks_physical_and_normalized_updates() {
     assert_eq!(synth.unison_ratios[3], 1.0);
     assert!((synth.unison_ratios[6] - 2f64.powf(24.0 / 1200.0)).abs() < f64::EPSILON);
 
-    synth.set_normalized_param("unison.detune", 0.5);
+    synth.set_normalized_param("unison.detune", 0.5).unwrap();
     assert!((synth.patch.detune_cents - 50.0).abs() < f64::EPSILON);
     assert!((synth.unison_ratios[0] - 2f64.powf(-50.0 / 1200.0)).abs() < f64::EPSILON);
 }
@@ -4739,8 +4810,7 @@ fn amp_envelope_is_available_as_a_matrix_source() {
         &[LfoRuntime::default(); 10],
         &[0.42, 0.1, 0.2, 0.3],
         &voice,
-        &[0.0; 4],
-        &[0.0; 4],
+        &[0.0; 8],
         0.0,
         0.0,
         0.0,
@@ -5140,10 +5210,182 @@ fn serial_and_parallel_dual_filter_paths_are_finite_and_distinct() {
     };
     let serial = render(FilterRouting::Serial);
     let parallel = render(FilterRouting::Parallel);
+    let reverse = render(FilterRouting::SerialReverse);
     assert!(serial.iter().all(|s| s.is_finite()));
     assert!(parallel.iter().all(|s| s.is_finite()));
+    assert!(reverse.iter().all(|s| s.is_finite()));
     assert!(serial.iter().any(|s| *s != 0.0));
     assert_ne!(serial, parallel);
+    assert_ne!(reverse, parallel);
+}
+
+#[test]
+fn reverse_serial_routing_preserves_filter1_source_when_filter2_is_highpass() {
+    let mut routes = [SourceFilterRoute {
+        target: SourceFilterTarget::Bypass,
+        balance: 0.0,
+    }; 5];
+    routes[0] = SourceFilterRoute {
+        target: SourceFilterTarget::Filter1,
+        balance: 0.0,
+    };
+    routes[3] = SourceFilterRoute {
+        target: SourceFilterTarget::Filter2,
+        balance: 1.0,
+    };
+    let render_low_energy = |routing: FilterRouting| {
+        let mut patch = SynthPatch {
+            oscillator_a_waveform: Waveform::Sine,
+            oscillator_a_level: 0.8,
+            oscillator_b_level: 0.0,
+            oscillator_c_level: 0.0,
+            unison_voices: 1,
+            filter_cutoff: 600.0,
+            filter_mode: FilterMode::LowPass,
+            filter_resonance: 0.1,
+            filter_wet: 1.0,
+            filter2_enabled: true,
+            filter2_cutoff: 2_500.0,
+            filter2_mode: FilterMode::HighPass,
+            filter2_resonance: 0.1,
+            filter2_wet: 1.0,
+            filter_routing: routing,
+            source_filter_routes: Some(routes),
+            attack: 0.001,
+            sustain: 1.0,
+            ..Default::default()
+        };
+        patch.set_param(
+            "filter.routing",
+            match routing {
+                FilterRouting::Serial => 0.0,
+                FilterRouting::Parallel => 1.0,
+                FilterRouting::SerialReverse => 2.0,
+            },
+        );
+        let mut synth = OpenSynth::new(patch);
+        synth.note_on(0, 60, 127);
+        let mut energy = 0.0_f64;
+        for i in 0..4_800 {
+            let [l, _] = synth.next_stereo(48_000);
+            if i >= 1_200 {
+                energy += f64::from(l) * f64::from(l);
+            }
+        }
+        energy / 3_600.0
+    };
+    let forward = render_low_energy(FilterRouting::Serial);
+    let reverse = render_low_energy(FilterRouting::SerialReverse);
+    // In F2 -> F1, Osc A enters Filter 1 directly and avoids the 2.5 kHz HPF;
+    // in F1 -> F2, Osc A passes through the HPF and drops > 20 dB at 261 Hz.
+    assert!(
+        reverse > forward * 100.0,
+        "expected reverse-serial to preserve 261 Hz tone: reverse={reverse} forward={forward}"
+    );
+}
+
+#[test]
+fn cross_oscillator_ring_mod_generates_sum_and_difference_sidebands_with_muted_modulator() {
+    let patch = SynthPatch {
+        oscillator_a_waveform: Waveform::Sine,
+        oscillator_a_level: 0.8,
+        oscillator_a_warp_mode: WarpMode::RmOsc,
+        oscillator_a_warp_amount: 1.0,
+        oscillator_b_waveform: Waveform::Sine,
+        // Modulator is muted at the mixer fader; cross-oscillator RM still
+        // evaluates its pre-fader output.
+        oscillator_b_level: 0.0,
+        // +7 semitones separates carrier (440 Hz), modulator (~659.26 Hz),
+        // difference (~219.26 Hz) and sum (~1099.26 Hz) sidebands cleanly.
+        oscillator_b_semitones: 7.0,
+        oscillator_c_level: 0.0,
+        unison_voices: 1,
+        filter_cutoff: 18_000.0,
+        filter_resonance: 0.0,
+        attack: 0.001,
+        sustain: 1.0,
+        ..Default::default()
+    };
+    let mut synth = OpenSynth::new(patch);
+    synth.note_on(0, 69, 127);
+    let mut pcm = Vec::with_capacity(9_600);
+    for _ in 0..9_600 {
+        pcm.push(f64::from(synth.next_stereo(48_000)[0]));
+    }
+    let body = &pcm[1_200..];
+    let mag = |freq: f64| {
+        let mut re = 0.0_f64;
+        let mut im = 0.0_f64;
+        let w = std::f64::consts::TAU * freq / 48_000.0;
+        for (i, &s) in body.iter().enumerate() {
+            let (si, co) = (w * i as f64).sin_cos();
+            re += s * co;
+            im += s * si;
+        }
+        (re * re + im * im).sqrt() / body.len() as f64
+    };
+    let carrier_hz = 440.0;
+    let mod_hz = carrier_hz * 2.0_f64.powf(7.0 / 12.0);
+    let sum_band = mag(carrier_hz + mod_hz);
+    let diff_band = mag(mod_hz - carrier_hz);
+    let carrier = mag(carrier_hz);
+    let modulator = mag(mod_hz);
+    assert!(
+        sum_band > 0.01 && diff_band > 0.01,
+        "expected strong RM sum/diff sidebands: sum={sum_band} diff={diff_band}"
+    );
+    assert!(
+        sum_band > carrier * 15.0 && sum_band > modulator * 15.0,
+        "expected DSB-SC carrier & modulator suppression: sum={sum_band} carrier={carrier} mod={modulator}"
+    );
+}
+
+#[test]
+fn initial_mod_wheel_seeds_channels_on_construction_and_reset_until_overridden() {
+    let mut patch = SynthPatch {
+        oscillator_a_waveform: Waveform::Saw,
+        oscillator_a_level: 0.7,
+        oscillator_b_level: 0.0,
+        oscillator_c_level: 0.0,
+        unison_voices: 1,
+        filter_cutoff: 120.0,
+        filter_resonance: 0.1,
+        attack: 0.001,
+        sustain: 1.0,
+        initial_mod_wheel: 0.75,
+        ..Default::default()
+    };
+    patch.mod_routes.push(ModRoute {
+        source: ModSource::ModWheel,
+        destination: ModDestination::FilterCutoff,
+        amount: 0.8,
+        ..ModRoute::default()
+    });
+    let mut synth = OpenSynth::new(patch.clone());
+    assert!((synth.mod_wheel[0] - 0.75).abs() < 1e-12);
+    synth.note_on(0, 48, 100);
+    let seeded: Vec<f32> = (0..1_024).map(|_| synth.next_stereo(48_000)[0]).collect();
+
+    // Live MIDI CC1 overrides the initial seed.
+    synth.set_mod_wheel(0, 0);
+    assert_eq!(synth.mod_wheel[0], 0.0);
+
+    // Reset restores the patch's initial mod-wheel seed for clean seek/replay.
+    synth.reset();
+    assert!((synth.mod_wheel[0] - 0.75).abs() < 1e-12);
+    synth.note_on(0, 48, 100);
+    let after_reset: Vec<f32> = (0..1_024).map(|_| synth.next_stereo(48_000)[0]).collect();
+    assert_eq!(seeded, after_reset);
+
+    // Compare against a zero-seeded instance to confirm the seed affects PCM.
+    let mut zero_patch = patch;
+    zero_patch.initial_mod_wheel = 0.0;
+    let mut zero_synth = OpenSynth::new(zero_patch);
+    zero_synth.note_on(0, 48, 100);
+    let zero_pcm: Vec<f32> = (0..1_024)
+        .map(|_| zero_synth.next_stereo(48_000)[0])
+        .collect();
+    assert_ne!(seeded, zero_pcm);
 }
 
 #[test]
@@ -5246,7 +5488,7 @@ fn modulation_route_cache_tracks_patch_and_automation_updates() {
     assert_eq!(&synth.active_mod_routes[..2], &[3, 12]);
     synth.set_param("mod.4.amount", 0.0);
     assert_eq!(&synth.active_mod_routes[..1], &[12]);
-    synth.set_normalized_param("mod.1.amount", 1.0);
+    synth.set_normalized_param("mod.1.amount", 1.0).unwrap();
     assert_eq!(&synth.active_mod_routes[..2], &[0, 12]);
     assert!(!synth.oscillator_b_tuning_modulated);
     synth.set_param("mod.1.destination", 8.0);
@@ -5278,16 +5520,21 @@ fn auxiliary_source_scales_and_inverts_the_route() {
     sources[ModSource::Macro6 as usize] = 0.0;
     let route = CompiledModRoute {
         source: ModSource::Lfo5 as u8,
+        input_curves: Default::default(),
         auxiliary: Some(ModSource::Macro6 as u8),
         auxiliary_inverted: false,
         bipolar: false,
         destination: ModDestination::FilterCutoff,
         amount: 0.6,
         curve: 0.0,
+        curve_in: 0.0,
+        aux_curve: 0.0,
+        curve_out: 0.0,
         slew_up_seconds: 0.0,
         slew_down_seconds: 0.0,
         slew_up: 1.0,
         slew_down: 1.0,
+        pitch_step_semitones: 0.0,
     };
     assert_eq!(route.value(&sources), 0.0);
     sources[ModSource::Macro6 as usize] = 0.5;
@@ -5299,7 +5546,28 @@ fn auxiliary_source_scales_and_inverts_the_route() {
         auxiliary_inverted: true,
         ..route
     };
-    assert!((inverted.value(&sources) + 0.6).abs() < 1e-12);
+    for (value, expected) in [(0.0, 0.6), (0.5, 0.3), (1.0, 0.0)] {
+        sources[ModSource::Macro6 as usize] = value;
+        assert!((inverted.value(&sources) - expected).abs() < 1e-12);
+    }
+    let shaped = CompiledModRoute {
+        input_curves: [
+            None,
+            ModInputCurve::from_points(&[[0.0, 0.0], [0.5, 0.25], [1.0, 1.0]]),
+        ],
+        ..inverted
+    };
+    sources[ModSource::Macro6 as usize] = 0.5;
+    assert!((shaped.value(&sources) - 0.45).abs() < 1e-12);
+
+    let signed = CompiledModRoute {
+        auxiliary: Some(ModSource::Keytrack as u8),
+        ..inverted
+    };
+    sources[ModSource::Keytrack as usize] = -0.5;
+    assert!((signed.value(&sources) - 0.3).abs() < 1e-12);
+    sources[ModSource::Keytrack as usize] = 0.5;
+    assert!((signed.value(&sources) + 0.3).abs() < 1e-12);
 }
 
 #[test]
@@ -5307,16 +5575,21 @@ fn bipolar_route_centres_a_unipolar_source() {
     let mut sources = [0.0; MOD_SOURCE_TABLE.len()];
     let unipolar = CompiledModRoute {
         source: ModSource::Macro1 as u8,
+        input_curves: Default::default(),
         auxiliary: None,
         auxiliary_inverted: false,
         bipolar: false,
         destination: ModDestination::FilterCutoff,
         amount: 0.5,
         curve: 0.0,
+        curve_in: 0.0,
+        aux_curve: 0.0,
+        curve_out: 0.0,
         slew_up_seconds: 0.0,
         slew_down_seconds: 0.0,
         slew_up: 1.0,
         slew_down: 1.0,
+        pitch_step_semitones: 0.0,
     };
     let bipolar = CompiledModRoute {
         bipolar: true,
@@ -5391,8 +5664,8 @@ fn oscillator_b_ratio_cache_tracks_physical_and_normalized_updates() {
     assert!((synth.oscillator_b_ratio - 2.0_f64.powf(7.0 / 1200.0)).abs() < 1e-12);
     synth.set_param("osc.b.semitones", 12.0);
     assert!((synth.oscillator_b_ratio - 2.0).abs() < f64::EPSILON);
-    synth.set_normalized_param("osc.b.semitones", 0.0);
-    assert!((synth.oscillator_b_ratio - 0.25).abs() < f64::EPSILON);
+    synth.set_normalized_param("osc.b.semitones", 0.0).unwrap();
+    assert!((synth.oscillator_b_ratio - 0.0625).abs() < f64::EPSILON);
 }
 
 #[test]
@@ -5423,7 +5696,7 @@ fn static_voice_frequency_cache_invalidates_for_pitch_controls() {
     synth.set_param("mod.1.destination", 1.0);
     synth.set_param("mod.1.amount", 0.5);
     assert!(synth.pitch_modulated);
-    synth.set_normalized_param("mod.1.amount", 0.5);
+    synth.set_normalized_param("mod.1.amount", 0.5).unwrap();
     assert!(!synth.pitch_modulated);
 }
 
@@ -5435,20 +5708,20 @@ fn static_filter_coefficients_cache_and_dynamic_controls_refresh() {
     synth.next_stereo(48_000);
     assert!(synth.voices[0].filter_coefficients_valid);
     assert_eq!(synth.voices[0].filter_sample_rate, 48_000);
-    let initial_g = synth.voices[0].filter_coefficients.g;
+    let initial_g = synth.voices[0].filter_coefficients.g();
     for _ in 0..16 {
         synth.next_stereo(48_000);
     }
-    assert_eq!(synth.voices[0].filter_coefficients.g, initial_g);
+    assert_eq!(synth.voices[0].filter_coefficients.g(), initial_g);
 
     synth.set_param("filter.cutoff", 2_000.0);
     assert!(!synth.voices[0].filter_coefficients_valid);
     synth.next_stereo(48_000);
-    assert_ne!(synth.voices[0].filter_coefficients.g, initial_g);
-    let lower_g = synth.voices[0].filter_coefficients.g;
+    assert_ne!(synth.voices[0].filter_coefficients.g(), initial_g);
+    let lower_g = synth.voices[0].filter_coefficients.g();
     synth.next_stereo(44_100);
     assert_eq!(synth.voices[0].filter_sample_rate, 44_100);
-    assert_ne!(synth.voices[0].filter_coefficients.g, lower_g);
+    assert_ne!(synth.voices[0].filter_coefficients.g(), lower_g);
 
     synth.set_channel_pressure(0, 64);
     assert!(!synth.voices[0].filter_coefficients_valid);
@@ -5517,38 +5790,84 @@ fn filter_refresh_uses_current_expression_and_continuous_route_slew() {
         if matches!(frame, 0 | 13 | 45 | 77) {
             let cutoff = patch.filter_envelope_amount * voice.filter_level
                 + (voice.note_expression.brightness.unwrap_or(0.5) - 0.5) * 4.0
-                + voice.note_expression.pressure.max(voice.channel_pressure) * 1.5
-                + route_state;
+                + voice.note_expression.pressure.max(voice.channel_pressure) * 1.5;
             let keytrack = (f64::from(voice.note) - patch.filter_keytrack_origin) / 12.0
                 * patch.filter_keytrack;
-            let ratio = 2f64.powf(cutoff + keytrack);
+            // Expression is shared. The slewed route targets only filter 1.
             last_cutoff = [
                 (
                     patch.filter_model,
                     patch.filter_cutoff,
                     patch.filter_resonance,
+                    2f64.powf(cutoff + route_state + keytrack),
                 ),
                 (
                     patch.filter2_model,
                     patch.filter2_cutoff,
                     patch.filter2_resonance,
+                    2f64.powf(cutoff + keytrack),
                 ),
             ]
-            .map(|(model, cutoff, resonance)| {
+            .map(|(model, cutoff, resonance, ratio)| {
                 let cutoff = FILTER_RUNTIME_BOUNDS.clamp(cutoff * ratio, sr);
                 FilterCoefficients::new(model, cutoff, resonance, sr)
-                    .g
+                    .g()
                     .to_bits()
             });
         }
         assert_eq!(
             [
-                voice.filter_coefficients.g.to_bits(),
-                voice.filter2_coefficients.g.to_bits()
+                voice.filter_coefficients.g().to_bits(),
+                voice.filter2_coefficients.g().to_bits()
             ],
             last_cutoff
         );
     }
+}
+
+#[test]
+fn normalized_comb_automation_requires_and_reuses_declared_history() {
+    let mut synth = OpenSynth::new(SynthPatch::default());
+    let model = FilterModel::DampedCombNegative as u8 as f64;
+    let position = super::physical_param_to_normalized("filter.model", model).unwrap();
+    let comb = MidiMessage::PluginParam {
+        name: "filter.model".to_owned(),
+        value: position,
+    };
+    assert!(matches!(
+        synth.set_normalized_param("filter.model", position),
+        Err(SynthParameterEditError::CombHistoryUnavailable(0))
+    ));
+    assert!(synth.send_midi(&comb).unwrap_err().contains("filter 1"));
+    assert_eq!(synth.patch.filter_model, FilterModel::Svf);
+
+    synth.prepare_parameter_events([&comb]);
+    assert_eq!(synth.comb_layout.0, [true, false]);
+    assert_eq!(
+        crate::test_alloc::operations(|| {
+            synth.prepare_parameter_events([&comb]);
+            synth.note_on(0, 60, 96);
+            synth.send_midi(&comb).unwrap();
+            assert_eq!(synth.patch.filter_model, FilterModel::DampedCombNegative);
+            for _ in 0..1024 {
+                assert!(
+                    synth
+                        .next_stereo(48_000)
+                        .iter()
+                        .all(|sample| sample.is_finite())
+                );
+            }
+            synth.set_normalized_param("filter.model", 0.0).unwrap();
+            let _ = synth.next_stereo(48_000);
+            synth.send_midi(&comb).unwrap();
+            let _ = synth.next_stereo(48_000);
+        }),
+        0
+    );
+    assert!(matches!(
+        synth.set_normalized_param("filter2.model", position),
+        Err(SynthParameterEditError::CombHistoryUnavailable(1))
+    ));
 }
 
 #[test]
@@ -5762,6 +6081,111 @@ fn empty_and_disabled_fx_chain_are_bit_identical_to_no_fx() {
     let baseline = render_frames(&mut without, 4_800);
     assert_eq!(baseline, render_frames(&mut empty, 4_800));
     assert_eq!(baseline, render_frames(&mut disabled, 4_800));
+}
+
+#[test]
+fn source_gain_staging_preserves_quiet_drive_and_feedback_loss() {
+    for model in [FilterModel::Svf, FilterModel::Moog12] {
+        let dc = |level, resonance, drive, wide| {
+            let coefficients = FilterCoefficients::for_voice(
+                model,
+                FilterMode::LowPass,
+                2400.0,
+                resonance,
+                0.0,
+                48_000.0,
+                wide,
+            );
+            let mut filter = StateVariableFilter::default();
+            let mut ladder = LadderFilter::default();
+            let mut moog = MoogLadder::default();
+            let mut last = 0.0;
+            for _ in 0..2048 {
+                last = process_voice_filter(
+                    &mut filter,
+                    &mut ladder,
+                    &mut moog,
+                    level,
+                    drive,
+                    coefficients,
+                    FilterMode::LowPass,
+                );
+            }
+            last
+        };
+        let quiet = dc(0.0001, 0.0, 1.0, true);
+        assert!((quiet / dc(0.0001, 0.0, 1.0, false) - 1.0).abs() < 1e-5);
+        let driven = dc(1.0, 0.0, 1.0, true);
+        assert!((driven - 10.0_f64.sqrt()).abs() < 1e-6);
+        assert!((dc(1.0, 0.0, 1.0, false) - 1.0).abs() < 1e-6);
+        let ratio = dc(0.0001, 0.35, 1.0, true) / quiet;
+        let expected_loss = if model.has_resonance() {
+            resonant_passband_gain(0.35, 0.0)
+        } else {
+            (1.0 + moog_feedback(0.35)).recip()
+        };
+        assert!((ratio - expected_loss).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn imported_voice_highpass_shapes_the_corner_while_preserving_passband_loss() {
+    let measure = |frequency: f64, resonance| {
+        let coefficients = FilterCoefficients::for_voice(
+            FilterModel::Svf,
+            FilterMode::HighPass,
+            1000.0,
+            resonance,
+            0.0,
+            48_000.0,
+            true,
+        );
+        let mut svf = StateVariableFilter::default();
+        let mut ladder = LadderFilter::default();
+        let mut moog = MoogLadder::default();
+        let mut power = 0.0;
+        for i in 0..9600 {
+            let input = (std::f64::consts::TAU * frequency * i as f64 / 48_000.0).sin();
+            let output = process_voice_filter(
+                &mut svf,
+                &mut ladder,
+                &mut moog,
+                input,
+                0.0,
+                coefficients,
+                FilterMode::HighPass,
+            );
+            if i >= 4800 {
+                power += output * output;
+            }
+        }
+        (power / 2400.0).sqrt()
+    };
+    assert!((measure(1000.0, 0.0) - 0.5).abs() < 0.01);
+    assert!(measure(1000.0, 0.65) > 1.25);
+    assert!((measure(8000.0, 0.65) - 1.0 / 3.6).abs() < 0.005);
+}
+
+#[test]
+fn source_master_scale_survives_patch_storage_without_baking_in_runtime_trim() {
+    let patch = SynthPatch {
+        gain: 0.75,
+        master_full_scale: 1.4,
+        loudness_gain: 0.5,
+        wide_filter_headroom: [true, false],
+        ..Default::default()
+    };
+    let mut decoded: SynthPatch =
+        serde_json::from_value(serde_json::to_value(&patch).unwrap()).unwrap();
+    assert_eq!(decoded.wide_filter_headroom, [true, false]);
+    assert_eq!(decoded.effective_master(), 2.0 * patch.effective_master());
+    assert!(decoded.to_ocp_params().is_err());
+    assert!(decoded.to_project_params().is_ok());
+    decoded.master_full_scale = 3.0;
+    assert!(decoded.validate_state().is_err());
+    let synth = OpenSynth::new(patch);
+    assert!((synth.apply_master([0.1, 0.0])[0] - 0.0525).abs() < 1e-6);
+    assert!(synth.apply_master([10.0, 0.0])[0] <= OUTPUT_CEILING as f32);
 }
 
 #[test]
@@ -6224,11 +6648,14 @@ fn fixed_offline_voices_keep_fx_and_routed_envelopes_sample_exact() {
         }
         if fx_route {
             patch.fx_mod_routes.push(FxModRoute {
+                input_curve: None,
+                auxiliary: None,
                 source: ModSource::Env4,
                 fx_index: 0,
                 parameter: FxParam::Wet,
                 amount: 0.25,
                 bipolar: false,
+                ..Default::default()
             });
         }
         let mut live = OpenSynth::new(patch.clone());
@@ -6282,11 +6709,14 @@ fn fx_parameter_modulation_changes_rendered_output() {
         patch.fx = vec![distortion];
         if with_route {
             patch.fx_mod_routes = vec![FxModRoute {
+                input_curve: None,
+                auxiliary: None,
                 source: ModSource::Macro2,
                 fx_index: 0,
                 parameter: FxParam::Wet,
                 amount: 1.0,
                 bipolar: false,
+                ..Default::default()
             }];
         }
         patch.macros[1] = macro2;
@@ -6318,6 +6748,162 @@ fn fx_parameter_modulation_changes_rendered_output() {
 }
 
 #[test]
+fn shaped_fx_primary_and_inverted_auxiliary_sweep_the_eq_without_allocating() {
+    const RATE: u32 = 48_000;
+    let mut eq = SynthFx::new(SynthFxType::Eq3);
+    eq.set_param("high_freq", 71.0);
+    eq.set_param("type2", 2.0);
+    let mut patch = SynthPatch {
+        oscillator_a_waveform: Waveform::Sine,
+        filter_wet: 0.0,
+        attack: 0.0,
+        decay: 0.0,
+        sustain: 1.0,
+        unison_voices: 1,
+        fx: vec![eq],
+        fx_mod_routes: vec![FxModRoute {
+            input_curve: ModInputCurve::from_points(&[[0.0, 1.0], [1.0, 0.0]]),
+            source: ModSource::Macro6,
+            auxiliary: Some(FxAuxiliary {
+                source: ModSource::ModWheel,
+                inverted: true,
+                curve: None,
+            }),
+            fx_index: 0,
+            parameter: FxParam::Freq2,
+            amount: 1.0,
+            bipolar: false,
+            ..Default::default()
+        }],
+        ..SynthPatch::default()
+    };
+    patch.set_param("macro.6", 0.0);
+    let mut synth = OpenSynth::new(patch);
+    synth.prepare_live_parameters(RATE);
+    let mut rms = [0.0; 3];
+    let allocations = crate::test_alloc::operations(|| {
+        synth.note_on(0, 72, 96);
+        for (index, wheel) in [0, 127, 0].into_iter().enumerate() {
+            synth.set_mod_wheel(0, wheel);
+            for frame in 0..8192 {
+                let value = f64::from(synth.next_stereo(RATE)[0]);
+                if frame >= 4096 {
+                    rms[index] += value * value;
+                }
+            }
+            let cutoff = synth.fx_chain.module_value(0, "high_freq").unwrap();
+            assert_eq!(cutoff, if wheel == 0 { 1136.0 } else { 71.0 });
+        }
+    });
+    assert_eq!(allocations, 0);
+    assert!(rms[0] > rms[1] * 30.0);
+    assert!((rms[0] - rms[2]).abs() < rms[0] * 0.02);
+}
+
+#[test]
+fn reverb_size_route_matches_a_static_size_and_bounds_the_decay() {
+    const RATE: u32 = 48_000;
+    let mut reverb = SynthFx::new(SynthFxType::Reverb);
+    reverb.set_param("size", 0.25);
+    reverb.set_param("mix", 1.0);
+    let dry_setting = SynthPatch {
+        fx: vec![reverb],
+        ..Default::default()
+    };
+    let mut routed = dry_setting.clone();
+    routed.macros[0] = 1.0;
+    routed.fx_mod_routes = vec![FxModRoute {
+        input_curve: None,
+        auxiliary: None,
+        source: ModSource::Macro1,
+        fx_index: 0,
+        parameter: FxParam::ReverbSize,
+        amount: 0.5,
+        bipolar: false,
+        ..Default::default()
+    }];
+    let mut expected = dry_setting.clone();
+    expected.fx[0].set_param("size", 0.75);
+    assert!(routed.fx_drain_samples(RATE) > expected.fx_drain_samples(RATE));
+
+    let initial_state = |patch| {
+        let mut synth = OpenSynth::new(patch);
+        synth.prepare_live_parameters(RATE);
+        synth.note_on(0, 60, 96);
+        synth
+    };
+    let mut live = initial_state(routed);
+    let mut static_size = initial_state(expected);
+    let mut original = initial_state(dry_setting);
+    let mut changed = false;
+    let allocations = crate::test_alloc::operations(|| {
+        for frame in 0..9600 {
+            if frame == 2400 {
+                for synth in [&mut live, &mut static_size, &mut original] {
+                    synth.note_off(0, 60);
+                }
+            }
+            let sample = live.next_stereo(RATE);
+            let control = static_size.next_stereo(RATE);
+            assert_eq!(sample, control, "{frame}");
+            let baseline = original.next_stereo(RATE);
+            changed |= frame > 4800 && (sample[0] - baseline[0]).abs() > 1e-4;
+        }
+    });
+    assert!(changed);
+    assert_eq!(allocations, 0);
+}
+
+#[test]
+fn amp_envelope_opens_rack_output_and_trim_offsets_sum_before_squaring() {
+    const RATE: u32 = 48_000;
+    let render = |base, offsets: &[f64]| {
+        let mut fx = SynthFx::new(SynthFxType::Utils);
+        fx.set_param("level_out", base);
+        let patch = SynthPatch {
+            attack: 0.0,
+            sustain: 1.0,
+            unison_voices: 1,
+            fx: vec![fx],
+            fx_mod_routes: offsets
+                .iter()
+                .map(|&amount| FxModRoute {
+                    input_curve: None,
+                    auxiliary: None,
+                    source: ModSource::AmpEnvelope,
+                    fx_index: 0,
+                    parameter: FxParam::LevelOut,
+                    amount,
+                    bipolar: false,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut synth = OpenSynth::new(patch);
+        synth.prepare_live_parameters(RATE);
+        let mut output = [0.0; 1024];
+        let allocations = crate::test_alloc::operations(|| {
+            synth.note_on(0, 60, 96);
+            for sample in &mut output {
+                *sample = synth.next_stereo(RATE)[0];
+            }
+        });
+        assert_eq!(allocations, 0);
+        output
+    };
+    let closed = render(0.0, &[]);
+    let modulated = render(0.0, &[0.8, -0.1]);
+    let reversed = render(0.0, &[-0.1, 0.8]);
+    let unity_or_higher = render((2.0_f64 * (0.8 - 0.1)).powi(2), &[]);
+    assert!(closed.iter().all(|sample| *sample == 0.0));
+    assert_eq!(modulated[0], 0.0);
+    assert!(modulated[512..].iter().any(|sample| sample.abs() > 0.01));
+    assert_eq!(modulated, reversed);
+    assert_eq!(modulated[512..], unity_or_higher[512..]);
+}
+
+#[test]
 fn sweet_bass_style_fx_routes_stay_finite_and_in_range() {
     let mut patch = SynthPatch::default();
     let mut distortion = SynthFx::new(SynthFxType::Distortion);
@@ -6331,46 +6917,64 @@ fn sweet_bass_style_fx_routes_stay_finite_and_in_range() {
     patch.fx = vec![distortion, eq, flanger];
     patch.fx_mod_routes = vec![
         FxModRoute {
+            input_curve: None,
+            auxiliary: None,
             source: ModSource::Macro2,
             fx_index: 0,
             parameter: FxParam::Wet,
             amount: 1.0,
             bipolar: false,
+            ..Default::default()
         },
         FxModRoute {
+            input_curve: None,
+            auxiliary: None,
             source: ModSource::Macro4,
             fx_index: 1,
             parameter: FxParam::Gain2,
             amount: 0.394_736_766_815_185_55,
             bipolar: false,
+            ..Default::default()
         },
         FxModRoute {
+            input_curve: None,
+            auxiliary: None,
             source: ModSource::Macro7,
             fx_index: 1,
             parameter: FxParam::Freq1,
             amount: 1.0,
             bipolar: false,
+            ..Default::default()
         },
         FxModRoute {
+            input_curve: None,
+            auxiliary: None,
             source: ModSource::Lfo3,
             fx_index: 2,
             parameter: FxParam::Feedback,
             amount: -0.113_213_896_751_403_8,
             bipolar: false,
+            ..Default::default()
         },
         FxModRoute {
+            input_curve: None,
+            auxiliary: None,
             source: ModSource::Lfo4,
             fx_index: 2,
             parameter: FxParam::Depth,
             amount: 0.475_102_663_040_161_1,
             bipolar: false,
+            ..Default::default()
         },
         FxModRoute {
+            input_curve: None,
+            auxiliary: None,
             source: ModSource::Macro8,
             fx_index: 2,
             parameter: FxParam::Wet,
             amount: 1.0,
             bipolar: false,
+            ..Default::default()
         },
     ];
     patch.macros = [0.0, 1.0, 0.0, 1.0];
@@ -6416,11 +7020,14 @@ fn bipolar_fx_routes_centre_a_unipolar_macro() {
         distortion.set_param("mix", 0.5);
         patch.fx = vec![distortion];
         patch.fx_mod_routes = vec![FxModRoute {
+            input_curve: None,
+            auxiliary: None,
             source: ModSource::Macro2,
             fx_index: 0,
             parameter: FxParam::Wet,
             amount: 0.5,
             bipolar: true,
+            ..Default::default()
         }];
         patch.macros[1] = macro2;
         let mut synth = OpenSynth::new(patch);
@@ -6439,11 +7046,14 @@ fn fx_modulation_routes_roundtrip_through_params_and_json() {
     let patch = SynthPatch {
         fx: vec![SynthFx::new(SynthFxType::Distortion)],
         fx_mod_routes: vec![FxModRoute {
+            input_curve: None,
+            auxiliary: None,
             source: ModSource::Macro2,
             fx_index: 0,
             parameter: FxParam::Wet,
             amount: 0.75,
             bipolar: true,
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -6482,7 +7092,22 @@ fn fx_modulation_routes_roundtrip_through_params_and_json() {
 
 #[test]
 fn fx_param_numeric_abi_is_append_only() {
-    assert_eq!(FxParam::ALL.len(), 27);
+    assert_eq!(FxParam::ALL.len(), 50);
+    assert_eq!(fx_param_from_value(26.0), FxParam::DelayTime);
+    assert_eq!(fx_param_from_value(27.0), FxParam::ReverbSize);
+    assert_eq!(fx_param_from_value(28.0), FxParam::Band1Makeup);
+    assert_eq!(fx_param_from_value(29.0), FxParam::Band2Makeup);
+    assert_eq!(fx_param_from_value(30.0), FxParam::Band3Makeup);
+    assert_eq!(fx_param_from_value(31.0), FxParam::MultibandThreshold);
+    assert_eq!(fx_param_from_value(32.0), FxParam::Variation);
+    assert_eq!(fx_param_from_value(33.0), FxParam::FilterShape);
+    assert_eq!(fx_param_from_value(44.0), FxParam::ReverbLow);
+    assert_eq!(fx_param_from_value(45.0), FxParam::ReverbHigh);
+    assert_eq!(fx_param_from_value(49.0), FxParam::SplitFreq);
+    assert!(FxParam::Gain1.supports_fx_type(SynthFxType::Eq3));
+    assert!(!FxParam::Gain1.supports_fx_type(SynthFxType::Reverb));
+    assert!(FxParam::ReverbLow.supports_fx_type(SynthFxType::Reverb));
+    assert!(!FxParam::ReverbLow.supports_fx_type(SynthFxType::Eq3));
     for (index, parameter) in FxParam::ALL.iter().enumerate() {
         assert_eq!(fx_param_from_value(index as f64), *parameter);
         assert!(!parameter.native_name().is_empty());
@@ -6666,6 +7291,7 @@ fn sampler_tone_patch(path: &std::path::Path, frames: usize) -> super::SynthPatc
             velocity_curve: crate::sampler::VelocityCurve::Linear,
             regions: vec![crate::sampler::SampleRegion {
                 sample: path.to_path_buf(),
+                oscillator_slot: None,
                 lokey: 0,
                 hikey: 127,
                 lovel: 0,
@@ -6673,12 +7299,15 @@ fn sampler_tone_patch(path: &std::path::Path, frames: usize) -> super::SynthPatc
                 pitch_keycenter: 60.0,
                 loop_start: Some(0),
                 loop_end: Some(frames as u64),
+                loop_crossfade: 0.0,
                 loop_mode: crate::sampler::LoopMode::LoopContinuous,
                 offset: None,
                 end: Some(frames as u64),
                 tune_cents: 0.0,
                 gain: 1.0,
                 amp_veltrack: 0.0,
+                amp_keytrack: 0.0,
+                amp_keycenter: 60.0,
                 pan: 0.0,
                 seq_position: None,
                 seq_length: None,
@@ -6687,6 +7316,7 @@ fn sampler_tone_patch(path: &std::path::Path, frames: usize) -> super::SynthPatc
                 unison: 1,
                 unison_detune_cents: 0.0,
                 unison_width: 0.0,
+                pitch_track: true,
                 // Slow SFZ release: any decay below comes from the voice envelope.
                 ampeg: crate::sampler::AmpEnvelope {
                     attack: 0.0,
@@ -6704,6 +7334,69 @@ fn sampler_tone_patch(path: &std::path::Path, frames: usize) -> super::SynthPatc
         }),
         ..SynthPatch::default()
     }
+}
+
+#[test]
+fn prepared_sampler_layers_survive_removed_media_with_independent_voices() {
+    use crate::sampler::OscillatorSlot;
+
+    let root = oc_test_support::temp_dir("opencompose-sampler-preparation", "shared-bank");
+    for (name, slot) in [("untagged", None), ("tagged", Some(OscillatorSlot::A))] {
+        let path = root.join(format!("{name}.wav"));
+        let frames = write_sampler_tone(&path, 440.0);
+        let mut patch = sampler_tone_patch(&path, frames);
+        patch.mod_routes.clear();
+        patch.filter_wet = 0.0;
+        patch.oscillator_a_level = if slot.is_some() { 0.5 } else { 0.0 };
+        patch.sampler.as_mut().unwrap().regions[0].oscillator_slot = slot;
+
+        let mut pool = SamplePool::default();
+        let prepared = PreparedSynthPatch::try_new_in(patch.clone(), &mut pool).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let pooled = PreparedSynthPatch::try_new_in(patch, &mut pool).unwrap();
+        drop(pool);
+
+        let mut first = prepared.clone().into_instrument(120.0);
+        let mut clone = prepared.into_instrument(120.0);
+        let mut pooled = pooled.into_instrument(120.0);
+        first.note_on(0, 60, 127);
+        assert!(first.sample_player.as_ref().unwrap().is_active());
+        assert!(!clone.sample_player.as_ref().unwrap().is_active());
+        assert!(!pooled.sample_player.as_ref().unwrap().is_active());
+        let expected: Vec<_> = (0..1024).map(|_| first.next_stereo(48_000)).collect();
+        assert!(expected.iter().flatten().any(|sample| sample.abs() > 0.1));
+        for instrument in [&mut clone, &mut pooled] {
+            instrument.note_on(0, 60, 127);
+            for frame in &expected {
+                assert_eq!(instrument.next_stereo(48_000), *frame);
+            }
+        }
+    }
+}
+
+#[test]
+fn strict_sampler_preparation_reports_unplayable_bank() {
+    use crate::sampler::OscillatorSlot;
+
+    let root = oc_test_support::temp_dir("opencompose-sampler-preparation", "missing-bank");
+    let path = root.join("missing.wav");
+    let mut patch = sampler_tone_patch(&path, 4096);
+    patch.oscillator_a_level = 0.5;
+    patch.sampler.as_mut().unwrap().regions[0].oscillator_slot = Some(OscillatorSlot::A);
+    let error = match OpenSynth::try_new_with_tempo(patch.clone(), 120.0) {
+        Err(error) => error,
+        Ok(_) => panic!("strict preparation accepted an unplayable sample bank"),
+    };
+    assert!(
+        matches!(&error, SynthSourcePreparationError::Sampler(reason)
+        if reason.contains("decode") && reason.contains(&*path.to_string_lossy())),
+        "{error}"
+    );
+    assert!(error.to_string().contains("OpenSynth sample layer"));
+
+    let mut permissive = OpenSynth::new(patch);
+    permissive.note_on(0, 60, 127);
+    assert_eq!(render_stereo_rms(&mut permissive, 1024), 0.0);
 }
 
 fn render_stereo_rms(synth: &mut super::OpenSynth, frames: usize) -> f64 {
@@ -6726,6 +7419,181 @@ fn render_tone_amplitude(synth: &mut super::OpenSynth, frames: usize, hz: f64) -
         im += f64::from(left) * angle.sin();
     }
     2.0 * re.hypot(im) / frames as f64
+}
+
+#[test]
+fn tagged_sampler_oscillators_use_the_live_level_once_and_stay_silent_without_a_sample() {
+    use crate::sampler::OscillatorSlot;
+
+    let temp = oc_test_support::temp_dir("opencompose-tagged-sampler", "oscillator-level");
+    let path = temp.join("tone.wav");
+    let frames = write_sampler_tone(&path, 1000.0);
+    let mut legacy = sampler_tone_patch(&path, frames);
+    legacy.filter_wet = 0.0;
+    legacy.mod_routes.clear();
+    legacy.velocity_to_amp = 0.0;
+    let render = |patch: SynthPatch| {
+        let mut synth = OpenSynth::new(patch);
+        let mut block = [[0.0; 2]; 2048];
+        assert_eq!(
+            crate::test_alloc::operations(|| {
+                synth.note_on(0, 60, 127);
+                for frame in &mut block {
+                    *frame = synth.voice_frame::<false>(48_000).rack;
+                }
+            }),
+            0
+        );
+        block
+    };
+    let direct = render(legacy.clone());
+    assert!(direct.iter().flatten().any(|sample| sample.abs() > 0.1));
+
+    for (slot, level, pan, destination) in [
+        (
+            OscillatorSlot::A,
+            "osc.a.level",
+            "osc.a.pan",
+            ModDestination::OscillatorALevel,
+        ),
+        (
+            OscillatorSlot::B,
+            "osc.b.level",
+            "osc.b.pan",
+            ModDestination::OscillatorMix,
+        ),
+        (
+            OscillatorSlot::C,
+            "osc.c.level",
+            "osc.c.pan",
+            ModDestination::OscillatorCLevel,
+        ),
+    ] {
+        let mut tagged = legacy.clone();
+        tagged.sampler.as_mut().unwrap().regions[0].oscillator_slot = Some(slot);
+        // The region retains its balance. The slot pan starts at the centre
+        // and is applied once, after the regions assigned to that slot sum.
+        assert!(tagged.set_param(pan, 0.0));
+        assert!(tagged.set_param(level, 0.25));
+        let static_level = render(tagged.clone());
+        assert!(
+            static_level
+                .iter()
+                .flatten()
+                .zip(direct.iter().flatten())
+                .all(|(tagged, direct)| (tagged - direct * 0.25).abs() < 1e-12)
+        );
+
+        let mut right = tagged.clone();
+        assert!(right.set_param(pan, 1.0));
+        assert!(
+            render(right)
+                .iter()
+                .zip(&static_level)
+                .all(|(panned, original)| panned[0] == 0.0 && panned[1] == original[1])
+        );
+        let mut live = tagged.clone();
+        assert!(live.set_param(level, 0.0));
+        assert!(
+            render(live.clone())
+                .iter()
+                .flatten()
+                .all(|sample| *sample == 0.0)
+        );
+        live.macros[0] = 1.0;
+        live.mod_routes = vec![ModRoute {
+            source: ModSource::Macro1,
+            destination,
+            amount: 0.5,
+            ..Default::default()
+        }];
+        assert_eq!(render(live), static_level);
+
+        let mut unmapped = tagged.clone();
+        unmapped.sampler.as_mut().unwrap().regions[0].lokey = 61;
+        assert!(
+            render(unmapped)
+                .iter()
+                .flatten()
+                .all(|sample| *sample == 0.0)
+        );
+
+        tagged.sampler.as_mut().unwrap().regions[0].sample = temp.join("missing.wav");
+        assert!(render(tagged).iter().flatten().all(|sample| *sample == 0.0));
+    }
+}
+
+#[test]
+fn tagged_sampler_oscillator_routes_keep_two_owners_independent() {
+    let temp = oc_test_support::temp_dir("opencompose-tagged-sampler", "voice-owner");
+    let path = temp.join("tone.wav");
+    let frames = write_sampler_tone(&path, 440.0);
+    let mut patch = sampler_tone_patch(&path, frames);
+    patch.sampler.as_mut().unwrap().regions[0].oscillator_slot =
+        Some(crate::sampler::OscillatorSlot::A);
+    patch.mod_routes = vec![ModRoute {
+        source: ModSource::ModWheel,
+        destination: ModDestination::OscillatorALevel,
+        amount: 1.0,
+        ..Default::default()
+    }];
+    let mut pair = OpenSynth::new(patch.clone());
+    let mut single = OpenSynth::new(patch);
+    for synth in [&mut pair, &mut single] {
+        synth
+            .send_midi(&MidiMessage::ControlChange {
+                channel: 0,
+                controller: 1,
+                value: 127,
+            })
+            .unwrap();
+        synth.note_on(0, 60, 127);
+        synth.note_on(1, 67, 127);
+    }
+    single.all_sound_off(1);
+    let mut audible = false;
+    for _ in 0..2048 {
+        let frame = pair.next_stereo(48_000);
+        assert_eq!(frame, single.next_stereo(48_000));
+        audible |= frame[0].abs() > 0.05;
+    }
+    assert!(audible);
+}
+
+#[test]
+fn tagged_sampler_oscillators_use_their_own_source_filter() {
+    use crate::sampler::OscillatorSlot;
+
+    let temp = oc_test_support::temp_dir("opencompose-tagged-sampler", "oscillator-filter");
+    let path = temp.join("tone.wav");
+    let frames = write_sampler_tone(&path, 8000.0);
+    for (slot, level) in [
+        (OscillatorSlot::A, "osc.a.level"),
+        (OscillatorSlot::B, "osc.b.level"),
+        (OscillatorSlot::C, "osc.c.level"),
+    ] {
+        let mut patch = sampler_tone_patch(&path, frames);
+        patch.sampler.as_mut().unwrap().regions[0].oscillator_slot = Some(slot);
+        patch.filter_routing = FilterRouting::Parallel;
+        patch.filter_cutoff = 200.0;
+        patch.filter2_enabled = true;
+        patch.filter2_cutoff = 18_000.0;
+        assert!(patch.set_param(level, 0.5));
+        let render = |target| {
+            let mut patch = patch.clone();
+            let mut filters = [SourceFilterRoute::default(); 5];
+            filters[slot as usize].target = target;
+            patch.source_filter_routes = Some(filters);
+            let mut synth = OpenSynth::new(patch);
+            synth.note_on(0, 60, 127);
+            let _ = render_stereo_rms(&mut synth, 2400);
+            render_tone_amplitude(&mut synth, 4800, 8000.0)
+        };
+        let open = render(SourceFilterTarget::Filter2);
+        let closed = render(SourceFilterTarget::Filter1);
+        assert!(open > 0.05, "{slot:?}: {open}");
+        assert!(closed < open * 0.01, "{slot:?}: {closed} vs {open}");
+    }
 }
 
 #[test]
@@ -6846,6 +7714,28 @@ fn velocity_to_amp_is_linear_and_zero_keeps_the_level_constant() {
     assert!((mp / full - 64.0 / 127.0).abs() < 0.01);
     let flat = render_velocity_rms(patch(0.0), 64) / render_velocity_rms(patch(0.0), 127);
     assert!((flat - 1.0).abs() < 0.01);
+}
+
+#[test]
+fn muted_voice_fader_can_be_opened_by_velocity_before_the_master() {
+    let mut patch = super::SynthPatch {
+        voice_amp: 0.0,
+        velocity_to_amp: 0.0,
+        ..super::SynthPatch::default()
+    };
+    assert_eq!(render_velocity_rms(patch.clone(), 96), 0.0);
+    patch.mod_routes = vec![super::ModRoute {
+        source: super::ModSource::Velocity,
+        destination: super::ModDestination::VoiceAmp,
+        amount: 0.5,
+        bipolar: false,
+        ..super::ModRoute::default()
+    }];
+    let routed = render_velocity_rms(patch.clone(), 96);
+    assert!(routed > 0.0);
+    patch.mod_routes.clear();
+    patch.voice_amp = 0.5 * 96.0 / 127.0;
+    assert!((routed - render_velocity_rms(patch, 96)).abs() < 1e-6);
 }
 
 #[test]
@@ -7097,13 +7987,13 @@ fn sub_phase_resets_per_note_unless_contiguous() {
 
 #[test]
 fn sub_pan_uses_the_centre_compensated_law() {
-    let (left, right) = sub_pan_gains(0.0);
+    let (left, right) = mono_source_pan_gains(0.0);
     assert!((left - 1.0).abs() < 1e-12 && (right - 1.0).abs() < 1e-12);
     let centre = 0.5 + UNISON_PAN_BASIS * 0.25;
-    let (left, right) = sub_pan_gains(-1.0);
+    let (left, right) = mono_source_pan_gains(-1.0);
     assert!(right.abs() < 1e-12);
     assert!((left - 1.0 / centre).abs() < 1e-12);
-    let (left, right) = sub_pan_gains(1.0);
+    let (left, right) = mono_source_pan_gains(1.0);
     assert!(left.abs() < 1e-12);
     assert!((right - 1.0 / centre).abs() < 1e-12);
 
@@ -7415,7 +8305,7 @@ fn warp_identity_points_preserve_the_readout() {
         (WarpMode::AsymPosNeg, 0.5),
         (WarpMode::Pwm, 0.0),
         (WarpMode::Flip, 0.0),
-        (WarpMode::Remap1, 0.5),
+        (WarpMode::Remap1, 0.0),
         (WarpMode::Quantize, 0.0),
         (WarpMode::EvenOdd, 0.5),
         (WarpMode::SelfPd, 0.0),
@@ -7472,7 +8362,21 @@ fn flip_negates_the_readout_at_half_amount() {
 #[test]
 fn remap_folds_are_amount_independent_integer_reads() {
     let off = warp_render(WarpMode::Off, 0.0);
-    assert_eq!(warp_render(WarpMode::Remap1, 0.25), off);
+    assert_eq!(warp_render(WarpMode::Remap1, 0.0), off);
+    let remap1_full = warp_render(WarpMode::Remap1, 1.0);
+    assert!(
+        correlation(&remap1_full, &off) < 0.98,
+        "Remap1 at 1.0 must warp phase away from identity"
+    );
+    let max_diff = remap1_full
+        .iter()
+        .zip(&off)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_diff > 0.02,
+        "Remap1 at 1.0 must measurably reshape the waveform: max_diff={max_diff}"
+    );
     for mode in [WarpMode::Remap2, WarpMode::Remap3, WarpMode::Remap4] {
         assert_eq!(
             warp_render(mode, 0.25),
@@ -7701,6 +8605,10 @@ fn inert_warp_families_are_off_or_a_flat_gain() {
         if mode == WarpMode::Off {
             continue;
         }
+        if mode.is_cross_oscillator() {
+            assert_eq!(option.status, SupportStatus::Partial);
+            continue;
+        }
         let signal = warp_render(mode, 0.73);
         let status = if signal == off {
             SupportStatus::NoOp
@@ -7711,21 +8619,13 @@ fn inert_warp_families_are_off_or_a_flat_gain() {
         };
         assert_eq!(option.status, status, "{mode:?}");
     }
-    for mode in [
-        WarpMode::RmNoise,
-        WarpMode::RmSub,
-        WarpMode::RmFilt1,
-        WarpMode::RmFilt2,
-    ] {
-        for amount in [0.25, 0.5, 0.75] {
-            let rendered = warp_render(mode, amount);
-            assert!((correlation(&rendered, &off) - 1.0).abs() < 1.0e-9);
-            let expected = 1.0 - amount;
-            assert!(
-                (rms(&rendered) / rms(&off) - expected).abs() < 1.0e-6,
-                "{mode:?} at {amount} must be a flat 1-a gain"
-            );
-        }
+    // Cross-modulation RM from an inactive filter (`Filt2` disabled) collapses
+    // to `1 - amount`, preserving dry crossfade semantics on silence.
+    for amount in [0.25, 0.5, 0.75] {
+        let rendered = warp_render(WarpMode::RmFilt2, amount);
+        assert!((correlation(&rendered, &off) - 1.0).abs() < 1e-6);
+        let expected = 1.0 - amount;
+        assert!((rms(&rendered) / rms(&off) - expected).abs() < 1e-5);
     }
 }
 
@@ -7746,8 +8646,10 @@ fn curve_bend_half_is_straight_and_bends_are_monotonic() {
     assert!((curve_shape_value(&shape, 0.25) - 0.25).abs() < 1e-12);
     shape.curve[0] = 0.25;
     let early = curve_shape_value(&shape, 0.25);
+    assert!((curve_shape_value(&shape, 0.5) - 0.9375).abs() < 1e-10);
     shape.curve[0] = 0.75;
     let late = curve_shape_value(&shape, 0.25);
+    assert!((curve_shape_value(&shape, 0.5) - 0.0625).abs() < 1e-10);
     assert!(early > 0.25 && late < 0.25, "early={early} late={late}");
     shape.curve[0] = 0.5;
     assert!((curve_shape_value(&shape, 0.25) - 0.25).abs() < 1e-12);
@@ -8087,12 +8989,14 @@ fn learned_macro_route_moves_the_destination_monotonically() {
     synth.note_on(0, 60, 100);
     let mut previous = 0.0;
     for step in 0..=10 {
-        synth.set_normalized_param("macro.1", f64::from(step) / 10.0);
+        synth
+            .set_normalized_param("macro.1", f64::from(step) / 10.0)
+            .unwrap();
         // The filter coefficient is refreshed at control rate (32 samples).
         for _ in 0..64 {
             synth.next_stereo(48_000);
         }
-        let coefficient = synth.voices[0].filter_coefficients.g;
+        let coefficient = synth.voices[0].filter_coefficients.g();
         assert!(
             coefficient > previous,
             "macro step {step}: cutoff coefficient did not rise ({coefficient} <= {previous})"
@@ -8110,7 +9014,7 @@ fn route_bipolar_and_aux_params_change_the_rendered_cutoff() {
         for _ in 0..64 {
             synth.next_stereo(48_000);
         }
-        synth.voices[0].filter_coefficients.g
+        synth.voices[0].filter_coefficients.g()
     };
     let base = SynthPatch {
         filter_cutoff: 400.0,
@@ -8130,9 +9034,15 @@ fn route_bipolar_and_aux_params_change_the_rendered_cutoff() {
     assert!(open > closed, "aux gate did not open the route");
     gated.set_param("mod.1.aux_invert", 1.0);
     let inverted = render(&gated);
-    assert!(
-        inverted < closed,
-        "inverted aux did not flip the route direction"
+    assert_eq!(
+        inverted, closed,
+        "the maximum aux value closes the inverted gate"
+    );
+    gated.set_param("macro.2", 0.0);
+    assert_eq!(
+        render(&gated),
+        open,
+        "the minimum aux value opens the inverted gate"
     );
 
     // A bipolar route re-centres a unipolar macro, so macro 0 pushes down.
@@ -8353,7 +9263,7 @@ fn new_modulation_parameters_round_trip_through_set_param_and_json() {
     assert_eq!(patch.mod_routes[0].curve, 1.0);
     assert_eq!(patch.mod_routes[0].slew_up, MAX_ROUTE_SLEW_SECONDS);
     assert!(patch.mod_routes[0].bipolar);
-    assert_eq!(patch.mod_routes[0].auxiliary, Some(ModSource::Timbre));
+    assert_eq!(patch.mod_routes[0].auxiliary, Some(ModSource::NoteNumber));
     assert!(patch.mod_routes[0].auxiliary_inverted);
     // 0 disables the auxiliary source again.
     patch.set_param("mod.1.aux", 0.0);
@@ -8955,7 +9865,15 @@ fn discrete_schema_controls_match_physical_writes_for_every_recognized_key() {
     assert!(discrete_automation_domain("lfo.shape.points").is_none());
     assert_eq!(normalized_param_to_physical("lfo.shape.points", 0.5), 0.5);
     assert_eq!(physical_param_to_normalized("lfo.shape.points", 3.0), None);
-    assert_eq!(physical_param_to_normalized("filter.routing", 1.5), None);
+    assert_eq!(physical_param_to_normalized("filter2.enabled", 1.5), None);
+    assert_eq!(
+        physical_param_to_normalized("filter.routing", 1.0),
+        Some(0.5)
+    );
+    assert_eq!(
+        physical_param_to_normalized("filter.routing", 2.0),
+        Some(1.0)
+    );
 }
 
 #[test]
@@ -9030,16 +9948,17 @@ fn discrete_schema_keeps_exact_rendered_audio_for_existing_numeric_laws() {
     for position in [0.0, 0.25, 0.5, 0.75, 1.0] {
         let mut expected = SynthPatch::default();
         expected.set_param("osc.a.waveform", position * 6.0);
-        expected.set_param("filter.model", position * 11.0);
+        let last_model = (oc_device_schema::synth::synth_catalog()
+            .filter_models
+            .options
+            .len()
+            - 1) as f64;
+        expected.set_param("filter.model", position * last_model);
         expected.set_param("unison.voices", 1.0 + position * 15.0);
         expected.set_param("quality.oversampling", position * 2.0);
         let mut actual = SynthPatch::default();
-        for key in [
-            "osc.a.waveform",
-            "filter.model",
-            "unison.voices",
-            "quality.oversampling",
-        ] {
+        actual.set_normalized_param("filter.model", position);
+        for key in ["osc.a.waveform", "unison.voices", "quality.oversampling"] {
             actual.set_normalized_param(key, position);
         }
         let mut expected = OpenSynth::new(expected);
@@ -9215,6 +10134,9 @@ fn log_rate_schema_preserves_exact_existing_laws_and_actual_physical_writes() {
                 0.01 * 3000f64.powf(normalized)
             } else if key.contains("cutoff") {
                 20.0 * 1000f64.powf(normalized)
+            } else if key.ends_with(".granular.grain_length") {
+                let len = oc_device_schema::granular::LENGTH;
+                len.min * (len.max / len.min).powf(normalized)
             } else {
                 0.01 * 10_000f64.powf(normalized)
             };
@@ -9227,6 +10149,9 @@ fn log_rate_schema_preserves_exact_existing_laws_and_actual_physical_writes() {
                 (expected / 0.01).ln() / 3000f64.ln()
             } else if key.contains("cutoff") {
                 (expected / 20.0).log10() / 3.0
+            } else if key.ends_with(".granular.grain_length") {
+                let len = oc_device_schema::granular::LENGTH;
+                (expected / len.min).ln() / (len.max / len.min).ln()
             } else {
                 (expected / 0.01).log10() / 4.0
             };
@@ -9355,7 +10280,7 @@ fn previous_oscillator_affine_value(key: &str, value: f64) -> f64 {
     } else if key.ends_with(".pulse_width") {
         0.05 + value * 0.9
     } else if key.ends_with(".semitones") {
-        value * 48.0 - 24.0
+        value * 96.0 - 48.0
     } else {
         value * 100.0
     }
@@ -9378,7 +10303,7 @@ fn oscillator_affine_schema_preserves_all_keys_setters_and_exact_mapping_arithme
             } else if key.ends_with(".pulse_width") {
                 (expected - 0.05) / 0.9
             } else if key.ends_with(".semitones") {
-                (expected + 24.0) / 48.0
+                (expected + 48.0) / 96.0
             } else {
                 expected / 100.0
             };
@@ -9800,11 +10725,14 @@ fn signed_modulation_schema_preserves_exact_envelope_route_and_fx_audio() {
         };
         expected.fx = vec![SynthFx::new(SynthFxType::Distortion)];
         expected.fx_mod_routes = vec![FxModRoute {
+            input_curve: None,
+            auxiliary: None,
             source: ModSource::Macro2,
             fx_index: 0,
             parameter: FxParam::Wet,
             amount: 0.5,
             bipolar: false,
+            ..Default::default()
         }];
         expected.macros[1] = 0.75;
         let mut actual = expected.clone();
@@ -10073,7 +11001,7 @@ fn amplitude_fraction_schema_prepared_updates_and_mappings_allocate_nothing() {
                     value.to_bits()
                 );
                 patch.set_param(key, physical);
-                synth.set_normalized_param(key, value);
+                synth.set_normalized_param(key, value).unwrap();
                 synth.set_param(key, physical);
                 for _ in 0..32 {
                     assert!(
@@ -10269,6 +11197,63 @@ fn voice_level_and_filter_wet_destinations_have_stable_ids_and_modulate_audio() 
 }
 
 #[test]
+fn note_ratio_pitch_applies_the_same_hz_excursion_across_notes() {
+    const RATE: u32 = 48_000;
+    let mut patch = SynthPatch {
+        note_ratio_pitch: [NoteRatioPitch::new(4.0, 0.0), None, None],
+        oscillator_a_waveform: Waveform::Wavetable,
+        oscillator_a_wavetable_position: 0.0,
+        oscillator_a_semitones: 12.0,
+        filter_wet: 0.0,
+        unison_voices: 1,
+        mod_routes: vec![ModRoute {
+            source: ModSource::Macro1,
+            destination: ModDestination::OscillatorHzOffset(0),
+            amount: 0.09,
+            bipolar: true,
+            ..ModRoute::default()
+        }],
+        ..SynthPatch::default()
+    };
+    for note in [48, 60, 72] {
+        for (macro_value, hz_offset) in [(0.0, -90.0), (0.5, 0.0), (1.0, 90.0)] {
+            patch.macros[0] = macro_value;
+            let mut synth = OpenSynth::new(patch.clone());
+            synth.note_on(0, note, 96);
+            for _ in 0..4800 {
+                synth.next_stereo(RATE);
+            }
+            let mut previous = synth.next_stereo(RATE)[0];
+            let mut crossings = 0;
+            for _ in 0..RATE / 2 {
+                let current = synth.next_stereo(RATE)[0];
+                if previous <= 0.0 && current > 0.0 {
+                    crossings += 1;
+                }
+                previous = current;
+            }
+            let measured = 2.0 * f64::from(crossings);
+            let expected = 4.0 * 440.0 * 2f64.powf((f64::from(note) - 69.0) / 12.0) + hz_offset;
+            assert!(
+                (measured - expected).abs() <= 2.0,
+                "{note} {macro_value}: {measured}, expected {expected}"
+            );
+        }
+    }
+
+    let pitch = NoteRatioPitch::new(1.0, -100.0).unwrap();
+    assert_eq!(pitch.frequency(90.0, 0.0, f64::from(RATE)), 10.0);
+    assert_eq!(pitch.frequency(100.0, 0.0, f64::from(RATE)), 0.0);
+    assert_eq!(pitch.frequency(110.0, 0.0, f64::from(RATE)), 10.0);
+    let high = NoteRatioPitch::new(64.0, 1000.0).unwrap();
+    assert_eq!(high.frequency(10_000.0, 0.0, f64::from(RATE)), 24_000.0);
+    assert_eq!(
+        mod_destination_value(ModDestination::OscillatorHzOffset(0)),
+        None
+    );
+}
+
+#[test]
 fn configurable_pitch_mod_range_matches_stacked_routes_and_supports_negative_depths() {
     let measure_freq = |patch: SynthPatch| -> f64 {
         let mut synth = OpenSynth::new(patch);
@@ -10402,5 +11387,1583 @@ fn authored_asymmetric_lfo_contour_round_trips_and_modulates_across_one_cycle() 
     assert!(
         peak_window > tail_window * 2.5,
         "asymmetric LFO contour must peak early: peak_rms={peak_window} tail_rms={tail_window}"
+    );
+}
+
+#[test]
+fn matrix_pitch_changes_sample_read_rate_for_its_own_slot_and_key() {
+    use crate::sampler::OscillatorSlot;
+
+    let root = oc_test_support::temp_dir("opencompose-sample-pitch", "slot-and-key");
+    let path = root.join("tone.wav");
+    let frames = write_sampler_tone(&path, 440.0);
+    let mut patch = sampler_tone_patch(&path, frames);
+    patch.filter_wet = 0.0;
+    patch.oscillator_a_level = 0.25;
+    patch.oscillator_b_level = 0.25;
+    let mut a = patch.sampler.as_ref().unwrap().regions[0].clone();
+    a.oscillator_slot = Some(OscillatorSlot::A);
+    a.pan = -1.0;
+    a.loop_end = Some(4410);
+    let mut b = a.clone();
+    b.oscillator_slot = Some(OscillatorSlot::B);
+    b.pan = 1.0;
+    let notes = [54, 60, 72];
+    let regions: Vec<_> = notes
+        .into_iter()
+        .flat_map(|note| {
+            [a.clone(), b.clone()].map(|mut region| {
+                region.lokey = note;
+                region.hikey = note;
+                region
+            })
+        })
+        .collect();
+    patch.sampler.as_mut().unwrap().regions = regions;
+    patch.mod_routes.clear();
+    let mut pool = SamplePool::default();
+    for rate in [44_100, 48_000, 96_000] {
+        let render = |patch, pool: &mut SamplePool| {
+            let mut synth = PreparedSynthPatch::try_new_in(patch, pool)
+                .unwrap()
+                .into_instrument(120.0);
+            let mut audio = vec![[0.0; 2]; 16_384];
+            assert_eq!(
+                crate::test_alloc::operations(|| {
+                    for note in notes {
+                        synth.note_on(0, note, 127);
+                    }
+                    for frame in &mut audio {
+                        *frame = synth.next_stereo(rate);
+                    }
+                }),
+                0
+            );
+            audio
+        };
+        let flat = render(patch.clone(), &mut pool);
+        assert!(flat.iter().any(|frame| frame[0].abs() > 0.01));
+        for (pitch, fine) in [(0.0, 0.0), (0.75, 0.5), (-1.0, -0.25)] {
+            let mut tuned = patch.clone();
+            tuned.macros[0] = 1.0;
+            tuned.mod_routes = vec![
+                ModRoute {
+                    source: ModSource::Keytrack,
+                    destination: ModDestination::OscillatorAPitch,
+                    amount: pitch,
+                    pitch_range: 24.0,
+                    ..Default::default()
+                },
+                ModRoute {
+                    source: ModSource::Macro1,
+                    destination: ModDestination::OscillatorAFineTune,
+                    amount: fine,
+                    ..Default::default()
+                },
+            ];
+            let serialized = serde_json::to_string(&tuned).unwrap();
+            let tuned = render(serde_json::from_str(&serialized).unwrap(), &mut pool);
+            let mut expected = patch.clone();
+            for region in &mut expected.sampler.as_mut().unwrap().regions {
+                if region.oscillator_slot == Some(OscillatorSlot::A) {
+                    let keytrack = (f64::from(region.lokey) - 60.0) / 60.0;
+                    region.tune_cents = keytrack * pitch * 2400.0 + fine * 100.0;
+                }
+            }
+            let expected = render(expected, &mut pool);
+            for ((actual, expected), original) in tuned.iter().zip(&expected).zip(&flat) {
+                assert!((actual[0] - expected[0]).abs() < 1e-6);
+                assert_eq!(actual[1].to_bits(), original[1].to_bits());
+            }
+            if pitch == 0.0 && fine == 0.0 {
+                assert_eq!(tuned, flat);
+            } else {
+                assert!(
+                    tuned
+                        .iter()
+                        .zip(&flat)
+                        .any(|(a, b)| (a[0] - b[0]).abs() > 0.01)
+                );
+            }
+        }
+        let mut zero_source = patch.clone();
+        zero_source.macros[0] = 0.0;
+        zero_source.mod_routes = vec![ModRoute {
+            source: ModSource::Macro1,
+            destination: ModDestination::OscillatorAPitch,
+            amount: 0.5,
+            ..Default::default()
+        }];
+        assert_eq!(render(zero_source, &mut pool), flat);
+    }
+}
+
+#[test]
+fn matrix_pitch_global_route_moves_sample_layers_and_tonal_oscillators_together() {
+    use crate::sampler::OscillatorSlot;
+
+    let root = oc_test_support::temp_dir("opencompose-sample-pitch", "global");
+    let path = root.join("tone.wav");
+    let frames = write_sampler_tone(&path, 440.0);
+    let mut patch = sampler_tone_patch(&path, frames);
+    patch.filter_wet = 0.0;
+    patch.oscillator_a_level = 0.25;
+    patch.oscillator_b_level = 0.25;
+    patch.oscillator_b_waveform = Waveform::Sine;
+    patch.oscillator_b_pan = 1.0;
+    patch.mod_routes.clear();
+    let region = &mut patch.sampler.as_mut().unwrap().regions[0];
+    region.oscillator_slot = Some(OscillatorSlot::A);
+    region.pan = -1.0;
+    let render = |patch| {
+        let mut synth = OpenSynth::new(patch);
+        synth.note_on(0, 67, 127);
+        (0..4096)
+            .map(|_| synth.next_stereo(48_000))
+            .collect::<Vec<_>>()
+    };
+    let dry = render(patch.clone());
+    for transpose in [-12.0, 0.0, 7.5] {
+        let mut dynamic = patch.clone();
+        dynamic.macros[0] = 1.0;
+        dynamic.mod_routes = vec![ModRoute {
+            source: ModSource::Macro1,
+            destination: ModDestination::Pitch,
+            amount: transpose / 24.0,
+            pitch_range: 24.0,
+            ..Default::default()
+        }];
+        let mut expected = patch.clone();
+        expected.tuning_transpose = transpose;
+        let expected = render(expected);
+        assert_eq!(render(dynamic), expected);
+        if transpose != 0.0 {
+            for channel in 0..2 {
+                assert!(
+                    dry.iter()
+                        .zip(&expected)
+                        .any(|(a, b)| (a[channel] - b[channel]).abs() > 0.01)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn matrix_pitch_matches_static_pitch_for_granular_and_spectral_sources() {
+    let root = oc_test_support::temp_dir("opencompose-source-pitch", "granular-and-spectral");
+    let path = root.join("tone.wav");
+    write_sampler_tone(&path, 440.0);
+    for waveform in [Waveform::Granular, Waveform::Spectral] {
+        let mut patch = source_patch(waveform, &path);
+        patch.mod_routes.clear();
+        patch.oscillator_a_semitones = 3.0;
+        patch.oscillator_b_level = 0.0;
+        patch.oscillator_c_level = 0.0;
+        patch.sub_level = 0.0;
+        patch.noise_level = 0.0;
+        patch.macros[0] = 1.0;
+        let render = |patch| {
+            let mut synth = OpenSynth::new(patch);
+            synth.note_on(0, 62, 127);
+            (0..4096)
+                .map(|_| synth.next_stereo(48_000))
+                .collect::<Vec<_>>()
+        };
+        let dry = render(patch.clone());
+        assert!(dry.iter().any(|frame| frame[0].abs() > 0.01));
+        for (destination, amount, offset) in [
+            (ModDestination::OscillatorAPitch, -0.5, -6.0),
+            (ModDestination::OscillatorAFineTune, 0.75, 0.75),
+        ] {
+            let mut dynamic = patch.clone();
+            dynamic.mod_routes = vec![ModRoute {
+                source: ModSource::Macro1,
+                destination,
+                amount,
+                ..Default::default()
+            }];
+            let mut expected = patch.clone();
+            expected.oscillator_a_semitones += offset;
+            let actual = render(dynamic);
+            assert!(actual == render(expected), "{waveform:?} {destination:?}");
+            assert!(actual != dry, "{waveform:?} {destination:?}");
+        }
+    }
+}
+
+#[test]
+fn lfo_path_y_only_route_keeps_last_lane_running_across_reset() {
+    use super::{
+        LfoShape, LfoShapeType, ModDestination, ModRoute, ModSource, OpenSynth, SynthPatch,
+    };
+    use std::sync::Arc;
+
+    let mut patch = SynthPatch {
+        mod_routes: vec![ModRoute {
+            source: ModSource::Lfo10Y,
+            destination: ModDestination::OscillatorALevel,
+            amount: 0.5,
+            ..ModRoute::default()
+        }],
+        ..SynthPatch::default()
+    };
+    patch.extra_lfos[8].shape_type = LfoShapeType::Path;
+    let phases = [0.0, 0.25, 0.5, 0.75];
+    let bends = [0.5; 4];
+    patch.extra_lfos[8].shape = Arc::new(LfoShape::from_points(
+        &phases,
+        &[0.1, 0.9, 0.9, 0.1],
+        &bends,
+    ));
+    patch.extra_lfos[8].smooth = 0.25;
+    patch.lfo_path_y[9] = Some(Arc::new(LfoShape::from_points(
+        &phases,
+        &[0.1, 0.1, 0.9, 0.9],
+        &bends,
+    )));
+    let mut synth = OpenSynth::new(patch);
+    synth.prepare_fixed_render();
+    assert_eq!(synth.lfo_lanes, 1 << 9);
+    for _ in 0..12_000 {
+        synth.next_stereo(48_000);
+    }
+    let previous = synth.lfo_runtime[9].path_y;
+    assert!((previous - 0.5).abs() > 0.01);
+    synth.reset_lfo_runtime(9);
+    assert_eq!(synth.lfo_runtime[9].path_y, 0.5);
+    assert_eq!(synth.lfo_runtime[9].output, 0.5);
+    synth.extra_lfo_phases[8] = 0.25;
+    let increments = synth.modulator_increments;
+    synth.update_lfo_runtime(1.0 / 48_000.0, &increments, super::ALL_LFO_LANES);
+    assert!((synth.lfo_runtime[9].output - 0.9).abs() < 1e-6);
+    assert!((synth.lfo_runtime[9].path_y - 0.1).abs() < 1e-6);
+}
+
+#[test]
+fn note_sources_replay_across_idle_blocks_and_mono_note_priority() {
+    let patch = SynthPatch {
+        oscillator_a_level: 0.0,
+        release: 0.0,
+        mod_routes: vec![ModRoute {
+            source: ModSource::NoteRandom1,
+            destination: ModDestination::OscillatorALevel,
+            amount: 0.5,
+            auxiliary: Some(ModSource::Constant),
+            ..ModRoute::default()
+        }],
+        ..SynthPatch::default()
+    };
+    let sequence = |synth: &mut OpenSynth, idle_frames| {
+        let mut result = Vec::new();
+        for (index, note) in [0, 60, 127, 60].into_iter().enumerate() {
+            synth.advance_idle(idle_frames, 48_000);
+            synth.note_on(0, note, 96);
+            let voice = &synth.voices[0];
+            let [a, b] = voice.note_random;
+            assert!((0.0..1.0).contains(&a) && (0.0..1.0).contains(&b));
+            assert_ne!(a, b);
+            let alternate = if index % 2 == 0 { 1.0 } else { 0.0 };
+            assert_eq!(
+                super::note_modulation_source(ModSource::Alternate1, voice),
+                alternate
+            );
+            assert_eq!(
+                super::note_modulation_source(ModSource::Alternate2, voice),
+                1.0 - alternate
+            );
+            assert_eq!(
+                super::note_modulation_source(ModSource::NoteNumber, voice),
+                f64::from(note) / 127.0
+            );
+            let mut frames = [0.0; 256];
+            synth.render_interleaved(&mut frames, 48_000);
+            assert!(frames.iter().any(|sample| sample.abs() > 1e-6));
+            result.push(([a, b], frames));
+            synth.note_off(0, note);
+            synth.render_interleaved(&mut [0.0; 256], 48_000);
+            assert!(synth.is_idle());
+        }
+        result
+    };
+    let mut synth = OpenSynth::new(patch.clone());
+    let first = sequence(&mut synth, 15);
+    synth.reset();
+    assert_eq!(first, sequence(&mut synth, 887));
+    assert_ne!(
+        first[1].0, first[3].0,
+        "a repeated pitch starts fresh note sources"
+    );
+
+    let mut mono = OpenSynth::new(SynthPatch {
+        monophonic: true,
+        legato: true,
+        ..patch
+    });
+    mono.note_on(0, 60, 96);
+    let first_random = mono.voices[0].note_random;
+    mono.note_on(0, 67, 96);
+    assert_eq!(mono.voices[0].note_ordinal, 2);
+    assert_ne!(mono.voices[0].note_random, first_random);
+    mono.note_off(0, 67);
+    assert_eq!(mono.voices[0].note, 60);
+    assert_eq!(mono.voices[0].note_ordinal, 1);
+    assert_eq!(mono.voices[0].note_random, first_random);
+}
+
+#[test]
+fn transfer_bends_match_controlled_midpoints_and_round_trip() {
+    let shape = super::ModInputCurve::from_points(&[[0.0, 0.0], [0.5, 1.0], [1.0, 0.0]]).unwrap();
+    assert_eq!(shape.value(0.25), 0.5);
+    assert!(shape.with_bends(&[f64::NAN, 0.0]).is_none());
+    let shaped = shape.with_bends(&[0.25, 0.75]).unwrap();
+    let restored: super::ModInputCurve =
+        serde_json::from_str(&serde_json::to_string(&shaped).unwrap()).unwrap();
+    for (x, expected) in [
+        (0.0, 0.0),
+        (0.25, 0.9375),
+        (0.5, 1.0),
+        (0.75, 0.9375),
+        (1.0, 0.0),
+    ] {
+        assert!((restored.value(x) - expected).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn full_range_rack_cutoff_accumulates_offsets_before_clamping() {
+    use super::fx::RackFilterCutoff;
+
+    let mut effect = SynthFx::new(SynthFxType::Filter);
+    effect.filter_cutoff = RackFilterCutoff::FullRange;
+    effect.set_param("cutoff", 5_000.0);
+    let mut patch = SynthPatch {
+        fx: vec![effect],
+        ..SynthPatch::default()
+    };
+    patch.macros[0] = 1.0;
+    for amount in [0.8, -0.7] {
+        patch.fx_mod_routes.push(FxModRoute {
+            input_curve: None,
+            auxiliary: None,
+            source: ModSource::Macro1,
+            fx_index: 0,
+            parameter: FxParam::Cutoff,
+            amount,
+            bipolar: false,
+            ..Default::default()
+        });
+    }
+    let mut synth = OpenSynth::new(patch.clone());
+    synth.note_on(0, 60, 100);
+    synth.next_stereo(48_000);
+    let cutoff = synth.fx_chain.module_value(0, "cutoff").unwrap();
+    let expected = 5_000.0 * (22_050.0f64 / 8.175_798_915_643_707).powf(0.1);
+    assert!((cutoff - expected).abs() < 1e-9);
+
+    patch.fx[0].filter_cutoff = RackFilterCutoff::Native;
+    patch.fx_mod_routes.truncate(1);
+    patch.fx_mod_routes[0].amount = 0.25;
+    let mut synth = OpenSynth::new(patch);
+    synth.note_on(0, 60, 100);
+    synth.next_stereo(48_000);
+    assert_eq!(synth.fx_chain.module_value(0, "cutoff"), Some(10_000.0));
+}
+
+#[test]
+fn full_range_eq_sweeps_each_frequency_in_its_own_control_domain() {
+    let mut effect = SynthFx::new(SynthFxType::Eq3);
+    effect.set_param("type2", 2.0);
+    effect.set_param("low_freq", 200.0);
+    effect.set_param("high_freq", 100.0);
+    let mut patch = SynthPatch {
+        fx: vec![effect],
+        ..SynthPatch::default()
+    };
+    patch.macros[0] = 1.0;
+    for (parameter, amount) in [
+        (FxParam::Freq1, -0.125),
+        (FxParam::Freq2, 0.9),
+        (FxParam::Freq2, -0.65),
+    ] {
+        patch.fx_mod_routes.push(FxModRoute {
+            source: ModSource::Macro1,
+            parameter,
+            amount,
+            ..FxModRoute::default()
+        });
+    }
+    let render = |mut patch: SynthPatch, domain| {
+        patch.fx[0].filter_cutoff = domain;
+        let mut synth = OpenSynth::new(patch);
+        synth.note_on(0, 69, 96);
+        synth.next_stereo(48_000);
+        let low = synth.fx_chain.module_value(0, "low_freq").unwrap();
+        let high = synth.fx_chain.module_value(0, "high_freq").unwrap();
+        let energy: f64 = (0..9_600)
+            .map(|_| {
+                let [left, right] = synth.next_stereo(48_000);
+                f64::from(left).powi(2) + f64::from(right).powi(2)
+            })
+            .sum();
+        (low, high, energy)
+    };
+    let (native_low, native_high, native_energy) =
+        render(patch.clone(), fx::RackFilterCutoff::Native);
+    let (full_low, full_high, full_energy) = render(patch, fx::RackFilterCutoff::FullRange);
+    let ratio = 20_000.0_f64 / 20.0;
+    assert!((full_low - 200.0 * ratio.powf(-0.125)).abs() < 1e-9);
+    assert!((full_high - 100.0 * ratio.powf(0.25)).abs() < 1e-9);
+    assert!((native_low - 200.0 * 2.0_f64.powf(-0.5)).abs() < 1e-9);
+    assert!((native_high - 200.0).abs() < 1e-9);
+    assert!(native_energy > 0.0);
+    assert!(full_energy > 2.0 * native_energy);
+}
+
+#[test]
+fn full_range_eq_gain_routes_sum_before_clamping_each_band() {
+    let mut effect = SynthFx::new(SynthFxType::Eq3);
+    effect.set_param("high", 6.0);
+    let mut patch = SynthPatch {
+        fx: vec![effect],
+        ..SynthPatch::default()
+    };
+    patch.macros[0] = 1.0;
+    for (parameter, amount) in [
+        (FxParam::Gain1, -0.25),
+        (FxParam::Gain2, 0.75),
+        (FxParam::Gain2, -0.5),
+    ] {
+        patch.fx_mod_routes.push(FxModRoute {
+            source: ModSource::Macro1,
+            parameter,
+            amount,
+            ..FxModRoute::default()
+        });
+    }
+    for (domain, low, high) in [
+        (fx::RackFilterCutoff::Native, -6.0, 12.0),
+        (fx::RackFilterCutoff::FullRange, -12.0, 18.0),
+    ] {
+        patch.fx[0].filter_cutoff = domain;
+        let mut synth = OpenSynth::new(patch.clone());
+        synth.note_on(0, 69, 96);
+        synth.next_stereo(48_000);
+        assert_eq!(synth.fx_chain.module_value(0, "low"), Some(low));
+        assert_eq!(synth.fx_chain.module_value(0, "high"), Some(high));
+    }
+}
+
+#[test]
+fn multiband_makeup_routes_run_independently_and_sum_before_clamping() {
+    let mut effect = SynthFx::new(SynthFxType::Multiband);
+    effect.set_param("band1_makeup", -8.0);
+    effect.set_param("band2_makeup", -6.0);
+    effect.set_param("band3_makeup", -4.0);
+    let mut patch = SynthPatch {
+        fx: vec![effect],
+        ..SynthPatch::default()
+    };
+    patch.macros[0] = 1.0;
+    for (parameter, amount) in [
+        (FxParam::Band1Makeup, 0.75),
+        (FxParam::Band1Makeup, -0.5),
+        (FxParam::Band2Makeup, 0.25),
+        (FxParam::Band3Makeup, -0.125),
+    ] {
+        patch.fx_mod_routes.push(FxModRoute {
+            source: ModSource::Macro1,
+            parameter,
+            amount,
+            ..FxModRoute::default()
+        });
+    }
+    let mut synth = OpenSynth::new(patch.clone());
+    synth.note_on(0, 69, 96);
+    synth.next_stereo(48_000);
+    assert_eq!(synth.fx_chain.module_value(0, "band1_makeup"), Some(4.0));
+    assert_eq!(synth.fx_chain.module_value(0, "band2_makeup"), Some(6.0));
+    assert_eq!(synth.fx_chain.module_value(0, "band3_makeup"), Some(-10.0));
+
+    patch.fx_mod_routes.clear();
+    patch.fx[0].set_param("band1_makeup", 4.0);
+    patch.fx[0].set_param("band2_makeup", 6.0);
+    patch.fx[0].set_param("band3_makeup", -10.0);
+    let mut static_synth = OpenSynth::new(patch);
+    static_synth.note_on(0, 69, 96);
+    static_synth.next_stereo(48_000);
+    let mut peak = 0.0_f32;
+    for _ in 0..4_800 {
+        let actual = synth.next_stereo(48_000);
+        let expected = static_synth.next_stereo(48_000);
+        assert_eq!(actual, expected);
+        peak = peak.max(actual[0].abs());
+    }
+    assert!(peak > 0.01);
+}
+
+#[test]
+fn apply_fx_params_last_fx_count_wins_and_converts_ms_time_values() {
+    use oc_dsl::ast::ParamValue;
+    let mut patch = SynthPatch::default();
+    let params = vec![
+        ("fx.count".into(), ParamValue::Number(2.0)),
+        ("fx.1.type".into(), ParamValue::String("compressor".into())),
+        ("fx.1.attack".into(), ParamValue::Time(0.015)),
+        ("fx.2.type".into(), ParamValue::String("reverb".into())),
+        ("fx.count".into(), ParamValue::Number(1.0)),
+        ("output.loudness_trim_db".into(), ParamValue::Db(-6.0)),
+    ];
+    patch.try_apply_params(&params).unwrap();
+    assert_eq!(patch.fx.len(), 1);
+    assert_eq!(patch.fx[0].fx_type, SynthFxType::Compressor);
+    assert_eq!(patch.fx[0].param("attack"), Some(15.0));
+    assert!((patch.loudness_gain - 10.0_f64.powf(-6.0 / 20.0)).abs() < 1e-12);
+    // Reject unknown FX fields and out-of-range slots in set_param.
+    assert!(!patch.set_param("fx.1.bogus", 0.5));
+    assert!(!patch.set_param("fx.0.mix", 0.5));
+    assert!(!patch.set_param("fx.17.mix", 0.5));
+    assert!(patch.set_param("fx.1.kParamWet", 50.0));
+}
+
+#[test]
+fn voice_svf_moog_and_ladder_variation_restores_dc_passband_and_peak_matches_tpt() {
+    let measure_dc = |model: FilterModel, resonance: f64, variation: f64| {
+        let coeffs = FilterCoefficients::for_voice(
+            model,
+            FilterMode::LowPass,
+            2_000.0,
+            resonance,
+            variation,
+            48_000.0,
+            true,
+        );
+        let mut svf = StateVariableFilter::default();
+        let mut ladder = LadderFilter::default();
+        let mut moog = MoogLadder::default();
+        let mut out = 0.0;
+        for _ in 0..4_096 {
+            out = process_voice_filter(
+                &mut svf,
+                &mut ladder,
+                &mut moog,
+                0.01,
+                0.0,
+                coeffs,
+                FilterMode::LowPass,
+            );
+        }
+        out / 0.01
+    };
+    for model in [
+        FilterModel::Svf,
+        FilterModel::Svf3,
+        FilterModel::Svf4,
+        FilterModel::Moog12,
+        FilterModel::Moog24,
+        FilterModel::Ladder,
+        FilterModel::DirtyLadder,
+    ] {
+        let dry_loss = measure_dc(model, 0.65, 0.0);
+        let compensated = measure_dc(model, 0.65, 1.0);
+        assert!(
+            dry_loss < 0.4,
+            "{model:?} var=0 should attenuate DC passband, got {dry_loss}"
+        );
+        assert!(
+            (compensated - 1.0).abs() < 0.03,
+            "{model:?} var=1 should restore unity DC passband, got {compensated}"
+        );
+    }
+
+    // Wide-headroom SVF Peak uses `1 + (1 - k) * H_bp(s)`: -6 dB at r = 0 (k = 2)
+    // rather than an infinite notch, and boosts at r = 0.65.
+    let measure_peak = |model: FilterModel, resonance: f64| {
+        let coeffs = FilterCoefficients::for_voice(
+            model,
+            FilterMode::Peak,
+            1_000.0,
+            resonance,
+            1.0,
+            48_000.0,
+            true,
+        );
+        let mut svf = StateVariableFilter::default();
+        let mut ladder = LadderFilter::default();
+        let mut moog = MoogLadder::default();
+        let mut sq = 0.0;
+        for i in 0..9_600 {
+            let x = 0.05 * (std::f64::consts::TAU * 1_000.0 * i as f64 / 48_000.0).sin();
+            let y = process_voice_filter(
+                &mut svf,
+                &mut ladder,
+                &mut moog,
+                x,
+                0.0,
+                coeffs,
+                FilterMode::Peak,
+            );
+            if i >= 4_800 {
+                sq += y * y;
+            }
+        }
+        20.0 * ((sq / 4_800.0).sqrt() / (0.05 * std::f64::consts::FRAC_1_SQRT_2)).log10()
+    };
+    let p12_zero = measure_peak(FilterModel::Svf, 0.0);
+    let p12_res = measure_peak(FilterModel::Svf, 0.65);
+    assert!(
+        (p12_zero - (-6.02)).abs() < 0.4,
+        "P12 at r=0 expected ~-6 dB, got {p12_zero:.2} dB"
+    );
+    assert!(
+        p12_res > 8.0,
+        "P12 at r=0.65 var=1 expected resonant peak > 8 dB, got {p12_res:.2} dB"
+    );
+    let p24_zero = measure_peak(FilterModel::Svf4, 0.0);
+    assert!(
+        (p24_zero - (-12.04)).abs() < 0.6,
+        "P24 at r=0 expected ~-12 dB, got {p24_zero:.2} dB"
+    );
+}
+
+#[test]
+fn voice_filters_apply_independent_keytrack_and_legacy_fallback() {
+    let mut patch = SynthPatch {
+        filter_cutoff: 200.0,
+        filter_keytrack: 1.0,
+        filter_keytrack_origin: 32.0,
+        filter2_enabled: true,
+        filter2_cutoff: 200.0,
+        filter2_keytrack: Some(0.0),
+        ..Default::default()
+    };
+    let mut synth = OpenSynth::new(patch.clone());
+    synth.note_on(0, 60, 100);
+    synth.next_stereo(48_000);
+    // Filter 1 shifts up by (60 - 32)/12 = +2.333 octaves (~1008 Hz), while
+    // Filter 2 stays fixed at 200 Hz (much smaller `g`).
+    let g1 = synth.voices[0].filter_coefficients.g();
+    let g2 = synth.voices[0].filter2_coefficients.g();
+    assert!(g1 > g2 * 4.0, "expected g1 ({g1}) >> g2 ({g2})");
+
+    // `filter2_keytrack: None` preserves legacy coupling to `filter_keytrack`.
+    patch.filter2_keytrack = None;
+    let mut legacy = OpenSynth::new(patch);
+    legacy.note_on(0, 60, 100);
+    legacy.next_stereo(48_000);
+    assert!(
+        (legacy.voices[0].filter_coefficients.g() - legacy.voices[0].filter2_coefficients.g())
+            .abs()
+            < 1e-12
+    );
+}
+
+#[test]
+fn oscillator_key_zones_gate_all_five_sources_after_modulation() {
+    let mut patch = SynthPatch {
+        oscillator_a_waveform: Waveform::Sine,
+        oscillator_a_level: 0.0,
+        oscillator_b_level: 0.0,
+        oscillator_c_level: 0.0,
+        noise_level: 0.8,
+        sub_level: 0.8,
+        unison_voices: 1,
+        filter_wet: 0.0,
+        attack: 0.0,
+        sustain: 1.0,
+        macros: [1.0, 0.0, 0.0, 0.0],
+        mod_routes: vec![ModRoute {
+            source: ModSource::Macro1,
+            destination: ModDestination::OscillatorALevel,
+            amount: 1.0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(patch.set_param("osc.a.key_min", 72.0));
+    assert!(patch.set_param("osc.a.key_max", 84.0));
+    assert!(patch.set_param("noise.key_min", 113.0));
+    assert!(patch.set_param("noise.key_max", 113.0));
+    assert!(patch.set_param("sub.key_min", 85.0));
+    assert!(patch.set_param("sub.key_max", 108.0));
+
+    let peak_for = |note: u8| {
+        let mut synth = OpenSynth::new(patch.clone());
+        synth.note_on(0, note, 100);
+        (0..1024)
+            .map(|_| synth.next_stereo(48_000)[0].abs())
+            .fold(0.0_f32, f32::max)
+    };
+    assert_eq!(peak_for(60), 0.0, "all sources outside key zone at note 60");
+    assert!(peak_for(72) > 0.05, "osc A active at lower bound 72");
+    assert!(peak_for(90) > 0.05, "sub active inside 85..=108");
+    assert!(peak_for(113) > 0.01, "noise active at 113");
+}
+
+#[test]
+fn envelope_hold_stage_maintains_unity_and_zero_hold_matches_adsr() {
+    let mut base = SynthPatch {
+        oscillator_a_waveform: Waveform::Sine,
+        oscillator_a_level: 1.0,
+        unison_voices: 1,
+        filter_wet: 0.0,
+        attack: 0.0,
+        amp_hold: 0.0,
+        decay: 0.02,
+        sustain: 0.0,
+        release: 0.02,
+        ..Default::default()
+    };
+    let mut held = base.clone();
+    held.amp_hold = 0.05; // 2400 samples at 48 kHz
+
+    let mut s_base = OpenSynth::new(base.clone());
+    let mut s_held = OpenSynth::new(held);
+    s_base.note_on(0, 60, 100);
+    s_held.note_on(0, 60, 100);
+    let mut rms_base_late = 0.0;
+    let mut rms_held_late = 0.0;
+    for i in 0..3_000 {
+        let a = s_base.next_stereo(48_000)[0] as f64;
+        let b = s_held.next_stereo(48_000)[0] as f64;
+        if (1_400..2_200).contains(&i) {
+            rms_base_late += a * a;
+            rms_held_late += b * b;
+        }
+    }
+    assert!(
+        rms_base_late < 1e-6,
+        "zero-hold should finish decaying by 30 ms"
+    );
+    assert!(
+        rms_held_late > 1.0,
+        "50 ms hold must sustain full amplitude through 30..45 ms"
+    );
+    // Setting amp.hold back to 0 produces bit-identical output to default ADSR.
+    assert!(base.set_param("amp.hold", 0.0));
+    let mut s1 = OpenSynth::new(base.clone());
+    let mut s2 = OpenSynth::new(base);
+    s1.note_on(0, 60, 100);
+    s2.note_on(0, 60, 100);
+    for _ in 0..512 {
+        assert_eq!(s1.next_stereo(48_000), s2.next_stereo(48_000));
+    }
+}
+
+#[test]
+fn amp_env_bypass_skips_slow_amp_attack_for_selected_sources() {
+    let mut patch = SynthPatch {
+        oscillator_a_waveform: Waveform::Sine,
+        oscillator_a_level: 1.0,
+        oscillator_b_level: 0.0,
+        unison_voices: 1,
+        filter_wet: 0.0,
+        attack: 2.0,
+        sustain: 1.0,
+        release: 0.5,
+        ..Default::default()
+    };
+    let rms_first_20ms = |p: SynthPatch| {
+        let mut synth = OpenSynth::new(p);
+        synth.note_on(0, 60, 100);
+        let sq: f64 = (0..960)
+            .map(|_| f64::from(synth.next_stereo(48_000)[0]).powi(2))
+            .sum();
+        (sq / 960.0).sqrt()
+    };
+    let slow_enveloped = rms_first_20ms(patch.clone());
+    patch.amp_env_bypass[0] = true;
+    let bypassed = rms_first_20ms(patch);
+    assert!(
+        bypassed > slow_enveloped * 20.0,
+        "bypassed source ({bypassed}) should ignore the 2 s amp attack ({slow_enveloped})"
+    );
+}
+
+#[test]
+fn mod_route_curves_quantized_octave_and_fx_slew_behave_accurately() {
+    let mut sources = [0.0; MOD_SOURCE_TABLE.len()];
+    sources[ModSource::Macro1 as usize] = 0.5;
+    sources[ModSource::Macro2 as usize] = 0.5;
+    let curved = CompiledModRoute {
+        source: ModSource::Macro1 as u8,
+        auxiliary: Some(ModSource::Macro2 as u8),
+        auxiliary_inverted: false,
+        input_curves: Default::default(),
+        bipolar: false,
+        destination: ModDestination::FilterCutoff,
+        amount: 1.0,
+        curve: 0.0,
+        curve_in: 0.5,   // 0.5^(4^0.5) = 0.25
+        aux_curve: -0.5, // 0.5^(4^-0.5) = sqrt(0.5)
+        curve_out: 0.0,
+        slew_up_seconds: 0.0,
+        slew_down_seconds: 0.0,
+        slew_up: 1.0,
+        slew_down: 1.0,
+        pitch_step_semitones: 0.0,
+    };
+    assert!((curved.value(&sources) - 0.25 * 0.5_f64.sqrt()).abs() < 1e-12);
+
+    // Quantized octave modulation snaps to whole multiples of 12 semitones.
+    sources[ModSource::Macro7 as usize] = 0.4103;
+    let octave = CompiledModRoute {
+        source: ModSource::Macro7 as u8,
+        auxiliary: None,
+        auxiliary_inverted: false,
+        input_curves: Default::default(),
+        bipolar: false,
+        destination: ModDestination::OscillatorAPitch,
+        amount: 48.0,
+        curve: 0.0,
+        curve_in: 0.0,
+        aux_curve: 0.0,
+        curve_out: 0.0,
+        slew_up_seconds: 0.0,
+        slew_down_seconds: 0.0,
+        slew_up: 1.0,
+        slew_down: 1.0,
+        pitch_step_semitones: 12.0,
+    };
+    // 0.4103 * 48 = 19.69 st -> truncates to +12 st; 0.15 * 48 = 7.2 st -> 0 st.
+    assert_eq!(octave.value(&sources), 12.0);
+    sources[ModSource::Macro7 as usize] = 0.15;
+    assert_eq!(octave.value(&sources), 0.0);
+
+    // Asymmetric FX slew rises smoothly on upward step and drops immediately on fall.
+    let mut dist = SynthFx::new(SynthFxType::Distortion);
+    dist.set_param("mix", 0.0);
+    let mut patch = SynthPatch {
+        fx: vec![dist],
+        macros: [0.0; 4],
+        fx_mod_routes: vec![FxModRoute {
+            source: ModSource::Macro1,
+            fx_index: 0,
+            parameter: FxParam::Wet,
+            amount: 1.0,
+            slew_up: 0.05,
+            slew_down: 0.0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut synth = OpenSynth::new(patch.clone());
+    synth.note_on(0, 60, 100);
+    for _ in 0..64 {
+        synth.next_stereo(48_000);
+    }
+    assert_eq!(synth.fx_chain.module_value(0, "mix"), Some(0.0));
+    synth.set_param("macro.1", 1.0);
+    for _ in 0..64 {
+        synth.next_stereo(48_000);
+    }
+    let mid = synth.fx_chain.module_value(0, "mix").unwrap();
+    assert!(mid > 0.005 && mid < 0.5, "expected gradual rise, got {mid}");
+    synth.set_param("macro.1", 0.0);
+    for _ in 0..64 {
+        synth.next_stereo(48_000);
+    }
+    assert_eq!(synth.fx_chain.module_value(0, "mix"), Some(0.0));
+    patch.decay = 32.0;
+    assert!(patch.validate_state().is_ok());
+}
+
+#[test]
+fn fm_sub_and_noise_cross_mod_and_filter_warps_process_without_allocating() {
+    const RATE: u32 = 48_000;
+    // 1) Through-zero linear FM from Sub runs even when sub_level == 0 and produces sidebands.
+    let mut base = SynthPatch {
+        oscillator_a_waveform: Waveform::Sine,
+        oscillator_a_level: 0.8,
+        oscillator_b_level: 0.0,
+        oscillator_c_level: 0.0,
+        sub_level: 0.0,
+        sub_semitones: 0.0,
+        sub_waveform: SubShape::Sine,
+        unison_voices: 1,
+        filter_wet: 0.0,
+        attack: 0.0,
+        sustain: 1.0,
+        ..Default::default()
+    };
+    let mut fm_patch = base.clone();
+    fm_patch.oscillator_a_warp_mode = WarpMode::FmSub;
+    fm_patch.oscillator_a_warp_amount = 0.75;
+    let render_mono = |patch: SynthPatch| {
+        let mut synth = OpenSynth::new(patch);
+        let mut out = Vec::with_capacity(4_096);
+        let allocs = crate::test_alloc::operations(|| {
+            synth.note_on(0, 69, 100);
+            for _ in 0..4_096 {
+                out.push(synth.next_stereo(RATE)[0] as f64);
+            }
+        });
+        assert_eq!(allocs, 0);
+        out
+    };
+    let pure_sine = render_mono(base.clone());
+    let fm_sine = render_mono(fm_patch);
+    assert!(fm_sine.iter().all(|s| s.is_finite()));
+    let bin_mag = |samples: &[f64], hz: f64| {
+        let (re, im) = samples[1_024..]
+            .iter()
+            .enumerate()
+            .fold((0.0, 0.0), |(re, im), (i, &s)| {
+                let p = std::f64::consts::TAU * hz * i as f64 / f64::from(RATE);
+                (re + s * p.cos(), im + s * p.sin())
+            });
+        re.hypot(im) / (samples.len() - 1_024) as f64
+    };
+    // 440 Hz carrier modulated by 440 Hz Sub generates 880 Hz and 1320 Hz FM sidebands.
+    assert!(bin_mag(&pure_sine, 880.0) < 0.005);
+    assert!(bin_mag(&fm_sine, 880.0) > 0.03);
+    assert!(bin_mag(&fm_sine, 1_320.0) > 0.005);
+
+    // 2) FilterLpf / FilterHpf attenuate stopband cleanly on a bright sawtooth.
+    base.oscillator_a_waveform = Waveform::Saw;
+    let bright = render_mono(base.clone());
+    let mut lpf = base.clone();
+    lpf.oscillator_a_warp_mode = WarpMode::FilterLpf;
+    lpf.oscillator_a_warp_amount = 0.2; // ~80 Hz
+    let lpf_out = render_mono(lpf);
+    let mut hpf = base;
+    hpf.oscillator_a_warp_mode = WarpMode::FilterHpf;
+    hpf.oscillator_a_warp_amount = 0.7; // ~2.56 kHz
+    let hpf_out = render_mono(hpf);
+    assert!(
+        bin_mag(&lpf_out, 4_400.0) < bin_mag(&bright, 4_400.0) * 0.05,
+        "FilterLpf must heavily attenuate 4.4 kHz harmonics"
+    );
+    assert!(
+        bin_mag(&hpf_out, 440.0) < bin_mag(&bright, 440.0) * 0.1,
+        "FilterHpf must heavily attenuate 440 Hz fundamental"
+    );
+}
+
+#[test]
+fn wavetable_accepts_frame_aligned_int16_double_size_header_and_rejects_ragged_truncation() {
+    let dir = std::env::temp_dir().join(format!("opencompose-wt-hdr-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let build_wav = |name: &str, actual_frames: usize, declared_data_bytes: u32| {
+        let path = dir.join(name);
+        let payload_bytes = actual_frames * 2;
+        let riff_size = (36 + payload_bytes) as u32;
+        let mut bytes = Vec::with_capacity(44 + payload_bytes);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&riff_size.to_le_bytes());
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // mono
+        bytes.extend_from_slice(&44_100u32.to_le_bytes());
+        bytes.extend_from_slice(&88_200u32.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&declared_data_bytes.to_le_bytes());
+        for i in 0..actual_frames {
+            let s = ((std::f64::consts::TAU * i as f64 / WAVETABLE_SIZE as f64).sin() * 20_000.0)
+                as i16;
+            bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    let valid_double = build_wav(
+        "double.wav",
+        3 * WAVETABLE_SIZE,
+        (3 * WAVETABLE_SIZE * 4) as u32,
+    );
+    let loaded = CustomWavetable::load_imported(valid_double.to_str().unwrap())
+        .expect("exact 2x frame-aligned int16 header should load 3 frames");
+    assert_eq!(loaded.frame_count, 3);
+    assert_eq!(loaded.frame_size, WAVETABLE_SIZE);
+
+    let ragged = build_wav("ragged.wav", 5_000, 20_000);
+    assert!(
+        CustomWavetable::load_imported(ragged.to_str().unwrap()).is_err(),
+        "ragged truncated WAV must still fail"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn voice_formant_comb_h6n_dj_mixer_scream_and_wasp_process_without_allocating() {
+    let sr = 48_000u32;
+    let measure_voice =
+        |model: FilterModel, mode: FilterMode, cutoff: f64, res: f64, var: f64, freq: f64| {
+            let mut svf = StateVariableFilter::default();
+            if model.is_comb() {
+                svf.comb.prepare();
+            }
+            let mut ladder = LadderFilter::default();
+            let mut moog = MoogLadder::default();
+            let coeff =
+                FilterCoefficients::for_voice(model, mode, cutoff, res, var, sr as f64, true);
+            let settle = 6_000usize;
+            let window = 6_000usize;
+            let mut energy = 0.0;
+            for n in 0..settle + window {
+                let x = 0.5 * (TAU * freq * n as f64 / sr as f64).sin();
+                let y = process_voice_filter(&mut svf, &mut ladder, &mut moog, x, 0.0, coeff, mode);
+                assert!(y.is_finite());
+                if n >= settle {
+                    energy += y * y;
+                }
+            }
+            (2.0 * energy / window as f64).sqrt() / 0.5
+        };
+
+    // Voice Formant shifts F2 resonance upward from back (var=0.1) to front (var=0.9).
+    let back_1950 = measure_voice(
+        FilterModel::Svf,
+        FilterMode::Formant,
+        150.0,
+        0.5,
+        0.1,
+        1_950.0,
+    );
+    let front_1950 = measure_voice(
+        FilterModel::Svf,
+        FilterMode::Formant,
+        150.0,
+        0.5,
+        0.9,
+        1_950.0,
+    );
+    assert!(
+        front_1950 > back_1950 * 2.0,
+        "voice formant must shift F2 with variation: back={back_1950} front={front_1950}"
+    );
+
+    // CombH6N peaks at odd half-harmonics (100/300 Hz for 200 Hz) and passes 4 kHz treble.
+    let h6n_odd = measure_voice(
+        FilterModel::HighpassCombNegative,
+        FilterMode::LowPass,
+        200.0,
+        0.65,
+        0.5,
+        300.0,
+    );
+    let h6n_even = measure_voice(
+        FilterModel::HighpassCombNegative,
+        FilterMode::LowPass,
+        200.0,
+        0.65,
+        0.5,
+        400.0,
+    );
+    let h6n_treble = measure_voice(
+        FilterModel::HighpassCombNegative,
+        FilterMode::LowPass,
+        200.0,
+        0.65,
+        0.5,
+        4_100.0,
+    );
+    assert!(
+        h6n_odd > h6n_even * 2.0,
+        "CombH6N odd peak must beat even null: odd={h6n_odd} even={h6n_even}"
+    );
+    assert!(
+        h6n_treble > 0.25,
+        "CombH6N must pass treble without LP rolloff: {h6n_treble}"
+    );
+
+    // Voice DJ Mixer center (~632 Hz for 20..20k) passes both 100 Hz and 4 kHz flat.
+    let dj_center = (FILTER_CUTOFF_HZ.min * FILTER_CUTOFF_HZ.max).sqrt();
+    let dj_lo = measure_voice(
+        FilterModel::Svf,
+        FilterMode::DjMixer,
+        dj_center,
+        0.3,
+        0.0,
+        100.0,
+    );
+    let dj_hi = measure_voice(
+        FilterModel::Svf,
+        FilterMode::DjMixer,
+        dj_center,
+        0.3,
+        0.0,
+        4_000.0,
+    );
+    assert!(
+        (dj_lo - 1.0).abs() < 0.05 && (dj_hi - 1.0).abs() < 0.05,
+        "DJ center: {dj_lo}, {dj_hi}"
+    );
+
+    // Scream & Wasp nonlinear SVFs stay finite and hold passband unity even at
+    // low cutoffs (no integrator-state capacitor leak).
+    for model in [FilterModel::Scream, FilterModel::Wasp] {
+        let pass = measure_voice(model, FilterMode::LowPass, 2_000.0, 0.85, 0.7, 200.0);
+        let stop = measure_voice(model, FilterMode::LowPass, 2_000.0, 0.85, 0.7, 10_000.0);
+        assert!(
+            pass > 0.5 && stop < pass * 0.2,
+            "{model:?}: pass={pass} stop={stop}"
+        );
+        // Critically damped 2-pole LP at 120 Hz has theoretical magnitude
+        // 1 / (1 + (20/120)^2) = 0.973 at 20 Hz; lossless integrators hold it.
+        let low_pass = measure_voice(model, FilterMode::LowPass, 120.0, 0.0, 0.0, 20.0);
+        assert!(
+            low_pass > 0.93,
+            "{model:?} low-cutoff passband must not leak: {low_pass}"
+        );
+    }
+}
+
+#[test]
+fn apply_fx_params_last_fx_count_wins_for_inherited_presets() {
+    let mut patch = SynthPatch::default();
+    let params = vec![
+        ("fx.count".to_string(), ParamValue::Number(2.0)),
+        ("fx.1.type".to_string(), ParamValue::String("drive".into())),
+        ("fx.2.type".to_string(), ParamValue::String("reverb".into())),
+        ("fx.count".to_string(), ParamValue::Number(1.0)),
+    ];
+    patch.apply_fx_params(&params);
+    assert_eq!(patch.fx.len(), 1);
+    assert_eq!(patch.fx[0].fx_type, fx::SynthFxType::Drive);
+}
+
+#[test]
+fn fmx_and_fmp_cross_oscillator_warps_modulate_cleanly_and_stay_bounded() {
+    let render_cross = |mode: WarpMode, amount: f64| {
+        let patch = SynthPatch {
+            oscillator_a_waveform: Waveform::Sine,
+            oscillator_a_level: 0.8,
+            oscillator_b_waveform: Waveform::Sine,
+            oscillator_b_level: 0.0,
+            oscillator_b_semitones: 12.0,
+            oscillator_a_warp_mode: mode,
+            oscillator_a_warp_amount: amount,
+            attack: 0.0,
+            release: 0.05,
+            ..Default::default()
+        };
+        let mut synth = OpenSynth::new(patch);
+        synth.note_on(0, 57, 127);
+        let mut out = Vec::with_capacity(2048);
+        for _ in 0..2048 {
+            out.push(f64::from(synth.next_stereo(48_000)[0]));
+        }
+        out
+    };
+    let clean = render_cross(WarpMode::Off, 0.0);
+    for mode in [WarpMode::FmxOsc, WarpMode::FmpOsc] {
+        let at_zero = render_cross(mode, 0.0);
+        assert!(
+            correlation(&at_zero, &clean) > 0.9999,
+            "{mode:?} at amount 0 must match unwarped carrier"
+        );
+        let modulated = render_cross(mode, 0.5);
+        assert!(
+            modulated.iter().all(|s| s.is_finite() && s.abs() <= 1.5),
+            "{mode:?} output must stay finite and bounded"
+        );
+        assert!(
+            correlation(&modulated, &clean) < 0.95,
+            "{mode:?} at 0.5 must create sidebands relative to carrier"
+        );
+    }
+}
+
+#[test]
+fn voice_allpass_holds_unity_magnitude_across_resonance_and_variation() {
+    let rate = 48_000.0;
+    for (res, var) in [(0.0, 0.0), (0.7, 0.0), (0.75, 0.85)] {
+        for probe_hz in [200.0, 1_000.0, 4_000.0] {
+            let mut svf = StateVariableFilter::default();
+            let mut ladder = LadderFilter::default();
+            let mut moog = MoogLadder::default();
+            let coeff = FilterCoefficients::for_voice(
+                FilterModel::AllPass,
+                FilterMode::LowPass,
+                1_000.0,
+                res,
+                var,
+                rate,
+                true,
+            );
+            let mut settled_in = 0.0;
+            let mut settled_out = 0.0;
+            let mut diff_energy = 0.0;
+            for n in 0..8_192 {
+                let x = (TAU * probe_hz * n as f64 / rate).sin();
+                let y = process_voice_filter(
+                    &mut svf,
+                    &mut ladder,
+                    &mut moog,
+                    x,
+                    0.0,
+                    coeff,
+                    FilterMode::LowPass,
+                );
+                if n >= 4_096 {
+                    settled_in += x * x;
+                    settled_out += y * y;
+                    diff_energy += (y - x) * (y - x);
+                }
+            }
+            let ratio = (settled_out / settled_in).sqrt();
+            assert!(
+                (ratio - 1.0).abs() < 0.02,
+                "AllPass res={res} var={var} @ {probe_hz} Hz must keep unity gain, got {ratio}"
+            );
+            assert!(
+                diff_energy > 10.0,
+                "AllPass res={res} var={var} @ {probe_hz} Hz must shift phase"
+            );
+        }
+    }
+}
+
+#[test]
+fn noise_color_tilt_lfo_curves_and_per_voice_lfo_rate_work() {
+    // 1. Noise color tilt shifts high-vs-low energy balance around 1 kHz.
+    let noise_diff_ratio = |color: f64| {
+        let patch = SynthPatch {
+            oscillator_a_level: 0.0,
+            noise_level: 0.5,
+            noise_color: color,
+            attack: 0.0,
+            ..Default::default()
+        };
+        let mut synth = OpenSynth::new(patch);
+        synth.note_on(0, 60, 127);
+        let mut prev = 0.0;
+        let mut sum_sq = 0.0;
+        let mut diff_sq = 0.0;
+        for _ in 0..8_192 {
+            let s = f64::from(synth.next_stereo(48_000)[0]);
+            sum_sq += s * s;
+            diff_sq += (s - prev) * (s - prev);
+            prev = s;
+        }
+        diff_sq / sum_sq.max(1e-12)
+    };
+    assert!(
+        noise_diff_ratio(0.95) > noise_diff_ratio(0.05) * 2.5,
+        "higher noise.color must brighten noise spectrum"
+    );
+
+    // 2. Extra LFO custom curve distinguishes linear Curve vs Catmull-Rom Smooth.
+    let render_lfo2_curve = |waveform_id: f64| {
+        let mut patch = SynthPatch {
+            oscillator_a_waveform: Waveform::Sine,
+            oscillator_a_level: 0.8,
+            attack: 0.0,
+            ..Default::default()
+        };
+        patch.extra_lfos[0].rate = 4.0;
+        let mut table = Box::new([0.0f32; 256]);
+        for (i, slot) in table.iter_mut().enumerate() {
+            *slot = if (i / 16) % 2 == 0 { -0.8 } else { 0.8 };
+        }
+        patch.extra_lfos[0].curve = Some(table);
+        patch.set_param("lfo2.waveform", waveform_id);
+        patch.mod_routes.push(ModRoute {
+            source: ModSource::Lfo2,
+            destination: ModDestination::OscillatorALevel,
+            amount: -0.5,
+            ..ModRoute::default()
+        });
+        let mut synth = OpenSynth::new(patch);
+        synth.note_on(0, 60, 127);
+        (0..4096)
+            .map(|_| f64::from(synth.next_stereo(48_000)[0]))
+            .collect::<Vec<_>>()
+    };
+    let linear_curve = render_lfo2_curve(5.0);
+    let smooth_curve = render_lfo2_curve(6.0);
+    assert!(
+        linear_curve
+            .iter()
+            .zip(&smooth_curve)
+            .any(|(a, b)| (a - b).abs() > 1e-4),
+        "LfoWaveform::Smooth must differ from linear LfoWaveform::Curve on stepped tables"
+    );
+
+    // 3. Per-voice LFO rate modulation scales voice LFO speed independently by velocity.
+    let mut per_voice = SynthPatch {
+        oscillator_a_waveform: Waveform::Sine,
+        oscillator_a_level: 0.6,
+        attack: 0.0,
+        lfo_rate: 2.0,
+        lfo_shape: LfoShape::sine().into(),
+        ..Default::default()
+    };
+    per_voice.mod_routes.push(ModRoute {
+        source: ModSource::Velocity,
+        destination: ModDestination::Lfo1Rate,
+        amount: 0.75,
+        ..ModRoute::default()
+    });
+    let mut synth = OpenSynth::new(per_voice);
+    synth.note_on(0, 60, 20);
+    synth.note_on(0, 67, 127);
+    for _ in 0..4_800 {
+        synth.next_stereo(48_000);
+    }
+    let slow_phase = synth.voices[0].lfo_phase_accumulators[0];
+    let fast_phase = synth.voices[1].lfo_phase_accumulators[0];
+    assert!(
+        fast_phase > slow_phase + slow_phase / 3,
+        "high-velocity voice LFO must run faster than low-velocity voice: fast={fast_phase}, slow={slow_phase}"
+    );
+
+    // 4. ModInputCurve accepts legacy 8-point JSON and 32-point high-resolution tables.
+    let legacy_json = r#"{"points":[[0.0,0.0],[0.2,0.2],[0.4,0.4],[0.6,0.6],[0.7,0.7],[0.8,0.8],[0.9,0.9],[1.0,1.0]],"log_ratios":[0.0,0.0,0.0,0.0,0.0,0.0,0.0],"len":8}"#;
+    let decoded: ModInputCurve = serde_json::from_str(legacy_json).expect("8-pt legacy JSON");
+    assert!((decoded.value(0.0) - 0.0).abs() < 1e-6);
+    assert!((decoded.value(1.0) - 1.0).abs() < 1e-6);
+    let pts32: Vec<[f32; 2]> = (0..32)
+        .map(|i| {
+            let x = i as f32 / 31.0;
+            [x, x]
+        })
+        .collect();
+    let hires = ModInputCurve::from_points(&pts32).expect("32-pt curve");
+    assert!((hires.value(0.5) - 0.5).abs() < 1e-6);
+}
+
+#[test]
+fn render_interleaved_block_fx_matches_next_stereo_with_fx_modulation() {
+    for voice_routing in [false, true] {
+        let mut patch = SynthPatch {
+            oscillator_a_waveform: Waveform::Saw,
+            oscillator_a_level: 0.7,
+            attack: 0.005,
+            decay: 0.2,
+            sustain: 0.6,
+            lfo_rate: 3.5,
+            ..Default::default()
+        };
+        if voice_routing {
+            let mut par = SynthFx::new(SynthFxType::ParallelRack);
+            par.set_param("count_a", 1.0);
+            par.set_param("count_b", 1.0);
+            par.set_param("count_c", 1.0);
+            patch.fx = vec![
+                par,
+                SynthFx::new(SynthFxType::Filter),
+                SynthFx::new(SynthFxType::Delay),
+                SynthFx::new(SynthFxType::Reverb),
+            ];
+            let mut routing = VoiceFxRouting::default();
+            routing.sources[4] = VoiceFxRoute {
+                sends: [0.6, 0.25],
+                output: VoiceOutput::Rack,
+            };
+            routing.sources[3] = VoiceFxRoute {
+                sends: [0.0, 0.4],
+                output: VoiceOutput::Direct,
+            };
+            patch.voice_fx_routing = Some(routing);
+            patch.sub_level = 0.3;
+            patch.noise_level = 0.15;
+        } else {
+            let mut drive = SynthFx::new(SynthFxType::Drive);
+            drive.set_param("drive", 0.45);
+            drive.set_param("mix", 0.6);
+            let mut flt = SynthFx::new(SynthFxType::Filter);
+            flt.set_param("cutoff", 1_800.0);
+            let mut delay = SynthFx::new(SynthFxType::Delay);
+            delay.set_param("mix", 0.35);
+            patch.fx = vec![drive, flt, delay];
+        }
+        patch.fx_mod_routes.push(FxModRoute {
+            source: ModSource::Lfo,
+            fx_index: 1,
+            parameter: FxParam::Cutoff,
+            amount: 0.45,
+            bipolar: true,
+            ..Default::default()
+        });
+
+        let mut single = OpenSynth::new(patch.clone());
+        let mut batched = OpenSynth::new(patch);
+        single.prepare_live_parameters(48_000);
+        batched.prepare_live_parameters(48_000);
+        single.note_on(0, 60, 108);
+        batched.note_on(0, 60, 108);
+
+        let frames = 512;
+        let mut expected = Vec::with_capacity(frames * 2);
+        for _ in 0..frames {
+            let [l, r] = single.next_stereo(48_000);
+            expected.push(l);
+            expected.push(r);
+        }
+
+        let mut actual = vec![0.0_f32; frames * 2];
+        let allocs = crate::test_alloc::operations(|| {
+            // Mix non-multiple-of-32 chunks with full blocks to verify countdown alignment.
+            batched.render_interleaved(&mut actual[..14], 48_000);
+            batched.render_interleaved(&mut actual[14..90], 48_000);
+            batched.render_interleaved(&mut actual[90..], 48_000);
+        });
+        assert_eq!(allocs, 0, "render_interleaved must not allocate on RT path");
+        assert_eq!(
+            actual, expected,
+            "render_interleaved block FX path must match next_stereo bit-for-bit (voice_routing={voice_routing})"
+        );
+    }
+}
+
+#[test]
+fn spectral_warp2_amount_route_opens_second_warp_independently_of_warp1() {
+    let dir = std::env::temp_dir().join(format!("oc-spectral-warp2-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let wav_path = dir.join("tone.wav");
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 48_000,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut writer = hound::WavWriter::create(&wav_path, spec).expect("create wav");
+    for i in 0..12_000 {
+        let sample = 0.5 * (TAU * 2_200.0 * i as f64 / 48_000.0).sin() as f32;
+        writer.write_sample(sample).expect("write sample");
+    }
+    writer.finalize().expect("finalize wav");
+
+    let render_with_macro2 = |macro2: f64| {
+        let mut patch = SynthPatch {
+            oscillator_a_level: 0.0,
+            oscillator_b_waveform: Waveform::Spectral,
+            oscillator_b_level: 0.6,
+            attack: 0.002,
+            sustain: 1.0,
+            release: 0.02,
+            ..Default::default()
+        };
+        patch.macros[1] = macro2;
+        patch.spectral[1] = Some(spectral::SpectralPatch {
+            sample: wav_path.clone(),
+            root_note: 60.0,
+            warp: spectral::SpectralWarp::FilterHpf,
+            morph: 0.6,
+            warp2: spectral::SpectralWarp::FilterLpf,
+            morph2: 0.0,
+            filter_mix: 0.0,
+            ..Default::default()
+        });
+        patch.mod_routes.push(ModRoute {
+            source: ModSource::Macro2,
+            destination: ModDestination::Warp2AmountB,
+            amount: 1.0,
+            ..Default::default()
+        });
+        let mut synth = OpenSynth::try_new_with_tempo(patch, 120.0).expect("prepare synth");
+        synth.note_on(0, 60, 100);
+        let mut peak = 0.0f32;
+        for _ in 0..8_192 {
+            let [l, r] = synth.next_stereo(48_000);
+            peak = peak.max(l.abs()).max(r.abs());
+        }
+        peak
+    };
+
+    let closed = render_with_macro2(0.0);
+    let opened = render_with_macro2(0.8);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        opened > 0.02 && opened > closed * 20.0,
+        "Macro2 -> Warp2AmountB must open spectral FilterLpf without moving warp1 HPF: closed={closed} opened={opened}"
+    );
+}
+
+#[test]
+fn schema_aware_params_decode_enum_labels_and_percentages() {
+    let mut symbolic = SynthPatch::default();
+    symbolic
+        .try_apply_project_params(&[
+            (
+                "osc.a.waveform".into(),
+                ParamValue::String("Triangle".into()),
+            ),
+            ("osc.a.level".into(), ParamValue::Percentage(70.0)),
+            (
+                "filter.routing".into(),
+                ParamValue::String("reverse_serial".into()),
+            ),
+        ])
+        .expect("apply symbolic and percentage synth params");
+
+    let mut numeric = SynthPatch::default();
+    numeric
+        .try_apply_project_params(&[
+            ("osc.a.waveform".into(), ParamValue::Number(3.0)),
+            ("osc.a.level".into(), ParamValue::Number(0.7)),
+            ("filter.routing".into(), ParamValue::Number(2.0)),
+        ])
+        .expect("apply numeric synth params");
+
+    assert_eq!(symbolic.oscillator_a_waveform, Waveform::Triangle);
+    assert_eq!(
+        symbolic.oscillator_a_waveform,
+        numeric.oscillator_a_waveform
+    );
+    assert!(
+        (symbolic.oscillator_a_level - 0.7).abs() < 1e-9,
+        "70% on 0..=1 osc.a.level must denormalize to 0.7, got {}",
+        symbolic.oscillator_a_level
+    );
+    assert_eq!(symbolic.filter_routing, FilterRouting::SerialReverse);
+    assert_eq!(symbolic.filter_routing, numeric.filter_routing);
+}
+
+#[test]
+fn lfo_curve_and_explicit_shape_precedence_are_lane_scoped() {
+    // Authoring `lfo2.curve.0` must not corrupt LFO 1's waveform/shape selection,
+    // and explicit `lfo2.shape: 0` must win over a later `lfo2.waveform: 6`.
+    let mut patch = SynthPatch::default();
+    patch
+        .try_apply_project_params(&[
+            ("lfo.waveform".into(), ParamValue::Number(6.0)),
+            ("lfo2.curve.0".into(), ParamValue::Number(0.5)),
+            ("lfo2.shape".into(), ParamValue::Number(0.0)),
+            ("lfo2.waveform".into(), ParamValue::Number(6.0)),
+        ])
+        .expect("lane-scoped LFO params must apply");
+    assert_eq!(patch.lfo_shape_type, LfoShapeType::Path);
+    assert_eq!(patch.extra_lfos[0].shape_type, LfoShapeType::Curve);
+
+    // Fuzzy FX enum labels resolve while fractional enum and out-of-range bool fail.
+    let mut fx_patch = SynthPatch::default();
+    fx_patch
+        .try_apply_project_params(&[
+            ("fx.1.type".into(), ParamValue::String("multiband".into())),
+            (
+                "fx.1.band_count".into(),
+                ParamValue::String("3_bands".into()),
+            ),
+        ])
+        .expect("fuzzy FX enum label must resolve");
+    assert_eq!(fx_patch.fx[0].param("band_count"), Some(1.0));
+
+    // Deferred overrides on inherited slots enforce enum integer options and 0/1 bools.
+    let mut inherited_dist = SynthPatch::default();
+    inherited_dist
+        .fx
+        .push(SynthFx::new(SynthFxType::Distortion));
+    assert!(
+        inherited_dist
+            .try_apply_project_params(&[("fx.1.mode".into(), ParamValue::Number(1.5))])
+            .is_err(),
+        "fractional FX enum on inherited slot must be rejected"
+    );
+    let mut inherited_comp = SynthPatch::default();
+    inherited_comp
+        .fx
+        .push(SynthFx::new(SynthFxType::Compressor));
+    assert!(
+        inherited_comp
+            .try_apply_project_params(&[("fx.1.limiter".into(), ParamValue::Number(2.0))])
+            .is_err(),
+        "out-of-range numeric FX bool on inherited slot must be rejected"
     );
 }

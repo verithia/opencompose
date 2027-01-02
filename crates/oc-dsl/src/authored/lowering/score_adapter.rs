@@ -62,14 +62,7 @@ impl Project {
             .iter()
             .find(|preset| preset.name == name)
             .ok_or_else(|| format!("Preset '{name}' was not found"))?;
-        if !matches!(
-            &definition.source,
-            PresetSource::Device {
-                kind: DeviceKind::Builtin,
-                plugin: Some(plugin),
-                ..
-            } if plugin == oc_device_schema::synth::SYNTH_PLUGIN_ID
-        ) {
+        if !definition.source.is_open_synth() {
             return Err(format!("Preset '{name}' is not an OpenSynth patch"));
         }
         let mut chains = definition
@@ -585,15 +578,22 @@ pub(super) fn params(
     values: &[(ParameterIdentity, Value)],
     budget: &mut Budget,
 ) -> Result<Vec<(String, ParamValue)>> {
-    device_params(values, budget, None)
+    device_params(values, budget, None, false)
 }
 
 fn device_params(
     values: &[(ParameterIdentity, Value)],
     budget: &mut Budget,
     plugin: Option<&str>,
+    declares_synth_patch: bool,
 ) -> Result<Vec<(String, ParamValue)>> {
     budget.charge(values.len())?;
+    let is_open_synth = plugin == Some(oc_device_schema::synth::SYNTH_PLUGIN_ID);
+    let fx_slots = if is_open_synth {
+        synth_control::resolve_fx_slot_types(values)
+    } else {
+        [None; 16]
+    };
     values
         .iter()
         .map(|(k, v)| {
@@ -601,7 +601,7 @@ fn device_params(
                 return Err(gap(k.canonical_text(), PlaybackGap::ParameterValue));
             }
             let mut key = k.canonical_text();
-            if plugin == Some(oc_device_schema::synth::SYNTH_PLUGIN_ID) {
+            if is_open_synth {
                 synth_control::bind(&mut key);
             }
             budget.payload(key.len())?;
@@ -610,26 +610,76 @@ fn device_params(
             } else if let Value::Array(items) = v {
                 budget.payload(items.len())?;
             }
-            // Resolve catalogue labels through the same owner as validation.
-            // Textual metadata and loader-specific names (such as rack types)
-            // still travel verbatim.
-            let param = if plugin == Some(oc_device_schema::synth::SYNTH_PLUGIN_ID)
-                && matches!(v, Value::Text(_) | Value::Symbol(_))
-                && let Some(n) = synth_control::SynthControl::new(&key).and_then(|c| c.native(v))
-            {
-                ParamValue::Number(n)
-            } else if plugin == Some(oc_device_schema::synth::SYNTH_PLUGIN_ID)
-                && !matches!(v, Value::Text(_) | Value::Symbol(_) | Value::Array(_))
-                && (oc_device_schema::synth::numeric_domain(&key).is_some()
-                    || !matches!(v, Value::Number(_) | Value::Bool(_)))
-            {
-                ParamValue::Number(patch::PatchControl::new(&key)?.native(v)?)
+            let control = if is_open_synth {
+                synth_control::SynthControl::for_preset_param(&key, &fx_slots)
             } else {
-                value(v)?
+                None
+            };
+            // When an OpenSynth preset inherits its rack from an external state
+            // file (`open_synth_state_file`, `state:`, `create_from:`, etc.),
+            // keep dimensioned `fx.<slot>.<field>` overrides typed so the patch
+            // loader resolves units against the state file's concrete slot type.
+            let deferred_fx = if is_open_synth && declares_synth_patch && control.is_none() {
+                synth_control::SynthControl::accepts_deferred_fx_assignment(&key, v, &fx_slots)
+            } else {
+                None
+            };
+            let param = match deferred_fx {
+                Some(true) => value(v)?,
+                Some(false) => return Err(gap(&key, PlaybackGap::ParameterValue)),
+                None if is_open_synth
+                    && matches!(v, Value::Text(_) | Value::Symbol(_))
+                    && let Some(n) = control.as_ref().and_then(|c| c.native(v)) =>
+                {
+                    ParamValue::Number(n)
+                }
+                None if is_open_synth
+                    && !matches!(v, Value::Text(_) | Value::Symbol(_) | Value::Array(_))
+                    && (control.is_some() || !matches!(v, Value::Number(_) | Value::Bool(_))) =>
+                {
+                    let native = control
+                        .as_ref()
+                        .and_then(|c| c.native(v))
+                        .ok_or_else(|| gap(&key, PlaybackGap::ParameterValue))?;
+                    ParamValue::Number(native)
+                }
+                None => value(v)?,
             };
             Ok((key, param))
         })
         .collect()
+}
+
+impl PresetDefinition {
+    /// Resolve one definition's parameter values in playback coordinates.
+    /// The caller does not need to prepare the project or load patch assets.
+    pub fn playback_parameters(&self) -> Result<Vec<(String, ParamValue)>> {
+        device_params(
+            &self.params,
+            &mut control_discovery_budget(),
+            self.source
+                .is_open_synth()
+                .then_some(oc_device_schema::synth::SYNTH_PLUGIN_ID),
+            self.declares_synth_patch(),
+        )
+    }
+}
+
+impl Effect {
+    /// Read a single insert using the same parameter and bypass mapping as playback.
+    pub fn playback_definition(&self) -> Result<score::Effect> {
+        let mut definitions =
+            mixer::effects(std::slice::from_ref(self), &mut control_discovery_budget())?;
+        definitions.pop().ok_or(LowerError::InvalidProject)
+    }
+}
+
+fn control_discovery_budget() -> Budget {
+    let limits = crate::source_map::SourceLimits::default();
+    Budget {
+        work: limits.max_index_entries,
+        payload: limits.document.max_decoded_bytes,
+    }
 }
 
 fn preset(
@@ -687,17 +737,20 @@ fn preset(
     };
     budget
         .payload(plugin.as_ref().map_or(0, String::len) + file.as_ref().map_or(0, String::len))?;
+    let is_open_synth = p.source.is_open_synth();
     let parameters = device_params(
         &p.params,
         budget,
-        p.source
-            .is_open_synth()
-            .then_some(oc_device_schema::synth::SYNTH_PLUGIN_ID),
+        is_open_synth.then_some(oc_device_schema::synth::SYNTH_PLUGIN_ID),
+        p.declares_synth_patch(),
     )?;
+    let resolved_plugin = plugin
+        .clone()
+        .or_else(|| is_open_synth.then(|| oc_device_schema::synth::SYNTH_PLUGIN_ID.to_owned()));
     Ok(score::PresetDef {
         name: key.into(),
         source: Some(kind.token().into()),
-        plugin: plugin.clone(),
+        plugin: resolved_plugin,
         program: *program,
         patch: None,
         file: file.clone(),

@@ -5,15 +5,39 @@ pub mod foreign_preset;
 pub use foreign_preset::ForeignPreset;
 
 use oc_dsl::ast::ParamValue;
-use oc_synth_core::synth::{CustomWavetable, MpeConfig, MpeConfigError, SynthPatch, document};
+use oc_synth_core::sampler::decode_convolution_impulse;
+use oc_synth_core::synth::{
+    CustomWavetable, MpeConfig, MpeConfigError, SynthFxType, SynthPatch, document,
+};
+use std::sync::Arc;
 
-/// Patch parameter names that hold project-relative asset paths.
-pub const PROJECT_ASSET_KEYS: [&str; 4] = [
+/// Fixed patch parameter names that hold project-relative asset paths.
+/// Dynamic `fx.<1..=16>.ir_file` paths are matched by [`is_project_asset_key`].
+pub const PROJECT_ASSET_KEYS: [&str; 13] = [
     "open_synth_state_file",
     "serum_file",
     "serum_root",
     "wavetable.file",
+    "osc.a.wavetable_file",
+    "osc.b.wavetable_file",
+    "osc.c.wavetable_file",
+    "osc.a.granular.sample",
+    "osc.b.granular.sample",
+    "osc.c.granular.sample",
+    "osc.a.spectral.sample",
+    "osc.b.spectral.sample",
+    "osc.c.spectral.sample",
 ];
+
+/// True for any static or dynamic (`fx.<1..=16>.ir_file`) OpenSynth asset key.
+pub fn is_project_asset_key(key: &str) -> bool {
+    PROJECT_ASSET_KEYS.contains(&key) || parse_fx_ir_slot(key).is_some()
+}
+
+fn parse_fx_ir_slot(key: &str) -> Option<usize> {
+    oc_device_schema::synth::parse_fx_key(key)
+        .and_then(|(slot, field)| (field == "ir_file").then_some(slot - 1))
+}
 
 /// Resolve one preset asset against the project directory.
 ///
@@ -54,10 +78,37 @@ pub fn anchor_project_patch_assets(
     root: Option<&std::path::Path>,
 ) -> Result<(), String> {
     let mut anchored = Vec::new();
+    let mut targets: Vec<(usize, &str)> = Vec::new();
+    let has_serum_file = params.iter().any(|(name, _)| name == "serum_file");
     for key in PROJECT_ASSET_KEYS {
-        let Some(index) = params.iter().rposition(|(name, _)| name == key) else {
+        // Match `load_patch_assets`: ignore orphan `serum_root` when no
+        // `serum_file` is present, and resolve `wavetable.file` /
+        // `osc.a.wavetable_file` as one combined last-assignment slot.
+        if matches!(key, "wavetable.file" | "osc.a.wavetable_file") {
             continue;
-        };
+        }
+        if key == "serum_root" && !has_serum_file {
+            continue;
+        }
+        if let Some(index) = params.iter().rposition(|(name, _)| name == key) {
+            targets.push((index, key));
+        }
+    }
+    if let Some(index) = params
+        .iter()
+        .rposition(|(name, _)| matches!(name.as_str(), "wavetable.file" | "osc.a.wavetable_file"))
+    {
+        targets.push((index, "osc.a.wavetable_file"));
+    }
+    for slot in 0..oc_synth_core::synth::fx::MAX_SYNTH_FX {
+        if let Some(index) = params
+            .iter()
+            .rposition(|(name, _)| parse_fx_ir_slot(name) == Some(slot))
+        {
+            targets.push((index, "ir_file"));
+        }
+    }
+    for (index, key) in targets {
         let value = &params[index].1;
         let path = if key == "serum_root" {
             let path = resolve_asset_path(value, root)?;
@@ -86,10 +137,38 @@ pub fn anchor_project_patch_assets(
 
 /// A legacy library patch can lack the project directory for one of its paths.
 pub fn has_relative_project_patch_assets(params: &[(String, ParamValue)]) -> bool {
-    PROJECT_ASSET_KEYS.into_iter().any(|key| {
-        params.iter().rev().find(|(name, _)| name == key).is_some_and(|(_, value)| {
-            matches!(value, ParamValue::String(path) if std::path::Path::new(path).is_relative())
-        })
+    let has_serum_file = params.iter().any(|(name, _)| name == "serum_file");
+    let is_relative = |value: &ParamValue| matches!(value, ParamValue::String(path) if std::path::Path::new(path).is_relative());
+    let static_relative = PROJECT_ASSET_KEYS.into_iter().any(|key| {
+        if matches!(key, "wavetable.file" | "osc.a.wavetable_file") {
+            return false;
+        }
+        if key == "serum_root" && !has_serum_file {
+            return false;
+        }
+        params
+            .iter()
+            .rev()
+            .find(|(name, _)| name == key)
+            .is_some_and(|(_, value)| is_relative(value))
+    });
+    if static_relative {
+        return true;
+    }
+    if params
+        .iter()
+        .rev()
+        .find(|(name, _)| matches!(name.as_str(), "wavetable.file" | "osc.a.wavetable_file"))
+        .is_some_and(|(_, value)| is_relative(value))
+    {
+        return true;
+    }
+    (0..oc_synth_core::synth::fx::MAX_SYNTH_FX).any(|slot| {
+        params
+            .iter()
+            .rev()
+            .find(|(name, _)| parse_fx_ir_slot(name) == Some(slot))
+            .is_some_and(|(_, value)| is_relative(value))
     })
 }
 
@@ -105,24 +184,52 @@ pub fn validate_project_mpe_params(params: &[(String, ParamValue)]) -> Result<()
     }
 }
 
-/// Effective project asset references in PROJECT_ASSET_KEYS order. The
-/// importer and request-local preparations use the same last assignments.
-pub fn project_patch_asset_paths(
-    params: &[(String, ParamValue)],
-) -> [Option<&ParamValue>; PROJECT_ASSET_KEYS.len()] {
-    let [native, foreign, root, wavetable] = PROJECT_ASSET_KEYS.map(|key| {
+/// Effective static and dynamic (`fx.<1..=16>.ir_file`) project asset paths.
+#[derive(Debug, Clone, Copy)]
+pub struct ProjectPatchAssets<'a> {
+    pub fixed: [Option<&'a ParamValue>; PROJECT_ASSET_KEYS.len()],
+    pub fx_ir_files: [Option<&'a ParamValue>; oc_synth_core::synth::fx::MAX_SYNTH_FX],
+}
+
+impl<'a> ProjectPatchAssets<'a> {
+    pub fn any(&self) -> bool {
+        self.fixed.iter().any(Option::is_some) || self.fx_ir_files.iter().any(Option::is_some)
+    }
+
+    /// True when only `open_synth_state_file` is present (eligible for portable file attestation).
+    pub fn is_native_state_only(&self) -> bool {
+        self.fixed[0].is_some()
+            && self.fixed[1..].iter().all(Option::is_none)
+            && self.fx_ir_files.iter().all(Option::is_none)
+    }
+}
+
+/// Resolve all effective project asset references (last assignment wins per key).
+pub fn project_patch_assets(params: &[(String, ParamValue)]) -> ProjectPatchAssets<'_> {
+    let mut fixed = PROJECT_ASSET_KEYS.map(|key| {
         params
             .iter()
             .rev()
             .find(|(name, _)| name == key)
             .map(|(_, value)| value)
     });
-    [
-        native,
-        foreign,
-        foreign.and(root.filter(|value| matches!(value, ParamValue::String(_)))),
-        wavetable,
-    ]
+    fixed[2] = fixed[1].and(fixed[2].filter(|value| matches!(value, ParamValue::String(_))));
+    let fx_ir_files = std::array::from_fn(|slot| {
+        params
+            .iter()
+            .rev()
+            .find(|(name, _)| parse_fx_ir_slot(name) == Some(slot))
+            .map(|(_, value)| value)
+    });
+    ProjectPatchAssets { fixed, fx_ir_files }
+}
+
+/// Effective project asset references in PROJECT_ASSET_KEYS order. The
+/// importer and request-local preparations use the same last assignments.
+pub fn project_patch_asset_paths(
+    params: &[(String, ParamValue)],
+) -> [Option<&ParamValue>; PROJECT_ASSET_KEYS.len()] {
+    project_patch_assets(params).fixed
 }
 
 /// Build a patch from preset parameters, including an external state or preset file.
@@ -131,6 +238,24 @@ pub fn load_project_patch(
     root: Option<&std::path::Path>,
 ) -> Result<SynthPatch, String> {
     apply_project_patch_params(load_project_patch_assets(params, root)?, params)
+}
+
+/// Build a patch and also return the resolved FX rack (including pre-compaction
+/// 1-based source slots) so GUI inspection and capture match playback 1:1.
+pub fn load_project_patch_with_fx_rack(
+    params: &[(String, ParamValue)],
+    root: Option<&std::path::Path>,
+) -> Result<(SynthPatch, Option<oc_synth_core::synth::ResolvedFxRack>), String> {
+    let base = load_project_patch_assets(params, root)?;
+    let overrides: Vec<_> = params
+        .iter()
+        .filter(|(key, _)| !PROJECT_ASSET_KEYS.contains(&key.as_str()))
+        .cloned()
+        .collect();
+    let rack = base.resolve_fx_params(&overrides)?;
+    let mut patch = base;
+    patch.try_apply_project_params(&overrides)?;
+    Ok((patch, rack))
 }
 
 /// Resolve a patch's asset layer once so multiple lanes can share its media.
@@ -156,12 +281,27 @@ fn load_patch_assets(
     observed: Option<&mut Option<document::LoadedPatchState>>,
 ) -> Result<SynthPatch, String> {
     let path = |value: &ParamValue| asset_path(value, root);
-    let [native, foreign, content_root, wavetable] = project_patch_asset_paths(params);
+    let assets = project_patch_assets(params);
+    let [
+        native,
+        foreign,
+        content_root,
+        _wavetable_legacy,
+        _osc_a_wt,
+        osc_b_wt,
+        osc_c_wt,
+        gran_a,
+        gran_b,
+        gran_c,
+        spec_a,
+        spec_b,
+        spec_c,
+    ] = assets.fixed;
     let mut patch = SynthPatch::default();
     if let Some(value) = native {
         let path = path(value)?;
         patch = match observed {
-            Some(observed) if foreign.is_none() && wavetable.is_none() => {
+            Some(observed) if assets.is_native_state_only() => {
                 document::PatchDocument::read_at_with_evidence(&path, observed)?
             }
             _ => document::PatchDocument::read_at(&path)?,
@@ -187,28 +327,73 @@ fn load_patch_assets(
             .to_playable_synth_patch(content_root.as_deref())
             .map_err(|error| format!("Synth asset '{}': {error}", file.display()))?;
     }
-    if let Some(value) = wavetable {
+    // Osc A wavetable: last assignment between `wavetable.file` and `osc.a.wavetable_file` wins.
+    if let Some((_, value)) = params
+        .iter()
+        .rev()
+        .find(|(key, _)| matches!(key.as_str(), "wavetable.file" | "osc.a.wavetable_file"))
+    {
         let file = path(value)?;
         patch.custom_wavetable = Some(CustomWavetable::load(
             file.to_str().ok_or("Synth resource path is not UTF-8")?,
         )?);
     }
+    if let Some(value) = osc_b_wt {
+        let file = path(value)?;
+        patch.oscillator_b_wavetable = Some(CustomWavetable::load(
+            file.to_str().ok_or("Synth resource path is not UTF-8")?,
+        )?);
+    }
+    if let Some(value) = osc_c_wt {
+        let file = path(value)?;
+        patch.oscillator_c_wavetable = Some(CustomWavetable::load(
+            file.to_str().ok_or("Synth resource path is not UTF-8")?,
+        )?);
+    }
+    for (slot, value) in [gran_a, gran_b, gran_c].into_iter().enumerate() {
+        if let Some(value) = value {
+            let file = path(value)?;
+            patch.granular[slot].get_or_insert_default().sample = file;
+        }
+    }
+    for (slot, value) in [spec_a, spec_b, spec_c].into_iter().enumerate() {
+        if let Some(value) = value {
+            let file = path(value)?;
+            patch.spectral[slot].get_or_insert_default().sample = file;
+        }
+    }
+    for (slot, value) in assets.fx_ir_files.into_iter().enumerate() {
+        if let Some(value) = value {
+            let file = path(value)?;
+            let decoded = decode_convolution_impulse(&file)
+                .map_err(|error| format!("Synth IR '{}': {error}", file.display()))?;
+            let impulse = Arc::new(decoded.impulse);
+            if let Some(module) = patch
+                .fx
+                .get_mut(slot)
+                .filter(|module| module.fx_type == SynthFxType::Conv)
+            {
+                module.impulse = Some(Arc::clone(&impulse));
+            }
+            patch.fx_slot_impulses[slot] = Some(impulse);
+        }
+    }
     Ok(patch)
 }
 
 /// Apply the exact lane overrides on top of the resolved asset layer.
+/// Keeps `fx.<slot>.ir_file` entries so `resolve_fx_params` refuses impulse
+/// files targeting non-Conv or unpopulated slots.
 pub fn apply_project_patch_params(
     mut patch: SynthPatch,
     params: &[(String, ParamValue)],
 ) -> Result<SynthPatch, String> {
     let numeric: Vec<_> = params
         .iter()
-        .filter(|(key, _)| key != "wavetable.file")
+        .filter(|(key, _)| !PROJECT_ASSET_KEYS.contains(&key.as_str()))
         .cloned()
         .collect();
-    patch
-        .try_apply_params(&numeric)
-        .map_err(|error| error.to_string())?;
+    patch.try_apply_project_params(&numeric)?;
     Ok(patch)
 }
 
@@ -441,5 +626,337 @@ mod tests {
         let text = oc_dsl::serialize(&project);
         let reopened = oc_dsl::parse(&text).unwrap();
         assert_eq!(project.presets[0].params, reopened.presets[0].params);
+    }
+
+    #[test]
+    fn native_ocp_authoring_loads_per_osc_wavetables_granular_spectral_and_custom_conv_ir() {
+        use oc_synth_core::synth::{
+            OpenSynth, SynthFxType,
+            granular::{GrainWindow, SourceChannelMode},
+            spectral::SpectralWarp,
+        };
+        let root = temp_dir("native-authoring");
+        let wt_a = root.join("wt_a.wav");
+        let wt_b = root.join("wt_b.wav");
+        let wt_c = root.join("wt_c.wav");
+        write_wavetable(&wt_a);
+        write_wavetable(&wt_b);
+        write_wavetable(&wt_c);
+
+        // Write a short stereo audio sample for granular/spectral oscillators.
+        let sample_path = root.join("pad.wav");
+        {
+            let mut writer = hound::WavWriter::create(
+                &sample_path,
+                hound::WavSpec {
+                    channels: 2,
+                    sample_rate: 48_000,
+                    bits_per_sample: 32,
+                    sample_format: hound::SampleFormat::Float,
+                },
+            )
+            .unwrap();
+            for i in 0..4_800 {
+                let s = (std::f32::consts::TAU * 220.0 * i as f32 / 48_000.0).sin() * 0.4;
+                writer.write_sample(s).unwrap();
+                writer.write_sample(s * 0.8).unwrap();
+            }
+            writer.finalize().unwrap();
+        }
+        // Write a custom stereo IR for Conv.
+        let ir_path = root.join("room.wav");
+        {
+            let mut writer = hound::WavWriter::create(
+                &ir_path,
+                hound::WavSpec {
+                    channels: 2,
+                    sample_rate: 48_000,
+                    bits_per_sample: 32,
+                    sample_format: hound::SampleFormat::Float,
+                },
+            )
+            .unwrap();
+            for i in 0..64 {
+                let tap = if i == 0 {
+                    0.8
+                } else if i == 16 {
+                    0.3
+                } else {
+                    0.0
+                };
+                writer.write_sample(tap).unwrap();
+                writer.write_sample(tap * 0.5).unwrap();
+            }
+            writer.finalize().unwrap();
+        }
+
+        let source = r#"@project "Native"
+  tempo: 120
+@preset hybrid
+  source: builtin
+  plugin: "builtin.open_synth"
+  params: {
+    osc.a.waveform: 4,
+    osc.a.level: 0.4,
+    osc.a.wavetable_file: "wt_a.wav",
+    osc.b.wavetable_file: "wt_b.wav",
+    osc.c.wavetable_file: "wt_c.wav",
+    osc.b.waveform: 5,
+    osc.b.level: 0.5,
+    osc.b.granular.sample: "pad.wav",
+    osc.b.granular.density: 32,
+    osc.b.granular.grain_length: 0.08,
+    osc.b.granular.window: 5,
+    osc.b.granular.channel_mode: 1,
+    osc.c.waveform: 6,
+    osc.c.level: 0.5,
+    osc.c.spectral.sample: "pad.wav",
+    osc.c.spectral.warp: 13,
+    osc.c.spectral.morph: 0.5,
+    osc.c.spectral.filter_mix: 0.7,
+    fx.count: 1,
+    fx.1.type: conv,
+    fx.1.ir_file: "room.wav",
+    fx.1.mix: 1.0,
+    fx.1.predelay: 0
+  }
+"#;
+        let project = oc_dsl::parse(source).unwrap();
+        let params = &project.presets[0].params;
+        assert!(super::has_relative_project_patch_assets(params));
+        let patch = load_project_patch(params, Some(&root)).unwrap();
+        assert!(patch.custom_wavetable.is_some());
+        assert!(patch.oscillator_b_wavetable.is_some());
+        assert!(patch.oscillator_c_wavetable.is_some());
+        let gran = patch.granular[1].as_ref().expect("osc B granular");
+        assert_eq!(gran.sample, sample_path);
+        assert_eq!(gran.density, 32.0);
+        assert_eq!(gran.grain_length, 0.08);
+        assert_eq!(gran.window, GrainWindow::Hann);
+        assert_eq!(gran.channel_mode, SourceChannelMode::Stereo);
+        let spec = patch.spectral[2].as_ref().expect("osc C spectral");
+        assert_eq!(spec.sample, sample_path);
+        assert_eq!(spec.warp, SpectralWarp::FilterLpf);
+        assert_eq!(spec.morph, 0.5);
+        assert_eq!(spec.filter_mix, 0.7);
+        assert_eq!(patch.fx.len(), 1);
+        assert_eq!(patch.fx[0].fx_type, SynthFxType::Conv);
+        assert!(patch.fx[0].impulse.is_some());
+        assert!(
+            patch.embedded_asset_samples() > patch.embedded_wavetable_samples(),
+            "decoded IR samples must be counted in embedded_asset_samples"
+        );
+
+        let mut synth =
+            OpenSynth::try_new_with_tempo(patch, 120.0).expect("native hybrid synth builds");
+        synth.note_on(0, 60, 110);
+        let mut peak = 0.0_f32;
+        for _ in 0..2_048 {
+            let [l, r] = synth.next_stereo(48_000);
+            assert!(l.is_finite() && r.is_finite());
+            peak = peak.max(l.abs()).max(r.abs());
+        }
+        assert!(peak > 1e-3, "native hybrid synth must render audio");
+
+        // Attestation invariant: combining open_synth_state_file with fx.1.ir_file
+        // or osc.a.granular.sample must NOT yield single-file evidence.
+        let doc = PatchDocument {
+            version: PatchDocument::PORTABLE_VERSION,
+            name: "Base".into(),
+            author: "Test".into(),
+            category: "Test".into(),
+            use_policy: "Test".into(),
+            patch: SynthPatch::default(),
+        };
+        std::fs::write(root.join("base.json"), doc.to_json().unwrap()).unwrap();
+        let combined = vec![
+            (
+                "open_synth_state_file".into(),
+                ParamValue::String("base.json".into()),
+            ),
+            ("fx.1.ir_file".into(), ParamValue::String("room.wav".into())),
+        ];
+        let mut observed = None;
+        super::load_project_patch_assets_with_evidence(&combined, Some(&root), &mut observed)
+            .unwrap();
+        assert!(
+            observed.is_none(),
+            "combined asset keys must not attest a single-file portable snapshot"
+        );
+
+        // Anchoring resolves all static + dynamic asset paths and clears relative status.
+        let mut anchored = params.clone();
+        super::anchor_project_patch_assets(&mut anchored, Some(&root)).unwrap();
+        assert!(!super::has_relative_project_patch_assets(&anchored));
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn file_backed_fx_overrides_resolve_seconds_and_millis_against_concrete_slot_schema() {
+        let root = temp_dir("fx-file-units");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let write_state = |file: &str, params: &[(String, ParamValue)]| {
+            let patch = load_project_patch(params, Some(&root)).unwrap();
+            let doc = PatchDocument {
+                version: PatchDocument::PORTABLE_VERSION,
+                name: file.into(),
+                author: "Test".into(),
+                category: "Test".into(),
+                use_policy: "Test".into(),
+                patch,
+            };
+            std::fs::write(root.join(file), doc.to_json().unwrap()).unwrap();
+        };
+
+        write_state(
+            "delay.json",
+            &[
+                ("fx.count".into(), ParamValue::Number(1.0)),
+                ("fx.1.type".into(), ParamValue::String("delay".into())),
+                ("fx.1.time".into(), ParamValue::Number(0.25)),
+                ("fx.1.feedback".into(), ParamValue::Number(0.45)),
+                ("fx.1.mix".into(), ParamValue::Number(0.35)),
+            ],
+        );
+        write_state(
+            "comp.json",
+            &[
+                ("fx.count".into(), ParamValue::Number(1.0)),
+                ("fx.1.type".into(), ParamValue::String("compressor".into())),
+                ("fx.1.attack".into(), ParamValue::Number(5.0)),
+                ("fx.1.ratio".into(), ParamValue::Number(4.0)),
+            ],
+        );
+
+        let lower_and_load = |params: &str| {
+            let source = format!(
+                r#"@ocp "0.1.0"
+@project "File-backed FX units"
+  tempo: 120
+@preset Tone | source: builtin, plugin: "builtin.open_synth"
+  params: {{{params}}}
+@clip Note
+  - tone | preset: Tone
+    @0 C4 q mf
+@track Synth
+  clip: Note [1:1 - 2:1]
+"#
+            );
+            let parsed = oc_dsl::authored::parse_document(&source).unwrap();
+            let findings = oc_dsl::authored::validate(&parsed);
+            assert!(findings.is_empty(), "unexpected findings: {findings:?}");
+            let checked = oc_dsl::authored::lowering::Checked::new(parsed.project).unwrap();
+            let (_, playback) = checked.prepare_playback();
+            let score = playback.expect("file-backed authored preset must lower");
+            load_project_patch(&score.presets[0].params, Some(&root))
+        };
+
+        // Delay slot (Seconds): 0.375, 0.375s, and 375ms all preserve the inherited module
+        // and resolve to 0.375 seconds.
+        for literal in ["0.375", "0.375s", "375ms"] {
+            let patch = lower_and_load(&format!(
+                "open_synth_state_file: \"delay.json\", fx.1.time: {literal}"
+            ))
+            .expect("delay override must load");
+            assert_eq!(patch.fx.len(), 1);
+            assert_eq!(patch.fx[0].fx_type, super::SynthFxType::Delay);
+            assert_eq!(patch.fx[0].param("time"), Some(0.375));
+            assert_eq!(patch.fx[0].param("feedback"), Some(0.45));
+        }
+
+        // Compressor slot (Ms): 10, 10ms, and 0.01s all preserve the inherited module
+        // and resolve to 10.0 ms.
+        for literal in ["10", "10ms", "0.01s"] {
+            let patch = lower_and_load(&format!(
+                "open_synth_state_file: \"comp.json\", fx.1.attack: {literal}"
+            ))
+            .expect("compressor override must load");
+            assert_eq!(patch.fx.len(), 1);
+            assert_eq!(patch.fx[0].fx_type, super::SynthFxType::Compressor);
+            assert!((patch.fx[0].param("attack").unwrap() - 10.0).abs() < 1e-9);
+            assert_eq!(patch.fx[0].param("ratio"), Some(4.0));
+        }
+
+        // Concrete schema mismatches are refused cleanly when loading against the state file.
+        assert!(
+            lower_and_load("open_synth_state_file: \"comp.json\", fx.1.time: 0.375s").is_err(),
+            "delay-only time override on a compressor slot must be refused"
+        );
+        assert!(
+            lower_and_load("open_synth_state_file: \"comp.json\", fx.1.time: 0.375").is_err(),
+            "bare wrong-module field on an inherited slot must be refused"
+        );
+        assert!(
+            lower_and_load("open_synth_state_file: \"delay.json\", fx.2.time: 0.375s").is_err(),
+            "dimensioned override targeting an unpopulated slot must be refused"
+        );
+        assert!(
+            lower_and_load("open_synth_state_file: \"delay.json\", fx.2.time: 0.375").is_err(),
+            "bare override targeting an unpopulated slot must be refused"
+        );
+        assert!(
+            lower_and_load("open_synth_state_file: \"delay.json\", fx.2.enabled: false").is_err(),
+            "enabled override targeting an unpopulated slot must be refused"
+        );
+
+        // Explicit `fx.count: 1` without `fx.1.type` preserves the inherited slot rather than
+        // dropping it, while `fx.count: 0` clears the inherited rack.
+        let kept_with_count =
+            lower_and_load("open_synth_state_file: \"delay.json\", fx.count: 1, fx.1.time: 375ms")
+                .expect("fx.count matching inherited slot must preserve delay");
+        assert_eq!(kept_with_count.fx.len(), 1);
+        assert_eq!(kept_with_count.fx[0].fx_type, super::SynthFxType::Delay);
+        assert_eq!(kept_with_count.fx[0].param("time"), Some(0.375));
+        assert_eq!(kept_with_count.fx[0].param("feedback"), Some(0.45));
+
+        let cleared = lower_and_load("open_synth_state_file: \"delay.json\", fx.count: 0")
+            .expect("fx.count: 0 must clear inherited rack");
+        assert!(cleared.fx.is_empty());
+
+        // Overriding slot 1 type on a 2-slot inherited rack preserves slot 2.
+        write_state(
+            "two.json",
+            &[
+                ("fx.count".into(), ParamValue::Number(2.0)),
+                ("fx.1.type".into(), ParamValue::String("delay".into())),
+                ("fx.1.time".into(), ParamValue::Number(0.25)),
+                ("fx.2.type".into(), ParamValue::String("compressor".into())),
+                ("fx.2.ratio".into(), ParamValue::Number(4.0)),
+            ],
+        );
+        let swapped = lower_and_load("open_synth_state_file: \"two.json\", fx.1.type: reverb")
+            .expect("replacing slot 1 type must keep slot 2");
+        assert_eq!(swapped.fx.len(), 2);
+        assert_eq!(swapped.fx[0].fx_type, super::SynthFxType::Reverb);
+        assert_eq!(swapped.fx[1].fx_type, super::SynthFxType::Compressor);
+
+        // Custom LFO contour arrays take precedence over a competing `lfo*.waveform`
+        // scalar when no explicit `lfo*.shape` overrides them, and infer point count.
+        let contour = lower_and_load(
+            "lfo.waveform: 2, lfo.shape.x: [0, 0.2, 0.5, 0.8, 1], lfo.shape.y: [0, 1, 0.15, 0.85, 0], lfo.shape.curve: [0.5, 0.5, 0.5, 0.5, 0.5], lfo2.waveform: 2, lfo2.shape.x: [0, 0.4, 1], lfo2.shape.y: [0, 1, 0], lfo2.shape.curve: [0.5, 0.5, 0.5]",
+        )
+        .expect("custom contour with competing waveform must load");
+        assert_eq!(
+            contour.lfo_shape_type,
+            oc_synth_core::synth::LfoShapeType::Curve
+        );
+        assert_eq!(contour.lfo_shape.points, 5);
+        assert_eq!(&contour.lfo_shape.x[..5], &[0.0, 0.2, 0.5, 0.8, 1.0]);
+        assert_eq!(
+            contour.extra_lfos[0].shape_type,
+            oc_synth_core::synth::LfoShapeType::Curve
+        );
+        assert_eq!(contour.extra_lfos[0].shape.points, 3);
+
+        // Cents on a semitone parameter converts via / 100.
+        let mut cents_patch = super::SynthPatch::default();
+        cents_patch
+            .try_apply_project_params(&[("osc.a.semitones".into(), ParamValue::Cents(50.0))])
+            .expect("cents on semitones must apply");
+        assert!((cents_patch.oscillator_a_semitones - 0.5).abs() < 1e-9);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

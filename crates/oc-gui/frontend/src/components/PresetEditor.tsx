@@ -107,6 +107,8 @@ function libraryPatchInfos(): FactoryPatchInfo[] {
     tier: "user" as const,
     params: patch.params,
     effects: patch.effects,
+    favorite: patch.favorite ?? false,
+    lastUsedAt: patch.last_used_at ?? null,
   }));
 }
 
@@ -347,11 +349,12 @@ function paramValueText(value: ParamValue): string {
   if ("Time" in value) return `${value.Time}s`;
   if ("String" in value) return value.String;
   if ("Bool" in value) return String(value.Bool);
+  if ("Array" in value) return `[${value.Array.join(", ")}]`;
   return "";
 }
 
 function getPresetParam(preset: PresetDef, name: string): string {
-  const found = preset.params.find(([key]) => key === name);
+  const found = preset.params.findLast(([key]) => key === name);
   return found ? paramValueText(found[1]) : "";
 }
 
@@ -456,7 +459,10 @@ function HostedAudition(props: { preset: string }) {
 function PresetDetail(props: { preset: PresetDef; onSelect?: (name: string | null) => void }) {
   const p = () => props.preset;
   let disposed = false;
-  const effective = createMemo(() => resolvePresetForDisplay(p(), store.project.presets));
+  const allPresets = createMemo(() =>
+    store.authored() ? authoredPresetsToDefs(store.authored()) : store.project.presets,
+  );
+  const effective = createMemo(() => resolvePresetForDisplay(p(), allPresets()));
   const keyboardCalibration = createMemo(() => {
     const preset = effective();
     return preset?.plugin === "builtin.open_synth" ? JSON.stringify(preset) : null;
@@ -547,7 +553,9 @@ function PresetDetail(props: { preset: PresetDef; onSelect?: (name: string | nul
   };
 
   const usedBy = createMemo(() =>
-    store.project.tracks.filter((t) => t.preset === p().name).map((t) => t.name)
+    store.authored()
+      ? (authoredPresetUsage(store.authored())[p().name] ?? [])
+      : store.project.tracks.filter((t) => t.preset === p().name).map((t) => t.name),
   );
 
   const isExternalPlugin = () => ["clap", "vst3", "vst2"].includes(p().source ?? "") && !p().plugin?.startsWith("builtin.");
@@ -1030,7 +1038,7 @@ function PresetDetail(props: { preset: PresetDef; onSelect?: (name: string | nul
       return;
     }
     if (name !== oldName) {
-      await setParams([[oldName, null], [name, nextValue]]);
+      await setParams([[oldName, null], [name, nextValue.trim() === "" ? null : nextValue]]);
       return;
     }
     await setParam(name, nextValue);

@@ -6,6 +6,11 @@ const SOURCE: &str = r#"@preset p | source: builtin, plugin: "builtin.open_synth
   params: {osc.a.waveform: 0, osc.a.unison: 1, osc.a.detune: 0, osc.a.level: 1, osc.b.level: 0, osc.c.level: 0, amp.attack: 0.005s, amp.sustain: 1, amp.release: 0.005s, filter.cutoff: 6000Hz, output.loudness_trim_db: 0}
 "#;
 
+fn normalized_model(id: f64) -> f64 {
+    let catalog = oc_engine::dsp::schema::synth::synth_catalog();
+    id / (catalog.filter_models.options.len() - 1) as f64
+}
+
 fn lower(body: &str) -> Project {
     authored::parse(&format!("{SOURCE}{body}"))
         .unwrap()
@@ -451,7 +456,7 @@ fn stepped_patch_slip_chases_previous_value_only_up_to_the_next_anchor() {
         assert_eq!(got.len(), expected.len(), "{got:?}");
         for ((sample, value), (at, model)) in got.into_iter().zip(expected) {
             assert_eq!(sample, at);
-            assert!((value - model / 11.).abs() < 1e-10, "{value}");
+            assert!((value - normalized_model(model)).abs() < 1e-10, "{value}");
         }
     }
 }
@@ -557,7 +562,15 @@ fn native_patch_values_percentages_and_resets_reach_the_receiver() {
             })
             .unwrap()
     };
-    for (i, expected) in [1. / 11., 2. / 11., 1., 1. / 11.].into_iter().enumerate() {
+    for (i, expected) in [
+        normalized_model(1.),
+        normalized_model(2.),
+        1.,
+        normalized_model(1.),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let value = value_at("filter.model", i as u64);
         assert!((expected - value).abs() < 1e-10, "{i} {value}");
     }
@@ -612,8 +625,8 @@ fn a_held_enum_writes_its_terminal_value_unless_another_lane_takes_over() {
             .collect::<Vec<_>>();
         assert_eq!(writes.len(), 2, "{writes:?}");
         assert_eq!((writes[0].0, writes[1].0), (0, 48000));
-        assert!((writes[0].1 - 1. / 11.).abs() < 1e-10);
-        assert!((writes[1].1 - model / 11.).abs() < 1e-10);
+        assert!((writes[0].1 - normalized_model(1.)).abs() < 1e-10);
+        assert!((writes[1].1 - normalized_model(model)).abs() < 1e-10);
     }
 }
 
@@ -683,7 +696,7 @@ fn pitch_parameter_units_survive_static_patch_automation_and_reset() {
     )
     .unwrap();
     for (key, min, span, base) in [
-        ("osc.b.semitones", -24., 48., 0.1),
+        ("osc.b.semitones", -48., 96., 0.1),
         ("osc.a.detune", 0., 100., 10.),
     ] {
         let preset = &score.presets[0].params;

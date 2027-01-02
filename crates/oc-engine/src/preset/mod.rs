@@ -30,7 +30,9 @@ use serde::{Deserialize, Serialize};
 
 pub use library::{LibraryEntry, LibraryScan, PresetLibrary, SaveOutcome};
 pub use portability::validate_portable_inserts;
-pub use synth_value::{unknown_synth_params, validate_synth_value};
+pub use synth_value::{
+    unknown_synth_params, validate_fx_param, validate_synth_value, validate_synth_value_in_context,
+};
 
 /// Fixed sample rate for preset probes, independent of the playback device.
 /// Comparing insert settings must also work in builds without a plugin host.
@@ -336,9 +338,14 @@ impl PresetRegistry {
 
     /// Re-read the user library from disk; keeps the warnings for the GUI.
     pub fn reload_library(&mut self) {
-        self.library.clear();
-        self.library_warnings.clear();
-        self.load_user_library();
+        self.apply_library_scan(PresetLibrary::default().scan());
+    }
+
+    /// Replace the cached user library from a scan completed off-lock.
+    pub fn apply_library_scan(&mut self, scan: LibraryScan) {
+        self.library = scan.presets;
+        self.library_warnings = scan.warnings;
+        log::info!("Loaded {} presets from user library", self.library.len());
     }
 
     /// Files skipped by the last library scan.
@@ -348,10 +355,7 @@ impl PresetRegistry {
 
     /// Load user library from disk.
     fn load_user_library(&mut self) {
-        let scan = PresetLibrary::default().scan();
-        self.library = scan.presets;
-        self.library_warnings = scan.warnings;
-        log::info!("Loaded {} presets from user library", self.library.len());
+        self.apply_library_scan(PresetLibrary::default().scan());
     }
 
     // === CLAP/VST3 registration ===

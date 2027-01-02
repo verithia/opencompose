@@ -27,6 +27,7 @@ impl SynthPatch {
                 self.oscillator_b_pan,
                 self.oscillator_c_pan,
                 self.sub_pan,
+                self.noise_pan,
             ]
             .iter()
             .any(|p| *p != 0.0)
@@ -50,6 +51,7 @@ impl SynthPatch {
             .into_iter()
             .all(mono_wave)
             || self.noise_level != 0.0
+            || self.noise_sample.is_some()
             || self.lfo_pitch_cents != 0.0
             || self.mod_routes.iter().any(|route| route.amount != 0.0)
             || self.sampler.is_some()

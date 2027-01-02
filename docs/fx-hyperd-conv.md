@@ -7,9 +7,10 @@ the same layout code (three serial racks, split/parallel nodes) as every other
 FX type.
 
 Both engines are post-voice-sum stereo inserts. They share the rack's value
-palette (`MAX_FX_VALUE_SLOTS = 12`), the amplitude wet/dry crossfade and the
+palette (`MAX_FX_VALUE_SLOTS = 44`), the amplitude wet/dry crossfade and the
 `level_out` trim. `process` allocates nothing, takes no locks and starts no
-threads; every buffer is allocated in `SynthFxChain::new`.
+threads; every buffer is allocated lazily on the control plane when a patch
+uses the module and retained across live edits.
 
 ## Parameter surface
 
@@ -26,22 +27,25 @@ Project files that stored the old chorus/reverb fallback keep those types and
 sound unchanged; re-importing the preset selects the new engines.
 
 The importer keeps mapping the wet and output trims, plus `rate`/`detune` for
-HyperD and `size`/`damping`/`predelay`/`width` for Conv. The imported `size` is
+HyperD and `size`/`damping`/`predelay`/`width` for Conv. HyperD uses a single
+diffuser mix. Presets with a separate Dimension stage keep its controls and
+routes in the source preset and report them as unsupported. The imported Conv `size` is
 the stored percentage divided by 100 and clamped, so it is a bucket hint rather
 than a measured room size. Unmapped preset controls remain in the raw parameter
 list.
 
 ## HyperD topology
 
-The widener builds a decorrelated **side** signal and adds it to the mono mid,
-so the mono sum is preserved by construction:
+The widener builds a decorrelated **side** signal from the mid component and
+adds it onto the original stereo pair, preserving existing stereo width while
+keeping the mono sum exact by construction:
 
 ```
 m  = (L + R) / 2
 a  = four-stage allpass diffuser A (m)       chain A
 b  = four-stage allpass diffuser B (m)       chain B
 s  = 1.8 * (a - b) / 2                       side, then 1-pole HP at 150 Hz
-L' = m + s        R' = m - s                 wet pair
+L' = L + s        R' = R - s                 wet pair
 out = (1 - mix) * (L, R) + mix * (L', R')
 ```
 
@@ -62,8 +66,9 @@ Each diffuser is four first-order Schroeder allpass units
   diffusion. The allpass structure keeps the magnitude flat; the impulse
   response is a dense geometric series rather than a single echo.
 - `spread` (0.25..2.0) scales all eight delays together.
-- The side is high-passed at 150 Hz so the sub band stays centred. The mid is
-  the mono input itself, so `L' + R' = L + R` exactly at every mix.
+- The side is high-passed at 150 Hz so the sub band stays centred. Adding `+s`
+  to `L` and `-s` to `R` preserves existing stereo width at every mix (including
+  `mix = 1`) and cancels `s` in the mono sum so `L' + R' = L + R` identically.
 
 The two chains use different delay lengths and different LFO rates/phases,
 which is what decorrelates L and R. The phase accumulator advances at `rate`
@@ -90,6 +95,25 @@ difference: a chorus is one delayed copy, the diffuser spreads the impulse
 across more than a thousand taps.
 
 ## Conv: generator and partitioned convolution
+
+### Supplied responses
+
+Preset import uses an embedded or locally resolved WAV or FLAC impulse when
+the source provides one. A mono impulse is applied to each channel. A stereo
+impulse preserves its left and right responses. Input trim applies to the wet
+path before convolution. An omitted trim in an imported preset uses −18 dB.
+Native Conv starts with unity input gain. The imported size scales the impulse duration from
+10% to 500%. Playback resamples the response with a low-pass kernel when the
+effective impulse rate exceeds the playback rate. At unity size the resampling
+preserves the impulse's gain calibration. A square-root compensation limits the
+gain increase when you stretch a response. Both storage and playback are
+bounded to 38,400 samples per channel. Import findings report when a file
+exceeds the storage budget or when an unreadable reference bypasses the effect.
+
+Tone applies a first-order filter to the wet return. Negative settings move a
+low-pass cutoff down and positive settings move a high-pass cutoff up. Zero
+passes the return through at unity gain. The rack includes the filter decay in
+its drain time. This tone stage is separate from the damping low-pass.
 
 ### IR generation law
 
@@ -154,10 +178,10 @@ The slope is a least-squares fit of the 5 ms energy windows from 5 ms to
 | Pre-delay, dry delay, diffusion lines, FFT tables | 0.31 MiB |
 | **Total** | **≈ 3.25 MiB** |
 
-The rack initially reserves two Conv states (≈ 6.5 MiB). Additional Conv modules
-receive independent states during rack preparation, up to the 16-module rack limit.
-Removed modules retain their prepared storage for reuse. HyperD holds eight 1024-sample buffers per module: 64 KiB × 16
-modules = 1 MiB.
+The rack allocates Conv and HyperD states lazily on the control plane when
+`sync_from_patch` sees those module types (0 bytes on an empty rack), up to
+the 16-module rack limit. Removed modules retain their prepared storage for
+reuse. Each active HyperD instance holds eight 1024-sample buffers (64 KiB).
 
 Measured CPU per instance in a release build, one core, one insert and no other
 FX (360 ms plate, `mix` 1):
@@ -167,10 +191,10 @@ FX (360 ms plate, `mix` 1):
 | 48 kHz | 0.035x | **3.5 %** |
 | 96 kHz | 0.110x | **11.0 %** |
 
-Changing the sample rate or the `size` bucket regenerates the IR and its
-partition spectra on the next block. That work is bounded by the fixed
-`MAX_IR_SAMPLES` and the preallocated FFT scratch; it allocates nothing and is
-not per-sample. A rate change also clears the convolution state.
+Changing the sample rate or the `size` bucket prepares the IR and its partition
+spectra on the control plane (`sync_from_patch` / `prepare_live`), never inside
+the audio callback. Live modulation cannot mutate `size`; an unprepared slot
+passes latency-aligned dry audio rather than rebuilding an IR mid-callback.
 
 ## Tests
 
@@ -190,6 +214,10 @@ not per-sample. A rate change also clears the convolution state.
   direct FIR within `1e-9` of the peak.
 - `convolution_latency_and_crossfade_are_exact` — the one-block latency, the
   delayed dry path and the `mix = 0.5` crossfade are exact.
+- `convolution_duration_scale_keeps_tap_timing_and_controls_aliasing` — scaled
+  taps keep the expected timing and downsampling rejects out-of-band content.
+- `convolution_tone_filters_only_the_wet_return_and_reports_its_tail` — tone
+  shapes the return and the dry path retains unity gain at zero mix.
 - `convolution_tail_decays_below_minus_120_db` — every preset is below -120 dB
   after its documented length.
 - `convolution_reset_is_idempotent` — two resets followed by an impulse match a
@@ -201,15 +229,15 @@ Conv.
 
 ## Deliberate divergences and remaining limits
 
-- **HyperD is mono-derived.** The wet pair is built from `(L+R)/2`, so it never
-  collapses an existing stereo field; it widens the mono image. That is why the
-  mono sum is exact and why a hard-panned stereo source is centred at `mix = 1`.
+- **HyperD preserves input stereo width.** Because the diffused side signal is
+  added as `(L + s, R - s)`, hard-panned or wide stereo sources retain their
+  original width even at `mix = 1` while the mono sum `L + R` stays exact.
 - **HyperD has no long tail.** The allpass regenerators ring for tens of
   milliseconds; the rack reports a 150 ms tail, which covers the measured 37.8 ms
   response with margin.
-- **Conv has no file IO and no IR library.** The four synthetic rooms/plates are
-  generated deterministically from the law above. There is no way to load a
-  measured IR, and the bucket change is a switch, not a morph.
+- **Conv performs no file I/O during processing.** Preset import prepares
+  supplied responses. When a preset supplies no response, the four
+  deterministically generated rooms and plates provide fixed size buckets.
 - **Conv is short.** 240–400 ms keeps the memory and the -120 dB tail inside the
   fixed state budget. Longer halls would need a bigger `MAX_IR_SAMPLES` and more
   partitions; the partition scheme itself is unchanged.

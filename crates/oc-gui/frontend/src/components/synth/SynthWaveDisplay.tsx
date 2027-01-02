@@ -2,7 +2,8 @@ import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "so
 import { i18n } from "../../stores/i18n";
 import { synthWaveformPreview, type WaveformPreview } from "../../stores/api";
 export type { WaveformPreview };
-import type { ParamValue, PresetDef } from "../../types/project";
+import type { PresetDef } from "../../types/project";
+import { paramValueToRawString } from "../../utils/authoredAdapters";
 import "./SynthWaveDisplay.css";
 
 /** Samples the backend renders; ~2.8 cycles of C3 at 48 kHz. */
@@ -13,27 +14,37 @@ const MAX_TRACES = 8;
 const MAX_POINTS = 256;
 const TAU = Math.PI * 2;
 
-function paramText(value: ParamValue): string {
-  if ("Number" in value) return String(value.Number);
-  if ("Db" in value) return String(value.Db);
-  if ("Percentage" in value) return String(value.Percentage);
-  if ("Frequency" in value) return String(value.Frequency);
-  if ("Cents" in value) return String(value.Cents);
-  if ("Time" in value) return String(value.Time);
-  if ("String" in value) return value.String;
-  if ("Bool" in value) return value.Bool ? "1" : "0";
-  if ("Array" in value) return `[${value.Array.join(",")}]`;
-  return "";
+/** Parameters that never affect isolated oscillator waveform preview. */
+function isIgnoredPreviewKey(key: string): boolean {
+  return key === "fx.count"
+    || key.startsWith("fx.")
+    || key.startsWith("fxmod.")
+    || key.startsWith("filter.")
+    || key.startsWith("filter2.")
+    || key.startsWith("filter_env.")
+    || key.startsWith("amp.")
+    || key.startsWith("sub.")
+    || key.startsWith("noise.")
+    || key.startsWith("ring.")
+    || key.startsWith("output.")
+    || key.startsWith("mpe.")
+    || key === "voice.glide"
+    || key === "tuning.transpose"
+    || key === "tuning.fine";
 }
 
-/** Every stored patch value with live slider drafts layered on top. */
+/** Stored oscillator-relevant patch values with live slider drafts layered on top. */
 export function previewParams(
   preset: PresetDef,
   drafts: Record<string, number>,
 ): [string, string | null][] {
   const merged = new Map<string, string | null>();
-  for (const [key, value] of preset.params) merged.set(key, paramText(value));
-  for (const [key, value] of Object.entries(drafts)) merged.set(key, String(value));
+  for (const [key, value] of preset.params) {
+    if (!isIgnoredPreviewKey(key)) merged.set(key, paramValueToRawString(value));
+  }
+  for (const [key, value] of Object.entries(drafts)) {
+    if (!isIgnoredPreviewKey(key)) merged.set(key, String(value));
+  }
   return [...merged];
 }
 
@@ -43,6 +54,21 @@ function staticSample(waveform: number, phase: number): number {
   if (waveform === 1) return phase * 2 - 1;
   if (waveform === 2) return phase < 0.5 ? 1 : -1;
   if (waveform === 3) return 1 - 4 * Math.abs(phase - 0.5);
+  if (waveform === 5) {
+    // Granular preview: overlapping Hann-windowed grain envelopes.
+    const g1 = Math.sin(Math.PI * Math.min(1, Math.max(0, phase * 1.9))) ** 2
+      * Math.sin(phase * TAU * 7);
+    const g2 = Math.sin(Math.PI * Math.min(1, Math.max(0, (phase - 0.34) * 1.75))) ** 2
+      * Math.sin(phase * TAU * 11 + 1.1);
+    const g3 = Math.sin(Math.PI * Math.min(1, Math.max(0, (phase - 0.6) * 2.4))) ** 2
+      * Math.sin(phase * TAU * 9 + 2.2);
+    return Math.max(-1, Math.min(1, (g1 + g2 * 0.85 + g3 * 0.7) * 0.9));
+  }
+  if (waveform === 6) {
+    // Spectral preview: additive harmonic formant contour.
+    const env = Math.exp(-3.2 * (phase - 0.28) ** 2) + 0.55 * Math.exp(-9 * (phase - 0.68) ** 2);
+    return (env * Math.sin(phase * TAU * 12) * 0.65 + (env - 0.45) * 0.55);
+  }
   return (
     (Math.sin(phase * TAU) + 0.42 * Math.sin(phase * TAU * 3) + 0.2 * Math.sin(phase * TAU * 5))
     / 1.62
@@ -142,6 +168,9 @@ export function SynthWaveDisplay(props: {
 
   createEffect(() => {
     key();
+    // Invalidate any in-flight preview reply immediately so an earlier request
+    // cannot render stale samples or flash static after parameters changed.
+    generation += 1;
     if (disposed) return;
     if (timer !== undefined) window.clearTimeout(timer);
     timer = window.setTimeout(() => {
@@ -180,6 +209,7 @@ export function SynthWaveDisplay(props: {
     <svg
       class="synth-wave-display"
       viewBox="0 0 100 50"
+      preserveAspectRatio="none"
       role="img"
       aria-label={i18n.t("synth.waveformLabel", { name: props.label })}
       data-fallback={live() ? "false" : "true"}

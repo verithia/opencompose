@@ -216,6 +216,32 @@ mod tests {
     }
 
     #[test]
+    fn terminal_instrument_skill_uses_the_external_subtree_payload() {
+        let mut skill = dispatch(ToolId::ReadSkill, &json!({"id":"playable-instruments"}))
+            .unwrap()
+            .unwrap();
+        let names = [
+            "project_get",
+            "project_extract",
+            "project_validate",
+            "project_edit",
+            "devices_catalog",
+            "audition_range",
+        ]
+        .into_iter()
+        .collect();
+        terminal_clip_skill(&mut skill, &names);
+
+        let body = skill["body"].as_str().unwrap();
+        assert!(body.contains("`project_edit` externally with `path`, `dsl`, `base`"));
+        assert!(!body.contains("`new_dsl`"));
+        let tools = skill["tools"].as_array().unwrap();
+        assert!(tools.contains(&json!("project_edit")));
+        assert!(!tools.contains(&json!("edit_subtree")));
+        assert!(!tools.contains(&json!("presets_set_params")));
+    }
+
+    #[test]
     fn terminal_diagnosis_uses_retained_audio_and_omits_panel_paired_args() {
         let request = json!({"id":"diagnose-a-sound"});
         let original = dispatch(ToolId::ReadSkill, &request).unwrap().unwrap();

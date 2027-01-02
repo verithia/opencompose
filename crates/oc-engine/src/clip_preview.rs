@@ -119,7 +119,7 @@ fn requires_media_root(score: &oc_dsl::ast::Project) -> Result<bool, Error> {
                 .filter_map(|t| t.engine_params.as_ref())
                 .flatten(),
         )
-        .any(|(key, _)| oc_synth::synth::PROJECT_ASSET_KEYS.contains(&key.as_str()))
+        .any(|(key, _)| oc_synth::synth::is_project_asset_key(key))
     {
         return Err(Error::Device);
     }

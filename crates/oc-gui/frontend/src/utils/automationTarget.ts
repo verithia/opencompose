@@ -12,7 +12,12 @@
  * whole range. Parameters the engine cannot address are reported unavailable
  * with the reason, never silently clamped.
  */
-import { groupLabel, paramLabel, specForConcreteKey } from "../data/synthCatalog";
+import {
+  groupLabel,
+  paramLabel,
+  specForConcreteKey,
+  type SynthParamSpec,
+} from "../data/synthCatalog";
 import { i18n } from "../stores/i18n";
 import type { DeviceDef, DeviceParamDef } from "../types/devices";
 import type { AutomationLane, Effect, Project } from "../types/project";
@@ -94,7 +99,6 @@ function powered(max: number, exponent: 2 | 3): AutomationCurveSpec {
 
 const WARP_MODES = linear(0, 69, true);
 const WAVEFORM_ID = linear(0, 6, true);
-const FILTER_MODELS = linear(0, 11, true);
 const SUB_SHAPES = linear(0, 5, true);
 const BIPOLAR = linear(-1, 1);
 const UNISON_VOICES = linear(1, 16, true);
@@ -118,10 +122,6 @@ const CURVES: Record<string, AutomationCurveSpec> = {
   "osc.a.warp2_mode": WARP_MODES,
   "osc.b.warp2_mode": WARP_MODES,
   "osc.c.warp2_mode": WARP_MODES,
-  "filter.mode": linear(0, 3, true),
-  "filter2.mode": linear(0, 3, true),
-  "filter.model": FILTER_MODELS,
-  "filter2.model": FILTER_MODELS,
   "quality.oversampling": linear(0, 2, true),
   "unison.voices": UNISON_VOICES,
   "osc.a.unison": UNISON_VOICES,
@@ -141,10 +141,7 @@ const CURVES: Record<string, AutomationCurveSpec> = {
 };
 
 const MOD_FIELDS: Record<string, AutomationCurveSpec> = {
-  source: linear(0, 28, true),
-  destination: linear(0, 39, true),
   bipolar: identity(),
-  aux: linear(0, 29, true),
   aux_invert: identity(),
 };
 
@@ -159,8 +156,15 @@ const LFO_FIELDS: Record<string, AutomationCurveSpec> = {
 };
 
 /** Host automation laws come from the generated DSP authority, not UI travel. */
-function schemaCurve(key: string): AutomationCurveSpec | undefined {
-  const spec = specForConcreteKey(key);
+function schemaCurve(spec: SynthParamSpec | undefined): AutomationCurveSpec | undefined {
+  if (
+    spec?.enumId === "modSource" ||
+    spec?.enumId === "modAux" ||
+    spec?.enumId === "filterModel" ||
+    spec?.enumId === "filterRouting"
+  ) {
+    return linear(spec.min, spec.max, true);
+  }
   if (!spec?.dspNormalization) return undefined;
   switch (spec.dspNormalization) {
     case "identity": return identity();
@@ -172,8 +176,8 @@ function schemaCurve(key: string): AutomationCurveSpec | undefined {
   }
 }
 
-function curveFor(key: string): AutomationCurveSpec | undefined {
-  const declared = schemaCurve(key);
+function curveFor(key: string, spec: SynthParamSpec | undefined): AutomationCurveSpec | undefined {
+  const declared = schemaCurve(spec);
   if (declared) return declared;
   if (Object.prototype.hasOwnProperty.call(CURVES, key)) return CURVES[key];
   const route = /^mod\.\d+\.([a-z0-9_]+)$/.exec(key);
@@ -353,7 +357,7 @@ export function automationTarget(key: string): AutomationTarget {
   if (spec?.kind === "string" || spec?.kind === "array") {
     return unavailable(trimmed, "This parameter is not a numeric value, so it has no automation lane.");
   }
-  const curve = curveFor(trimmed);
+  const curve = curveFor(trimmed, spec);
   if (!curve) {
     if (spec && spec.min >= 0 && spec.max <= 1) {
       return availableTarget(trimmed, identity());

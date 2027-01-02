@@ -211,4 +211,26 @@ describe("preset favourites and recent order", () => {
     await waitFor(() => expect(search().value).toBe("warm"));
     await waitFor(() => expect(rowNames()).toEqual(["User Bass"]));
   });
+
+  it("keeps a local star toggle when an in-flight preferences load resolves later", async () => {
+    let resolvePrefs!: (value: unknown) => void;
+    const prefsPromise = new Promise((resolve) => { resolvePrefs = resolve; });
+    const baseImpl = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === "list_patch_preferences") return prefsPromise;
+      return baseImpl(cmd, args);
+    });
+
+    await openEditor();
+    await openBrowserWithRows();
+    // Toggle Init while list_patch_preferences is still pending.
+    fireEvent.click(star("Init"));
+    await waitFor(() => expect(star("Init").getAttribute("aria-pressed")).toBe("true"));
+
+    // Resolve stale preferences that do not mark Init as favorite.
+    resolvePrefs({ version: 1, patches: { "factory:Glass Pad": { favorite: true, last_used_at: 100 } } });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(star("Init").getAttribute("aria-pressed")).toBe("true");
+  });
 });

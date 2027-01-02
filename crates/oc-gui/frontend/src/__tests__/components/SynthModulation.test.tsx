@@ -211,6 +211,24 @@ describe("per-route modulation source attributes", () => {
     expect(document.querySelector(".synth-route-depth")?.textContent).toBe("+36.0 st");
   });
 
+  it("selects oscillator detune by its stable ID and omits the pitch-range control", async () => {
+    const { paramCalls } = renderEditor({ params: [
+      num("mod.1.source", 3),
+      num("mod.1.destination", 65),
+      num("mod.1.amount", 0.5),
+    ] });
+    openView("MOD");
+    selectRoute(1);
+    const destination = control("mod.1.destination").querySelector(".oc-dropdown-trigger")!;
+    expect(destination.textContent).toContain("Oscillator A Detune");
+    expect(document.querySelector('[data-param="mod.1.pitch_range"]')).toBeNull();
+    fireEvent.click(destination);
+    const option = [...document.querySelectorAll('[role="option"]')].find(row => row.textContent === "Oscillator C Detune");
+    expect(option).toBeTruthy();
+    fireEvent.click(option!);
+    await waitFor(() => expect(paramCalls).toContainEqual(["mod.1.destination", "67"]));
+  });
+
   it("disables aux invert with a visible, focusable reason until an aux is chosen", async () => {
     renderEditor({ params: activeRouteParams() });
     openView("MOD");
@@ -400,6 +418,34 @@ describe("macro learn", () => {
 });
 
 describe("reverse lookup on a pushed control", () => {
+  it("reads the effective legacy A detune value and highlights its route on the canonical control", () => {
+    renderEditor({ params: [
+      num("osc.a.detune", 7),
+      num("unison.detune", 14),
+      num("mod.1.source", 4),
+      num("mod.1.destination", 65),
+      num("mod.1.amount", 0.5),
+    ] });
+    openView("VOICE");
+    const detune = control("osc.a.detune");
+    expect(detune.querySelector(".synth-param-value")?.textContent).toContain("14");
+    expect(detune.classList.contains("synth-modulated")).toBe(true);
+    vi.useFakeTimers();
+    fireEvent.mouseEnter(detune);
+    vi.advanceTimersByTime(400);
+    expect(tooltipText()).toContain("Oscillator A Detune");
+    expect(tooltipText()).toContain("Macro 2");
+  });
+
+  it.each(["osc.a.detune", "unison.detune"])("edits the active A detune entry %s", async (key) => {
+    const { paramCalls } = renderEditor({ params: [num(key, 7)] });
+    openView("VOICE");
+    const slider = openSynthRange(control("osc.a.detune"));
+    fireEvent.input(slider, { target: { value: "0.2" } });
+    fireEvent.change(slider, { target: { value: "0.2" } });
+    await waitFor(() => expect(paramCalls).toEqual([[key, "20"]]));
+  });
+
   it("marks the control, names its routes in a tooltip and lights the edge", () => {
     renderEditor({ params: activeRouteParams() });
     openView("SOUND");

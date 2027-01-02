@@ -4,6 +4,8 @@ import { EXTRA_PRESETS, FACTORY_INIT, FACTORY_RESET, FACTORY_PRESETS } from "../
 import {
   SYNTH_CATALOG,
   enumOptions,
+  filterModelHasVariation,
+  fxModParamsForType,
   isKnownParam,
   paramSpec,
   specForConcreteKey,
@@ -33,11 +35,11 @@ function editorFactoryKeys(): string[] {
 
 describe("OpenSynth parameter catalog", () => {
   it("pins the catalog shape so deleting entries fails", () => {
-    expect(SYNTH_CATALOG.version).toBe(5);
+    expect(SYNTH_CATALOG.version).toBe(7);
     expect(SYNTH_CATALOG.pluginId).toBe("builtin.open_synth");
     expect(SYNTH_CATALOG.waveforms.options.filter(option => option.requiresSource).map(option => option.id))
       .toEqual([5, 6]);
-    expect(SYNTH_CATALOG.params).toHaveLength(122);
+    expect(SYNTH_CATALOG.params).toHaveLength(185);
     for (const [key, value] of [["osc.a.waveform", 1], ["osc.b.waveform", 2], ["osc.c.waveform", 0],
       ["osc.a.level", 0.78], ["osc.b.level", 0], ["osc.c.level", 0]] as const) {
       expect(specForConcreteKey(key)?.ids).toEqual([key]);
@@ -45,18 +47,37 @@ describe("OpenSynth parameter catalog", () => {
     }
     expect(SYNTH_CATALOG.families).toHaveLength(7);
     expect(SYNTH_CATALOG.groups).toHaveLength(12);
-    expect(expandedKeys()).toHaveLength(1580);
-    expect(new Set(expandedKeys()).size).toBe(1580);
-    expect(SYNTH_CATALOG.modSources.options).toHaveLength(29);
-    expect(SYNTH_CATALOG.modDestinations.options).toHaveLength(40);
-    expect(SYNTH_CATALOG.modAux.options).toHaveLength(30);
-    expect(SYNTH_CATALOG.modLearnTargets).toHaveLength(25);
+    expect(expandedKeys()).toHaveLength(1750);
+    expect(new Set(expandedKeys()).size).toBe(1750);
+    expect(SYNTH_CATALOG.modSources.options).toHaveLength(45);
+    expect(SYNTH_CATALOG.modDestinations.options.map(option => option.id)).toEqual(
+      Array.from({ length: 125 }, (_, id) => id),
+    );
+    expect(SYNTH_CATALOG.modAux.options).toHaveLength(46);
+    expect(SYNTH_CATALOG.modLearnTargets).toHaveLength(78);
     expect(SYNTH_CATALOG.unmappedModDestinations).toHaveLength(0);
-    expect(SYNTH_CATALOG.filterModels.options).toHaveLength(12);
+    expect(SYNTH_CATALOG.filterModels.options.map(option => option.id)).toEqual(
+      Array.from({ length: 29 }, (_, id) => id),
+    );
     expect(SYNTH_CATALOG.warpModes.options).toHaveLength(70);
     expect(SYNTH_CATALOG.waveforms.options).toHaveLength(7);
     expect(SYNTH_CATALOG.lfoShapes.options).toHaveLength(5);
+    expect(SYNTH_CATALOG.grainWindows.options).toHaveLength(6);
+    expect(SYNTH_CATALOG.sourceChannelModes.options).toHaveLength(2);
+    expect(SYNTH_CATALOG.pitchModes.options).toHaveLength(2);
+    expect(SYNTH_CATALOG.readModes.options).toHaveLength(2);
+    expect(SYNTH_CATALOG.spectralWarps.options).toHaveLength(16);
     expect(SYNTH_CATALOG.fxTypes).toHaveLength(19);
+    expect(fxModParamsForType("eq3")).toContain(3);
+    expect(fxModParamsForType("eq3")).not.toContain(44);
+    expect(fxModParamsForType("reverb")).toContain(44);
+    expect(fxModParamsForType("reverb")).not.toContain(3);
+    expect(filterModelHasVariation(0)).toBe(true);
+    expect(filterModelHasVariation(27)).toBe(true);
+    expect(filterModelHasVariation(12)).toBe(false);
+    expect(filterModelHasVariation(18)).toBe(false);
+    expect(paramSpec("fxmod.1.fx_index")?.note).toContain("Zero-based");
+    expect(paramSpec("mod.1.aux")?.note).toContain("Offset by +1");
   });
 
   it("keeps learn targets inside the catalog and its destination ids", () => {
@@ -70,20 +91,61 @@ describe("OpenSynth parameter catalog", () => {
     }
     // The design's own counter-example: no destination, so no learn entry.
     expect(controls.has("unison.width")).toBe(false);
+    expect(SYNTH_CATALOG.modDestinations.options.filter((option) => option.usesPitchRange).map((option) => option.id))
+      .toEqual([1, 40, 41, 42, 68]);
+    for (const [control, destination] of [["osc.a.pan", 46], ["osc.b.pan", 47], ["osc.c.pan", 48],
+      ["amp.attack", 49], ["filter_env.decay", 54], ["env3.sustain", 59], ["env4.release", 64],
+      ["osc.a.detune", 65], ["osc.b.detune", 66], ["osc.c.detune", 67],
+      ["osc.b.semitones", 41], ["sub.semitones", 68], ["sub.fine", 69], ["filter.level_out", 80], ["filter2.level_out", 81], ["tuning.transpose", 1],
+      ["lfo.rate", 70], ["lfo2.rate", 71], ["lfo10.rate", 79], ["macro.1", 82], ["macro.8", 89]] as const) {
+      expect(SYNTH_CATALOG.modLearnTargets).toContainEqual({ control, destination });
+    }
+    expect(paramSpec("unison.detune")?.ids[0]).toBe("osc.a.detune");
+    expect(paramSpec("osc.a.detune")?.aliases).toContain("unison.detune");
   });
 
-  it("keeps no-op warp modes visible and marked", () => {
+  it("keeps warp mode support labels synchronized with the engine", () => {
     const plain = enumOptions("warpMode");
     const marked = enumOptions("warpMode", true);
     expect(marked).toHaveLength(70);
-    expect(marked[11].label).toBe("Remap 1 (no effect)");
+    expect(marked[11].label).toBe("Remap 1");
     expect(marked[57].label).toBe("Self PD");
-    expect(marked.slice(66).every((entry) => entry.label.endsWith("(partial)"))).toBe(true);
+    expect([39, 45, 51, 52, 58, 59, 64, 65].map((id) => marked[id].label)).toEqual([
+      "FMX OSC (partial)",
+      "FMP OSC (partial)",
+      "PD OSC (partial)",
+      "PD OSC2 (partial)",
+      "AM OSC (partial)",
+      "AM OSC2 (partial)",
+      "RM OSC (partial)",
+      "RM OSC2 (partial)",
+    ]);
+    expect(marked.slice(64).every((entry) => entry.label.endsWith("(partial)"))).toBe(true);
     expect(plain.filter((option) => option.label.includes("(no effect)"))).toHaveLength(0);
-    expect(marked.filter((option) => option.label.includes("(no effect)"))).toHaveLength(35);
-    expect(SYNTH_CATALOG.warpModes.options.filter((option) => option.status === "noOp")).toHaveLength(35);
-    expect(enumOptions("filterModel")).toHaveLength(12);
-    expect(enumOptions("modDestination")).toHaveLength(40);
+    expect(marked.filter((option) => option.label.includes("(no effect)"))).toHaveLength(0);
+    expect(SYNTH_CATALOG.warpModes.options.filter((option) => option.status === "noOp")).toHaveLength(0);
+    expect(enumOptions("modDestination").slice(65, 70)).toEqual([
+      { value: 65, label: "Oscillator A Detune" },
+      { value: 66, label: "Oscillator B Detune" },
+      { value: 67, label: "Oscillator C Detune" },
+      { value: 68, label: "Sub Pitch" },
+      { value: 69, label: "Sub Fine Tune" },
+    ]);
+    expect(enumOptions("modDestination").slice(70, 80)).toEqual(
+      Array.from({ length: 10 }, (_, slot) => ({ value: 70 + slot, label: `LFO ${slot + 1} Rate` })),
+    );
+    expect(enumOptions("modDestination").slice(82, 90)).toEqual(
+      Array.from({ length: 8 }, (_, slot) => ({ value: 82 + slot, label: `Macro ${slot + 1} Value` })),
+    );
+    expect(enumOptions("modDestination").slice(90, 96)).toEqual([
+      { value: 90, label: "Filter 1 Variation" },
+      { value: 91, label: "Filter 2 Variation" },
+      { value: 92, label: "Sub Pan" },
+      { value: 93, label: "Noise Pan" },
+      { value: 94, label: "Noise Color" },
+      { value: 95, label: "LFO 1 Phase" },
+    ]);
+    expect(enumOptions("modDestination")[124]).toEqual({ value: 124, label: "LFO 10 Delay" });
   });
 
   it("resolves the keys the editor and the bank write", () => {
@@ -154,8 +216,17 @@ describe("OpenSynth parameter catalog", () => {
           SYNTH_CATALOG.waveforms,
           SYNTH_CATALOG.subShapes,
           SYNTH_CATALOG.lfoShapes,
+          SYNTH_CATALOG.lfoWaveforms,
+          SYNTH_CATALOG.syncDivisions,
+          SYNTH_CATALOG.lfoSyncDivisions,
           SYNTH_CATALOG.qualityModes,
+          SYNTH_CATALOG.grainWindows,
+          SYNTH_CATALOG.sourceChannelModes,
+          SYNTH_CATALOG.pitchModes,
+          SYNTH_CATALOG.readModes,
+          SYNTH_CATALOG.spectralWarps,
           SYNTH_CATALOG.fxParamKinds,
+          SYNTH_CATALOG.fxTypeEnum,
         ].find((entry) => entry.id === param.enumId);
         expect(enumSpec, param.ids[0]).toBeDefined();
         expect(param.max, param.ids[0]).toBe((enumSpec?.options.length ?? 0) - 1);

@@ -73,3 +73,33 @@ pub fn half_band_kernel() -> &'static [f64; HALF_BAND_TAPS] {
         taps
     })
 }
+
+/// True Nyquist half-band 113-tap FIR kernel (`fc = 0.25 fs`, Kaiser `beta = 8.0`).
+/// Center tap is exactly `0.5` and every non-center even tap is identically `0.0`,
+/// allowing polyphase 2x stages with wide transition bands (2x->4x->8x) to skip
+/// half the multiplies while preserving the 56-sample half-band group delay.
+pub fn true_half_band_kernel() -> &'static [f64; HALF_BAND_TAPS] {
+    static KERNEL: OnceLock<[f64; HALF_BAND_TAPS]> = OnceLock::new();
+    KERNEL.get_or_init(|| {
+        let mut taps = [0.0; HALF_BAND_TAPS];
+        let mut odd_sum = 0.0;
+        for (index, tap) in taps.iter_mut().enumerate() {
+            let offset = index as i64 - HALF_BAND_CENTER as i64;
+            if offset == 0 {
+                *tap = 0.5;
+            } else if offset % 2 != 0 {
+                let value = 0.5 * sinc(0.5 * offset as f64) * kaiser(index, HALF_BAND_TAPS, 8.0);
+                *tap = value;
+                odd_sum += value;
+            }
+        }
+        // Normalize odd taps to sum to 0.5 so DC gain equals exactly 1.0.
+        let scale = 0.5 / odd_sum;
+        for (index, tap) in taps.iter_mut().enumerate() {
+            if index != HALF_BAND_CENTER && *tap != 0.0 {
+                *tap *= scale;
+            }
+        }
+        taps
+    })
+}

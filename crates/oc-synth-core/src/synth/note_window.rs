@@ -106,7 +106,8 @@ impl SynthPatch {
         {
             return None;
         }
-        let steps = EnvelopeStageSteps::new(0.0, 0.0, 0.0, self.release, f64::from(sample_rate));
+        let steps =
+            EnvelopeStageSteps::new(0.0, 0.0, 0.0, 0.0, self.release, f64::from(sample_rate));
         // Key damping multiplies the duration by at most two. The short-note
         // factor can only reduce that scale.
         let scale = if self.amp_damping == 0.0 { 1.0 } else { 2.0 };
@@ -148,7 +149,12 @@ pub fn try_render_note_window(
     let amplitude = AMPLITUDE_FRACTION.min..=AMPLITUDE_FRACTION.max;
     if (patch.monophonic && !patch.can_shift_fresh_notes())
         || !patch.has_dry_note_sources()
+        || patch.has_dynamic_amp_envelope()
         || patch.sub_contiguous_phase
+        || patch
+            .noise_sample
+            .as_ref()
+            .is_some_and(|source| source.random_start != 0.0)
         || !amplitude.contains(&patch.sustain)
         || !amplitude.contains(&patch.amp_damping)
         || !patch.amp_curve.is_finite()
@@ -233,17 +239,19 @@ impl OpenSynth {
     // Stateful modulation, including a restart by a discarded note, needs
     // its original history.
     fn can_seek_note_clock(&self) -> bool {
-        self.lfo_runtime.iter().enumerate().all(|(lane, runtime)| {
-            if self.lfo_lanes & (1 << lane) == 0 {
-                return true;
-            }
-            let retrigger = if lane == 0 {
-                self.patch.lfo_retrigger
-            } else {
-                self.patch.extra_lfos[lane - 1].retrigger
-            };
-            runtime.direct_triangle && !retrigger
-        })
+        !self.global_modulation_needs_ticks()
+            && !self.lfo_point_modulation.is_active()
+            && self.lfo_runtime.iter().enumerate().all(|(lane, runtime)| {
+                if self.lfo_lanes & (1 << lane) == 0 {
+                    return true;
+                }
+                let retrigger = if lane == 0 {
+                    self.patch.lfo_retrigger
+                } else {
+                    self.patch.extra_lfos[lane - 1].retrigger
+                };
+                runtime.direct_triangle && !retrigger
+            })
     }
 
     fn prepare_note_window(
@@ -320,7 +328,7 @@ impl OpenSynth {
                 } else {
                     // Voice ages exclude idle gaps. The modulation clock includes
                     // them, so jump to the absolute onset of the oldest survivor.
-                    self.advance_modulator_clocks(time);
+                    self.advance_modulator_clocks(self.modulator_increments, time);
                 }
                 self.send_midi(&event.event)?;
                 frame = Some(time);
@@ -331,7 +339,7 @@ impl OpenSynth {
                 cancel,
             )?;
         } else {
-            self.advance_modulator_clocks(start);
+            self.advance_modulator_clocks(self.modulator_increments, start);
             if rendered_at_start > 0 {
                 self.rebuild_envelope_steps(sample_rate);
             }

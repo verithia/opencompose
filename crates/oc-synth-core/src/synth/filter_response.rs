@@ -70,6 +70,50 @@ fn magnitude_db(response: &[f64], frequencies: &[f64]) -> Vec<f64> {
         .collect()
 }
 
+#[test]
+fn all_pass_voice_filter_preserves_magnitude_and_moves_phase_with_cutoff() {
+    let frequencies = [40.0, 400.0, 1000.0, 8000.0, 16_000.0];
+    let render =
+        |cutoff| impulse_response(FilterModel::AllPass, FilterMode::LowPass, cutoff, 0.0, 8192);
+    let lower = render(200.0);
+    let higher = render(1000.0);
+    for impulse in [&lower, &higher] {
+        assert!(
+            magnitude_db(impulse, &frequencies)
+                .iter()
+                .all(|db| db.abs() < 1e-6)
+        );
+        assert!(impulse[8191].abs() < 1e-12);
+    }
+    // The impulse's leading sample is the product of both reflection terms.
+    // Moving the cutoff changes it while the transfer remains unit magnitude.
+    assert!((lower[0] - higher[0]).abs() > PROBE_AMPLITUDE * 0.1);
+}
+
+#[test]
+fn peak_filter_shapes_the_center_and_preserves_both_outer_bands() {
+    let cutoff = 1000.0;
+    let frequencies = [40.0, cutoff, 16_000.0];
+    for model in [FilterModel::Svf, FilterModel::Svf4] {
+        for (resonance, boosts_center) in [(0.0, false), (0.7, true)] {
+            let impulse = impulse_response(model, FilterMode::Peak, cutoff, resonance, 8192);
+            let levels = magnitude_db(&impulse, &frequencies);
+            let passband = 20.0 * svf_input_gain(resonance).log10();
+            for actual in [levels[0], levels[2]] {
+                assert!((actual - passband).abs() < 0.4, "{model:?}, {levels:?}");
+            }
+            if boosts_center {
+                assert!(
+                    (passband + 4.5..passband + 6.05).contains(&levels[1]),
+                    "{model:?}, {levels:?}"
+                );
+            } else {
+                assert!(levels[1] < passband - 20.0, "{model:?}, {levels:?}");
+            }
+        }
+    }
+}
+
 struct Response {
     response: Vec<f64>,
     frequencies: Vec<f64>,
@@ -481,6 +525,52 @@ fn moog_range_is_stable_at_full_resonance() {
                 loud = loud.max(output.abs());
             }
             assert!(loud < 10.0, "{model:?} drove to {loud}");
+        }
+    }
+}
+
+#[test]
+fn phase_cascades_have_complementary_peaks_and_nulls() {
+    use FilterModel::*;
+    for (positive, negative, n) in [
+        (Phase24P, Phase24N, 4),
+        (Phase36P, Phase36N, 6),
+        (Phase48P, Phase48N, 8),
+    ] {
+        let cutoff = 1200.0;
+        let pivot = (std::f64::consts::PI * cutoff * 0.5 / PROBE_RATE).tan();
+        let frequencies = (0..n)
+            .map(|i| {
+                let angle = i as f64 * std::f64::consts::PI / (2 * n) as f64;
+                PROBE_RATE / std::f64::consts::PI * (pivot * angle.tan()).atan()
+            })
+            .collect::<Vec<_>>();
+        for (model, parity) in [(positive, 0), (negative, 1)] {
+            let response = impulse_response(model, FilterMode::LowPass, cutoff, 0.0, 4096);
+            for (i, db) in magnitude_db(&response, &frequencies)
+                .into_iter()
+                .enumerate()
+            {
+                if i % 2 == parity {
+                    assert!(db.abs() < 0.001, "{model:?} {i} {db}");
+                } else {
+                    assert!(db < -90.0, "{model:?} {i} {db}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn changing_phase_cutoff_preserves_a_bounded_decaying_tail() {
+    let mut phase = PhaseCascade::default();
+    for frame in 0..48000 {
+        let cutoff = if frame % 7 < 3 { 25.0 } else { 16000.0 };
+        let c = FilterCoefficients::new(FilterModel::Phase48N, cutoff, 1.0, 48000.0);
+        let level = phase.process(if frame == 0 { 1.0 } else { 0.0 }, c.phase(), 8, -1.0);
+        assert!(level.abs() <= 1.0);
+        if frame > 47000 {
+            assert!(level.abs() < 1e-8);
         }
     }
 }

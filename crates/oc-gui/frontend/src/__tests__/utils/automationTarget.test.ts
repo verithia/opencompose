@@ -250,8 +250,8 @@ describe("automation target encoding", () => {
     expect(detune.decode(0.07)).toBeCloseTo(7, 10);
 
     const semitones = target("osc.b.semitones");
-    expect(semitones.encode(-24)).toBe(0);
-    expect(semitones.encode(24)).toBe(1);
+    expect(semitones.encode(-48)).toBe(0);
+    expect(semitones.encode(48)).toBe(1);
     expect(semitones.decode(semitones.encode(7))).toBeCloseTo(7, 10);
 
     const amount = target("filter.env.amount");
@@ -272,7 +272,9 @@ describe("automation target encoding", () => {
       "quality.oversampling",
       "lfo.shape",
       "mod.1.source",
+      "mod.1.aux",
       "mod.1.destination",
+      "fxmod.1.source",
       "osc.b.unison",
       "osc.c.unison",
       "unison.detune",
@@ -288,27 +290,9 @@ describe("automation target encoding", () => {
   });
 
   it("spans every enum value the engine exposes", () => {
-    const mode = target("filter.mode");
-    expect(mode.stepped).toBe(true);
-    expect(mode.encode(0)).toBe(0);
-    expect(mode.encode(3)).toBe(1);
-    expect(mode.decode(0.5)).toBe(2);
-    for (let model = 0; model <= 3; model += 1) {
-      expect(mode.decode(mode.encode(model))).toBe(model);
-    }
-
     const shape = target("lfo.shape");
     for (let option = 0; option <= 4; option += 1) {
       expect(shape.decode(shape.encode(option))).toBe(option);
-    }
-
-    // All twelve filter models, including the appended ladder taps.
-    const model = target("filter.model");
-    expect(model.encode(0)).toBe(0);
-    expect(model.encode(11)).toBe(1);
-    for (let option = 0; option <= 11; option += 1) {
-      expect(model.decode(option / 11)).toBe(option);
-      expect(model.decode(model.encode(option))).toBe(option);
     }
 
     // Granular (5) and Spectral (6) are inside the widened waveform domain.
@@ -319,18 +303,27 @@ describe("automation target encoding", () => {
       expect(waveform.decode(option / 6)).toBe(option);
     }
 
-    // Twenty-nine sources and thirty-five numeric destinations.
-    const source = target("mod.1.source");
-    for (let option = 0; option <= 28; option += 1) {
-      expect(source.decode(option / 28)).toBe(option);
-    }
-    const destination = target("mod.1.destination");
-    for (let option = 0; option <= 39; option += 1) {
-      expect(destination.decode(option / 39)).toBe(option);
+    for (const [key, { options }] of [
+      ["filter.mode", SYNTH_CATALOG.filterModes],
+      ["filter2.mode", SYNTH_CATALOG.filterModes],
+      ["filter.model", SYNTH_CATALOG.filterModels],
+      ["filter2.model", SYNTH_CATALOG.filterModels],
+      ["mod.1.source", SYNTH_CATALOG.modSources],
+      ["mod.1.aux", SYNTH_CATALOG.modAux],
+      ["mod.1.destination", SYNTH_CATALOG.modDestinations],
+      ["fxmod.1.source", SYNTH_CATALOG.modSources],
+    ] as const) {
+      const control = target(key);
+      const max = Math.max(...options.map(({ id }) => id));
+      expect(control.stepped, key).toBe(true);
+      expect(control.domain, key).toEqual([0, max]);
+      for (const { id } of options) {
+        expect(control.encode(id), key).toBe(id / max);
+        expect(control.decode(id / max), key).toBe(id);
+      }
     }
 
-    // B/C detune and unison gained normalized arms.
-    for (const key of ["osc.b.detune", "osc.c.detune"]) {
+    for (const key of ["osc.a.detune", "unison.detune", "osc.b.detune", "osc.c.detune"]) {
       const detune = target(key);
       expect(detune.decode(0)).toBe(0);
       expect(detune.decode(1)).toBe(100);

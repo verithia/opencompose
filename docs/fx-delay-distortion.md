@@ -1,33 +1,36 @@
 # Delay and distortion: laws, measurements and failure modes
 
 This page describes OpenSynth's fractional delay and oversampled distortion.
-Both modules report their latency to the render graph for compensation.
+Distortion reports its oversampling latency to the render graph for
+compensation; Delay introduces zero dry-path latency.
 
 ## 1. Delay
 
 ### 1.1 Signal path
 
 ```
-x[n] ──┬──────────────────────────────► dry ring L ─► dry = √(1−w) ──┐
-       │                                                              ├─ out
-       └─► (+) ─► delay line ─► 8-tap/256-phase read ─► wet = √w·d ──┘
-            ▲                        │
-            └── feedback · ZDF damp ◄┘
+x[n] ──┬────────────────────────► dry = √(1−w) ─┐
+       │                                         ├─ out
+       └─► (+) ─► delay line ─► tap ─────────────┘
+            ▲                   │
+            └── feedback · ZDF ◄┘
 ```
 
-- Each enabled Delay prepares a stereo line for 1.2 seconds plus 62.5 ms
-  of alignment at 192 kHz, with eight extra samples for interpolation.
-  Both channels together use 242,408 pairs of f64 samples (3.70 MiB).
-  The rack allocates them on the load path.
-- The wet tap is the fractional read. The damping filter is in the feedback
-  path only, so the first repeat is the input and later repeats darken. The dry
-  path is delayed by the module latency (§1.6), so dry and wet stay aligned.
+- Each enabled Delay allocates two 1.2-second delay lines with an eight-sample
+  interpolation guard at 192 kHz (about 3.52 MiB per instance) lazily when the
+  patch is prepared; racks without a Delay allocate no delay storage.
+- The wet tap is the fractional read. The damping filter sits in the feedback
+  path only, so the first repeat matches the input and later repeats darken. A
+  transparent soft guard activates above `|x| = 2.0` inside the feedback loop so
+  linear repeats stay exact while unity feedback cannot diverge.
+- The dry path has zero latency (`0` samples), so `w = 0` passes the input
+  immediately and dry and wet stay aligned without shifting the track in PDC.
 - The wet/dry mix uses a power crossfade: `dry = √(1−w)` and
-  `wet = √w·delayed`. At `w = 0` the output is the delayed dry signal.
+  `wet = √w·delayed` (with adaptive power staging on initial transients).
 
 ### 1.2 Fractional read
 
-`pos = write - (t·fs + L)`; the read takes eight taps at integer offsets
+`pos = write - t·fs`; the read takes eight taps at integer offsets
 `floor(pos)-3 … floor(pos)+4`, selected from a **256-phase** table. The kernel
 is a Kaiser-windowed sinc (`β = 8`) over the eight taps, and every phase row is
 normalized to unity DC gain. The table is built once when the delay state is
@@ -47,15 +50,22 @@ regresses the period.
 
 ### 1.3 Time law
 
-The native `time` parameter stores seconds. The range is 0.01–1.2 s and
-the default is 0.25 s. At 48 kHz a dry impulse arrives at frame 3000
-and the first repeat at frame 15,000. The delay between them is 12,000
-frames (250 ms). The fixed alignment applies to both paths.
+The native `time` parameter stores seconds in the range 0.001–1.2 s and
+defaults to 0.25 s. Set `quarters` to a positive number of quarter notes
+to follow project tempo. A positive `time_right` or `quarters_right`
+provides an independent right tap. Each tap applies its own time scale
+before the physical delay is clamped to the prepared range.
 
-When importing a source preset with an exponential time control, the
-importer converts its value `x` to `2^(20x − 2)` seconds and limits it to
-1.2 s. For instance, a control value of 0.05 becomes 0.5 s. The editor,
-modulation and renderer use this converted time directly.
+At 48 kHz the default dry impulse arrives at frame 0, the first
+repeat at frame 12,000 and the second at frame 24,000. Each stereo
+channel repeats at its own tap time. In ping-pong mode a mono fold
+enters the left tap. The left tap feeds the right line, and the right
+tap returns through the feedback filter to the left line. Each ensuing
+pair is spaced by the sum of the two tap times.
+
+On import, synced times map to approximate straight divisions. Free times
+map to seconds. The importer retains separate timings and offsets for both
+channels and preserves ping-pong routing where available.
 
 ### 1.4 ZDF feedback damping
 
@@ -102,45 +112,33 @@ uses 0.2/0.5/0.8.
 
 ### 1.6 Latency and PDC
 
-The module reports a fixed **62.5 ms** latency: `round(0.0625·fs)` samples,
-3000 at 48 kHz and 6000 at 96 kHz (2756 at 44.1 kHz). The dry path is delayed by
-that many samples and the wet read is at `t + L`, so the first echo is still
-`t` after the dry. It is not a hidden offset:
+Delay reports **zero latency** (`0` samples at every sample rate). The minimum
+delay time (`1 ms`, 48 samples at 48 kHz) already exceeds the four-sample
+half-width of the eight-tap Kaiser-sinc read kernel, so the wet tap needs no
+lookahead alignment ring on the dry path.
 
 - `fx::fx_rack_latency` returns the enabled rack latency; `SynthFxChain::
-  latency_samples` returns the same value for a live chain.
-- `SynthPatch::fx_latency_samples` exposes it to the engine. The built-in track
-  renderer returns it as the track's source latency
-  (`render_builtin_tracks_parallel`), and the render cache passes that vector to
-  the graph, so the mixer's PDC delays the other tracks by the difference.
-- A bass track with two serial delays (one at wet 0) plus the shaper reports
-  6097 samples and the render grows by that lead-in. The pad and pluck report
-  3000/3097.
-
-Consequences:
-
-- `w = 0` is a dry pass **delayed by L**, not a bit-exact bypass. A wet-0 delay
-  module still reports its latency, because its dry path is delayed.
-- The offline renderer keeps the graph's `pre_master_latency_samples` as a
-  leading silence and grows the file by that amount (the existing convention
-  for source latency). PDC aligns the tracks, not the file origin.
-- Stems are captured before the per-track PDC delay and the lead-in trim.
-  Each stem therefore includes the latency of its own rack. Inside that rack,
-  the dry and processed paths already line up at each parallel join.
+  latency_samples` returns the same value for a live chain. Delay contributes
+  `0` samples to both.
+- `SynthPatch::fx_latency_samples` exposes the total rack latency (from
+  lookahead or oversampled stages such as Distortion, Compressor, Multiband,
+  Bode or Convolution) to the engine. The built-in track renderer returns it as
+  the track's source latency (`render_builtin_tracks_parallel`), and the render
+  cache passes that vector to the graph, so the mixer's PDC delays sibling
+  tracks by the difference.
+- A rack with Delay plus Distortion reports 97 samples (from the shaper alone).
 - Serial stages add their delays. A parallel split uses the longest audible
   branch and delays shorter branches to match. At 48 kHz, a Delay on each of
-  two parallel branches adds 3000 frames. A Distortion after the join brings
-  the total to 3097. The [rack layout](fx-utils-split-bode.md) applies the
-  same rule to nested splits during preparation and playback.
+  two parallel branches adds 0 frames; a Distortion after the join brings the
+  total to 97. The [rack layout](fx-utils-split-bode.md) applies the same rule
+  to nested splits during preparation and playback.
 
 ### 1.7 Failure modes
 
-- **Wet 0 is not a bypass.** It delays by 62.5 ms; a chain with a wet-0 delay
-  still moves the track in PDC.
-- **The 8-tap kernel darkens the wet path.** −3.5 dB at 18 kHz and −6.4 dB at
-  20 kHz relative to the dry. This is inherent to an 8-tap read at 48 kHz; the
-  damping filter then darkens each repeat further.
-- Both channels share one delay time.
+- **The 8-tap kernel darkens fractional wet taps.** −3.5 dB at 18 kHz and
+  −6.4 dB at 20 kHz at half-sample offsets relative to the dry (integer offsets
+  bypass the FIR kernel directly). The damping filter darkens each repeat
+  further.
 - **No tape modulation.** Reads are time-invariant; no wow/flutter is added.
 
 ## 2. Distortion
@@ -232,8 +230,10 @@ linear path through the same oversampler and retains the same latency.
 `DISTORTION_LATENCY = 97` samples (2.02 ms at 48 kHz). The dry path is delayed
 by 97 samples, the wet path has the same nominal delay, and
 `fx_rack_latency`/`SynthFxChain::latency_samples` add it to the track's source
-latency. It therefore participates in PDC exactly like the delay's 62.5 ms; it
-is not a hidden offset.
+latency. It therefore participates in PDC directly; it is not a hidden offset.
+Each `HalfBandUp`/`HalfBandDown` stage uses a 2× mirrored ring buffer and
+folds symmetric tap pairs around the center tap of the 113-tap linear-phase
+kernel to cut per-sample multiplies in half without changing the response.
 
 ### 2.5 Failure modes
 
@@ -258,8 +258,8 @@ is not a hidden offset.
 - `delay_damping_filter_is_a_zdf_one_pole` — −3.01 dB at each cutoff and unity
   step response.
 - `delay_feedback_is_linear_in_the_control` — 0.2/0.5/0.8 settle to the law.
-- `delay_reports_its_latency_and_delays_the_dry_path` — 3000 samples at 48 kHz,
-  the delayed dry and the first echo.
+- `delay_reports_zero_latency_and_passes_the_dry_path_immediately` — 0 samples
+  at 48 kHz, immediate dry output and the first echo at the configured time.
 - `delay_staging_is_a_constant_power_crossfade` — dry `√(1−w)` and wet `√w`
   impulse amplitudes at four wets.
 - `delay_full_wet_is_level_neutral` — full wet within 0.2 dB of the dry.
@@ -284,12 +284,12 @@ is not a hidden offset.
 `crates/oc-engine/src/render_cache/tests/mix.rs`:
 
 - `builtin_synth_fx_latency_is_reported_for_source_compensation` — a preset with
-  `fx.1.type = delay` and `fx.2.type = distortion` reports 3000 + 97 samples.
+  `fx.1.type = delay` and `fx.2.type = distortion` reports 97 samples.
 
 ## 5. What is still missing
 
-- The delay's L/R offset, stereo cross-mix, bandwidth control, tempo sync and
-  tape modulation are not modelled.
+- Delay import diagnostics report bandwidth, tape modulation and other
+  routing modes beyond stereo and ping-pong where encountered.
 - The distortion's mode strings and pre/post tone switch are not imported.
 - The harsher shaper palettes remain alias-limited at hot levels.
 - The legacy `render::render_to_buffer` fallback (SoundFont, no plugin

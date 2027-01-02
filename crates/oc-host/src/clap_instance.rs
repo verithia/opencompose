@@ -724,9 +724,25 @@ impl From<&PluginParam> for CachedParam {
 }
 
 impl PluginParam {
+    pub fn access_flags(writable: bool, automatable: bool, stepped: bool, hidden: bool) -> u32 {
+        use clap_sys::ext::params::*;
+        let flag = |applies, value| if applies { value } else { 0 };
+        flag(!writable, CLAP_PARAM_IS_READONLY)
+            | flag(automatable, CLAP_PARAM_IS_AUTOMATABLE)
+            | flag(stepped, CLAP_PARAM_IS_STEPPED)
+            | flag(hidden, CLAP_PARAM_IS_HIDDEN)
+    }
+
+    pub fn writable(&self) -> bool {
+        self.flags & clap_sys::ext::params::CLAP_PARAM_IS_READONLY == 0
+    }
+
+    pub fn visible(&self) -> bool {
+        self.flags & clap_sys::ext::params::CLAP_PARAM_IS_HIDDEN == 0
+    }
+
     pub fn automatable(&self) -> bool {
-        self.flags & clap_sys::ext::params::CLAP_PARAM_IS_AUTOMATABLE != 0
-            && self.flags & clap_sys::ext::params::CLAP_PARAM_IS_READONLY == 0
+        self.flags & clap_sys::ext::params::CLAP_PARAM_IS_AUTOMATABLE != 0 && self.writable()
     }
 
     pub fn stepped(&self) -> bool {

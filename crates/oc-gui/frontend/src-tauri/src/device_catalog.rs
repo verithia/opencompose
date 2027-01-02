@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 use crate::tool_registry::ToolId;
 use crate::tool_registry::arguments::ToolArguments;
 
+pub(crate) mod discovery;
+
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Query {
@@ -13,6 +15,32 @@ pub(crate) struct Query {
         description = "builtin.open_synth, builtin.sampler, or builtin.drumkit; omit for mixer effects"
     )]
     instrument: Option<String>,
+    #[schemars(description = "Mixer device id or DSL keyword, such as delay or de_esser")]
+    device: Option<String>,
+    #[schemars(
+        description = "OpenSynth preset name or authored preset selector, such as preset(lead)"
+    )]
+    preset: Option<String>,
+    #[schemars(
+        description = "Mixer chain owner such as master, bus:echo, preset:lead or score track:0"
+    )]
+    target: Option<String>,
+    #[schemars(description = "Zero-based insert index on target")]
+    effect_index: Option<usize>,
+    #[schemars(description = "Preset output for an insert query, default main")]
+    output: Option<String>,
+    #[schemars(description = "Exact parameter key, including indexed keys such as mod.3.amount")]
+    key: Option<String>,
+    #[schemars(
+        description = "Task: attack, brightness, decay, ducking, glide, macro, sibilance, time or width"
+    )]
+    intent: Option<String>,
+    #[schemars(description = "Include enumeration choices on ranked discovery pages")]
+    options: Option<bool>,
+    #[schemars(description = "Expected revision for further pages of a preset or insert query")]
+    expected_revision: Option<u64>,
+    #[schemars(description = "Expected content epoch for another page of the same project state")]
+    expected_content_epoch: Option<u64>,
     #[schemars(description = "Project parameter key prefix, e.g. osc.a. or filter.")]
     prefix: Option<String>,
     #[schemars(description = "Case-insensitive schema text filter")]
@@ -21,7 +49,7 @@ pub(crate) struct Query {
     group: Option<String>,
     #[schemars(description = "Page offset, default 0")]
     offset: Option<usize>,
-    #[schemars(description = "Entries per page, default 24, maximum 64")]
+    #[schemars(description = "Entries per page, default 8, maximum 64")]
     limit: Option<usize>,
 }
 
@@ -34,12 +62,31 @@ impl ToolArguments for Query {
 #[cfg(test)]
 pub(crate) fn catalog(args: &Value) -> Result<Value, String> {
     let request = Query::decode(args).map_err(|error| error.to_string())?;
-    catalog_request(&request)
+    catalog_request(&request, None)
 }
 
-pub(crate) fn catalog_request(q: &Query) -> Result<Value, String> {
+pub(crate) fn catalog_request(
+    q: &Query,
+    state: Option<&crate::state::AppState>,
+) -> Result<Value, String> {
     use oc_device_schema::sampler::SAMPLER_PLUGIN_ID;
     use oc_engine::dsp::schema::synth;
+    if q.device.is_some()
+        || q.key.is_some()
+        || q.intent.is_some()
+        || q.preset.is_some()
+        || q.target.is_some()
+    {
+        return discovery::query(q, state);
+    }
+    if q.effect_index.is_some()
+        || q.output.is_some()
+        || q.expected_revision.is_some()
+        || q.expected_content_epoch.is_some()
+        || q.options.is_some()
+    {
+        return Err("Use these fields with a ranked device, preset or insert query".into());
+    }
     let Some(instrument) = q.instrument.as_deref() else {
         if q.prefix.is_some()
             || q.query.is_some()
@@ -52,21 +99,7 @@ pub(crate) fn catalog_request(q: &Query) -> Result<Value, String> {
                     .into(),
             );
         }
-        let mut value = oc_engine::dsp::schema::catalog_json();
-        // UI/schema IDs use hyphens; effect entries use canonical underscore keywords.
-        // Keep both so callers never have to guess which namespace a tool accepts.
-        for device in value["devices"]
-            .as_array_mut()
-            .expect("device catalog array")
-        {
-            let id = device["id"].as_str().expect("device schema id").to_owned();
-            let primary = json!(oc_device_schema::primary_params(&id));
-            device["dsl_id"] = json!(id.replace('-', "_"));
-            // The ten to twenty controls that carry the device; a model that
-            // reads every parameter wastes context on names it never sets.
-            device["primary"] = primary;
-        }
-        return Ok(value);
+        return Ok(discovery::mixer_index());
     };
     match instrument {
         synth::SYNTH_PLUGIN_ID => {}
@@ -105,7 +138,7 @@ pub(crate) fn catalog_request(q: &Query) -> Result<Value, String> {
         }
         _ => return Err("Supported instruments: builtin.open_synth, builtin.sampler, builtin.drumkit. Omit instrument for mixer devices.".into()),
     }
-    let limit = q.limit.unwrap_or(24);
+    let limit = q.limit.unwrap_or(8);
     if !(1..=64).contains(&limit) {
         return Err("limit must be between 1 and 64".into());
     }
@@ -221,6 +254,7 @@ pub(crate) fn catalog_request(q: &Query) -> Result<Value, String> {
     let enums: Vec<_> = enum_ids
         .iter()
         .filter_map(|id| synth::find_enum(id))
+        .map(compact_enum_json)
         .collect();
     Ok(
         json!({"instrument":instrument, "version":catalog.version, "groups":catalog.groups,
@@ -253,11 +287,33 @@ pub(crate) fn builtin_parameter_hint(project: &oc_dsl::ast::Project, name: &str)
         return None;
     }
     Some(format!(
-        "Preset '{name}' uses built-in OpenSynth, not a loadable external plugin. Use devices_catalog with instrument: builtin.open_synth and optional prefix (e.g. osc.a.) for parameter ranges, enums and defaults; use project_extract to inspect current preset values."
+        "Preset '{name}' uses built-in OpenSynth. Use devices_catalog with its preset name for the authored controls and with key for exact lookup."
     ))
 }
 
-pub(crate) use oc_engine::preset::{unknown_synth_params, validate_synth_value};
+pub(crate) use oc_engine::preset::{
+    unknown_synth_params, validate_synth_value, validate_synth_value_in_context,
+};
+
+/// Project an enum for agent tool output, omitting `NoOp` choices so large
+/// tables like `warpMode` stay inside the response wire budget.
+fn compact_enum_json(spec: &oc_device_schema::synth::SynthEnum) -> Value {
+    let options: Vec<_> = spec
+        .options
+        .iter()
+        .filter(|option| option.status != oc_device_schema::synth::SupportStatus::NoOp)
+        .collect();
+    let omitted = spec.options.len().saturating_sub(options.len());
+    let mut value = json!({
+        "id": spec.id,
+        "label": spec.label,
+        "options": options,
+    });
+    if omitted > 0 {
+        value["omitted_no_op_count"] = json!(omitted);
+    }
+    value
+}
 
 /// Validate changed effective parameters without blocking repair of old opaque keys.
 pub(crate) fn validate_synth_changes(
@@ -288,7 +344,7 @@ pub(crate) fn validate_synth_changes(
             }) {
                 continue;
             }
-            validate_synth_value(key, value)
+            validate_synth_value_in_context(key, value, &effective.params)
                 .map_err(|error| format!("Preset '{}': {error}", preset.name))?;
         }
     }
@@ -427,26 +483,18 @@ mod tests {
     }
 
     #[test]
-    fn synth_catalog_preserves_effects_default() {
+    fn mixer_catalog_index_keeps_ids_and_is_small() {
         let value = catalog(&json!({})).unwrap();
-        let mut original_shape = value.clone();
-        for device in original_shape["devices"].as_array_mut().unwrap() {
-            let object = device.as_object_mut().unwrap();
-            object.remove("dsl_id");
-            object.remove("primary");
-        }
-        assert_eq!(original_shape, oc_engine::dsp::schema::catalog_json());
-        // The primary set rides beside the parameters, so a model can start
-        // with the controls that carry the device.
         let devices = value["devices"].as_array().unwrap();
-        let reverb = devices.iter().find(|d| d["id"] == "reverb").unwrap();
-        assert!(
-            reverb["primary"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|p| p == "decay")
-        );
+        let baseline = oc_engine::dsp::schema::catalog_json();
+        assert_eq!(devices.len(), oc_device_schema::catalog().devices.len());
+        for (row, device) in devices.iter().zip(oc_device_schema::catalog().devices) {
+            assert_eq!(row["id"], device.id);
+            assert_eq!(row["parameter_count"], device.params.len());
+            assert!(row.get("params").is_none());
+        }
+        assert!(value.to_string().len() * 10 < baseline.to_string().len());
+        assert_eq!(value["assets"], baseline["assets"]);
         assert!(catalog(&json!({"prefix":"osc."})).is_err());
     }
     #[test]
@@ -512,5 +560,60 @@ mod tests {
         )
         .unwrap();
         assert!(!saw["entries"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn fx_validation_rejects_typos_and_checks_active_module_and_units() {
+        use oc_dsl::ast::ParamValue as V;
+        // Unknown FX fields and out-of-range slots are rejected.
+        assert!(validate_synth_value("fx.1.bogus", &V::Number(0.5)).is_err());
+        assert!(validate_synth_value("fx.0.mix", &V::Number(0.5)).is_err());
+        assert!(validate_synth_value("fx.17.mix", &V::Number(0.5)).is_err());
+        // Raw imported foreign keys stay accepted for round-trip compatibility.
+        validate_synth_value("fx.1.kParamWet", &V::Number(50.0)).unwrap();
+        // Percent suffix works on SynthUnit::Percent FX controls while Fraction still rejects it.
+        validate_synth_value("fx.1.width", &V::Percentage(120.0)).unwrap();
+        assert!(validate_synth_value("output.gain", &V::Percentage(85.0)).is_err());
+        // Millisecond controls accept ParamValue::Time(seconds) converted to ms.
+        let comp_ctx = vec![("fx.1.type".into(), V::String("compressor".into()))];
+        validate_synth_value_in_context("fx.1.attack", &V::Time(0.010), &comp_ctx).unwrap();
+        assert!(
+            validate_synth_value_in_context("fx.1.attack", &V::Time(0.500), &comp_ctx).is_err()
+        );
+        // Context-aware check rejects parameters that belong to another FX type.
+        let drive_ctx = vec![("fx.1.type".into(), V::String("drive".into()))];
+        assert!(
+            validate_synth_value_in_context("fx.1.cutoff", &V::Frequency(1000.0), &drive_ctx)
+                .is_err()
+        );
+        validate_synth_value_in_context("fx.1.drive", &V::Number(0.5), &drive_ctx).unwrap();
+        // Loudness trim lives in the schema and accepts dB or bare numbers in range.
+        validate_synth_value("output.loudness_trim_db", &V::Db(-3.5)).unwrap();
+        assert!(validate_synth_value("output.loudness_trim_db", &V::Db(30.0)).is_err());
+    }
+
+    #[test]
+    fn warp_mode_catalog_omits_no_op_options_and_fx_key_hint_is_actionable() {
+        let value = catalog(&json!({"instrument":"builtin.open_synth","prefix":"osc.a.warp_mode"}))
+            .unwrap();
+        let warp_enum = value["enums"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == "warpMode")
+            .unwrap();
+        assert!(warp_enum.get("omitted_no_op_count").is_none());
+        assert_eq!(warp_enum["options"].as_array().unwrap().len(), 70);
+        assert!(
+            warp_enum["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|opt| opt["status"] != "noOp")
+        );
+        // Discovery query for an FX slot field without a preset gives an actionable hint.
+        let err =
+            catalog(&json!({"instrument":"builtin.open_synth","key":"fx.1.mix"})).unwrap_err();
+        assert!(err.contains("preset"), "{err}");
     }
 }

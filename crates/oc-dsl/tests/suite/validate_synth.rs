@@ -135,6 +135,7 @@ fn named_synth_choices_lower_to_their_numeric_controls() {
         ("osc.a.waveform", 0.),
         ("osc.b.waveform", 2.),
         ("sub.waveform", 1.),
+        ("fx.1.type", 3.),
     ] {
         assert!(
             params
@@ -142,8 +143,6 @@ fn named_synth_choices_lower_to_their_numeric_controls() {
                 .any(|(k, v)| k == key && v.as_f64() == Some(value))
         );
     }
-    assert!(params.iter().any(|(k, v)| k == "fx.1.type"
-        && matches!(v, oc_dsl::ast::ParamValue::String(name) if name == "delay")));
     one(
         &project.replace("sine", "invalid_mode"),
         "authored.invalid_value",
@@ -155,6 +154,130 @@ fn named_synth_choices_lower_to_their_numeric_controls() {
         "authored.synth_missing_source",
         "p",
         "granular",
+    );
+}
+
+#[test]
+fn concrete_fx_slot_units_validate_and_lower_identically_to_bare_values() {
+    let project = |rack: &str| {
+        format!(
+            r#"@preset p | source: {SYNTH}
+  params: {{{rack}}}
+@clip line
+  - inst | preset: p
+    @0 C4 q
+@track row
+  clip: line [0 - 2]"#
+        )
+    };
+
+    // Delay time in seconds, milliseconds, bare number, and declared before fx.1.type
+    // must all validate cleanly and lower to identical playback parameters.
+    let seconds = valid(&project(
+        "fx.1.type: delay, fx.1.time: 0.375s, fx.1.mix: 20%",
+    ))
+    .lower()
+    .unwrap();
+    let millis = valid(&project(
+        "fx.1.time: 375ms, fx.1.type: delay, fx.1.mix: 0.2",
+    ))
+    .lower()
+    .unwrap();
+    let bare = valid(&project(
+        "fx.1.type: delay, fx.1.time: 0.375, fx.1.mix: 0.2",
+    ))
+    .lower()
+    .unwrap();
+    let param = |score: &oc_dsl::ast::Project, name: &str| {
+        score.presets[0]
+            .params
+            .iter()
+            .find(|(k, _)| k == name)
+            .and_then(|(_, v)| v.as_f64())
+    };
+    for score in [&seconds, &millis, &bare] {
+        assert_eq!(param(score, "fx.1.time"), Some(0.375));
+        assert!((param(score, "fx.1.mix").unwrap() - 0.2).abs() < 1e-12);
+    }
+
+    // Other dimensioned rack units: ms (compressor attack), bare ratio (compressor ratio),
+    // kHz/dB (eq3), percent (bode output_width), and string path (conv ir_file).
+    let mixed = valid(&project(concat!(
+        "fx.1.type: compressor, fx.1.attack: 10ms, fx.1.ratio: 4, ",
+        "fx.2.type: eq3, fx.2.low_freq: 0.25kHz, fx.2.low: -3dB, ",
+        "fx.3.type: bode, fx.3.output_width: 150%, ",
+        "fx.4.type: conv, fx.4.predelay: 20ms, fx.4.ir_file: \"assets/Impulse.wav\"",
+    )))
+    .lower()
+    .unwrap();
+    assert!((param(&mixed, "fx.1.attack").unwrap() - 10.0).abs() < 1e-9);
+    assert!((param(&mixed, "fx.1.ratio").unwrap() - 4.0).abs() < 1e-9);
+    assert!((param(&mixed, "fx.2.low_freq").unwrap() - 250.0).abs() < 1e-9);
+    assert!((param(&mixed, "fx.2.low").unwrap() - (-3.0)).abs() < 1e-9);
+    assert!((param(&mixed, "fx.3.output_width").unwrap() - 150.0).abs() < 1e-9);
+    assert!((param(&mixed, "fx.4.predelay").unwrap() - 0.02).abs() < 1e-9);
+    assert!(mixed.presets[0].params.iter().any(|(k, v)| {
+        k == "fx.4.ir_file"
+            && matches!(v, oc_dsl::ast::ParamValue::String(s) if s == "assets/Impulse.wav")
+    }));
+
+    // Wrong units and out-of-range values fail at validation time as well as lowering.
+    one(
+        &project("fx.1.type: delay, fx.1.time: 440Hz"),
+        "authored.invalid_value",
+        "p",
+        "440Hz",
+    );
+    one(
+        &project("fx.1.type: delay, fx.1.time: 99s"),
+        "authored.invalid_value",
+        "p",
+        "99s",
+    );
+
+    // State-backed OpenSynth presets inherit rack slot types from the state file:
+    // keep dimensioned overrides typed through lowering so the loader resolves
+    // seconds/milliseconds against the concrete slot schema, while still refusing
+    // units that no FX parameter accepts.
+    let file_seconds = valid(&project(
+        "open_synth_state_file: \"delay.json\", fx.1.time: 0.375s",
+    ))
+    .lower()
+    .unwrap();
+    let file_millis = valid(&project(
+        "open_synth_state_file: \"delay.json\", fx.1.time: 375ms",
+    ))
+    .lower()
+    .unwrap();
+    let file_bare = valid(&project(
+        "open_synth_state_file: \"delay.json\", fx.1.time: 0.375",
+    ))
+    .lower()
+    .unwrap();
+    let raw_param = |score: &oc_dsl::ast::Project, name: &str| {
+        score.presets[0]
+            .params
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+    };
+    assert_eq!(
+        raw_param(&file_seconds, "fx.1.time"),
+        Some(oc_dsl::ast::ParamValue::Time(0.375))
+    );
+    assert_eq!(
+        raw_param(&file_millis, "fx.1.time"),
+        Some(oc_dsl::ast::ParamValue::Time(0.375))
+    );
+    assert_eq!(
+        raw_param(&file_bare, "fx.1.time"),
+        Some(oc_dsl::ast::ParamValue::Number(0.375))
+    );
+    one(
+        &project("open_synth_state_file: \"delay.json\", fx.1.time: 440Hz"),
+        "authored.invalid_value",
+        "p",
+        "440Hz",
     );
 }
 
@@ -195,8 +318,6 @@ fn synth_invalid_values_name_the_owner_key_units_and_range() {
 fn synth_capability_warnings_use_the_authored_assignment_or_point() {
     let preset = format!("@preset p | source: {SYNTH}");
     for (key, value, code, label) in [
-        ("osc.a.warp_mode", "17", "authored.synth_no_effect", "LPF"),
-        ("osc.c.warp2_mode", "48%", "authored.synth_no_effect", "FM"),
         ("waveform", "5", "authored.synth_missing_source", "Granular"),
         (
             "osc.b.waveform",
@@ -216,13 +337,13 @@ fn synth_capability_warnings_use_the_authored_assignment_or_point() {
     }
 
     let lane = format!(
-        "{preset}\n@clip c\n  - x | preset: p\n    @0 C4\n@clip lane | automation: preset(p).osc.a.warp_mode\n  @0 1\n  @1 17\n  @2 18\n@track t\n  clip: c [0 - 4]"
+        "{preset}\n@clip c\n  - x | preset: p\n    @0 C4\n@clip lane | automation: preset(p).osc.a.waveform\n  @0 1\n  @1 5\n  @2 2\n@track t\n  clip: c [0 - 4]"
     );
-    let warning = one(&lane, "authored.synth_no_effect", "lane", "17");
+    let warning = one(&lane, "authored.synth_missing_source", "lane", "5");
     assert_eq!(warning.severity(), Severity::Warning);
 
     valid(&format!(
-        "{preset}\n  params: {{osc.a.warp_mode: 1, waveform: 4}}"
+        "{preset}\n  params: {{osc.a.warp_mode: 1, osc.b.warp_mode: 39, waveform: 4}}"
     ));
     valid(&format!(
         "{preset}\n  state: \"patch.ocpatch\"\n  params: {{waveform: 5}}"
@@ -289,7 +410,12 @@ fn unison_ids_share_only_oscillator_a_controls() {
         let canonical = format!("osc.a.{field}");
         let descriptor = oc_device_schema::synth::find_param(&canonical).unwrap();
         assert_eq!(descriptor.canonical(), canonical);
-        assert_eq!(&descriptor.ids[1..], aliases);
+        assert!(
+            descriptor.ids[1..]
+                .iter()
+                .chain(descriptor.aliases)
+                .eq(aliases.iter())
+        );
         let b = format!("osc.b.{field}");
         let c = format!("osc.c.{field}");
         valid(&writers(SYNTH, &b, &c, "1"));
@@ -387,11 +513,81 @@ fn lfo_custom_contour_arrays_and_new_mod_fields_validate_round_trip_and_lower() 
     assert!(params.iter().any(|(k, v)| k == "lfo.shape.curve"
         && matches!(v, oc_dsl::ast::ParamValue::Array(a) if a == &[0.5, 0.2, 0.8])));
 
-    // Out-of-range array elements and destination IDs past 39 are still rejected.
+    // Out-of-range array elements and destination IDs beyond the catalog are still rejected.
     let bad_array =
         format!("@preset bad | source: {SYNTH}\n  params: {{lfo.shape.y: [0, 1.5, 0.2]}}");
     one(&bad_array, "authored.invalid_value", "bad", "[0, 1.5, 0.2]");
 
-    let bad_dest = format!("@preset bad | source: {SYNTH}\n  params: {{mod.1.destination: 40}}");
-    one(&bad_dest, "authored.invalid_value", "bad", "40");
+    let next = oc_device_schema::synth::synth_catalog()
+        .mod_destinations
+        .options
+        .len();
+    let bad_dest =
+        format!("@preset bad | source: {SYNTH}\n  params: {{mod.1.destination: {next}}}");
+    one(
+        &bad_dest,
+        "authored.invalid_value",
+        "bad",
+        &next.to_string(),
+    );
+}
+
+#[test]
+fn authored_fx_type_labels_unknown_fields_and_implicit_builtin_opensynth() {
+    // Canonical FX type ids and aliases resolve in validation and lowering.
+    for label in [
+        "split_ms", "split3", "parallel", "hyperd", "comp", "\"dist\"", "verb", "eq",
+    ] {
+        let source = format!(
+            "@preset p | source: {SYNTH}\n  params: {{fx.count: 1, fx.1.type: {label}}}\n@clip c\n  - x | preset: p\n    @0 C4 w\n@track t\n  clip: c [0 - 4]"
+        );
+        let lowered = valid(&source).lower().expect("fx label must lower");
+        assert!(
+            lowered.presets[0]
+                .params
+                .iter()
+                .any(|(k, v)| k == "fx.1.type" && v.as_f64().is_some()),
+            "fx.1.type: {label} should lower to a numeric type index"
+        );
+    }
+
+    // Wrong-module and unknown FX fields are rejected during validation.
+    let wrong_field = format!(
+        "@preset bad | source: {SYNTH}\n  params: {{fx.count: 1, fx.1.type: compressor, fx.1.time: 375ms}}"
+    );
+    one(&wrong_field, "authored.invalid_value", "bad", "375ms");
+
+    let non_string_ir = format!(
+        "@preset bad | source: {SYNTH}\n  params: {{fx.count: 1, fx.1.type: conv, fx.1.ir_file: 123}}"
+    );
+    one(&non_string_ir, "authored.invalid_value", "bad", "123");
+
+    let unknown_deferred = format!(
+        "@preset bad | source: {SYNTH}\n  params: {{open_synth_state_file: \"delay.json\", fx.1.nonexistent: 1}}"
+    );
+    one(&unknown_deferred, "authored.invalid_value", "bad", "1");
+
+    // Inline untyped FX slots without a backing state file are rejected at validate time.
+    let untyped_field = format!("@preset bad | source: {SYNTH}\n  params: {{fx.1.time: 375ms}}");
+    one(&untyped_field, "authored.invalid_value", "bad", "375ms");
+
+    let untyped_enabled =
+        format!("@preset bad | source: {SYNTH}\n  params: {{fx.1.enabled: false}}");
+    one(&untyped_enabled, "authored.invalid_value", "bad", "false");
+
+    // Implicit `source: builtin` without an explicit `plugin:` lowers as OpenSynth.
+    let implicit = r#"@preset p | source: builtin
+  params: {osc.a.waveform: saw, filter.cutoff: 1200Hz}
+@clip c
+  - x | preset: p
+    @0 C4 w
+@track t
+  clip: c [0 - 4]"#;
+    let lowered = valid(implicit)
+        .lower()
+        .expect("implicit builtin must lower");
+    assert_eq!(
+        lowered.presets[0].plugin.as_deref(),
+        Some(oc_device_schema::synth::SYNTH_PLUGIN_ID)
+    );
 }

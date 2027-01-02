@@ -1,7 +1,6 @@
 import { Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import type { Effect } from "../types/project";
 import { store } from "../stores/project";
-import { withParameterTarget } from "../stores/parameterAdmission";
 import { i18n } from "../stores/i18n";
 import { curveAsset, curvePath, decodeCurve, type TransferCurve } from "../devices/transferCurve";
 import { createParameterGesture } from "../utils/parameterGesture";
@@ -35,7 +34,7 @@ function InlineTransferCurveEditor(props: TransferCurveProps) {
   const curve = () => draft() ?? parsed();
   function capture() {
     const target = props.target, index = props.index, original = raw(), identity = ++operation;
-    const owner = withParameterTarget(store.parameterRequestOwner(), () => !disposed && operation === identity && props.target === target && props.index === index
+    const owner = store.effectRequestOwner(() => !disposed && operation === identity && props.target === target && props.index === index
       && props.effect.effect_type === "TransferShaper" && raw() === original);
     return { target, index, owner, identity };
   }

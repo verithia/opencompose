@@ -181,28 +181,15 @@ fn sourced_waveform_can_be_reaffirmed_by_automation_without_changing_its_audio()
         random_gain: 0.0,
         reverse: false,
         pitch_track: true,
+        gain: 1.0,
         seed: 1,
     };
     let spectrum = spectral::SpectralPatch {
         sample: "source.wav".into(),
         root_note: 48.0,
         position: 0.1,
-        loop_start: 0.0,
-        loop_end: 0.0,
-        ping_pong: false,
-        scan_rate: 0.0,
-        pitch_track: true,
-        warp: spectral::SpectralWarp::Off,
-        morph: 0.0,
-        warp2: spectral::SpectralWarp::Off,
-        morph2: 0.0,
-        bend: 0.0,
         phase_lock: 1.0,
-        transients: false,
-        low_hz: 0.0,
-        high_hz: 0.0,
-        band_smooth: false,
-        seed: 1,
+        ..Default::default()
     };
     for waveform in [Waveform::Granular, Waveform::Spectral] {
         let patch = SynthPatch {
@@ -247,19 +234,99 @@ fn sourced_waveform_can_be_reaffirmed_by_automation_without_changing_its_audio()
 
 #[test]
 #[cfg(feature = "plugin-host")]
+fn declared_comb_lane_matches_static_filter_in_offline_and_block_rendering() {
+    use oc_engine::block_source::{BlockSource, StreamingSourcePreparation};
+    let path = Path::new("unused.sf2");
+    let model = 21;
+    let highest_model = (oc_engine::dsp::schema::synth::synth_catalog()
+        .filter_models
+        .options
+        .len()
+        - 1) as f64;
+    let automated = project(
+        Some(("filter.model", f64::from(model) / highest_model)),
+        0,
+        1,
+    );
+    let expected = render(&project(None, model, 1));
+    assert!(max_difference(&expected, &render(&automated)) < 1e-7);
+
+    let events = oc_engine::interpret::try_interpret(&automated, &Default::default()).unwrap();
+    let parameter = events
+        .iter()
+        .find(|event| matches!(&event.event, oc_engine::interpret::MidiMessage::PluginParam { name, .. } if name == "filter.model"))
+        .unwrap();
+    let preset = &automated.presets[0];
+    let mut unplanned =
+        BlockSource::new(Some(preset), &preset.params, path, RATE, 120.0, None).unwrap();
+    assert!(
+        unplanned
+            .send(&parameter.event)
+            .unwrap_err()
+            .contains("prepared delay history")
+    );
+
+    let mut assets = Default::default();
+    let mut with_plan = BlockSource::new_streaming(
+        Some(preset),
+        &preset.params,
+        path,
+        RATE,
+        120.0,
+        None,
+        StreamingSourcePreparation {
+            assets: &mut assets,
+            events: &[&parameter.event],
+            workers: Default::default(),
+        },
+    )
+    .unwrap();
+    with_plan.send(&parameter.event).unwrap();
+
+    let static_project = project(None, model, 1);
+    let static_preset = &static_project.presets[0];
+    let mut fixed = BlockSource::new(
+        Some(static_preset),
+        &static_preset.params,
+        path,
+        RATE,
+        120.0,
+        None,
+    )
+    .unwrap();
+    let note = oc_engine::interpret::MidiMessage::NoteOn {
+        channel: 0,
+        note: 48,
+        velocity: 90,
+    };
+    with_plan.send(&note).unwrap();
+    fixed.send(&note).unwrap();
+    let transport = oc_host::PluginTransport::new(0, RATE, 120.0);
+    let pcm = with_plan.render(512, RATE, transport.clone());
+    assert!(pcm.iter().any(|sample| sample.abs() > 1e-4));
+    assert_eq!(pcm, fixed.render(512, RATE, transport));
+}
+
+#[test]
+#[cfg(feature = "plugin-host")]
 fn filter_models_3_and_11_are_reachable_and_render_differently() {
     let control_3 = render(&project(None, 3, 1));
     let control_11 = render(&project(None, 11, 1));
-    let lane_3 = render(&project(Some(("filter.model", 3.0 / 11.0)), 0, 1));
-    let lane_11 = render(&project(Some(("filter.model", 1.0)), 0, 1));
+    let highest_model = (oc_engine::dsp::schema::synth::synth_catalog()
+        .filter_models
+        .options
+        .len()
+        - 1) as f64;
+    let lane_3 = render(&project(Some(("filter.model", 3.0 / highest_model)), 0, 1));
+    let lane_11 = render(&project(Some(("filter.model", 11.0 / highest_model)), 0, 1));
 
     assert!(
         max_difference(&control_3, &lane_3) < 1e-7,
-        "lane 3/11 does not select model 3"
+        "normalized lane for model 3 does not select model 3"
     );
     assert!(
         max_difference(&control_11, &lane_11) < 1e-7,
-        "lane 11/11 does not select model 11"
+        "normalized lane for model 11 does not select model 11"
     );
     let delta = rms_difference(&lane_3, &lane_11);
     assert!(
@@ -271,11 +338,17 @@ fn filter_models_3_and_11_are_reachable_and_render_differently() {
 
 #[test]
 fn lanes_emit_every_normalized_enum_position() {
+    let catalog = oc_engine::dsp::schema::synth::synth_catalog();
     for (key, max) in [
-        ("osc.a.waveform", 6usize),
-        ("filter.model", 11),
-        ("mod.1.source", 28),
-        ("mod.1.destination", 39),
+        ("osc.a.waveform", catalog.waveforms.options.len() - 1),
+        ("filter.model", catalog.filter_models.options.len() - 1),
+        ("mod.1.source", catalog.mod_sources.options.len() - 1),
+        ("fxmod.1.source", catalog.mod_sources.options.len() - 1),
+        ("mod.1.aux", catalog.mod_aux.options.len() - 1),
+        (
+            "mod.1.destination",
+            catalog.mod_destinations.options.len() - 1,
+        ),
     ] {
         for value in 0..=max {
             let normalized = value as f64 / max as f64;
@@ -300,13 +373,11 @@ fn lanes_emit_every_normalized_enum_position() {
                 (emitted - normalized).abs() < 1e-12,
                 "{key}={value}: emitted {emitted}, expected {normalized}"
             );
-            if key == "osc.a.waveform" {
-                assert!(
-                    (oc_synth::synth::normalized_param_to_physical(key, emitted) - value as f64)
-                        .abs()
-                        < 1e-12
-                );
-            }
+            let physical = oc_synth::synth::normalized_param_to_physical(key, emitted);
+            assert!(
+                (physical - value as f64).abs() < 1e-12,
+                "{key}={value}: decoded {physical}"
+            );
         }
     }
 }

@@ -138,3 +138,160 @@ fn full_render_and_exact_ranges_retain_serial_synth_delay_tails() {
     assert_eq!(range.frames, 2_400);
     assert!(range.audio.iter().all(|&sample| sample == 0.0));
 }
+
+#[test]
+fn authored_delay_time_with_seconds_millis_and_bare_value_render_identical_pcm() {
+    use oc_engine::render_cache::RenderCache;
+    use std::collections::HashMap;
+    use std::path::Path;
+
+    const RATE: u32 = 48_000;
+    let render_authored = |time_literal: &str| {
+        let source = format!(
+            r#"@ocp "0.1.0"
+
+@project "Delay Units Parity"
+  tempo: 120
+  time_signature: 4/4
+
+@preset Tone | source: builtin, plugin: "builtin.open_synth"
+  params: {{osc.a.waveform: 1, osc.a.level: 0.7, amp.attack: 0.01s, amp.decay: 0.2s, amp.sustain: 0.5, amp.release: 0.1s, fx.count: 1, fx.1.type: delay, fx.1.mix: 0.35, fx.1.time: {time_literal}, output.gain: 0.2}}
+
+@clip Note
+  - tone | preset: Tone
+    @0 C4 q mf
+
+@track "Synth"
+  clip: Note [1:1 - 2:1]
+"#
+        );
+        let parsed = oc_dsl::authored::parse_document(&source).expect("parse authored document");
+        let findings = oc_dsl::authored::validate(&parsed);
+        assert!(
+            findings.is_empty(),
+            "authored document must pass check cleanly: {findings:?}"
+        );
+        let checked = oc_dsl::authored::lowering::Checked::new(parsed.project)
+            .expect("authored document must pass check");
+        let lowered = checked
+            .prepare_playback()
+            .1
+            .expect("authored document must lower cleanly");
+        let mut cache = RenderCache::new();
+        cache.set_pattern_previews(false);
+        cache.set_minimum_duration(1.5).unwrap();
+        let mut instances = HashMap::new();
+        cache
+            .render_full(&lowered, Path::new(""), RATE, &mut instances)
+            .expect("render authored project")
+    };
+
+    let bare = render_authored("0.375");
+    let seconds = render_authored("0.375s");
+    let millis = render_authored("375ms");
+    assert!(
+        bare.iter().map(|s| s * s).sum::<f32>() > 1e-4,
+        "rendered delay signal must be audible"
+    );
+    assert_eq!(
+        seconds, bare,
+        "fx.1.time: 0.375s must produce bit-identical PCM to bare 0.375"
+    );
+    assert_eq!(
+        millis, bare,
+        "fx.1.time: 375ms must produce bit-identical PCM to bare 0.375"
+    );
+
+    // The exact same parity must hold when the Delay rack slot is inherited
+    // from a portable OpenSynth state file (`open_synth_state_file`).
+    let dir = oc_test_support::temp_dir("opencompose-fx-units", "file-backed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let state_patch = oc_synth::synth::load_project_patch(
+        &[
+            (
+                "osc.a.waveform".into(),
+                oc_dsl::ast::ParamValue::Number(1.0),
+            ),
+            ("osc.a.level".into(), oc_dsl::ast::ParamValue::Number(0.7)),
+            ("amp.attack".into(), oc_dsl::ast::ParamValue::Number(0.01)),
+            ("amp.decay".into(), oc_dsl::ast::ParamValue::Number(0.2)),
+            ("amp.sustain".into(), oc_dsl::ast::ParamValue::Number(0.5)),
+            ("amp.release".into(), oc_dsl::ast::ParamValue::Number(0.1)),
+            ("fx.count".into(), oc_dsl::ast::ParamValue::Number(1.0)),
+            (
+                "fx.1.type".into(),
+                oc_dsl::ast::ParamValue::String("delay".into()),
+            ),
+            ("fx.1.mix".into(), oc_dsl::ast::ParamValue::Number(0.35)),
+            ("fx.1.time".into(), oc_dsl::ast::ParamValue::Number(0.25)),
+            ("output.gain".into(), oc_dsl::ast::ParamValue::Number(0.2)),
+        ],
+        Some(&dir),
+    )
+    .expect("build portable delay patch");
+    let portable = oc_synth::synth::document::PatchDocument {
+        version: oc_synth::synth::document::PatchDocument::PORTABLE_VERSION,
+        name: "Delay State".into(),
+        author: "Test".into(),
+        category: "Test".into(),
+        use_policy: "Test".into(),
+        patch: state_patch,
+    };
+    let state_file = dir.join("delay.json");
+    std::fs::write(&state_file, portable.to_json().unwrap()).unwrap();
+    let state_literal = state_file.display().to_string();
+
+    let render_file_backed = |time_literal: &str| {
+        let source = format!(
+            r#"@ocp "0.1.0"
+
+@project "File-backed Delay Units Parity"
+  tempo: 120
+  time_signature: 4/4
+
+@preset Tone | source: builtin, plugin: "builtin.open_synth"
+  params: {{open_synth_state_file: "{state_literal}", fx.1.time: {time_literal}}}
+
+@clip Note
+  - tone | preset: Tone
+    @0 C4 q mf
+
+@track "Synth"
+  clip: Note [1:1 - 2:1]
+"#
+        );
+        let parsed = oc_dsl::authored::parse_document(&source).expect("parse authored document");
+        let findings = oc_dsl::authored::validate(&parsed);
+        assert!(findings.is_empty(), "unexpected findings: {findings:?}");
+        let checked = oc_dsl::authored::lowering::Checked::new(parsed.project)
+            .expect("authored document must pass check");
+        let lowered = checked
+            .prepare_playback()
+            .1
+            .expect("file-backed authored document must lower cleanly");
+        let mut cache = RenderCache::new();
+        cache.set_pattern_previews(false);
+        cache.set_minimum_duration(1.5).unwrap();
+        let mut instances = HashMap::new();
+        cache
+            .render_full(&lowered, Path::new(""), RATE, &mut instances)
+            .expect("render file-backed authored project")
+    };
+
+    let fb_bare = render_file_backed("0.375");
+    let fb_seconds = render_file_backed("0.375s");
+    let fb_millis = render_file_backed("375ms");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        fb_seconds, fb_bare,
+        "file-backed fx.1.time: 0.375s must produce bit-identical PCM to bare 0.375"
+    );
+    assert_eq!(
+        fb_millis, fb_bare,
+        "file-backed fx.1.time: 375ms must produce bit-identical PCM to bare 0.375"
+    );
+    assert_eq!(
+        fb_seconds, bare,
+        "file-backed fx.1.time: 0.375s must match inline delay PCM bit-for-bit"
+    );
+}

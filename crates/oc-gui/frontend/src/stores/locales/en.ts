@@ -2254,6 +2254,7 @@ export const en = {
  "synth.param.contiguous_phase": "Contiguous phase",
  "synth.param.ring": "Ring mod",
  "synth.param.noise": "Noise",
+ "synth.param.voice_amp": "Voice level",
  "synth.param.gain": "Gain",
  "synth.param.velocity": "Velocity → level",
  "synth.param.attack": "Attack",

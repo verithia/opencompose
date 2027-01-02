@@ -8,7 +8,7 @@ use std::path::Path;
 use flate2::{Compression, write::GzEncoder};
 use oc_dsl::ast::ParamValue;
 use oc_engine::preset::{LibraryEntry, PresetBackend, PresetLibrary, SoundPreset};
-use oc_synth::synth::PROJECT_ASSET_KEYS;
+use oc_synth::synth::is_project_asset_key;
 use tauri::Manager;
 
 use crate::state::AppState;
@@ -60,10 +60,11 @@ pub async fn import_patch_bundle(
 ) -> Result<LibraryEntry, String> {
     run_blocking(move || {
         let imported = import(Path::new(&path), &preset_library())?;
+        let scan = preset_library().scan();
         app.state::<AppState>()
             .lock_inner()
             .presets
-            .reload_library();
+            .apply_library_scan(scan);
         Ok(imported)
     })
     .await
@@ -147,7 +148,7 @@ fn import(source: &Path, destination: &PresetLibrary) -> Result<LibraryEntry, St
     let assets = root.join("assets");
     let mut state = None;
     for (key, value) in &preset.params {
-        if !PROJECT_ASSET_KEYS.contains(&key.as_str()) {
+        if !is_project_asset_key(key) {
             continue;
         }
         let ParamValue::String(value) = value else {

@@ -58,7 +58,18 @@ fn phase_warp(mode: WarpMode, amount: f64, phase: f64) -> (f64, f64) {
                 )
             }
         }
-        WarpMode::Remap1 => (phase, 1.0),
+        WarpMode::Remap1 => {
+            if amount > 0.0 {
+                let depth = 0.95 * amount;
+                let (sin, cos) = (std::f64::consts::TAU * phase).sin_cos();
+                (
+                    frac(phase + depth * sin / std::f64::consts::TAU),
+                    1.0 + depth * cos,
+                )
+            } else {
+                (phase, 1.0)
+            }
+        }
         WarpMode::Remap2 => (frac(2.0 * phase), 2.0),
         WarpMode::Remap3 => (frac(3.0 * phase), 3.0),
         WarpMode::Remap4 => (frac(4.0 * phase), 4.0),

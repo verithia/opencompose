@@ -1392,4 +1392,303 @@ mod tests {
         let loaded = PresetPreferences::at(path).load();
         assert!(loaded.patches.is_empty());
     }
+
+    #[test]
+    fn library_save_preserves_custom_conv_ir_across_rack_compaction() {
+        let temp = TempLibrary::new("conv-ir");
+        let root = tempfile::tempdir().unwrap();
+        let ir = root.path().join("hall.wav");
+        std::fs::write(
+            &ir,
+            crate::wav::mono_wav_bytes(&[0.75, 0.0, 0.25, 0.0], 48_000).unwrap(),
+        )
+        .unwrap();
+        let mut preset = synth_preset("Custom IR");
+        // Sparse slot 2 compacts into slot 1 on save; the decoded impulse must survive.
+        preset.params = vec![
+            ("fx.2.type".into(), ParamValue::String("conv".into())),
+            ("fx.2.ir_file".into(), ParamValue::String("hall.wav".into())),
+            ("fx.2.mix".into(), ParamValue::Number(1.0)),
+        ];
+        temp.library
+            .save_project_patch(&preset, Some(root.path()), false)
+            .unwrap();
+        drop(root);
+        let scan = temp.library.scan();
+        assert!(scan.warnings.is_empty(), "{:?}", scan.warnings);
+        let saved = scan.presets.into_iter().next().unwrap();
+        let loaded = oc_synth::synth::load_project_patch(&saved.params, None).unwrap();
+        assert_eq!(loaded.fx.len(), 1);
+        assert_eq!(loaded.fx[0].fx_type, oc_synth::synth::SynthFxType::Conv);
+        assert!(
+            loaded.fx[0].impulse.is_some(),
+            "compacted library Conv module must preserve its embedded impulse response"
+        );
+    }
+
+    #[test]
+    fn library_save_preserves_in_place_inherited_fx_overrides() {
+        let temp = TempLibrary::new("inherited-fx");
+        let root = tempfile::tempdir().unwrap();
+        let mut base = oc_synth::synth::SynthPatch::default();
+        let mut delay = oc_synth::synth::SynthFx::new(oc_synth::synth::SynthFxType::Delay);
+        delay.set_param("time", 0.25);
+        delay.set_param("feedback", 0.45);
+        base.fx.push(delay);
+        let doc = oc_synth::synth::document::PatchDocument {
+            version: oc_synth::synth::document::PatchDocument::PORTABLE_VERSION,
+            name: "Delay Base".into(),
+            author: "OpenCompose".into(),
+            category: "Synth".into(),
+            use_policy: "free".into(),
+            patch: base,
+        };
+        std::fs::write(root.path().join("delay.json"), doc.to_json().unwrap()).unwrap();
+
+        let mut preset = synth_preset("Delay Override");
+        preset.params = vec![
+            (
+                "open_synth_state_file".into(),
+                ParamValue::String("delay.json".into()),
+            ),
+            ("fx.1.time".into(), ParamValue::Time(0.375)),
+            ("fx.1.mix".into(), ParamValue::Percentage(50.0)),
+        ];
+        temp.library
+            .save_project_patch(&preset, Some(root.path()), false)
+            .expect("saving file-backed preset with in-place FX overrides must succeed");
+        drop(root);
+
+        let scan = temp.library.scan();
+        assert!(scan.warnings.is_empty(), "{:?}", scan.warnings);
+        let saved = scan.presets.into_iter().next().unwrap();
+        let loaded = oc_synth::synth::load_project_patch(&saved.params, None).unwrap();
+        assert_eq!(loaded.fx.len(), 1);
+        assert_eq!(loaded.fx[0].fx_type, oc_synth::synth::SynthFxType::Delay);
+        assert_eq!(loaded.fx[0].param("time"), Some(0.375));
+        assert_eq!(loaded.fx[0].param("mix"), Some(0.5));
+        assert_eq!(loaded.fx[0].param("feedback"), Some(0.45));
+    }
+
+    #[test]
+    fn library_save_handles_mixed_inherited_fx_swaps_appends_truncation_and_clear() {
+        let root = tempfile::tempdir().unwrap();
+        let mut base = oc_synth::synth::SynthPatch::default();
+        let mut delay = oc_synth::synth::SynthFx::new(oc_synth::synth::SynthFxType::Delay);
+        delay.set_param("time", 0.25);
+        delay.set_param("feedback", 0.45);
+        let mut comp = oc_synth::synth::SynthFx::new(oc_synth::synth::SynthFxType::Compressor);
+        comp.set_param("ratio", 6.0);
+        comp.set_param("attack", 8.0);
+        base.fx = vec![delay, comp];
+        let doc = oc_synth::synth::document::PatchDocument {
+            version: oc_synth::synth::document::PatchDocument::PORTABLE_VERSION,
+            name: "Two Slot".into(),
+            author: "OpenCompose".into(),
+            category: "Synth".into(),
+            use_policy: "free".into(),
+            patch: base,
+        };
+        std::fs::write(root.path().join("two.json"), doc.to_json().unwrap()).unwrap();
+
+        let save_and_reload = |label: &str, extra: Vec<(&str, ParamValue)>| {
+            let temp = TempLibrary::new(label);
+            let mut preset = synth_preset(label);
+            preset.params.push((
+                "open_synth_state_file".into(),
+                ParamValue::String("two.json".into()),
+            ));
+            preset
+                .params
+                .extend(extra.into_iter().map(|(k, v)| (k.to_owned(), v)));
+            let live = oc_synth::synth::load_project_patch(&preset.params, Some(root.path()))
+                .expect("live patch must load");
+            temp.library
+                .save_project_patch(&preset, Some(root.path()), false)
+                .expect("library save must succeed");
+            let scan = temp.library.scan();
+            assert!(scan.warnings.is_empty(), "{:?}", scan.warnings);
+            let saved = scan.presets.into_iter().next().unwrap();
+            // Load with root=None to prove the saved patch is self-contained.
+            let reloaded = oc_synth::synth::load_project_patch(&saved.params, None)
+                .expect("saved library patch must reload without original project root");
+            (live, reloaded)
+        };
+
+        // 1. Mixed swap: replace slot 1 with reverb, keep inherited slot 2 compressor.
+        let (live, reloaded) = save_and_reload(
+            "mixed-swap",
+            vec![
+                ("fx.1.type", ParamValue::String("reverb".into())),
+                ("fx.1.size", ParamValue::Number(0.75)),
+            ],
+        );
+        assert_eq!(reloaded.fx.len(), 2);
+        assert_eq!(live.fx.len(), 2);
+        assert_eq!(reloaded.fx[0].fx_type, oc_synth::synth::SynthFxType::Reverb);
+        assert_eq!(reloaded.fx[0].param("size"), Some(0.75));
+        assert_eq!(
+            reloaded.fx[1].fx_type,
+            oc_synth::synth::SynthFxType::Compressor
+        );
+        assert_eq!(reloaded.fx[1].param("ratio"), Some(6.0));
+        assert_eq!(reloaded.fx[1].param("attack"), Some(8.0));
+
+        // 2. Append slot 3 + sparse append slot 4 while preserving inherited slots 1 & 2.
+        let (_, appended) = save_and_reload(
+            "mixed-append",
+            vec![
+                ("fx.4.type", ParamValue::String("chorus".into())),
+                ("fx.4.mix", ParamValue::Percentage(60.0)),
+            ],
+        );
+        assert_eq!(appended.fx.len(), 3);
+        assert_eq!(appended.fx[0].fx_type, oc_synth::synth::SynthFxType::Delay);
+        assert_eq!(
+            appended.fx[1].fx_type,
+            oc_synth::synth::SynthFxType::Compressor
+        );
+        assert_eq!(appended.fx[2].fx_type, oc_synth::synth::SynthFxType::Chorus);
+        assert_eq!(appended.fx[2].param("mix"), Some(0.6));
+
+        // 3. Truncate to slot 1 only via fx.count: 1.
+        let (_, truncated) =
+            save_and_reload("mixed-trunc", vec![("fx.count", ParamValue::Number(1.0))]);
+        assert_eq!(truncated.fx.len(), 1);
+        assert_eq!(truncated.fx[0].fx_type, oc_synth::synth::SynthFxType::Delay);
+        assert_eq!(truncated.fx[0].param("time"), Some(0.25));
+
+        // 4. Clear inherited rack via fx.count: 0 even if stale fx.1.time is present.
+        let (_, cleared) = save_and_reload(
+            "mixed-clear",
+            vec![
+                ("fx.count", ParamValue::Number(0.0)),
+                ("fx.1.time", ParamValue::Number(0.5)),
+            ],
+        );
+        assert!(cleared.fx.is_empty());
+    }
+
+    #[test]
+    fn library_save_preserves_filter_metadata_and_matches_playback_validation() {
+        let root = tempfile::tempdir().unwrap();
+        let mut base = oc_synth::synth::SynthPatch::default();
+        let mut filter = oc_synth::synth::SynthFx::new(oc_synth::synth::SynthFxType::Filter);
+        filter.filter_cutoff = oc_synth::synth::fx::RackFilterCutoff::FullRange;
+        filter.filter_slope = Some(oc_synth::synth::fx::RackFilterSlope::Db6);
+        let mut mb = oc_synth::synth::SynthFx::new(oc_synth::synth::SynthFxType::Multiband);
+        mb.set_param("band_count", 0.0);
+        base.fx = vec![filter, mb];
+        let doc = oc_synth::synth::document::PatchDocument {
+            version: oc_synth::synth::document::PatchDocument::PORTABLE_VERSION,
+            name: "Filter Dist".into(),
+            author: "OpenCompose".into(),
+            category: "Synth".into(),
+            use_policy: "free".into(),
+            patch: base,
+        };
+        std::fs::write(root.path().join("filter_dist.json"), doc.to_json().unwrap()).unwrap();
+        std::fs::write(
+            root.path().join("hall.wav"),
+            crate::wav::mono_wav_bytes(&[0.5, 0.0, 0.25, 0.0], 48_000).unwrap(),
+        )
+        .unwrap();
+
+        // Filter metadata (FullRange + Db6), deferred fuzzy enum (`soft_clip`), and
+        // `Cents` on a semitone control must all survive library capture and reload.
+        let temp = TempLibrary::new("filter-meta");
+        let mut preset = synth_preset("Filter Meta");
+        preset.params = vec![
+            (
+                "open_synth_state_file".into(),
+                ParamValue::String("filter_dist.json".into()),
+            ),
+            ("fx.1.cutoff".into(), ParamValue::Frequency(1200.0)),
+            (
+                "fx.2.band_count".into(),
+                ParamValue::String("3_bands".into()),
+            ),
+            ("osc.a.semitones".into(), ParamValue::Cents(50.0)),
+        ];
+        temp.library
+            .save_project_patch(&preset, Some(root.path()), false)
+            .expect("save with filter metadata, fuzzy enum, and cents on semitones");
+        let scan = temp.library.scan();
+        let saved = scan.presets.into_iter().next().unwrap();
+        let reloaded = oc_synth::synth::load_project_patch(&saved.params, None).unwrap();
+        assert_eq!(reloaded.fx.len(), 2);
+        assert_eq!(
+            reloaded.fx[0].filter_cutoff,
+            oc_synth::synth::fx::RackFilterCutoff::FullRange
+        );
+        assert_eq!(
+            reloaded.fx[0].filter_slope,
+            Some(oc_synth::synth::fx::RackFilterSlope::Db6)
+        );
+        assert_eq!(reloaded.fx[0].param("cutoff"), Some(1200.0));
+        assert_eq!(reloaded.fx[1].param("band_count"), Some(1.0));
+        assert!((reloaded.oscillator_a_semitones - 0.5).abs() < 1e-9);
+
+        // `fx.<slot>.ir_file` targeting a non-Conv or absent slot is refused by both
+        // playback loading and library capture.
+        for bad_slot in ["fx.2.ir_file", "fx.3.ir_file"] {
+            let mut bad = synth_preset("Bad IR");
+            bad.params = vec![
+                (
+                    "open_synth_state_file".into(),
+                    ParamValue::String("filter_dist.json".into()),
+                ),
+                (bad_slot.into(), ParamValue::String("hall.wav".into())),
+            ];
+            assert!(
+                oc_synth::synth::load_project_patch(&bad.params, Some(root.path())).is_err(),
+                "{bad_slot} on non-Conv/absent slot must fail playback load"
+            );
+            assert!(
+                temp.library
+                    .save_project_patch(&bad, Some(root.path()), true)
+                    .is_err(),
+                "{bad_slot} on non-Conv/absent slot must fail library save"
+            );
+        }
+    }
+
+    #[test]
+    fn anchoring_respects_active_wavetable_and_ignores_orphan_serum_root() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("active.wav"), b"stub").unwrap();
+        let mut params = vec![
+            (
+                "wavetable.file".into(),
+                ParamValue::String("stale.wav".into()),
+            ),
+            (
+                "osc.a.wavetable_file".into(),
+                ParamValue::String("active.wav".into()),
+            ),
+            ("serum_root".into(), ParamValue::String("orphan_dir".into())),
+        ];
+        assert!(oc_synth::synth::has_relative_project_patch_assets(&params));
+        oc_synth::synth::anchor_project_patch_assets(&mut params, Some(root.path()))
+            .expect("anchor active wavetable asset");
+        // Superseded `wavetable.file` and orphan `serum_root` stay untouched;
+        // the active `osc.a.wavetable_file` gets anchored.
+        assert_eq!(params[0].1, ParamValue::String("stale.wav".into()));
+        assert_eq!(
+            params[1].1,
+            ParamValue::String(
+                root.path()
+                    .join("active.wav")
+                    .to_string_lossy()
+                    .into_owned()
+            )
+        );
+        assert_eq!(params[2].1, ParamValue::String("orphan_dir".into()));
+
+        // Only orphan `serum_root` without `serum_file` is NOT treated as a relative asset.
+        let orphan_only = vec![("serum_root".into(), ParamValue::String("dir".into()))];
+        assert!(!oc_synth::synth::has_relative_project_patch_assets(
+            &orphan_only
+        ));
+    }
 }

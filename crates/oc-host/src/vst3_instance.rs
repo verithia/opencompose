@@ -124,6 +124,19 @@ pub struct Vst3Param {
     pub default: f64,
     pub step_count: i32,
     pub unit: String,
+    #[serde(skip)]
+    pub flags: i32,
+}
+
+impl Vst3Param {
+    pub fn panel_parameter_flags(&self) -> u32 {
+        crate::clap_instance::PluginParam::access_flags(
+            self.flags & ParameterFlags_::kIsReadOnly == 0,
+            parameter_can_automate(self.flags),
+            self.step_count > 0,
+            self.flags & ParameterFlags_::kIsHidden != 0,
+        )
+    }
 }
 
 /// One parameter as the name lookup needs it.
@@ -145,8 +158,8 @@ struct ParamCache {
     valid: bool,
 }
 
-/// Parameter detail for host-side inspection: the formatted value range and
-/// the raw VST3 flags, which [`Vst3Param`] does not carry.
+/// Parameter detail for host-side inspection with formatted ranges and raw
+/// VST3 flags. The compact inventory keeps its flags internal.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Vst3ParamDetail {
     pub id: u32,
@@ -3605,6 +3618,7 @@ impl Vst3Instance {
                 default: info.defaultNormalizedValue,
                 step_count: info.stepCount,
                 unit: char16_to_string(&info.units),
+                flags: info.flags,
             });
         }
         params
@@ -3716,6 +3730,7 @@ impl Vst3Instance {
                     default: info.defaultNormalizedValue,
                     step_count: info.stepCount,
                     unit: char16_to_string(&info.units),
+                    flags: info.flags,
                 },
                 current,
             ));

@@ -5,7 +5,7 @@ use oc_synth::synth::granular::{
 };
 use oc_synth::synth::spectral;
 use oc_synth::synth::spectral::{SpectralPatch, SpectralVoice, SpectralWarp};
-use oc_synth::synth::{OpenSynth, SynthPatch, Waveform};
+use oc_synth::synth::{FilterModel, LiveParameterLayout, OpenSynth, SynthPatch, Waveform};
 
 fn write_tone(path: &std::path::Path) {
     let spec = hound::WavSpec {
@@ -66,6 +66,7 @@ fn source_engines_render_without_allocating() {
         random_gain: 0.1,
         reverse: false,
         pitch_track: true,
+        gain: 1.0,
         seed: 9,
     };
     let sample = SourceSample::load_for_patch(&granular_patch).unwrap();
@@ -82,24 +83,11 @@ fn source_engines_render_without_allocating() {
     let spectral_source = spectral::SpectralSource::load(&path).unwrap();
     let spectral_patch = SpectralPatch {
         sample: path.clone(),
-        root_note: 60.0,
         position: 0.05,
-        loop_start: 0.0,
-        loop_end: 0.0,
-        ping_pong: false,
-        scan_rate: 0.0,
-        pitch_track: true,
         warp: SpectralWarp::Comb,
         morph: 0.5,
-        warp2: SpectralWarp::Off,
-        morph2: 0.0,
-        bend: 0.0,
         phase_lock: 1.0,
-        transients: false,
-        low_hz: 0.0,
-        high_hz: 0.0,
-        band_smooth: false,
-        seed: 1,
+        ..Default::default()
     };
     let mut spectral_voice = SpectralVoice::new();
     let ifft = rustfft::FftPlanner::<f64>::new().plan_fft_inverse(spectral::FFT_SIZE);
@@ -110,6 +98,7 @@ fn source_engines_render_without_allocating() {
                 &spectral_source,
                 &spectral_patch,
                 1.0,
+                0.0,
                 0.0,
                 0.0,
                 48_000.0,
@@ -168,30 +157,18 @@ fn source_patch(waveform: Waveform, sample: &std::path::Path) -> SynthPatch {
                 random_gain: 0.1,
                 reverse: false,
                 pitch_track: true,
+                gain: 1.0,
                 seed: 12_345,
             });
         }
         Waveform::Spectral => {
             patch.spectral[0] = Some(SpectralPatch {
                 sample: sample.to_path_buf(),
-                root_note: 60.0,
                 position: 0.1,
-                loop_start: 0.0,
-                loop_end: 0.0,
-                ping_pong: false,
-                scan_rate: 0.0,
-                pitch_track: true,
                 warp: SpectralWarp::Comb,
                 morph: 0.5,
-                warp2: SpectralWarp::Off,
-                morph2: 0.0,
-                bend: 0.0,
                 phase_lock: 1.0,
-                transients: false,
-                low_hz: 0.0,
-                high_hz: 0.0,
-                band_smooth: false,
-                seed: 1,
+                ..Default::default()
             });
         }
         _ => unreachable!("source patch needs a source waveform"),
@@ -322,4 +299,42 @@ fn source_native_pitch_extremes_reset_and_replay_without_heap_operations() {
             "{waveform:?} produced nonfinite audio at a pitch boundary"
         );
     }
+}
+
+#[test]
+fn comb_voice_filter_model_edits_and_resets_reuse_delay_storage() {
+    let ordinary = SynthPatch::default();
+    let ordinary_layout = LiveParameterLayout::new(&ordinary);
+    assert!(!ordinary_layout.supports_parameter("filter.model", 20.0));
+    assert!(!ordinary_layout.supports_parameter("filter2.model", 19.0));
+
+    let patch = SynthPatch {
+        filter_model: FilterModel::DampedCombNegative,
+        filter2_model: FilterModel::CombPositive,
+        filter2_enabled: true,
+        filter2_wet: 1.0,
+        ..ordinary
+    };
+    let layout = LiveParameterLayout::new(&patch);
+    assert!(layout.supports_parameter("filter.model", 20.0));
+    assert!(layout.supports_parameter("filter2.model", 19.0));
+    let mut synth = OpenSynth::new(patch);
+    synth.prepare_live_parameters(48_000);
+    let operations = measure(|| {
+        for _ in 0..2 {
+            synth.note_on(0, 60, 90);
+            synth.set_live_parameter("filter.model", 20.0);
+            synth.set_live_parameter("filter2.model", 19.0);
+            synth.set_live_parameter("filter.variation", 0.75);
+            synth.set_live_parameter("filter2.cutoff", 80.0);
+            for _ in 0..2_048 {
+                assert!(synth.next_stereo(48_000).iter().all(|v| v.is_finite()));
+            }
+            synth.set_live_parameter("filter.model", 0.0);
+            synth.set_live_parameter("filter2.model", 0.0);
+            let _ = synth.next_stereo(48_000);
+            synth.reset();
+        }
+    });
+    assert_eq!(operations, 0);
 }

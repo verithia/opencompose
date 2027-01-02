@@ -60,6 +60,7 @@ fn prepared_grain_cloud_handles_fast_signed_scans_and_reset_without_heap_operati
             random_gain: 0.0,
             reverse: false,
             pitch_track: true,
+            gain: 1.0,
             seed: 1,
         });
         let mut synth = OpenSynth::new(patch);
@@ -149,6 +150,7 @@ fn stereo_side_content_survives_the_actual_synth_without_heap_operations() {
         random_gain: 0.0,
         reverse: false,
         pitch_track: true,
+        gain: 1.0,
         seed: 1,
     });
     let on = NativeVoiceEvent::On {

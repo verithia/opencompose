@@ -88,6 +88,19 @@ LFO 1 can also build its shape from the 256 points in `lfo.curve.N`.
 The physical setter also accepts 7 with the same behavior as 5 and 6. The
 `lfo.smooth` and `lfoN.smooth` parameters control output smoothing.
 
+An imported geometric path has two outputs. Its original vertex order sets
+the traversal. The main LFO source reads X and the path Y source reads Y.
+Both use the same phase, retrigger, fade and smooth settings. Closed paths
+include the segment back to the starting vertex. Import approximates path
+timing with equal segment durations and interpolates each coordinate with a
+spline. Each matrix input can carry up to eight transfer points. A bend
+of 0.5 gives a straight segment. Other bends reuse the envelope shape law
+before polarity and auxiliary scaling. A rising segment with bend 0.25
+reaches 0.9375 at the midpoint. Bend 0.75 gives 0.0625. Auxiliary inversion
+follows the input curve. It complements a unipolar depth and reverses the sign
+of a bipolar depth. An inverted macro therefore opens the route at zero and
+closes it at one.
+
 ## 2. LFO parameters
 
 | Parameter | Range | Unit | Default | Patch field |
@@ -174,7 +187,107 @@ different times. The step is a convex combination, so the state is monotonic
 toward the target and never overshoots. Slew state is per voice and per compiled
 route, initialised to 0 at note-on; it is never allocated.
 
-## 5. Envelope minimum attack
+### Oscillator pitch, fine tune, unison detune and pan
+
+A pitch destination applies `mod.N.pitch_range` in semitones. A fine-tune
+destination applies a 100-cent full-scale offset. Oscillator A, B and C routes
+change the phase advance of the selected oscillator, the pitch of its granular
+or spectral source, or the read increment of its tagged sample layers. The
+sample layers keep their selected zones and loop positions. `Sub Pitch` and
+`Sub Fine Tune` use destination IDs 68 and 69. The global `Pitch` destination
+also reaches the sub oscillator and untagged sample layers.
+
+Pan adds a signed balance offset to a tonal oscillator. Zero keeps both
+channel gains at unity. Full left or right attenuates the opposite channel to
+zero.
+
+For imported routes, coarse and master tuning use a continuous 24-semitone
+full-scale range and octave modulation uses a continuous 48-semitone range.
+The importer reports these depth conversions as approximations.
+
+Unison detune destinations 65–67 change the spacing for oscillator A, B,
+or C. Add 100 cents per unit of route signal to the stored half-span and
+clamp the result to 0–100 cents. With two or more tonal voices, the outermost
+voices are that far from center. The pitch-range control is used by pitch
+routes. Granular and spectral engines do not take the unison detune route.
+
+### Envelope modulation
+
+The four envelopes each accept attack, decay, sustain and release routes. Add
+the route signal to the control's normalized base position and clamp it to
+`0..1`. At position `u`, attack or decay takes `10 * u^3` seconds, release takes
+`20 * u^3` seconds and sustain has level `u`.
+
+The engine evaluates envelope destinations before ticking the stages. An
+envelope source feeding an envelope destination therefore uses the previous
+sample. The resulting envelope outputs feed oscillator, filter and other
+voice destinations in the current sample.
+
+### LFO rate modulation
+
+Routes can target the rate of LFO 1 through LFO 10. The rate changes on
+the shared instrument clock, so each sounding voice hears the same resulting
+LFO. Choose a macro, an LFO, the step modulator or the mod wheel for either
+input. The mod wheel uses the highest value across MIDI channels. Routes
+with a per-note source have no effect.
+
+After polarity, auxiliary scaling, curve and slew, add the route signals in
+octaves. A total of +1 doubles the base rate and −1 halves it. OpenSynth
+clamps a free-running rate to the rate control's range and then applies the
+×10 switch. A zero free-running rate stays stopped. In sync mode the offset
+scales the rate from the current tempo and the selected straight, dotted or
+triplet division. The selected division stays in place, and the ×10 switch
+applies only in free-running mode.
+
+Each sample advances the current phase by the effective rate. Adjusting a
+rate or route leaves the phase in place. Note retrigger retains its usual
+phase reset. Rate routes read LFO source values from the preceding sample,
+including when an LFO modulates its own rate. Imported synced routes can
+retain a rhythmic grid. Their summed modulation shifts the grid position
+and picks a division at each step. That division still follows the current
+tempo. Changing the selected sync division in OpenSynth switches that LFO
+to continuous octave modulation. Imported free-rate routes can retain a
+normalized rate control. Their sum shifts the control position before it
+maps to Hz. A positive offset can start a clock whose authored rate is zero.
+
+### Imported LFO point modulation
+
+A point assignment connects a shared modulation route to one point on a
+drawn LFO curve or geometric path. Path assignments offset its X and Y
+coordinates. Curve assignments offset the point's timing, value or the bend
+of its outgoing segment. Moving curve times stay within neighboring
+intervals, so interpolation keeps a defined point order. LFO inputs read the
+preceding sample, including when a path changes its own coordinates. Keep the
+source-backed preset or a native patch document to retain the assignments.
+
+### Macro modulation
+
+Macro 1 through Macro 8 are destinations on the shared instrument matrix.
+Add the route signals to the authored macro value and clamp the sum to
+`0..1`. Voice, LFO rate and rack routes read the resulting value. Modulating
+it leaves the knob and authored automation value intact.
+
+Choose a macro, LFO, step modulator or mod wheel for either input. The mod
+wheel uses the highest channel value. An LFO input reads the preceding
+sample, as it does for rate modulation. A macro reads another macro's
+modulated value as soon as that upstream macro has been evaluated. A
+route that closes a macro dependency cycle is inactive, including a
+self-route or a cycle through an auxiliary input. Earlier routes and
+independent routes remain active.
+
+Import diagnostics flag the additive macro response as an approximation.
+They report omitted rows with per-voice sources or cyclic dependencies.
+Imported bipolar routes from unipolar sources center the input at half travel
+while keeping the same depth across the full sweep.
+
+## 5. Envelope stage shapes and minimum attack
+
+Each native envelope has a shared curve control for its attack, decay and
+release. An imported patch can carry a separate curve for each of those stages.
+The phase still advances over the programmed stage duration. Release starts
+from the level at note-off, including when the note ends during attack or
+decay. Setting the shared curve control applies that curve to all three
+stages of its envelope.
 
 The amplitude envelope's attack length is floored at 1 ms:
 
@@ -185,7 +298,7 @@ A_effective = max(A, 0.001 s)
 When the requested attack is below the floor (including 0), the attack phase is
 a straight linear ramp of the floored length instead of the exponential curve;
 this guarantees a silent first sample even when the curve parameter is extreme.
-The table-driven attack for `A >= 1 ms` remains the same curve as before and is
+The table-driven attack for `A >= 1 ms` uses the selected attack shape and is
 monotonic by construction. The filter, Env 3 and Env 4 envelopes keep immediate
 zero attacks because they are modulation sources, not the amplitude stage.
 

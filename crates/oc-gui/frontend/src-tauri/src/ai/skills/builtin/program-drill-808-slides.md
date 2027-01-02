@@ -3,7 +3,7 @@ id: program-drill-808-slides
 title: Program trap and drill 808 slides
 when: Tuning a sampled 808, designing glide or retriggered bass phrases, and fitting them around kick attacks in trap or drill.
 category: production
-version: 3
+version: 4
 tools: [read_skill, devices_catalog, project_get, edit_subtree, project_extract, project_validate, analyze_notes, audition_range, audio_analyze]
 ---
 Start with a steady note from the source. On a sampled 808, estimate the root
@@ -31,7 +31,8 @@ Drum-pad numbers can instead select sounds without transposing them; establish w
 
 ## Choose a slide mechanism the source supports
 
-Query devices_catalog for OpenSynth mono, legato and glide controls.
+For OpenSynth call `devices_catalog` with the bass's `preset` and `intent: "glide"`. A polyphonic patch lists `voice.glide` and `voice.legato` as inactive and shows the `voice.mono` prerequisite.
+The glide value is in seconds. Use the edit workflow in `playable-instruments`.
 Set the landing pitch with an explicit note. Compare a small overlap with
 a gap, keeping the pitch interval and velocities fixed. Check the retrigger.
 For a hosted instrument verify continuous bend support on the active path.

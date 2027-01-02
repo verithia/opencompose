@@ -8,6 +8,11 @@ tools: [project_extract, edit_subtree, project_validate, devices_catalog]
 ---
 Use `project_extract` to inspect the owning preset, bus, or master. An edit to a preset chain affects all its users.
 Start with `devices_catalog`. Use the returned `dsl_id` such as `de_esser` for UI id `de-esser`.
+For an existing insert, query its `target` and zero-based `effect_index` with
+an `intent` such as `time` or `ducking`. Read `activity`, `requires`, and
+`unit` before writing. For a delay, check whether the active controls are the
+millisecond times or the quarter-note values. Use `key` for exact lookup and
+`next_offset` for more controls.
 Read the key, unit, and range from the mixer catalog for inserts and from the selected OpenSynth module for its internal rack.
 Use bare linear values for fractional controls: `mix=0.4` is 40% wet. Use `mix=40%` for controls with native percentage units.
 Each `effects:` entry starts with `- ` and carries comma-separated `name=value` pairs. Inserts run in order before the fader.

@@ -292,7 +292,7 @@ fn batch(value: &str) -> PresetParameterBatch {
         name: "Lead".into(),
         params: vec![("output.gain".into(), Some(value.into()))],
         replace_synth: false,
-        effects: Vec::new(),
+        effects: None,
         patch_label: None,
         ticket: None,
     }
@@ -1148,6 +1148,7 @@ fn live_source_and_lfo_edits_keep_callback_allocation_free() {
                 random_gain: 0.0,
                 reverse: false,
                 pitch_track: true,
+                gain: 1.0,
                 seed: 1,
             });
         }

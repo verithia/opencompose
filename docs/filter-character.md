@@ -1,10 +1,7 @@
 # Voice filter character
 
-OpenSynth has four voice-filter models. Each is our own implementation of a
-well-known *principle* — a resonant state-variable core, a ladder, or a dirty
-ladder — not a reproduction of another instrument's coefficients. This file
-records the laws we chose and what they measure, so the next change can tell
-deliberate character from an accident.
+OpenSynth implements state-variable, ladder, phase and comb voice filters.
+Each model has its own response and resonance behavior.
 
 The goal is a filter that sounds right: a resonance knob that stays musical
 over its whole travel, a passband whose loudness does not move when resonance
@@ -14,13 +11,89 @@ does, slopes that match their names, and tails that always decay.
 
 | Model | Ids | Response |
 |---|---|---|
-| `Svf` | `L12`/`H12`/`B12`/`N12`/`P12`, morph ids | two-pole state variable, 12 dB/oct |
+| `Svf` | `L12`/`H12`/`B12`/`N12`/`P12`, morph/formant/HP12/DJ/band-reject modes | two-pole state variable, 12 dB/oct |
 | `Svf1` | `L6`/`H6` | first-order tap, 6 dB/oct, no resonance |
 | `Svf3` | `*18` | two-pole core + first-order section, 18 dB/oct |
 | `Svf4` | `*24` | two-pole core + Butterworth two-pole section, 24 dB/oct |
 | `Moog6/12/18/24` | `MgL6/12/18/24` | four-pole ladder, tapped after 1/2/3/4 stages |
 | `Ladder` | `LadderMg`/`LadderAcid`/`LadderEMS` | four-pole TPT ladder, linear feedback |
 | `DirtyLadder` | `DirtyMg` | same ladder with saturating stages |
+| `HighpassCombPositive/Negative` (`23`/`24`) | `CombH6P`/`CombH6N` | fractional delay comb with 6 dB/oct high-pass feedback damping |
+| `LowpassCombPositive/Negative` (`25`/`26`) | `CombL6P`/`CombL6N` | fractional delay comb with 6 dB/oct low-pass feedback damping |
+| `Scream` (`27`) | `Scream` | resonant TPT SVF with asymmetric feedback saturation |
+| `Wasp` (`28`) | `Wasp` | resonant TPT SVF with dual-stage tanh integrator saturation |
+
+## Peak response
+
+Peak mode sums a normalized band-pass signal into the input. Resonance sets
+the signed band gain, with the same +6 dB wet-stage ceiling as the other voice
+responses. The four-pole variant applies its extra section only to the band
+signal, narrowing the peak while passing frequencies on both sides. The
+state-variable input trim still applies to the whole wet signal.
+
+## All-pass response
+
+Two normalized lattice sections shift the phase without changing magnitude.
+Cutoff places the phase transition. The sections have no feedback or dry sum.
+
+## Comb filters
+
+A fractional-delay loop repeats the spectrum at intervals set by the cutoff.
+Positive feedback peaks at whole multiples of the cutoff. Negative feedback
+shifts the peaks by half that spacing. Linear interpolation lets the delay
+move continuously with frequency modulation. Resonance sets the feedback gain,
+which stays below unity. The damped variants put a first-order high-pass and
+low-pass in the loop. Increasing Variation lowers the high-pass corner and
+raises the low-pass corner.
+
+The synth reserves delay history for filter slots that use a comb model in
+the preset or its declared automation. Dedicated histories preserve the left
+and right signals. Note resets invalidate the history range and retain the
+reserved memory. A live edit to a slot without history requires rebuilding
+the synth off the audio thread.
+
+## Imported filter corners and passband trim
+
+Imported voice high-pass filters allow a sharper corner with a positive damping
+floor and attenuate the wet passband as resonance rises. The rack's four-pole
+low-pass and high-pass responses use a second pair of poles with bounded Q.
+The additional pair has two real poles at zero resonance and opens around the
+corner as resonance increases, while retaining the 24 dB/octave stopband.
+
+The imported rack peak uses a band contribution that moves from cut to boost
+as damping falls. Four-pole peak mode cascades a second such section with
+bounded Q. On imported resonant rack filters with these modeled responses,
+variation interpolates from the full resonance-dependent passband trim to unity
+wet passband gain. It changes neither the response's pole positions nor the
+level of the dry branch.
+
+## Formant, morph, DJ, HP12, band-reject and rack filter families
+
+Both voice filters (`FilterMode` `5..=13`) and the rack filter (`fx.N.mode`
+`5..=19`) share the same DSP helpers in `oc-synth-fx`:
+
+- **Formant (`mode = 5`)** runs three parallel two-pole state-variable
+  band-pass resonators (`F1`, `F2`, `F3`) parameterized across the two-dimensional
+  vowel space. Normalized logarithmic cutoff sweeps vowel openness (`F1`), while
+  `variation` sweeps tongue fronting (`F2`, with mild `F3` scaling). Each
+  band-pass tap is scaled by `sqrt(k)` so resonant peak gain tracks `sqrt(Q)` and
+  integrated broadband energy stays consistent across resonance. The three taps
+  sum with alternating polarity (`+1.0 * F1 - 0.707 * F2 + 0.354 * F3`) to match
+  natural vocal spectral tilt without creating phase cancellation notches between
+  adjacent formants.
+- **Morph modes (`6..=10`)** crossfade SVF outputs continuously across
+  `variation`: `LP↔HP` (`6`), `LP↔BP↔HP` (`7`), `LP↔Notch↔HP` (`8`),
+  `LP↔Peak↔HP` (`9`), and `BP↔Peak↔Notch` (`10`).
+- **HP12 (`11`)** cascades a unity-passband 12 dB/oct resonant high-pass with a
+  `variation`-swept secondary peaking biquad.
+- **DJ Mixer (`12`)** sweeps smoothly from low-pass (lower half of cutoff)
+  through flat unity bypass at geometric center to high-pass (upper half).
+- **Band Reject (`13`)** cascades two notch sections spread symmetrically around
+  the cutoff by `variation`.
+- **Rack phase and comb modes (`14..=19`)** provide 4-stage All-pass (`14`),
+  6-stage Phaser (`15`), Comb +/− (`16`/`17`), and Damped Comb +/− (`18`/`19`),
+  allocating comb delay history lazily on the control plane only when a rack
+  filter uses modes `16..=19`.
 
 ## Damping and the resonance ceiling
 
@@ -173,3 +246,22 @@ The unit tests assert the properties, not the numbers: passband level stays
 flat across resonance, the peak is cutoff-independent and under its ceiling,
 cascades steepen by 6 dB/oct per pole, Moog taps are slope-correct and
 peak-matched, and ladders decay from a zero state and from an impulse.
+
+## Phase filters
+
+Models 12 through 17 use four, six or eight first-order all-pass sections.
+The pivot is half the displayed cutoff. The positive variant averages the
+input and the shifted signal. The negative variant takes half their
+difference. At zero feedback the two magnitude responses are complementary
+in power. These filters have multiple nulls, so one roll-off slope does not
+describe their sound.
+
+Each section stores one state sample per channel. Its normalized lattice
+uses reflection coefficient `k = (g - 1) / (g + 1)` and transmission
+`sqrt(1 - k²)`, where `g` is the tangent prewarp at the pivot. The
+orthogonal update avoids injecting energy when the cutoff moves.
+The signed phased output feeds back with one sample of delay. Resonance
+is capped at 0.95 and the input trim is `1 / (1 + resonance)`. The trim
+does not limit resonant peaks. The response tests check alternating nulls
+and peaks and a decay under abrupt cutoff changes. Hybrid phase and comb
+filters remain approximations.

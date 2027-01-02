@@ -1,17 +1,17 @@
 //! Freeze the source voice and its editable overrides before collecting samples.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 
-use crate::dsp::schema::synth::{self, SynthValueKind};
+use crate::dsp::schema::synth;
 use oc_dsl::ast::ParamValue;
 use oc_synth::synth::{
-    LFO_SHAPE_POINTS, PROJECT_ASSET_KEYS, SynthFx, SynthFxType, SynthPatch,
-    anchor_project_patch_assets, load_project_patch,
+    LFO_SHAPE_POINTS, PROJECT_ASSET_KEYS, ResolvedFxRack, SynthFx, SynthPatch,
+    anchor_project_patch_assets, is_project_asset_key, load_project_patch_assets,
 };
 
-use super::synth_value::physical_number;
-use super::{SoundPreset, validate_synth_value};
+use super::synth_value::validate_fx_param;
+use super::{SoundPreset, validate_synth_value_in_context};
 
 pub(super) fn capture(
     preset: &mut SoundPreset,
@@ -20,23 +20,41 @@ pub(super) fn capture(
     validate_controls(&preset.params)?;
     let (mut resources, mut overrides): (Vec<_>, Vec<_>) = std::mem::take(&mut preset.params)
         .into_iter()
-        .partition(|(key, _)| PROJECT_ASSET_KEYS.contains(&key.as_str()));
+        .partition(|(key, _)| is_project_asset_key(key));
     anchor_project_patch_assets(&mut resources, project_dir)?;
-    let mut base = load_project_patch(&resources, None)?;
+    let mut base = load_project_patch_assets(&resources, None)?;
     base.validate_state()?;
     for module in &mut base.fx {
         materialize_module(module);
     }
 
+    // Pass `fx.<slot>.ir_file` entries into rack resolution alongside non-asset
+    // overrides so `resolve_fx_params` enforces the exact same slot-presence
+    // and Conv-only IR contract as playback.
+    let mut rack_inputs = overrides.clone();
+    for (key, value) in &resources {
+        if !PROJECT_ASSET_KEYS.contains(&key.as_str()) {
+            rack_inputs.push((key.clone(), value.clone()));
+        }
+    }
+
     // The runtime applies the authored overrides once to the saved base. In
     // particular, a partial LFO array must read the original breakpoint order.
+    let resolved_rack = base.resolve_fx_params(&rack_inputs)?;
     let mut resolved = base.clone();
-    resolved.apply_params(Some(&overrides));
+    resolved.try_apply_project_params(&rack_inputs)?;
     resolved.validate_state()?;
-    if overrides.iter().any(|(key, _)| key.starts_with("fx.")) {
-        let source_slots = validate_rack(&overrides, &resolved.fx)?;
-        write_rack(&mut overrides, &resolved.fx, &source_slots);
-        base.fx.clear();
+    if let Some(rack) = resolved_rack {
+        validate_resolved_rack_overrides(&overrides, &rack)?;
+        write_rack(&mut overrides, &rack);
+        // Preserve non-parameter module state (embedded Conv impulses, rack
+        // filter full-range cutoff / slope metadata) at compacted slot indices
+        // so the frozen library state file stays self-contained.
+        if rack.requires_base_fx_preservation() {
+            base.fx = rack.into_modules();
+        } else {
+            base.fx.clear();
+        }
     }
     preset.params = overrides;
     Ok(base)
@@ -48,7 +66,7 @@ fn validate_controls(params: &[(String, ParamValue)]) -> Result<(), String> {
         if !oc_dsl::parser::is_parameter_key(key) || !seen.insert(key.as_str()) {
             return Err(format!("Invalid or duplicate OpenSynth parameter '{key}'"));
         }
-        validate_synth_value(key, value)?;
+        validate_synth_value_in_context(key, value, params)?;
         if oc_synth::synth::is_array_param(key)
             && !matches!(value, ParamValue::Array(values) if !values.is_empty()
                 && values.len() <= LFO_SHAPE_POINTS
@@ -78,85 +96,37 @@ fn materialize_module(module: &mut SynthFx) {
     module.params = settings.params;
 }
 
-fn validate_rack(params: &[(String, ParamValue)], rack: &[SynthFx]) -> Result<Vec<usize>, String> {
-    let mut slots = BTreeMap::<usize, Vec<(&str, &ParamValue)>>::new();
-    for (key, value) in params {
-        let Some(suffix) = key.strip_prefix("fx.").filter(|suffix| *suffix != "count") else {
-            continue;
-        };
-        let (slot, field) = suffix
-            .split_once('.')
-            .and_then(|(slot, field)| Some((slot.parse::<usize>().ok()?, field)))
-            .ok_or_else(|| format!("Invalid OpenSynth FX parameter '{key}'"))?;
-        slots.entry(slot).or_default().push((field, value));
-    }
-    if slots.len() != rack.len() {
-        return Err("An OpenSynth FX slot has settings without an active module type".into());
-    }
-    let source_slots = slots.keys().copied().collect();
-    for ((slot, controls), module) in slots.into_iter().zip(rack) {
-        let matches_type = |value: &ParamValue| match value {
-            ParamValue::Number(index) if index.fract() == 0.0 => SynthFxType::from_index(*index),
-            ParamValue::String(label) => SynthFxType::from_label(label).or_else(|| {
-                label
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|index| index.fract() == 0.0)
-                    .and_then(SynthFxType::from_index)
-            }),
-            _ => None,
-        };
-        if !controls
-            .iter()
-            .any(|(field, value)| *field == "type" && matches_type(value) == Some(module.fx_type))
-        {
-            return Err(format!("Invalid OpenSynth FX type in slot {slot}"));
-        }
-        let schema = &synth::synth_catalog().fx_types[module.fx_type.index()];
-        for (field, value) in controls {
-            let valid = match (field, value) {
-                ("type", _) => matches_type(value) == Some(module.fx_type),
-                ("enabled", ParamValue::Bool(_)) => true,
-                ("enabled", ParamValue::Number(value)) => *value == 0.0 || *value == 1.0,
-                _ => match schema
-                    .params
-                    .iter()
-                    .find(|parameter| parameter.key == field)
-                {
-                    Some(parameter) => physical_number(value, parameter.unit, parameter.kind)
-                        .is_some_and(|number| {
-                            (parameter.min..=parameter.max).contains(&number)
-                                && (parameter.kind != SynthValueKind::Enum
-                                    || parameter
-                                        .options
-                                        .iter()
-                                        .any(|option| option.id as f64 == number))
-                        }),
-                    None => {
-                        (value.as_f64().is_some_and(f64::is_finite)
-                            || matches!(value, ParamValue::Bool(_)))
-                            && module
-                                .fx_type
-                                .default_params()
-                                .iter()
-                                .any(|(name, _)| *name == field)
-                    }
-                },
+/// Verify that every authored `fx.<slot>.<field>` override targeting an active
+/// resolved slot conforms to that slot's concrete schema.
+fn validate_resolved_rack_overrides(
+    overrides: &[(String, ParamValue)],
+    rack: &ResolvedFxRack,
+) -> Result<(), String> {
+    for slot in &rack.slots {
+        let schema = &synth::synth_catalog().fx_types[slot.module.fx_type.index()];
+        for (key, value) in overrides {
+            let Some((key_slot, field)) = synth::parse_fx_key(key) else {
+                continue;
             };
-            if !valid {
-                return Err(format!(
-                    "Invalid OpenSynth FX parameter 'fx.{slot}.{field}'"
-                ));
+            if key_slot != slot.source_slot || matches!(field, "type" | "enabled") {
+                continue;
             }
+            validate_fx_param(schema, field, value)
+                .map_err(|_| format!("Invalid OpenSynth FX parameter '{key}'"))?;
         }
     }
-    Ok(source_slots)
+    Ok(())
 }
 
-fn write_rack(params: &mut Vec<(String, ParamValue)>, rack: &[SynthFx], source_slots: &[usize]) {
-    let mut captured = vec![("fx.count".into(), ParamValue::Number(rack.len() as f64))];
-    for (index, (module, source_slot)) in rack.iter().zip(source_slots).enumerate() {
+fn write_rack(params: &mut Vec<(String, ParamValue)>, rack: &ResolvedFxRack) {
+    let mut captured = vec![(
+        "fx.count".into(),
+        ParamValue::Number(rack.slots.len() as f64),
+    )];
+    for (index, resolved_slot) in rack.slots.iter().enumerate() {
         let slot = index + 1;
+        let module = &resolved_slot.module;
+        let source_slot = resolved_slot.source_slot;
         captured.extend([
             (
                 format!("fx.{slot}.type"),
@@ -168,10 +138,13 @@ fn write_rack(params: &mut Vec<(String, ParamValue)>, rack: &[SynthFx], source_s
             ),
         ]);
         for (name, value) in &module.params {
-            let source_key = format!("fx.{source_slot}.{name}");
             let written_value = params
                 .iter()
-                .find(|(key, written)| key == &source_key && written.as_f64() == Some(*value))
+                .rev()
+                .find(|(key, written)| {
+                    synth::parse_fx_key(key) == Some((source_slot, name.as_str()))
+                        && written.as_f64() == Some(*value)
+                })
                 .map_or(ParamValue::Number(*value), |(_, written)| written.clone());
             captured.push((format!("fx.{slot}.{name}"), written_value));
         }

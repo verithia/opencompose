@@ -70,3 +70,38 @@ fn hyperd_does_not_allocate_while_playing() {
 fn convolution_does_not_allocate_while_playing() {
     assert_renders_without_allocations(SynthFxType::Conv, 44_100);
 }
+
+#[test]
+fn independent_voice_sends_render_without_heap_operations() {
+    use oc_synth::synth::{
+        ModDestination, ModRoute, ModSource, SourceFilterRoute, VoiceFxRouting, VoiceSendTarget,
+    };
+    let mut rack = SynthFx::new(SynthFxType::ParallelRack);
+    rack.set_param("gain2", 1.0);
+    rack.set_param("gain3", 1.0);
+    let mut routing = VoiceFxRouting::default();
+    routing.sources[0].sends = [0.7, 0.3];
+    let mut patch = SynthPatch {
+        source_filter_routes: Some([SourceFilterRoute::default(); 5]),
+        voice_fx_routing: Some(routing),
+        fx: vec![rack],
+        mod_routes: vec![ModRoute {
+            source: ModSource::Macro1,
+            destination: ModDestination::VoiceSend(VoiceSendTarget::from_indices(0, 0).unwrap()),
+            amount: 0.4,
+            ..ModRoute::default()
+        }],
+        ..SynthPatch::default()
+    };
+    patch.macros[0] = 0.5;
+    let mut synth = OpenSynth::new(patch);
+    synth.prepare_live_parameters(48_000);
+    let mut output = [0.0; 2048];
+    let operations = oc_test_support::operations(|| {
+        synth.note_on(0, 60, 100);
+        synth.render_interleaved(&mut output, 48_000);
+        synth.reset();
+    });
+    assert_eq!(operations, 0);
+    assert!(output.iter().any(|sample| sample.abs() > 0.01));
+}

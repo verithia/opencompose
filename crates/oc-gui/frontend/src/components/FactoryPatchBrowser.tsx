@@ -151,6 +151,7 @@ export function FactoryPatchBrowser(props: {
   let element: HTMLDivElement | undefined;
   let searchInput: HTMLInputElement | undefined;
   let disposed = false;
+  const locallyToggled = new Set<string>();
 
   const isFavorite = (patch: FactoryPatchInfo) =>
     favorites()[patchKey(patch)] ?? patch.favorite ?? false;
@@ -232,6 +233,7 @@ export function FactoryPatchBrowser(props: {
     event.stopPropagation();
     const key = patchKey(patch);
     const next = !isFavorite(patch);
+    locallyToggled.add(key);
     setFavorites((current) => ({ ...current, [key]: next }));
     void setPatchFavorite(patch.name, patch.tier === "user" ? "user" : "factory", next)
       .catch((error) => {
@@ -240,7 +242,7 @@ export function FactoryPatchBrowser(props: {
       });
   };
 
-  /** Read the preference store and the library listing once per open. */
+  /** Read the preference store (and library listing only when callers omitted usage). */
   const loadUsage = async () => {
     const nextFavorites: Record<string, boolean> = {};
     const nextLastUsed: Record<string, number | null> = {};
@@ -253,18 +255,29 @@ export function FactoryPatchBrowser(props: {
     } catch (error) {
       log.warn("synth", `Preset preferences unavailable: ${String(error)}`);
     }
-    try {
-      const listing = await listLibraryPatches();
-      for (const patch of listing?.patches ?? []) {
-        const key = `library:${patch.name}`;
-        nextFavorites[key] = patch.favorite ?? false;
-        nextLastUsed[key] = patch.last_used_at ?? null;
+    const needsLibraryUsage = props.patches.some(
+      (patch) => patch.tier === "user" && patch.favorite === undefined,
+    );
+    if (needsLibraryUsage) {
+      try {
+        const listing = await listLibraryPatches();
+        for (const patch of listing?.patches ?? []) {
+          const key = `library:${patch.name}`;
+          nextFavorites[key] = patch.favorite ?? false;
+          nextLastUsed[key] = patch.last_used_at ?? null;
+        }
+      } catch (error) {
+        log.warn("synth", `Library usage unavailable: ${String(error)}`);
       }
-    } catch (error) {
-      log.warn("synth", `Library usage unavailable: ${String(error)}`);
     }
     if (disposed) return;
-    setFavorites(nextFavorites);
+    setFavorites((current) => {
+      const merged = { ...nextFavorites };
+      for (const key of locallyToggled) {
+        if (key in current) merged[key] = current[key];
+      }
+      return merged;
+    });
     setLastUsed(nextLastUsed);
   };
 

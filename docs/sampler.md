@@ -8,9 +8,12 @@ directly, and imported sample and multisample oscillator layers in
 
 - WAV (8-, 16-, 24- and 32-bit PCM, and 32-bit float).
 - FLAC.
-- The decoder is chosen by the file extension (`.wav`, `.wave`, `.flac`). A
-  file with another extension is read as FLAC if it starts with `fLaC`, and as
-  WAV otherwise.
+- AIFF and AIFF-C PCM with interleaved, unblocked samples. AIFF-C can also
+  carry floating-point PCM. Files with nonzero audio block or offset fields
+  are unsupported.
+- The decoder recognizes `.wav`, `.wave`, `.flac`, `.aif`, `.aiff`, and
+  `.aifc` extensions. For other extensions, FLAC and AIFF headers identify
+  their formats. Remaining files are read as WAV.
 - A file with more than two channels keeps its first two.
 - One decoded sample may hold at most 64 Mi sample values, and an SFZ file may
   be at most 4 MiB.

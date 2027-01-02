@@ -7,11 +7,15 @@ use crate::render_memory::PcmBudget;
 use oc_synth::sampler::{DurationCapture, SampleDuration, SamplePool, sample_duration_for_capture};
 use oc_synth::synth::{
     PROJECT_ASSET_KEYS, SynthPatch, apply_project_patch_params, document::LoadedPatchState,
-    load_project_patch_assets, load_project_patch_assets_with_evidence, project_patch_asset_paths,
+    fx::MAX_SYNTH_FX, load_project_patch_assets, load_project_patch_assets_with_evidence,
+    project_patch_assets,
 };
 use std::sync::Arc;
 
-type AssetPaths = [Option<String>; PROJECT_ASSET_KEYS.len()];
+type AssetPaths = (
+    [Option<String>; PROJECT_ASSET_KEYS.len()],
+    [Option<String>; MAX_SYNTH_FX],
+);
 
 /// Resolved asset layers belong to the render request. Timing and the source
 /// jobs use the same snapshot; each lane applies its own parameter overrides.
@@ -51,8 +55,8 @@ impl SynthAssets {
         if let Some(key) = key {
             let samples = self
                 .samples
-                .checked_add(base.embedded_wavetable_samples())
-                .ok_or("Synth wavetable storage length overflow")?;
+                .checked_add(base.embedded_asset_samples())
+                .ok_or("Synth embedded asset storage length overflow")?;
             charge_synth_tables(&mut PcmBudget::default(), samples)?;
             self.samples = samples;
             self.bases.insert(
@@ -72,8 +76,9 @@ impl SynthAssets {
 }
 
 fn asset_paths(params: &[(String, ParamValue)]) -> Option<AssetPaths> {
-    let mut paths = std::array::from_fn(|_| None);
-    for (slot, value) in paths.iter_mut().zip(project_patch_asset_paths(params)) {
+    let assets = project_patch_assets(params);
+    let mut fixed = std::array::from_fn(|_| None);
+    for (slot, value) in fixed.iter_mut().zip(assets.fixed) {
         if let Some(value) = value {
             let ParamValue::String(path) = value else {
                 return None;
@@ -81,7 +86,17 @@ fn asset_paths(params: &[(String, ParamValue)]) -> Option<AssetPaths> {
             *slot = Some(path.clone());
         }
     }
-    paths.iter().any(Option::is_some).then_some(paths)
+    let mut fx_ir = std::array::from_fn(|_| None);
+    for (slot, value) in fx_ir.iter_mut().zip(assets.fx_ir_files) {
+        if let Some(value) = value {
+            let ParamValue::String(path) = value else {
+                return None;
+            };
+            *slot = Some(path.clone());
+        }
+    }
+    (fixed.iter().any(Option::is_some) || fx_ir.iter().any(Option::is_some))
+        .then_some((fixed, fx_ir))
 }
 
 fn charge_synth_tables(memory: &mut PcmBudget, samples: usize) -> Result<(), String> {
@@ -99,19 +114,21 @@ fn synth_tail(
     prove_state: bool,
 ) -> Result<u32, String> {
     let params = crate::preset::builtin_track_params_untrimmed(project, Some(preset), track);
+    let patch_assets = project_patch_assets(&params);
+    let (native, foreign) = (patch_assets.fixed[0], patch_assets.fixed[1]);
+    let has_matrix_layer =
+        native.is_some() || foreign.is_some() || SynthPatch::params_target_amp_release(&params);
     let timing_params: Vec<_> = params
         .iter()
         .filter(|(key, _)| {
             matches!(key.as_str(), "amp.release" | "release" | "amp.damping")
                 || key.starts_with("fx.")
+                || key.starts_with("fxmod.")
+                || (has_matrix_layer && key.starts_with("mod."))
         })
         .cloned()
         .collect();
-    if timing_params.is_empty()
-        && project_patch_asset_paths(&params)
-            .iter()
-            .all(Option::is_none)
-    {
+    if timing_params.is_empty() && !patch_assets.any() {
         // The unmodified amplitude release fits inside the standard source margin.
         return Ok(0);
     }
@@ -124,9 +141,7 @@ fn synth_tail(
             )
         })?;
     let drain = patch.fx_drain_samples(sample_rate) as u64;
-    // Low-key damping can lengthen the released voice to twice its base time.
-    let release_scale = if patch.amp_damping > 0.0 { 2.0 } else { 1.0 };
-    let release = (patch.release * release_scale * f64::from(sample_rate)).ceil() as u64;
+    let release = (patch.max_damped_amp_release_seconds() * f64::from(sample_rate)).ceil() as u64;
     Ok(drain.saturating_add(release).min(u64::from(u32::MAX)) as u32)
 }
 
@@ -467,7 +482,7 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(wet, 57_600 + 3_000 + 240);
+        assert_eq!(wet, 57_600 + 240);
         std::fs::remove_file(path).unwrap();
         let dry = synth_tail(
             &mut assets,
@@ -481,6 +496,36 @@ mod tests {
         .unwrap();
         assert_eq!(dry, 240);
         assert_eq!(assets.bases.len(), 1);
+    }
+
+    #[test]
+    fn synth_horizon_keeps_reverb_size_route_in_timing_params() {
+        let project = oc_dsl::parse(r#"@project
+@preset p | source: builtin, plugin: "builtin.open_synth"
+  params: {fx.1.type: "reverb", fx.1.size: 0.25, fx.1.mix: 1}
+@track short | preset: p, instrument: synth/virtual_analog
+@track routed | preset: p, instrument: synth/virtual_analog
+  engine_params: {fxmod.1.source: 3, fxmod.1.fx_index: 0, fxmod.1.parameter: 27, fxmod.1.amount: 0.5}
+@track maximum | preset: p, instrument: synth/virtual_analog
+  engine_params: {fx.1.size: 1}
+"#).unwrap();
+        let mut assets = SynthAssets::default();
+        let mut tail = |index| {
+            synth_tail(
+                &mut assets,
+                &project,
+                &project.tracks[index],
+                &project.presets[0],
+                48_000,
+                None,
+                false,
+            )
+            .unwrap()
+        };
+        let short = tail(0);
+        let routed = tail(1);
+        assert!(routed > short);
+        assert_eq!(routed, tail(2));
     }
 
     #[test]
