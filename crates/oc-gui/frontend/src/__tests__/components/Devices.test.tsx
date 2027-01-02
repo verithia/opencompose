@@ -765,14 +765,14 @@ describe("DevicePanel", () => {
     fireEvent.change(band, { target: { value: "3" } });
     await vi.waitFor(() => {
       expect(setParamCalls()).toEqual(expect.arrayContaining([
-        expect.objectContaining({ paramName: "band7_slope", paramValue: "48_db/oct" }),
+        expect.objectContaining({ paramName: "band7_slope", paramValue: "48_db_oct" }),
       ]));
     });
     const dedicated = container.querySelector('[data-band-slope="high_cut"]') as HTMLSelectElement;
     fireEvent.change(dedicated, { target: { value: "2" } });
     await vi.waitFor(() => {
       expect(setParamCalls()).toEqual(expect.arrayContaining([
-        expect.objectContaining({ paramName: "high_cut_slope", paramValue: "36_db/oct" }),
+        expect.objectContaining({ paramName: "high_cut_slope", paramValue: "36_db_oct" }),
       ]));
     });
   });

@@ -200,3 +200,38 @@ it("offers a non-summing vocoder key and writes a whole band count", async () =>
   expect(device.ports).toEqual(expect.arrayContaining([expect.objectContaining({ id: "key", sums: false })]));
   expect(toParamString(device.params.find((entry) => entry.id === "bands")!, 31.6)).toBe("32");
 });
+
+it("resolves StereoWidth, Plosive, static_only flags, and Exciter wet-only description cleanly", async () => {
+  const { effectDeviceId } = await import("../../devices/effectIds");
+  const { deviceDescription } = await import("../../devices/labels");
+  expect(effectDeviceId("StereoWidth")).toBe("stereo-width");
+  expect(effectDeviceId("Plosive")).toBe("plosive");
+
+  const stereoWidth = FALLBACK_DEVICES.find((entry) => entry.id === "stereo-width")!;
+  const plosive = FALLBACK_DEVICES.find((entry) => entry.id === "plosive")!;
+  const exciter = FALLBACK_DEVICES.find((entry) => entry.id === "exciter")!;
+  expect(deviceDescription(stereoWidth)).not.toBe("");
+  expect(deviceDescription(plosive)).not.toBe("");
+  expect(deviceDescription(exciter).toLowerCase()).toContain("wet-only");
+
+  invokeMock.mockImplementation(async (cmd: string) => {
+    if (cmd === "devices_catalog") {
+      return {
+        version: 2,
+        devices: [
+          {
+            id: "limiter",
+            name: "Limiter",
+            category: "dynamics",
+            params: [
+              { id: "oversampling", name: "Oversampling", unit: "none", min: 0, max: 2, default: 0, kind: "enum", options: ["4x", "8x", "16x"], static_only: true },
+            ],
+          },
+        ],
+      };
+    }
+    return {};
+  });
+  const loaded = await loadDevicesCatalog();
+  expect(loaded[0].params[0].static_only).toBe(true);
+});

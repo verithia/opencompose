@@ -11,7 +11,10 @@ use oc_engine::dsp::try_create_effect;
 use oc_engine::render_cache::RenderCache;
 use serde_json::{Value, json};
 
-use crate::device_presets::{PresetEntry, apply_with, factory, list_value, save};
+use crate::device_presets::{
+    PresetApplyOptions, PresetEntry, apply_with, apply_with_options, factory, list_mixer_request,
+    list_value, save,
+};
 use crate::state::{AppStateInner, UndoScope};
 
 use super::support::{TempDir, make_track, test_state};
@@ -137,7 +140,11 @@ fn listing_answers_factory_and_user_rows_with_source_and_shadow_flags() {
 
     let listing = list_value(&path, None).expect("the library lists");
     let rows = listing["presets"].as_array().expect("a list of rows");
-    assert_eq!(rows.len(), 26, "24 factory rows plus two user rows");
+    assert_eq!(
+        rows.len(),
+        70,
+        "68 unshadowed factory rows plus two user rows"
+    );
     assert_eq!(listing["warnings"], json!([]));
 
     let shadow = rows
@@ -187,6 +194,15 @@ fn lane(device: &str) -> &'static str {
         "de-esser" => "de_esser",
         "multiband" => "multiband",
         "reverb-fdn" => "reverb_fdn",
+        "reverb" => "reverb",
+        "delay" => "delay",
+        "chorus" => "chorus",
+        "flanger" => "flanger",
+        "phaser" => "phaser",
+        "doubler" => "doubler",
+        "distortion" => "distortion",
+        "saturator" => "saturator",
+        "exciter" => "exciter",
         "limiter" => "limiter",
         other => panic!("the bank uses an unknown device: {other}"),
     }
@@ -203,6 +219,15 @@ fn seed(device: &str) -> &'static str {
         "de-esser" => "range=6dB",
         "multiband" => "band1_ratio=2:1",
         "reverb-fdn" => "mix=0",
+        "reverb" => "mix=0%",
+        "delay" => "mix=0%",
+        "chorus" => "mix=0%",
+        "flanger" => "mix=0%",
+        "phaser" => "mix=0%",
+        "doubler" => "mix=0%",
+        "distortion" => "mix=0%",
+        "saturator" => "mix=0%",
+        "exciter" => "amount=50%",
         "limiter" => "ceiling=-1dB",
         other => panic!("the bank uses an unknown device: {other}"),
     }
@@ -282,9 +307,9 @@ fn params_of(effect: &ast::Effect) -> BTreeMap<&str, f64> {
 }
 
 #[test]
-fn the_factory_bank_lists_twenty_five_unique_factory_ids() {
+fn the_factory_bank_lists_sixty_nine_unique_factory_ids() {
     let presets = factory().expect("the shipped bank parses and validates");
-    assert_eq!(presets.len(), 25, "the bank carries 25 presets");
+    assert_eq!(presets.len(), 69, "the bank carries 69 presets");
 
     let mut ids = HashSet::new();
     for preset in &presets {
@@ -335,7 +360,7 @@ fn every_factory_preset_applies_to_its_device_and_renders() {
 
     assert!(
         peak(&render(&inner.project)) > 0.0,
-        "the project carrying all 25 presets must produce audio"
+        "the project carrying all 69 presets must produce audio"
     );
 }
 
@@ -607,4 +632,139 @@ fn a_reverb_preset_pinning_every_control_renders() {
     assert!((instance.get_param("modulation").unwrap() - 20.0).abs() < 1e-9);
     assert!((instance.get_param("early_late").unwrap() - 60.0).abs() < 1e-9);
     assert!(peak(&render(&inner.project)) > 0.0);
+}
+
+#[test]
+fn mix_lock_preserves_return_bus_wet_balance_and_undoes_atomically() {
+    let mut inner = single_track("reverb-fdn", "mix=100, predelay=25, space=50");
+    let dir = TempDir::new("mix-lock");
+    let path = dir.path().join("device-presets.json");
+
+    // Applying a 18%-mix insert preset with lock_mix=true must keep mix=100
+    // so a return bus leaks zero dry signal at frame 0.
+    apply_with_options(
+        &mut inner,
+        &path,
+        "factory.reverb-fdn.small-wood-room",
+        "track:0",
+        0,
+        "reverb-fdn",
+        PresetApplyOptions { lock_mix: true },
+    )
+    .expect("locked preset applies");
+
+    let effect = &inner.project.tracks[0].effects[0];
+    let mut instance =
+        try_create_effect(&effect.effect_type, &effect.params, 48_000).expect("builds");
+    assert_eq!(instance.get_param("mix"), Some(100.0));
+    assert_eq!(instance.get_param("space"), Some(30.0));
+    let mut impulse = [0.0f32; 16];
+    impulse[0] = 1.0;
+    impulse[1] = 1.0;
+    instance.process(&mut impulse, 48_000);
+    assert_eq!(
+        impulse[0], 0.0,
+        "100% wet locked return must leak zero dry signal at frame 0"
+    );
+
+    // One undo restores the exact pre-apply state (space=50, predelay=25, mix=100).
+    assert_eq!(inner.undo.undo_entries().len(), 1);
+    inner.undo.undo(&mut inner.project).expect("undo");
+    let restored = &inner.project.tracks[0].effects[0];
+    let restored_dsp =
+        try_create_effect(&restored.effect_type, &restored.params, 48_000).expect("rebuilds");
+    assert_eq!(restored_dsp.get_param("mix"), Some(100.0));
+    assert_eq!(restored_dsp.get_param("space"), Some(50.0));
+    assert_eq!(restored_dsp.get_param("predelay"), Some(25.0));
+
+    // Unlocked apply overwrites mix to the preset's 18%.
+    apply_with_options(
+        &mut inner,
+        &path,
+        "factory.reverb-fdn.small-wood-room",
+        "track:0",
+        0,
+        "reverb-fdn",
+        PresetApplyOptions { lock_mix: false },
+    )
+    .expect("unlocked preset applies");
+    let unlocked = &inner.project.tracks[0].effects[0];
+    let unlocked_dsp =
+        try_create_effect(&unlocked.effect_type, &unlocked.params, 48_000).expect("builds");
+    assert_eq!(unlocked_dsp.get_param("mix"), Some(18.0));
+}
+
+#[test]
+fn apply_refuses_when_actual_slot_device_differs_from_preset_device() {
+    // Track 0 holds an EQ insert, not a reverb-fdn insert.
+    let mut inner = inner_with_eq();
+    let dir = TempDir::new("slot-mismatch");
+    let path = dir.path().join("device-presets.json");
+
+    let error = apply_with(
+        &mut inner,
+        &path,
+        "factory.reverb-fdn.small-wood-room",
+        "track:0",
+        0,
+        "reverb-fdn",
+    )
+    .expect_err("slot holds EQ, so reverb-fdn preset must be refused");
+    assert!(error.contains("cannot take"), "{error}");
+    assert!(inner.undo.undo_entries().is_empty());
+    assert!(inner.project.tracks[0].effects[0].params.is_empty());
+}
+
+#[test]
+fn normal_reverb_fdn_edits_clear_conflicting_axis_aliases() {
+    let mut inner = single_track("reverb-fdn", "decay=2000, mix=30");
+    crate::commands::set_effect_param_inner(&mut inner, "track:0", 0, "space", "30")
+        .expect("set space");
+    let effect = &inner.project.tracks[0].effects[0];
+    assert!(effect.params.iter().any(|(k, _)| k == "space"));
+    assert!(
+        !effect.params.iter().any(|(k, _)| k == "decay"),
+        "setting space must drop stale decay alias: {:?}",
+        effect.params
+    );
+}
+
+#[test]
+fn mixer_preset_discovery_supports_search_tags_paging_and_id_lookup() {
+    let dir = TempDir::new("discovery");
+    let path = dir.path().join("device-presets.json");
+    let req = crate::agent_tools::device::DevicePresetsListArgs {
+        device: None,
+        id: None,
+        query: Some("plate".into()),
+        tag: Some("vocal".into()),
+        source: Some("factory".into()),
+        offset: Some(0),
+        limit: Some(5),
+    };
+    let page = list_mixer_request(&path, &req).expect("filtered listing");
+    let rows = page["presets"].as_array().expect("rows");
+    assert!(!rows.is_empty());
+    assert!(rows.len() <= 5);
+    assert!(rows.iter().all(|row| {
+        row.get("params").is_none()
+            && row.get("param_count").and_then(Value::as_u64).unwrap_or(0) > 0
+    }));
+
+    let first_id = rows[0]["id"].as_str().unwrap().to_string();
+    let detail = list_mixer_request(
+        &path,
+        &crate::agent_tools::device::DevicePresetsListArgs {
+            device: None,
+            id: Some(first_id.clone()),
+            query: None,
+            tag: None,
+            source: None,
+            offset: None,
+            limit: None,
+        },
+    )
+    .expect("id lookup");
+    assert_eq!(detail["preset"]["id"], first_id);
+    assert!(detail["preset"]["params"].is_object());
 }

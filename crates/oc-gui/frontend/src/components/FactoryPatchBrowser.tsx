@@ -134,17 +134,17 @@ export function FactoryPatchBrowser(props: {
   ab?: () => AbSnapshot | null;
   abBusy?: () => boolean;
   abError?: () => string | null;
-  onCompare?: (name: string) => void;
+  onCompare?: (name: string, patch?: FactoryPatchInfo) => void;
   onSwitchAb?: () => void;
-  onLoad: (name: string) => void;
-  onAudition?: (name: string) => void;
+  onLoad: (name: string, patch?: FactoryPatchInfo) => void;
+  onAudition?: (name: string, patch?: FactoryPatchInfo) => void;
   onStopAudition?: () => void;
   onClose: () => void;
 }) {
   const id = `factory-patch-${++nextId}`;
   const [query, setQuery] = createSignal("");
   const [active, setActive] = createSignal(0);
-  const [candidate, setCandidate] = createSignal<string | null>(null);
+  const [candidate, setCandidate] = createSignal<FactoryPatchInfo | null>(null);
   const [position, setPosition] = createSignal<{ x: number; y: number } | null>(null);
   const [favorites, setFavorites] = createSignal<Record<string, boolean>>({});
   const [lastUsed, setLastUsed] = createSignal<Record<string, number | null>>({});
@@ -184,7 +184,8 @@ export function FactoryPatchBrowser(props: {
   const aName = () => props.abA ?? props.current;
   const pair = () => {
     const snapshot = props.ab?.();
-    return snapshot && snapshot.b_label === candidate() ? snapshot : null;
+    const cand = candidate();
+    return snapshot && cand && snapshot.b_label === cand.name ? snapshot : null;
   };
   const compareBusy = () => Boolean(props.abBusy?.());
   const compareError = () => props.abError?.() ?? null;
@@ -220,12 +221,12 @@ export function FactoryPatchBrowser(props: {
   };
   const switchLabel = () => i18n.t("synth.patchAbSwitch", { side: sideName(pair()?.active ?? null) });
 
-  const toggleAudition = (event: MouseEvent, name: string) => {
+  const toggleAudition = (event: MouseEvent, patch: FactoryPatchInfo) => {
     event.preventDefault();
     event.stopPropagation();
     if (props.loading?.()) return;
-    setCandidate(name);
-    props.onAudition?.(name);
+    setCandidate(patch);
+    props.onAudition?.(patch.name, patch);
   };
 
   const toggleFavorite = (event: MouseEvent, patch: FactoryPatchInfo) => {
@@ -324,7 +325,7 @@ export function FactoryPatchBrowser(props: {
       event.preventDefault();
       event.stopPropagation();
       const patch = rows()[active()];
-      if (patch) props.onLoad(patch.name);
+      if (patch) props.onLoad(patch.name, patch);
     }
   };
 
@@ -427,7 +428,7 @@ export function FactoryPatchBrowser(props: {
                         onMouseDown={(event) => event.preventDefault()}
                         onMouseEnter={() => setActive(index())}
                         onClick={() => setActive(index())}
-                        onDblClick={() => props.onLoad(patch.name)}
+                        onDblClick={() => props.onLoad(patch.name, patch)}
                       >
                         <span class="factory-patch-text">
                           <span class="factory-patch-name">{patch.name}</span>
@@ -486,7 +487,7 @@ export function FactoryPatchBrowser(props: {
                           disabled={props.loading?.() ?? false}
                           onMouseDown={(event) => event.stopPropagation()}
                           onDblClick={(event) => event.stopPropagation()}
-                          onClick={(event) => toggleAudition(event, patch.name)}
+                          onClick={(event) => toggleAudition(event, patch)}
                         >
                           <span aria-hidden="true">{preparing(patch.name) ? "…" : sounding(patch.name) && !props.auditionPaused?.() ? "Ⅱ" : "▶"}</span>
                         </button>
@@ -520,24 +521,24 @@ export function FactoryPatchBrowser(props: {
               classList={{ active: pair()?.active === "b" }}
               aria-hidden="true"
             >B</span>
-            <span class="factory-patch-compare-name" title={candidate() ?? undefined}>
-              {candidate() ?? "—"}
+            <span class="factory-patch-compare-name" title={candidate()?.name ?? undefined}>
+              {candidate()?.name ?? "—"}
             </span>
           </div>
           <button
             type="button"
             class="factory-patch-compare-action"
-            aria-label={i18n.t("synth.patchCompareLabel", { a: aName(), b: candidate() ?? "" })}
-            title={i18n.t("synth.patchCompareLabel", { a: aName(), b: candidate() ?? "" })}
+            aria-label={i18n.t("synth.patchCompareLabel", { a: aName(), b: candidate()?.name ?? "" })}
+            title={i18n.t("synth.patchCompareLabel", { a: aName(), b: candidate()?.name ?? "" })}
             disabled={!candidate() || compareBusy() || (props.loading?.() ?? false)}
             aria-busy={compareBusy()}
-            {...useTooltip(() => i18n.t("synth.patchCompareLabel", { a: aName(), b: candidate() ?? "" }))}
+            {...useTooltip(() => i18n.t("synth.patchCompareLabel", { a: aName(), b: candidate()?.name ?? "" }))}
             onMouseDown={(event) => event.stopPropagation()}
             onClick={(event) => {
               event.preventDefault();
               event.stopPropagation();
-              const name = candidate();
-              if (name && !compareBusy()) props.onCompare?.(name);
+              const cand = candidate();
+              if (cand && !compareBusy()) props.onCompare?.(cand.name, cand);
             }}
           >
             A/B

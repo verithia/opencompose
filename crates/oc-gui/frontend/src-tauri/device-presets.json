@@ -6,6 +6,7 @@
       "device": "eq",
       "name": "Forward Voice",
       "category": "eq",
+      "tags": ["vocal", "presence", "bright"],
       "intent": "Lifts the 3.2 kHz presence band of a lead voice and trims 130 Hz to keep the level.",
       "params": {
         "low_freq": 130,
@@ -22,6 +23,7 @@
       "device": "eq",
       "name": "Unbox the Kit",
       "category": "eq",
+      "tags": ["drums", "clean", "scoop"],
       "intent": "Cuts the 300-600 Hz cardboard from a kit and restores beater body and cymbal shimmer.",
       "params": {
         "low_freq": 90,
@@ -38,6 +40,7 @@
       "device": "dynamic-eq",
       "name": "Boom Holder",
       "category": "eq",
+      "tags": ["drums", "low-end", "control"],
       "intent": "Ducks a 240 Hz room mode on loud hits and leaves the rest of the kit alone.",
       "params": {
         "band1_enabled": true,
@@ -68,6 +71,7 @@
       "device": "dynamic-eq",
       "name": "Air Guard",
       "category": "eq",
+      "tags": ["bus", "master", "highs", "control"],
       "intent": "Ceilings high-frequency gain on loud material instead of ducking a fixed band.",
       "params": {
         "band1_enabled": true,
@@ -98,6 +102,7 @@
       "device": "dynamic-eq",
       "name": "Forward Voice",
       "category": "eq",
+      "tags": ["vocal", "presence", "dynamic"],
       "intent": "Lifts a lead voice at 3.2 kHz and gives that lift back on loud phrases, with 130 Hz trimmed to hold the level.",
       "params": {
         "band1_enabled": true,
@@ -140,6 +145,7 @@
       "device": "compression",
       "name": "Lead Tamer",
       "category": "dynamics",
+      "tags": ["vocal", "lead", "control"],
       "intent": "Compresses lead peaks with an HF-weighted detector so the de-esser has less to do.",
       "params": {
         "threshold": -21.7,
@@ -169,6 +175,7 @@
       "device": "compression",
       "name": "Bus Glue, Light",
       "category": "dynamics",
+      "tags": ["bus", "master", "glue", "parallel"],
       "intent": "Glues a mix bus gently with a wide knee, a 6 dB ceiling and parallel mix.",
       "params": {
         "threshold": -16,
@@ -191,6 +198,7 @@
       "device": "fet",
       "name": "Kick Snap",
       "category": "dynamics",
+      "tags": ["drums", "kick", "punch"],
       "intent": "Adds beater click to a kick with a fast FET attack and a short release.",
       "params": {
         "drive": 7,
@@ -205,6 +213,7 @@
       "device": "opto",
       "name": "Level Ride",
       "category": "dynamics",
+      "tags": ["vocal", "smooth", "leveling"],
       "intent": "Holds optical gain reduction at 5 dB with a slow release so a vocal never breathes.",
       "params": {
         "peak_reduction": 5,
@@ -216,6 +225,7 @@
       "device": "de-esser",
       "name": "Split the Hiss",
       "category": "dynamics",
+      "tags": ["vocal", "sibilance", "transparent"],
       "intent": "Ducks only 6-11 kHz so sibilance drops and the vowel body survives.",
       "params": {
         "threshold": -30,
@@ -241,6 +251,7 @@
       "device": "de-esser",
       "name": "Whole-Mix Split",
       "category": "dynamics",
+      "tags": ["bus", "master", "sibilance"],
       "intent": "De-esses a whole mix with a threshold that follows the programme level.",
       "params": {
         "threshold": -28,
@@ -266,6 +277,7 @@
       "device": "de-esser",
       "name": "In-Band Narrow",
       "category": "dynamics",
+      "tags": ["vocal", "sibilance", "focused"],
       "intent": "De-esses a vocal like a narrow dynamic EQ with in-band detection and segment gating.",
       "params": {
         "threshold": -34,
@@ -291,6 +303,7 @@
       "device": "de-esser",
       "name": "Whisper Guard",
       "category": "dynamics",
+      "tags": ["vocal", "gentle", "highs"],
       "intent": "Ducks bright material by at most 3 dB with a slow release and a little lookahead.",
       "params": {
         "threshold": -24,
@@ -316,6 +329,7 @@
       "device": "multiband",
       "name": "Three-Zone Control",
       "category": "dynamics",
+      "tags": ["bus", "master", "control"],
       "intent": "Compresses three bands separately, fastest and hardest on the presence band.",
       "params": {
         "band_count": "3_bands",
@@ -358,6 +372,7 @@
       "device": "multiband",
       "name": "Low-End Grip",
       "category": "dynamics",
+      "tags": ["bass", "bus", "low-end"],
       "intent": "Compresses the low end under 120 Hz and leaves the rest nearly transparent.",
       "params": {
         "band_count": "2_bands",
@@ -392,6 +407,7 @@
       "device": "multiband",
       "name": "Presence Squeeze",
       "category": "dynamics",
+      "tags": ["master", "bus", "presence"],
       "intent": "Splits a mix into four bands and squeezes the presence band hardest.",
       "params": {
         "band_count": "4_bands",
@@ -441,6 +457,7 @@
       "device": "multiband",
       "name": "Expander Door",
       "category": "dynamics",
+      "tags": ["drums", "bus", "air", "transient"],
       "intent": "Expands above 3 kHz so a squashed mix gets cymbal and breath detail back.",
       "params": {
         "band_count": "2_bands",
@@ -474,6 +491,7 @@
       "device": "reverb-fdn",
       "name": "Small Wood Room",
       "category": "time",
+      "tags": ["room", "warm", "dark", "drums", "acoustic"],
       "intent": "A 910 ms furnished room with a darkened tail and a dipped bottom.",
       "params": {
         "space": 30,
@@ -521,6 +539,7 @@
       "device": "reverb-fdn",
       "name": "Plate for Snare",
       "category": "time",
+      "tags": ["plate", "drums", "snare", "bright"],
       "intent": "A dense 1.8 s plate with a predelay that stays clear of the snare transient.",
       "params": {
         "space": 44,
@@ -568,6 +587,7 @@
       "device": "reverb-fdn",
       "name": "Long Hall, Dark",
       "category": "time",
+      "tags": ["hall", "dark", "long", "pad", "strings"],
       "intent": "A 4.9 s hall that pushes the direct sound back and keeps the top dark.",
       "params": {
         "space": 74,
@@ -613,9 +633,10 @@
     {
       "id": "factory.reverb-fdn.tempo-slap",
       "device": "reverb-fdn",
-      "name": "Tempo Slap",
+      "name": "125 ms Slap",
       "category": "time",
-      "intent": "A 349 ms slap on the next sixteenth at 120 BPM, written in milliseconds.",
+      "tags": ["slap", "short", "vocal", "tight"],
+      "intent": "A tight 349 ms slap with a fixed 125 ms pre-delay (a sixteenth at 120 BPM).",
       "params": {
         "space": 11,
         "decay_rate": 80,
@@ -658,10 +679,886 @@
       }
     },
     {
+      "id": "factory.reverb-fdn.tight-vocal-booth",
+      "device": "reverb-fdn",
+      "name": "Tight Vocal Booth",
+      "category": "time",
+      "tags": ["room", "vocal", "tight", "short"],
+      "intent": "A short dry-adjacent room that adds studio depth to close vocals without washing consonants.",
+      "params": {
+        "space": 18,
+        "decay_rate": 85,
+        "brightness": 52,
+        "character": 12,
+        "distance": 18,
+        "predelay": 12,
+        "stereo_width": 70,
+        "mix": 12,
+        "decay_band1": -3,
+        "decay_band2": 0,
+        "decay_band3": 0,
+        "decay_band4": -1,
+        "decay_band5": -3,
+        "decay_band6": -6,
+        "post_eq1_freq": 140,
+        "post_eq1_gain": -4,
+        "post_eq1_q": 0.7,
+        "post_eq1_shape": "low_shelf"
+      }
+    },
+    {
+      "id": "factory.reverb-fdn.studio-live-room",
+      "device": "reverb-fdn",
+      "name": "Studio Live Room",
+      "category": "time",
+      "tags": ["room", "drums", "band", "natural"],
+      "intent": "A balanced medium live room that glues acoustic kits, guitars and horns into one floor.",
+      "params": {
+        "space": 38,
+        "decay_rate": 100,
+        "brightness": 56,
+        "character": 24,
+        "distance": 42,
+        "predelay": 10,
+        "stereo_width": 95,
+        "mix": 20,
+        "decay_band1": -1,
+        "decay_band2": 0,
+        "decay_band3": 0.5,
+        "decay_band4": 0,
+        "decay_band5": -2,
+        "decay_band6": -4,
+        "post_eq1_freq": 90,
+        "post_eq1_gain": -2,
+        "post_eq1_q": 0.7,
+        "post_eq1_shape": "low_shelf"
+      }
+    },
+    {
+      "id": "factory.reverb-fdn.bright-vocal-plate",
+      "device": "reverb-fdn",
+      "name": "Bright Vocal Plate",
+      "category": "time",
+      "tags": ["plate", "vocal", "bright", "wide"],
+      "intent": "A crisp stereo plate with 32 ms pre-delay and rolled-off lows so lead vocals stay clear.",
+      "params": {
+        "space": 52,
+        "decay_rate": 100,
+        "brightness": 74,
+        "character": 38,
+        "distance": 24,
+        "predelay": 32,
+        "stereo_width": 115,
+        "mix": 20,
+        "decay_band1": -4,
+        "decay_band2": 0,
+        "decay_band3": 1.5,
+        "decay_band4": 1,
+        "decay_band5": -1,
+        "decay_band6": -3,
+        "post_eq1_freq": 180,
+        "post_eq1_gain": -6,
+        "post_eq1_q": 0.7,
+        "post_eq1_shape": "low_shelf",
+        "post_eq5_freq": 9500,
+        "post_eq5_gain": 2,
+        "post_eq5_q": 0.7,
+        "post_eq5_shape": "high_shelf"
+      }
+    },
+    {
+      "id": "factory.reverb-fdn.warm-gold-plate",
+      "device": "reverb-fdn",
+      "name": "Warm Gold Plate",
+      "category": "time",
+      "tags": ["plate", "warm", "vocal", "synth"],
+      "intent": "A velvety mid-forward plate that wraps ballads and electric pianos without harsh sibilance.",
+      "params": {
+        "space": 58,
+        "decay_rate": 95,
+        "brightness": 46,
+        "character": 42,
+        "distance": 30,
+        "predelay": 24,
+        "stereo_width": 105,
+        "mix": 22,
+        "decay_band1": -2,
+        "decay_band2": 1,
+        "decay_band3": 0,
+        "decay_band4": -2,
+        "decay_band5": -5,
+        "decay_band6": -9,
+        "post_eq1_freq": 160,
+        "post_eq1_gain": -3.5,
+        "post_eq1_q": 0.7,
+        "post_eq1_shape": "low_shelf",
+        "post_eq5_freq": 6500,
+        "post_eq5_gain": -3,
+        "post_eq5_q": 0.7,
+        "post_eq5_shape": "high_shelf"
+      }
+    },
+    {
+      "id": "factory.reverb-fdn.drum-room-punch",
+      "device": "reverb-fdn",
+      "name": "Drum Room Punch",
+      "category": "time",
+      "tags": ["room", "drums", "punchy", "wide"],
+      "intent": "A high-energy drum room with tight early reflections and controlled sub decay.",
+      "params": {
+        "space": 34,
+        "decay_rate": 90,
+        "brightness": 62,
+        "character": 20,
+        "distance": 26,
+        "predelay": 6,
+        "stereo_width": 110,
+        "mix": 18,
+        "decay_band1": -4,
+        "decay_band2": 0,
+        "decay_band3": 1,
+        "decay_band4": 0,
+        "decay_band5": -2,
+        "decay_band6": -5,
+        "post_eq1_freq": 110,
+        "post_eq1_gain": -4,
+        "post_eq1_q": 0.7,
+        "post_eq1_shape": "low_shelf"
+      }
+    },
+    {
+      "id": "factory.reverb-fdn.chamber-strings",
+      "device": "reverb-fdn",
+      "name": "Chamber Strings",
+      "category": "time",
+      "tags": ["chamber", "strings", "orchestral", "smooth"],
+      "intent": "A smooth mid-sized echo chamber that blends bowed strings and brass without mud.",
+      "params": {
+        "space": 56,
+        "decay_rate": 100,
+        "brightness": 58,
+        "character": 32,
+        "distance": 52,
+        "predelay": 22,
+        "stereo_width": 92,
+        "mix": 24,
+        "decay_band1": -1,
+        "decay_band2": 0,
+        "decay_band3": 0.5,
+        "decay_band4": -0.5,
+        "decay_band5": -2,
+        "decay_band6": -4,
+        "post_eq1_freq": 130,
+        "post_eq1_gain": -2,
+        "post_eq1_q": 0.7,
+        "post_eq1_shape": "low_shelf"
+      }
+    },
+    {
+      "id": "factory.reverb-fdn.concert-hall-clear",
+      "device": "reverb-fdn",
+      "name": "Concert Hall, Clear",
+      "category": "time",
+      "tags": ["hall", "piano", "orchestral", "clear"],
+      "intent": "An open concert hall with natural air and 38 ms pre-delay for piano and acoustic ensembles.",
+      "params": {
+        "space": 68,
+        "decay_rate": 100,
+        "brightness": 64,
+        "character": 36,
+        "distance": 58,
+        "predelay": 38,
+        "stereo_width": 105,
+        "mix": 24,
+        "decay_band1": 0,
+        "decay_band2": 0,
+        "decay_band3": 0,
+        "decay_band4": -1,
+        "decay_band5": -2,
+        "decay_band6": -4
+      }
+    },
+    {
+      "id": "factory.reverb-fdn.cathedral-shimmer",
+      "device": "reverb-fdn",
+      "name": "Cathedral Shimmer",
+      "category": "time",
+      "tags": ["cathedral", "ambient", "pad", "long", "bright"],
+      "intent": "A vast modulated cathedral tail with bright upper sustain for pads and cinematic swells.",
+      "params": {
+        "space": 88,
+        "decay_rate": 125,
+        "brightness": 78,
+        "character": 72,
+        "distance": 74,
+        "predelay": 48,
+        "stereo_width": 120,
+        "mix": 28,
+        "decay_band1": -2,
+        "decay_band2": 0,
+        "decay_band3": 1,
+        "decay_band4": 2,
+        "decay_band5": 2,
+        "decay_band6": 0,
+        "post_eq1_freq": 150,
+        "post_eq1_gain": -4,
+        "post_eq1_q": 0.7,
+        "post_eq1_shape": "low_shelf"
+      }
+    },
+    {
+      "id": "factory.reverb-fdn.synth-bloom-send",
+      "device": "reverb-fdn",
+      "name": "Synth Bloom Send",
+      "category": "time",
+      "tags": ["send", "hall", "synth", "pad", "modulated", "wide"],
+      "intent": "A 100% wet modulated hall tailored for parallel synth and lead return buses.",
+      "params": {
+        "space": 72,
+        "decay_rate": 110,
+        "brightness": 66,
+        "character": 68,
+        "distance": 66,
+        "predelay": 42,
+        "stereo_width": 120,
+        "mix": 100,
+        "decay_band1": -3,
+        "decay_band2": 0,
+        "decay_band3": 0.5,
+        "decay_band4": 0,
+        "decay_band5": -1.5,
+        "decay_band6": -3,
+        "post_eq1_freq": 180,
+        "post_eq1_gain": -6,
+        "post_eq1_q": 0.7,
+        "post_eq1_shape": "low_shelf"
+      }
+    },
+    {
+      "id": "factory.reverb-fdn.vocal-return-plate",
+      "device": "reverb-fdn",
+      "name": "Vocal Return Plate",
+      "category": "time",
+      "tags": ["send", "plate", "vocal", "clean"],
+      "intent": "A 100% wet vocal plate with band-limited lows and highs ready for an aux return bus.",
+      "params": {
+        "space": 54,
+        "decay_rate": 98,
+        "brightness": 64,
+        "character": 40,
+        "distance": 26,
+        "predelay": 36,
+        "stereo_width": 110,
+        "mix": 100,
+        "decay_band1": -5,
+        "decay_band2": 0,
+        "decay_band3": 1,
+        "decay_band4": 0,
+        "decay_band5": -2,
+        "decay_band6": -6,
+        "post_eq1_freq": 220,
+        "post_eq1_gain": -8,
+        "post_eq1_q": 0.7,
+        "post_eq1_shape": "low_shelf",
+        "post_eq5_freq": 8500,
+        "post_eq5_gain": -3,
+        "post_eq5_q": 0.7,
+        "post_eq5_shape": "high_shelf"
+      }
+    },
+    {
+      "id": "factory.reverb-fdn.ambient-cloud",
+      "device": "reverb-fdn",
+      "name": "Ambient Cloud",
+      "category": "time",
+      "tags": ["ambient", "pad", "long", "modulated", "wide"],
+      "intent": "An expansive slow-blooming wash that turns sparse plucks into sustained clouds.",
+      "params": {
+        "space": 92,
+        "decay_rate": 140,
+        "brightness": 60,
+        "character": 82,
+        "distance": 82,
+        "predelay": 55,
+        "stereo_width": 120,
+        "mix": 36,
+        "decay_band1": -3,
+        "decay_band2": 0,
+        "decay_band3": 1,
+        "decay_band4": 0.5,
+        "decay_band5": -1,
+        "decay_band6": -3,
+        "post_eq1_freq": 160,
+        "post_eq1_gain": -5,
+        "post_eq1_q": 0.7,
+        "post_eq1_shape": "low_shelf"
+      }
+    },
+    {
+      "id": "factory.reverb-fdn.tight-ambience",
+      "device": "reverb-fdn",
+      "name": "Tight Ambience",
+      "category": "time",
+      "tags": ["ambience", "short", "glue", "stereo"],
+      "intent": "A subtle early-reflection halo that adds stereo width without a perceptible tail.",
+      "params": {
+        "space": 14,
+        "decay_rate": 75,
+        "brightness": 60,
+        "character": 10,
+        "distance": 15,
+        "predelay": 4,
+        "stereo_width": 115,
+        "mix": 14,
+        "decay_band1": -3,
+        "decay_band2": 0,
+        "decay_band3": 0,
+        "decay_band4": 0,
+        "decay_band5": -2,
+        "decay_band6": -4
+      }
+    },
+    {
+      "id": "factory.reverb-fdn.dark-piano-chamber",
+      "device": "reverb-fdn",
+      "name": "Dark Piano Chamber",
+      "category": "time",
+      "tags": ["chamber", "piano", "dark", "warm"],
+      "intent": "A wooden chamber with gentle upper damping that supports intimate piano and cello lines.",
+      "params": {
+        "space": 50,
+        "decay_rate": 95,
+        "brightness": 38,
+        "character": 25,
+        "distance": 46,
+        "predelay": 20,
+        "stereo_width": 88,
+        "mix": 20,
+        "decay_band1": 0,
+        "decay_band2": 0.5,
+        "decay_band3": 0,
+        "decay_band4": -2,
+        "decay_band5": -4,
+        "decay_band6": -8
+      }
+    },
+    {
+      "id": "factory.reverb-fdn.gated-80s-snare",
+      "device": "reverb-fdn",
+      "name": "Punchy 80s Snare",
+      "category": "time",
+      "tags": ["drums", "snare", "bright", "short"],
+      "intent": "A dense bright burst with fast decay rate and wide image for punchy retro snare hits.",
+      "params": {
+        "space": 24,
+        "decay_rate": 65,
+        "brightness": 82,
+        "character": 35,
+        "distance": 16,
+        "predelay": 16,
+        "stereo_width": 120,
+        "mix": 26,
+        "decay_band1": -6,
+        "decay_band2": 0,
+        "decay_band3": 2,
+        "decay_band4": 2,
+        "decay_band5": 1,
+        "decay_band6": -2,
+        "post_eq1_freq": 180,
+        "post_eq1_gain": -6,
+        "post_eq1_q": 0.7,
+        "post_eq1_shape": "low_shelf"
+      }
+    },
+    {
+      "id": "factory.reverb.small-room-glue",
+      "device": "reverb",
+      "name": "Small Room Glue",
+      "category": "time",
+      "tags": ["room", "short", "glue", "drums"],
+      "intent": "A compact 650 ms room that sits close behind dry tracks and tightens the stereo bed.",
+      "params": {
+        "decay": 650,
+        "predelay": 8,
+        "damping": 45,
+        "mix": 16,
+        "modulation": 12,
+        "early_late": 35,
+        "stereo_width": 85,
+        "low_cut": 140,
+        "high_cut": 9000
+      }
+    },
+    {
+      "id": "factory.reverb.bright-plate-lead",
+      "device": "reverb",
+      "name": "Bright Plate Lead",
+      "category": "time",
+      "tags": ["plate", "vocal", "lead", "bright"],
+      "intent": "A lively 1.7 s bright tail with clean low-cut and 28 ms pre-delay for lead lines.",
+      "params": {
+        "decay": 1700,
+        "predelay": 28,
+        "damping": 22,
+        "mix": 20,
+        "modulation": 28,
+        "early_late": 15,
+        "stereo_width": 125,
+        "low_cut": 220,
+        "high_cut": 14000
+      }
+    },
+    {
+      "id": "factory.reverb.warm-vocal-hall",
+      "device": "reverb",
+      "name": "Warm Vocal Hall",
+      "category": "time",
+      "tags": ["hall", "vocal", "warm"],
+      "intent": "A smooth 2.4 s hall with 35 ms pre-delay and softened highs for vocal depth.",
+      "params": {
+        "decay": 2400,
+        "predelay": 35,
+        "damping": 52,
+        "mix": 22,
+        "modulation": 30,
+        "early_late": 25,
+        "stereo_width": 110,
+        "low_cut": 180,
+        "high_cut": 8000
+      }
+    },
+    {
+      "id": "factory.reverb.wide-pad-wash",
+      "device": "reverb",
+      "name": "Wide Pad Wash",
+      "category": "time",
+      "tags": ["hall", "pad", "ambient", "wide", "long"],
+      "intent": "A lush 5.5 s modulated wash with expanded stereo width for synth pads and guitars.",
+      "params": {
+        "decay": 5500,
+        "predelay": 45,
+        "damping": 38,
+        "mix": 32,
+        "modulation": 60,
+        "early_late": 10,
+        "stereo_width": 150,
+        "low_cut": 160,
+        "high_cut": 11000
+      }
+    },
+    {
+      "id": "factory.reverb.tight-drum-ambience",
+      "device": "reverb",
+      "name": "Tight Drum Ambience",
+      "category": "time",
+      "tags": ["ambience", "drums", "short", "tight"],
+      "intent": "A brisk 420 ms ambience focused on early energy so percussion gains size without smear.",
+      "params": {
+        "decay": 420,
+        "predelay": 5,
+        "damping": 35,
+        "mix": 15,
+        "modulation": 8,
+        "early_late": 60,
+        "stereo_width": 105,
+        "low_cut": 120,
+        "high_cut": 12000
+      }
+    },
+    {
+      "id": "factory.reverb.return-bus-hall",
+      "device": "reverb",
+      "name": "Return Bus Hall",
+      "category": "time",
+      "tags": ["send", "hall", "clean", "wide"],
+      "intent": "A 100% wet band-limited hall designed for a dedicated mixer send return bus.",
+      "params": {
+        "decay": 2800,
+        "predelay": 32,
+        "damping": 42,
+        "mix": 100,
+        "modulation": 35,
+        "early_late": 20,
+        "stereo_width": 120,
+        "low_cut": 200,
+        "high_cut": 9500
+      }
+    },
+    {
+      "id": "factory.delay.slapback-vocal",
+      "device": "delay",
+      "name": "Slapback Vocal",
+      "category": "time",
+      "tags": ["vocal", "slap", "short", "warm"],
+      "intent": "A tight stereo slapback with low-passed feedback that thickens leads without clutter.",
+      "params": {
+        "time_l": 95,
+        "time_r": 115,
+        "feedback": 14,
+        "mix": 18,
+        "interpolate": true,
+        "routing": "stereo",
+        "tempo_sync": false,
+        "feedback_filter": "low_pass",
+        "feedback_cutoff": 4200
+      }
+    },
+    {
+      "id": "factory.delay.dotted-eighth-stereo",
+      "device": "delay",
+      "name": "Dotted Eighth Stereo",
+      "category": "time",
+      "tags": ["sync", "guitar", "synth", "vocal"],
+      "intent": "A tempo-synced dotted-eighth against quarter stereo echo with warm filtered repeats.",
+      "params": {
+        "tempo_sync": true,
+        "quarters_l": 0.75,
+        "quarters_r": 1.0,
+        "feedback": 38,
+        "mix": 24,
+        "interpolate": true,
+        "routing": "stereo",
+        "feedback_filter": "low_pass",
+        "feedback_cutoff": 5500
+      }
+    },
+    {
+      "id": "factory.delay.dub-ping-pong",
+      "device": "delay",
+      "name": "Dub Tape Ping-Pong",
+      "category": "time",
+      "tags": ["ping-pong", "sync", "dub", "wide"],
+      "intent": "A bouncing band-passed ping-pong echo that decays cleanly across the stereo field.",
+      "params": {
+        "tempo_sync": true,
+        "quarters_l": 0.75,
+        "quarters_r": 0.75,
+        "feedback": 56,
+        "mix": 28,
+        "interpolate": true,
+        "routing": "ping_pong",
+        "feedback_filter": "band_pass",
+        "feedback_cutoff": 1800
+      }
+    },
+    {
+      "id": "factory.chorus.subtle-polish",
+      "device": "chorus",
+      "name": "Subtle Stereo Polish",
+      "category": "time",
+      "tags": ["subtle", "vocal", "guitar", "clean"],
+      "intent": "Gentle slow stereo movement that opens mono sources without audible pitch wobble.",
+      "params": {
+        "rate": 0.45,
+        "depth": 2.2,
+        "mix": 24
+      }
+    },
+    {
+      "id": "factory.chorus.lush-synth-ensemble",
+      "device": "chorus",
+      "name": "Lush Synth Ensemble",
+      "category": "time",
+      "tags": ["synth", "pad", "wide", "lush"],
+      "intent": "Rich classic stereo ensemble chorus for pads, brass and electric pianos.",
+      "params": {
+        "rate": 1.1,
+        "depth": 6.5,
+        "mix": 45
+      }
+    },
+    {
+      "id": "factory.chorus.wide-slow-shimmer",
+      "device": "chorus",
+      "name": "Wide Slow Shimmer",
+      "category": "time",
+      "tags": ["ambient", "pad", "wide", "slow"],
+      "intent": "Deep slow modulation that spreads sustained chords across the stereo image.",
+      "params": {
+        "rate": 0.25,
+        "depth": 11.0,
+        "mix": 55
+      }
+    },
+    {
+      "id": "factory.flanger.classic-jet-sweep",
+      "device": "flanger",
+      "name": "Classic Jet Sweep",
+      "category": "time",
+      "tags": ["jet", "synth", "guitar", "bold"],
+      "intent": "Slow resonant comb sweep with strong feedback for classic jet-plane transitions.",
+      "params": {
+        "rate": 0.22,
+        "depth": 4.2,
+        "feedback": 68,
+        "mix": 50,
+        "voices": 1,
+        "delay": 0.8,
+        "spread": 25,
+        "stereo_cross": 20
+      }
+    },
+    {
+      "id": "factory.flanger.subtle-metallic-motion",
+      "device": "flanger",
+      "name": "Subtle Metallic Motion",
+      "category": "time",
+      "tags": ["subtle", "guitar", "keys", "clean"],
+      "intent": "Light stereo flanging that adds glassy animation to clean arpeggios and hats.",
+      "params": {
+        "rate": 0.35,
+        "depth": 2.0,
+        "feedback": 28,
+        "mix": 26,
+        "voices": 2,
+        "delay": 1.2,
+        "spread": 45,
+        "stereo_cross": 15
+      }
+    },
+    {
+      "id": "factory.flanger.wide-resonant-comb",
+      "device": "flanger",
+      "name": "Wide Resonant Comb",
+      "category": "time",
+      "tags": ["wide", "synth", "pad", "experimental"],
+      "intent": "Multi-voice cross-coupled flanger that turns pads into wide stereo harmonic motion.",
+      "params": {
+        "rate": 0.16,
+        "depth": 6.0,
+        "feedback": 55,
+        "mix": 42,
+        "voices": 4,
+        "delay": 2.5,
+        "spread": 80,
+        "stereo_cross": -35
+      }
+    },
+    {
+      "id": "factory.phaser.warm-six-stage-swirl",
+      "device": "phaser",
+      "name": "Warm Six-Stage Swirl",
+      "category": "time",
+      "tags": ["warm", "keys", "guitar", "classic"],
+      "intent": "Classic six-stage midrange notch sweep that animates chords without losing clarity.",
+      "params": {
+        "rate": 0.45,
+        "depth": 62,
+        "feedback": 38,
+        "mix": 48
+      }
+    },
+    {
+      "id": "factory.phaser.slow-keys-sweep",
+      "device": "phaser",
+      "name": "Slow Keys Sweep",
+      "category": "time",
+      "tags": ["keys", "pad", "slow", "subtle"],
+      "intent": "Gentle slow quadrature phase drift tailored for electric pianos and warm pads.",
+      "params": {
+        "rate": 0.18,
+        "depth": 45,
+        "feedback": 20,
+        "mix": 35
+      }
+    },
+    {
+      "id": "factory.phaser.resonant-synth-jet",
+      "device": "phaser",
+      "name": "Resonant Synth Jet",
+      "category": "time",
+      "tags": ["synth", "bold", "resonant", "wide"],
+      "intent": "High-feedback full-range notch sweep for dramatic synth leads and risers.",
+      "params": {
+        "rate": 0.9,
+        "depth": 88,
+        "feedback": 76,
+        "mix": 65
+      }
+    },
+    {
+      "id": "factory.doubler.tight-vocal-double",
+      "device": "doubler",
+      "name": "Tight Vocal Double",
+      "category": "time",
+      "tags": ["vocal", "tight", "wide"],
+      "intent": "Adds two lightly detuned stereo doubles above 300 Hz while keeping the low end centered.",
+      "params": {
+        "voices": 2,
+        "delay": 14,
+        "rate": 0.28,
+        "depth": 1.6,
+        "detune": 7,
+        "focus": 300,
+        "mix": 30
+      }
+    },
+    {
+      "id": "factory.doubler.wide-four-voice-spread",
+      "device": "doubler",
+      "name": "Wide Four-Voice Spread",
+      "category": "time",
+      "tags": ["vocal", "chorus", "synth", "wide"],
+      "intent": "Four continuously detuned stereo voices for wide hook vocals and stacked synth leads.",
+      "params": {
+        "voices": 4,
+        "delay": 20,
+        "rate": 0.35,
+        "depth": 2.2,
+        "detune": 12,
+        "focus": 320,
+        "mix": 42
+      }
+    },
+    {
+      "id": "factory.doubler.subtle-detune-thicken",
+      "device": "doubler",
+      "name": "Subtle Detune Thicken",
+      "category": "time",
+      "tags": ["subtle", "guitar", "synth", "thick"],
+      "intent": "Minimal delay and gentle detune that thickens mono instruments without chorus wobble.",
+      "params": {
+        "voices": 2,
+        "delay": 10,
+        "rate": 0.22,
+        "depth": 1.1,
+        "detune": 5,
+        "focus": 260,
+        "mix": 22
+      }
+    },
+    {
+      "id": "factory.distortion.warm-overdrive-edge",
+      "device": "distortion",
+      "name": "Warm Overdrive Edge",
+      "category": "color",
+      "tags": ["warm", "guitar", "bass", "overdrive"],
+      "intent": "Oversampled soft overdrive with rolled-off upper bite for bass, keys and lead warmth.",
+      "params": {
+        "drive": 32,
+        "tone": 42,
+        "output": -1.5,
+        "mix": 65
+      }
+    },
+    {
+      "id": "factory.distortion.crunchy-mid-fuzz",
+      "device": "distortion",
+      "name": "Crunchy Mid Fuzz",
+      "category": "color",
+      "tags": ["crunch", "guitar", "synth", "bold"],
+      "intent": "Mid-forward oversampled distortion that adds aggressive harmonic edge cleanly.",
+      "params": {
+        "drive": 64,
+        "tone": 58,
+        "output": -3.5,
+        "mix": 85
+      }
+    },
+    {
+      "id": "factory.distortion.heavy-saturated-clip",
+      "device": "distortion",
+      "name": "Heavy Saturated Clip",
+      "category": "color",
+      "tags": ["heavy", "drums", "bass", "parallel"],
+      "intent": "High-drive oversampled saturation balanced for parallel drum and bass grit.",
+      "params": {
+        "drive": 86,
+        "tone": 50,
+        "output": -5.0,
+        "mix": 50
+      }
+    },
+    {
+      "id": "factory.saturator.gentle-tape-warmth",
+      "device": "saturator",
+      "name": "Gentle Tape Warmth",
+      "category": "color",
+      "tags": ["warm", "bus", "master", "subtle"],
+      "intent": "Light harmonic rounding that softens digital transients without obvious distortion.",
+      "params": {
+        "drive": 18,
+        "mix": 100
+      }
+    },
+    {
+      "id": "factory.saturator.punchy-bus-glue",
+      "device": "saturator",
+      "name": "Punchy Bus Glue",
+      "category": "color",
+      "tags": ["drums", "bus", "punch", "parallel"],
+      "intent": "Parallel harmonic density that thickens drum and synth buses while preserving snap.",
+      "params": {
+        "drive": 42,
+        "mix": 55
+      }
+    },
+    {
+      "id": "factory.saturator.driven-harmonic-grit",
+      "device": "saturator",
+      "name": "Driven Harmonic Grit",
+      "category": "color",
+      "tags": ["bass", "synth", "grit", "bold"],
+      "intent": "Strong oversampled soft-clipping that brings out upper harmonics on sub-heavy sounds.",
+      "params": {
+        "drive": 72,
+        "mix": 80
+      }
+    },
+    {
+      "id": "factory.exciter.air-bus-sparkle",
+      "device": "exciter",
+      "name": "Air Bus Sparkle",
+      "category": "color",
+      "tags": ["send", "air", "bus", "bright"],
+      "intent": "Wet-only even-harmonic air band for a parallel send bus to add open top-end sparkle.",
+      "params": {
+        "amount": 55,
+        "drive": 8,
+        "character": 15,
+        "low_freq": 10000,
+        "high_freq": 18000,
+        "output": -2
+      }
+    },
+    {
+      "id": "factory.exciter.silky-vocal-sheen",
+      "device": "exciter",
+      "name": "Silky Vocal Sheen",
+      "category": "color",
+      "tags": ["send", "vocal", "air", "smooth"],
+      "intent": "Wet-only gentle even-order sheen meant for a parallel vocal send without harshness.",
+      "params": {
+        "amount": 45,
+        "drive": 6,
+        "character": 0,
+        "low_freq": 9500,
+        "high_freq": 16500,
+        "output": -3
+      }
+    },
+    {
+      "id": "factory.exciter.crisp-cymbal-lift",
+      "device": "exciter",
+      "name": "Crisp Cymbal Lift",
+      "category": "color",
+      "tags": ["send", "drums", "air", "crisp"],
+      "intent": "Wet-only even/odd harmonic air band for a parallel drum send to lift dull cymbals.",
+      "params": {
+        "amount": 60,
+        "drive": 11,
+        "character": 45,
+        "low_freq": 10500,
+        "high_freq": 19500,
+        "output": -3
+      }
+    },
+    {
       "id": "factory.limiter.clean-ceiling",
       "device": "limiter",
       "name": "Clean Ceiling",
       "category": "dynamics",
+      "tags": ["master", "clean", "transparent"],
       "intent": "A -1 dBTP true-peak ceiling with 8x oversampling for a clean mix.",
       "params": {
         "ceiling": -1,
@@ -678,6 +1575,7 @@
       "device": "limiter",
       "name": "Hot Master",
       "category": "dynamics",
+      "tags": ["master", "loud"],
       "intent": "A -0.3 dBTP ceiling for loud masters, with 16x oversampling to catch inter-sample peaks.",
       "params": {
         "ceiling": -0.3,
@@ -694,6 +1592,7 @@
       "device": "limiter",
       "name": "Attack Keeper",
       "category": "dynamics",
+      "tags": ["drums", "bus", "punch"],
       "intent": "A punch limiter that returns gain before the next hit and barely delays the transient.",
       "params": {
         "ceiling": -1.5,
@@ -710,6 +1609,7 @@
       "device": "limiter",
       "name": "Wide and Unlinked",
       "category": "dynamics",
+      "tags": ["master", "wide", "stereo"],
       "intent": "Limits each channel mostly on its own so the sides survive a one-sided transient.",
       "params": {
         "ceiling": -0.8,

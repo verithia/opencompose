@@ -346,13 +346,20 @@ export function createMixerActions(
     target: string,
     effectIndex: number,
     device: string,
+    lockMix?: boolean,
   ): Promise<ProjectSnapshot> {
     if (isAuthored?.() && authoredEdit) {
-      const applied = await authoredEdit(base => api.editClipEffect(base, target, { kind: "apply_device_preset", index: effectIndex, preset_id: id, device }));
+      const applied = await authoredEdit(base => api.editClipEffect(base, target, {
+        kind: "apply_device_preset",
+        index: effectIndex,
+        preset_id: id,
+        device,
+        ...(lockMix ? { lock_mix: true } : {}),
+      }));
       if (!applied) throw new Error(i18n.t("synth.ui.ownerChanged"));
       return { project } as unknown as ProjectSnapshot;
     }
-    const snap = await api.applyDevicePreset(id, target, effectIndex, device);
+    const snap = await api.applyDevicePreset(id, target, effectIndex, device, lockMix);
     applyWithUndo(snap);
     return snap;
   }

@@ -502,4 +502,117 @@ describe("device presets", () => {
     expect(container.querySelector("[data-preset-picker]")).toBeNull();
     expect(container.querySelector<HTMLButtonElement>("[data-preset-save]")!.disabled).toBe(false);
   });
+
+  it("auto-enables Mix Lock on a 100% wet return bus and sends lockMix on preset apply", async () => {
+    const reverbPreset: DevicePreset = {
+      id: "factory.reverb-fdn.small-wood-room",
+      device: "reverb-fdn",
+      name: "Small Wood Room",
+      category: "time",
+      tags: ["room", "warm"],
+      intent: "A 910 ms furnished room.",
+      params: { space: 30, mix: 18 },
+      source: "factory",
+      shadows: false,
+      deletable: false,
+    };
+    let busReverbParams: [string, ParamValue][] = [
+      ["space", { Number: 50 }],
+      ["mix", { Number: 100 }],
+    ];
+    listing = { presets: [reverbPreset], warnings: [], replaced: false };
+    invokeMock.mockImplementation(async (command, args) => {
+      if (command === "apply_device_preset") {
+        const { lockMix } = args as { lockMix?: boolean };
+        busReverbParams = [
+          ["space", { Number: 30 }],
+          ["mix", { Number: lockMix ? 100 : 18 }],
+        ];
+        return makeSnapshot({
+          buses: [{
+            name: "verb",
+            volume_db: 0,
+            mute: false,
+            solo: false,
+            routes: ["master"],
+            effects: [makeEffect("ReverbFdn", busReverbParams)],
+            automation: [],
+            input_routes: [],
+          }],
+        });
+      }
+      if (command === "set_effect_params_owned") {
+        const { params } = args as { params: [string, string][] };
+        busReverbParams = params.map(([k, v]) => [k, parseParamValue(v)]);
+        return makeSnapshot({
+          buses: [{
+            name: "verb",
+            volume_db: 0,
+            mute: false,
+            solo: false,
+            routes: ["master"],
+            effects: [makeEffect("ReverbFdn", busReverbParams)],
+            automation: [],
+            input_routes: [],
+          }],
+        });
+      }
+      return invoke(command, args);
+    });
+    const busSnap = makeSnapshot({
+      buses: [{
+        name: "verb",
+        volume_db: 0,
+        mute: false,
+        solo: false,
+        routes: ["master"],
+        effects: [makeEffect("ReverbFdn", busReverbParams)],
+        automation: [],
+        input_routes: [],
+      }],
+    });
+    store.applyAiSnapshot(busSnap);
+    const { container } = render(() => (
+      <DevicePanel
+        target="bus:verb"
+        index={0}
+        count={1}
+        effect={store.project.buses[0].effects[0]}
+        device={reverbFdnDevice}
+        onClose={() => {}}
+      />
+    ));
+    await ready(container);
+
+    const lockBtn = container.querySelector<HTMLButtonElement>("[data-preset-lock-mix]")!;
+    expect(lockBtn.getAttribute("aria-pressed")).toBe("true");
+
+    chooseDropdown(picker(container), reverbPreset.name);
+    await vi.waitFor(() => {
+      expectInvoked("apply_device_preset", {
+        id: reverbPreset.id,
+        target: "bus:verb",
+        effectIndex: 0,
+        device: "reverb-fdn",
+        lockMix: true,
+      });
+    });
+
+    // Reversible A/B button appears after apply settles and toggles back to prior baseline A.
+    let abBtn: HTMLButtonElement | null = null;
+    await vi.waitFor(() => {
+      abBtn = container.querySelector<HTMLButtonElement>("[data-preset-ab]");
+      expect(abBtn).toBeTruthy();
+    });
+    fireEvent.click(abBtn!);
+    await vi.waitFor(() => {
+      const call = getLastCallArgs("set_effect_params_owned") as { params?: [string, string][] } | undefined;
+      expect(call?.params).toEqual(expect.arrayContaining([
+        ["space", "50%"],
+        ["mix", "100%"],
+      ]));
+      expect(container.querySelector("[data-preset-ab-status]")?.textContent)
+        .toBe(i18n.t("device.presets.abShowingA"));
+    });
+  });
 });

@@ -59,6 +59,8 @@ pub(crate) enum Action {
         index: usize,
         preset_id: String,
         device: String,
+        #[serde(default)]
+        lock_mix: bool,
     },
 }
 
@@ -281,6 +283,8 @@ fn apply_param_batch(effect: &mut Effect, params: &[(String, String)]) -> Result
         }
         if shadow.effect_type == EffectType::DynamicEq {
             normalize_dynamic_eq_mode(&mut shadow, &name);
+        } else if shadow.effect_type == EffectType::ReverbFdn {
+            super::fx::normalize_reverb_fdn_aliases(&mut shadow, &name);
         }
     }
     // Preserve exact units, native identities and fields outside the legacy
@@ -451,6 +455,7 @@ fn stage(
             index,
             preset_id,
             device,
+            lock_mix,
         } => {
             let chain = chain.effects_mut(&mut project).ok_or_else(target)?;
             let fx = chain.get_mut(index).ok_or_else(target)?;
@@ -460,8 +465,12 @@ fn stage(
                     "Device preset does not match the selected insert.",
                 ));
             }
-            let params = crate::device_presets::resolve_preset_params(&preset_id, &device)
-                .map_err(|msg| Issue::refusal("clip.fx_preset", msg))?;
+            let params = crate::device_presets::resolve_preset_params(
+                &preset_id,
+                &device,
+                crate::device_presets::PresetApplyOptions { lock_mix },
+            )
+            .map_err(|msg| Issue::refusal("clip.fx_preset", msg))?;
             if !apply_param_batch(fx, &params)? {
                 return Ok(None);
             }

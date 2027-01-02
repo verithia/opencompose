@@ -10,13 +10,13 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use oc_dsl::ast;
-use oc_engine::dsp::schema::{DeviceSchema, find_device};
+use oc_engine::dsp::schema::{DeviceSchema, DspBinding, ParamUnit, find_device};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tauri::Manager;
 
-use crate::commands::set_effect_params_inner;
 use crate::commands::shared::{ProjectSnapshot, run_blocking, snapshot};
+use crate::commands::{effect_device_id_at, set_effect_params_inner};
 use crate::private_fs::{config_dir, write_atomic};
 use crate::state::AppState;
 #[cfg(test)]
@@ -24,6 +24,17 @@ use crate::state::AppStateInner;
 
 /// The only schema version this module reads or writes.
 pub const SCHEMA: &str = "opencompose.device_presets.v1";
+
+/// Wet/dry balance parameters preserved when `lock_mix` is active.
+pub const MIX_LOCK_PARAMS: &[&str] = &["mix", "dry_gain", "wet_gain"];
+
+/// Options controlling how a device preset is projected onto an insert.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PresetApplyOptions {
+    /// Preserve the target insert's existing wet/dry balance (`mix`, `dry_gain`,
+    /// `wet_gain`) — essential when auditioning presets on a 100% wet send bus.
+    pub lock_mix: bool,
+}
 
 /// The factory presets shipped with the binary.
 const FACTORY_DOCUMENT: &str = include_str!("../device-presets.json");
@@ -41,6 +52,8 @@ pub struct PresetEntry {
     pub name: String,
     #[serde(default)]
     pub category: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
     /// One authored sentence saying what the preset is for. Authored data, like
     /// the name: it is stored as written and never translated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -63,6 +76,8 @@ pub struct DevicePreset {
     pub device: String,
     pub name: String,
     pub category: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
     /// `None` when the entry carries no one-line purpose.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub intent: Option<String>,
@@ -111,6 +126,12 @@ fn parse_document(text: &str, source: &str) -> Result<Vec<PresetEntry>, String> 
             .intent
             .map(|text| text.trim().to_string())
             .filter(|text| !text.is_empty());
+        entry.tags = entry
+            .tags
+            .into_iter()
+            .map(|tag| tag.trim().to_lowercase())
+            .filter(|tag| !tag.is_empty())
+            .collect();
         validate_entry(&entry, index, source)?;
         entries.push(entry);
     }
@@ -238,6 +259,7 @@ fn device_preset(entry: &PresetEntry, source: &str, shadows: bool) -> DevicePres
         device: entry.device.clone(),
         name: entry.name.clone(),
         category: entry.category.clone(),
+        tags: entry.tags.clone(),
         intent: entry.intent.clone(),
         params: entry.params.clone(),
         source: source.to_string(),
@@ -298,6 +320,19 @@ const REVERB_AXIS_ALIASES: [(&str, &str); 4] = [
     ("character", "modulation"),
     ("distance", "early_late"),
 ];
+
+/// Return the conflicting partner on the same `reverb-fdn` axis, if any.
+pub(crate) fn reverb_fdn_alias_partner(name: &str) -> Option<&'static str> {
+    for (canonical, alias) in REVERB_AXIS_ALIASES {
+        if name == canonical {
+            return Some(alias);
+        }
+        if name == alias {
+            return Some(canonical);
+        }
+    }
+    None
+}
 
 /// Drop an alias when its canonical control is also present, so one preset
 /// cannot carry two values for one field. An alias on its own is kept: it is
@@ -364,6 +399,9 @@ pub fn save(
         device: device.to_string(),
         name: name.to_string(),
         category: schema.category.as_str().to_string(),
+        tags: index
+            .map(|index| user[index].tags.clone())
+            .unwrap_or_default(),
         // A save does not author a purpose, but replacing keeps the one the
         // entry already carried.
         intent: index.and_then(|index| user[index].intent.clone()),
@@ -412,53 +450,97 @@ pub(crate) fn apply_with(
     effect_index: usize,
     device: &str,
 ) -> Result<(), String> {
-    let listing = list(path)?;
-    let preset = listing
-        .presets
-        .iter()
-        .find(|entry| entry.id == id)
-        .ok_or_else(|| format!("No device preset has the id '{id}'"))?;
-    if preset.device != device {
-        return Err(format!(
-            "'{}' is a preset for {} and cannot be applied to {}",
-            preset.name,
-            device_name(&preset.device),
-            device_name(device)
-        ));
-    }
-    let mut params = preset.params.clone();
-    drop_conflicting_aliases(&preset.device, &mut params);
-    let params: Vec<(String, String)> = params
-        .iter()
-        .map(|(param, value)| (param.clone(), value_to_string(value)))
-        .collect();
+    apply_with_options(
+        inner,
+        path,
+        id,
+        target,
+        effect_index,
+        device,
+        PresetApplyOptions::default(),
+    )
+}
+
+/// Apply one preset to a chain entry with explicit options (such as Mix Lock).
+#[cfg(test)]
+pub(crate) fn apply_with_options(
+    inner: &mut AppStateInner,
+    path: &Path,
+    id: &str,
+    target: &str,
+    effect_index: usize,
+    device: &str,
+    options: PresetApplyOptions,
+) -> Result<(), String> {
+    let params = resolve_preset_params_from(path, id, device, options)?;
+    verify_slot_device(inner, target, effect_index, device)?;
     set_effect_params_inner(inner, target, effect_index, &params)
+}
+
+fn verify_slot_device(
+    inner: &crate::state::AppStateInner,
+    target: &str,
+    effect_index: usize,
+    device: &str,
+) -> Result<(), String> {
+    let actual = effect_device_id_at(&inner.project, target, effect_index)?;
+    let expected = find_device(device.trim()).map(|d| d.id).unwrap_or(device);
+    match actual {
+        Some(slot_device) if slot_device == expected => Ok(()),
+        Some(slot_device) => Err(format!(
+            "Effect {effect_index} on {target} is {} and cannot take a {} preset",
+            device_name(slot_device),
+            device_name(expected)
+        )),
+        None => Err(format!(
+            "Effect {effect_index} on {target} is a hosted plugin and cannot take a {} preset",
+            device_name(expected)
+        )),
+    }
 }
 
 /// Resolve validated `(param_name, string_value)` pairs for one device preset.
 pub(crate) fn resolve_preset_params(
     id: &str,
     device: &str,
+    options: PresetApplyOptions,
 ) -> Result<Vec<(String, String)>, String> {
-    let listing = list(&user_path())?;
+    resolve_preset_params_from(&user_path(), id, device, options)
+}
+
+fn resolve_preset_params_from(
+    path: &Path,
+    id: &str,
+    device: &str,
+    options: PresetApplyOptions,
+) -> Result<Vec<(String, String)>, String> {
+    let listing = list(path)?;
     let preset = listing
         .presets
         .iter()
         .find(|entry| entry.id == id)
         .ok_or_else(|| format!("No device preset has the id '{id}'"))?;
-    if preset.device != device {
+    let expected = find_device(device.trim()).map(|d| d.id).unwrap_or(device);
+    if preset.device != expected {
         return Err(format!(
             "'{}' is a preset for {} and cannot be applied to {}",
             preset.name,
             device_name(&preset.device),
-            device_name(device)
+            device_name(expected)
         ));
     }
+    let schema = find_device(&preset.device)
+        .ok_or_else(|| format!("'{}' is not a device in the catalog", preset.device))?;
     let mut params = preset.params.clone();
     drop_conflicting_aliases(&preset.device, &mut params);
+    if options.lock_mix {
+        for key in MIX_LOCK_PARAMS {
+            params.remove(*key);
+        }
+    }
     Ok(params
         .iter()
-        .map(|(param, value)| (param.clone(), value_to_string(value)))
+        .map(|(param, value)| (param.clone(), value_to_string(schema, param, value)))
         .collect())
 }
 
@@ -470,18 +552,111 @@ pub(crate) fn list_request(
     if request.device.as_deref() == Some(oc_device_schema::synth::SYNTH_PLUGIN_ID) {
         return crate::open_synth_factory::list(request, library);
     }
-    if request.id.is_some()
-        || request.query.is_some()
-        || request.source.is_some()
-        || request.offset.is_some()
-        || request.limit.is_some()
-    {
-        return Err("Preset ids, search and paging require device builtin.open_synth.".into());
+    list_mixer_request(&user_path(), request)
+}
+
+pub(crate) fn list_mixer_request(
+    path: &Path,
+    request: &crate::agent_tools::device::DevicePresetsListArgs,
+) -> Result<Value, String> {
+    let listing = list(path)?;
+    let wanted_device = match request.device.as_deref() {
+        Some(id) => {
+            let schema = find_device(id.trim())
+                .ok_or_else(|| format!("'{id}' is not a device in the catalog"))?;
+            Some(schema.id)
+        }
+        None => None,
+    };
+    let wanted_source = match request.source.as_deref() {
+        None | Some("all") => None,
+        Some("factory") => Some("factory"),
+        Some("user") => Some("user"),
+        _ => return Err("Choose factory, user or all as the preset source.".into()),
+    };
+    if let Some(id) = request.id.as_deref() {
+        let preset = listing
+            .presets
+            .iter()
+            .find(|entry| {
+                entry.id == id
+                    && wanted_device.is_none_or(|d| entry.device == d)
+                    && wanted_source.is_none_or(|s| entry.source == s)
+            })
+            .ok_or_else(|| format!("No device preset has the id '{id}'"))?;
+        return Ok(json!({
+            "preset": preset,
+            "warnings": listing.warnings,
+        }));
     }
-    list_value(&user_path(), request.device.as_deref())
+    let query = request.query.as_deref().unwrap_or("").trim().to_lowercase();
+    if query.len() > 128 {
+        return Err("Search query must be at most 128 bytes.".into());
+    }
+    let tag = request.tag.as_deref().unwrap_or("").trim().to_lowercase();
+    if tag.len() > 64 {
+        return Err("Tag filter must be at most 64 bytes.".into());
+    }
+    let limit = request.limit.unwrap_or(24);
+    if !(1..=64).contains(&limit) {
+        return Err("Choose a page length of 1 to 64.".into());
+    }
+    let offset = request.offset.unwrap_or(0);
+    let filtered: Vec<&DevicePreset> = listing
+        .presets
+        .iter()
+        .filter(|entry| {
+            wanted_device.is_none_or(|id| {
+                find_device(&entry.device).is_some_and(|candidate| candidate.id == id)
+            }) && wanted_source.is_none_or(|source| entry.source == source)
+                && (tag.is_empty()
+                    || entry.category.eq_ignore_ascii_case(&tag)
+                    || entry.tags.iter().any(|t| t.eq_ignore_ascii_case(&tag)))
+                && (query.is_empty()
+                    || entry.id.to_lowercase().contains(&query)
+                    || entry.name.to_lowercase().contains(&query)
+                    || entry.device.to_lowercase().contains(&query)
+                    || entry.category.to_lowercase().contains(&query)
+                    || entry
+                        .intent
+                        .as_deref()
+                        .is_some_and(|intent| intent.to_lowercase().contains(&query))
+                    || entry.tags.iter().any(|t| t.contains(&query)))
+        })
+        .collect();
+    let total = filtered.len();
+    let page: Vec<Value> = filtered
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(|entry| {
+            json!({
+                "id": entry.id,
+                "device": entry.device,
+                "name": entry.name,
+                "category": entry.category,
+                "tags": entry.tags,
+                "intent": entry.intent,
+                "source": entry.source,
+                "shadows": entry.shadows,
+                "deletable": entry.deletable,
+                "param_count": entry.params.len(),
+            })
+        })
+        .collect();
+    let next_offset = (offset + page.len() < total).then_some(offset + page.len());
+    Ok(json!({
+        "presets": page,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "next_offset": next_offset,
+        "warnings": listing.warnings,
+    }))
 }
 
 /// Mixer preset listing with factory/user merge metadata.
+#[cfg(test)]
 pub(crate) fn list_value(path: &Path, device: Option<&str>) -> Result<Value, String> {
     let listing = list(path)?;
     let wanted = match device {
@@ -512,18 +687,34 @@ pub(crate) fn apply_to(
     target: &str,
     effect_index: usize,
     device: &str,
+    options: PresetApplyOptions,
 ) -> Result<ProjectSnapshot, String> {
-    let params = resolve_preset_params(id, device)?;
+    let params = resolve_preset_params(id, device, options)?;
     let mut inner = state.lock_inner();
+    verify_slot_device(&inner, target, effect_index, device)?;
     set_effect_params_inner(&mut inner, target, effect_index, &params)?;
     Ok(snapshot(&inner))
 }
 
 /// The string form `set_effect_params` parses; validated values only.
-fn value_to_string(value: &Value) -> String {
+/// Preserves `%` for percentage-to-fraction controls and `ms` for `reverb.decay`
+/// so schema-domain preset numbers never fall through to legacy bare-number scales.
+fn value_to_string(device: &DeviceSchema, param: &str, value: &Value) -> String {
     match value {
         Value::Bool(flag) => flag.to_string(),
-        Value::Number(number) => number.to_string(),
+        Value::Number(number) => {
+            if let Some(spec) = device.param(param) {
+                if spec.unit == ParamUnit::Percent
+                    && matches!(spec.binding, DspBinding::PercentToFraction)
+                {
+                    return format!("{number}%");
+                }
+                if device.id == "reverb" && spec.id == "decay" {
+                    return format!("{number}ms");
+                }
+            }
+            number.to_string()
+        }
         Value::String(text) => text.clone(),
         other => other.to_string(),
     }
@@ -568,11 +759,15 @@ pub async fn apply_device_preset(
     target: String,
     effect_index: usize,
     device: String,
+    lock_mix: Option<bool>,
     app: tauri::AppHandle,
 ) -> Result<ProjectSnapshot, String> {
+    let options = PresetApplyOptions {
+        lock_mix: lock_mix.unwrap_or(false),
+    };
     run_blocking(move || {
         let state = app.state::<AppState>();
-        apply_to(&state, &id, &target, effect_index, &device)
+        apply_to(&state, &id, &target, effect_index, &device, options)
     })
     .await
 }
@@ -623,12 +818,22 @@ mod tests {
     #[test]
     fn factory_file_parses_and_validates() {
         let entries = factory().expect("factory presets");
-        assert_eq!(entries.len(), 25);
+        assert_eq!(entries.len(), 69);
         let ids: std::collections::HashSet<&str> =
             entries.iter().map(|entry| entry.id.as_str()).collect();
         assert_eq!(ids.len(), entries.len(), "factory ids are unique");
+        let reverb_count = entries
+            .iter()
+            .filter(|entry| matches!(entry.device.as_str(), "reverb-fdn" | "reverb"))
+            .count();
+        assert_eq!(reverb_count, 24, "24 distinct factory mixer reverb presets");
         for entry in &entries {
             let device = find_device(&entry.device).expect("a catalog device");
+            assert!(
+                !entry.tags.is_empty(),
+                "{} must carry discovery tags",
+                entry.id
+            );
             for param in entry.params.keys() {
                 assert!(
                     device.param(param).is_some(),
@@ -957,7 +1162,7 @@ mod tests {
         let path = dir.file();
         std::fs::write(&path, "{\"schema\":\"nope\",\"presets\":[]}").expect("write");
         let listing = list(&path).expect("factory still lists");
-        assert_eq!(listing.presets.len(), 25);
+        assert_eq!(listing.presets.len(), 69);
         assert_eq!(listing.warnings.len(), 1);
         assert!(listing.warnings[0].contains("not supported"));
 

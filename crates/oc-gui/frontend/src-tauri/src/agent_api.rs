@@ -4829,6 +4829,9 @@ fn dispatch_builtin_tool(
                 &request.target,
                 request.effect_index,
                 &request.device,
+                crate::device_presets::PresetApplyOptions {
+                    lock_mix: request.lock_mix.unwrap_or(false),
+                },
             )?)
         }
         ToolId::EffectsAdd => {

@@ -89,13 +89,13 @@ describe("A/B comparison footer", () => {
   it("remembers the auditioned row as B and compares it with the loaded patch", () => {
     const { onAudition, onCompare, setBusy } = setup();
     fireEvent.click(screen.getByLabelText("Audition Alpha"));
-    expect(onAudition).toHaveBeenCalledWith("Alpha");
+    expect(onAudition).toHaveBeenCalledWith("Alpha", PATCHES[0]);
     expect(readout()).toBe("Not measured");
     const compare = screen.getByRole("button", { name: "Compare Loaded with Alpha" });
     expect(compare).toBeEnabled();
     expect(compare).toHaveAttribute("title", "Compare Loaded with Alpha");
     fireEvent.click(compare);
-    expect(onCompare).toHaveBeenCalledWith("Alpha");
+    expect(onCompare).toHaveBeenCalledWith("Alpha", PATCHES[0]);
     setBusy(true);
     expect(readout()).toBe("Matching…");
   });
