@@ -118,6 +118,10 @@ pub struct SampleRegion {
     /// Exclusive loop end. SFZ's inclusive endpoint is converted when parsed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loop_end: Option<u64>,
+    /// Loop crossfade duration in seconds (SFZ `loop_crossfade`), equal-power blended
+    /// across the pre-loop region into the loop end.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub loop_crossfade: f64,
     #[serde(default)]
     pub loop_mode: LoopMode,
     /// First frame to play (SFZ `offset`); `None` starts at frame 0.
@@ -134,6 +138,12 @@ pub struct SampleRegion {
     /// 0..=100, SFZ's percentage of velocity-to-amplitude tracking.
     #[serde(default = "veltrack_default")]
     pub amp_veltrack: f64,
+    /// dB per semitone of keyboard amplitude tracking (SFZ `amp_keytrack`), centered at `amp_keycenter`.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub amp_keytrack: f64,
+    /// MIDI note where keyboard amplitude tracking is 0 dB (SFZ `amp_keycenter`, default 60).
+    #[serde(default = "root_default", skip_serializing_if = "is_default_root")]
+    pub amp_keycenter: f64,
     #[serde(default)]
     pub pan: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -168,6 +178,14 @@ pub struct SampleRegion {
 
 fn default_pitch_track() -> bool {
     true
+}
+
+fn is_zero_f64(value: &f64) -> bool {
+    *value == 0.0
+}
+
+fn is_default_root(value: &f64) -> bool {
+    *value == 60.0
 }
 
 fn is_true(value: &bool) -> bool {
@@ -292,6 +310,14 @@ impl SamplerPatch {
             let envelope = region.ampeg;
             let bounded = [
                 ("root note", region.pitch_keycenter, 0.0, 127.0),
+                ("amp keycenter", region.amp_keycenter, 0.0, 127.0),
+                ("amp keytrack", region.amp_keytrack, -96.0, 12.0),
+                (
+                    "loop crossfade",
+                    region.loop_crossfade,
+                    0.0,
+                    MAX_ENVELOPE_SECONDS,
+                ),
                 (
                     "tuning",
                     region.tune_cents,
@@ -937,12 +963,15 @@ struct RawRegion {
     pitch_keycenter: Option<f64>,
     loop_start: Option<u64>,
     loop_end: Option<u64>,
+    loop_crossfade: Option<f64>,
     loop_mode: Option<LoopMode>,
     offset: Option<u64>,
     end: Option<u64>,
     tune: Option<f64>,
     gain: Option<f64>,
     amp_veltrack: Option<f64>,
+    amp_keytrack: Option<f64>,
+    amp_keycenter: Option<f64>,
     pan: Option<f64>,
     seq_position: Option<u32>,
     seq_length: Option<u32>,
@@ -980,12 +1009,15 @@ impl RawRegion {
             pitch_keycenter,
             loop_start,
             loop_end,
+            loop_crossfade,
             loop_mode,
             offset,
             end,
             tune,
             gain,
             amp_veltrack,
+            amp_keytrack,
+            amp_keycenter,
             pan,
             seq_position,
             seq_length,
@@ -1252,12 +1284,15 @@ fn finish_region(
             .unwrap_or(60.0),
         loop_start: raw.loop_start,
         loop_end: raw.loop_end,
+        loop_crossfade: raw.loop_crossfade.unwrap_or(0.0).max(0.0),
         loop_mode: raw.loop_mode.unwrap_or_default(),
         offset: raw.offset,
         end: raw.end,
         tune_cents: raw.tune.unwrap_or(0.0),
         gain: raw.gain.unwrap_or(1.0),
         amp_veltrack: raw.amp_veltrack.unwrap_or(100.0).clamp(0.0, 100.0),
+        amp_keytrack: raw.amp_keytrack.unwrap_or(0.0).clamp(-96.0, 12.0),
+        amp_keycenter: raw.amp_keycenter.unwrap_or(60.0).clamp(0.0, 127.0),
         pan: raw.pan.unwrap_or(0.0).clamp(-100.0, 100.0) / 100.0,
         seq_position: raw.seq_position,
         seq_length: raw.seq_length,
@@ -1457,6 +1492,7 @@ fn set_opcode(
         }
         "loop_start" => region.loop_start = Some(frame_value(value)?),
         "loop_end" => region.loop_end = Some(exclusive_sfz_end(value)?),
+        "loop_crossfade" => region.loop_crossfade = Some(duration()?),
         "offset" => region.offset = Some(frame_value(value)?),
         "end" => region.end = Some(exclusive_sfz_end(value)?),
         "loop_mode" => {
@@ -1488,6 +1524,20 @@ fn set_opcode(
             region.gain = Some(gain);
         }
         "amp_veltrack" => region.amp_veltrack = Some(numeric()?),
+        "amp_keytrack" => {
+            let db_per_semi = numeric()?;
+            if !(-96.0..=12.0).contains(&db_per_semi) {
+                return Err("is outside the amp_keytrack range (-96..=12 dB/st)".into());
+            }
+            region.amp_keytrack = Some(db_per_semi);
+        }
+        "amp_keycenter" => {
+            let center = note_number(value)?;
+            if !(0.0..=127.0).contains(&center) {
+                return Err("must be within MIDI note range".into());
+            }
+            region.amp_keycenter = Some(center);
+        }
         "pan" => region.pan = Some(numeric()?),
         "seq_position" => region.seq_position = Some(integer_value(value)?),
         "seq_length" => region.seq_length = Some(integer_value(value)?),
@@ -1742,12 +1792,15 @@ pub fn patch_from_params_in(
                 pitch_keycenter: root_note,
                 loop_start,
                 loop_end,
+                loop_crossfade: 0.0,
                 loop_mode,
                 offset: None,
                 end: None,
                 tune_cents: 0.0,
                 gain: 1.0,
                 amp_veltrack: 100.0,
+                amp_keytrack: 0.0,
+                amp_keycenter: 60.0,
                 pan: 0.0,
                 seq_position: None,
                 seq_length: None,
@@ -1795,8 +1848,11 @@ struct RuntimeRegion {
     gain: f64,
     pan: f64,
     amp_veltrack: f64,
+    amp_keytrack: f64,
+    amp_keycenter: f64,
     loop_start: u64,
     loop_end: u64,
+    loop_crossfade_frames: u64,
     start: u64,
     end: u64,
     loop_mode: LoopMode,
@@ -2330,6 +2386,15 @@ impl PreparedSampler {
                 loop_start = 0;
                 loop_end = 0;
             }
+            let loop_len = loop_end.saturating_sub(loop_start);
+            let loop_crossfade_frames = if spec.loop_crossfade > 0.0 && loop_len > 1 {
+                let requested = (spec.loop_crossfade * f64::from(sample.rate)).floor() as u64;
+                // Bound crossfade to the available pre-loop frames and half the
+                // loop length so pre-loop reads stay inside the sample buffer.
+                requested.min(loop_start).min(loop_len / 2)
+            } else {
+                0
+            };
             let start = spec.offset.unwrap_or(0).min(end.saturating_sub(1));
             regions.push(RuntimeRegion {
                 sample,
@@ -2340,8 +2405,11 @@ impl PreparedSampler {
                 gain: spec.gain,
                 pan: spec.pan.clamp(-1.0, 1.0),
                 amp_veltrack: spec.amp_veltrack.clamp(0.0, 100.0),
+                amp_keytrack: spec.amp_keytrack.clamp(-96.0, 12.0),
+                amp_keycenter: spec.amp_keycenter.clamp(0.0, 127.0),
                 loop_start,
                 loop_end,
+                loop_crossfade_frames,
                 start,
                 end,
                 loop_mode: spec.loop_mode,
@@ -2508,6 +2576,13 @@ impl Sampler {
                     || self.regions[voice.region].off_by != Some(group)
             });
         }
+        let key_gain = if region.amp_keytrack != 0.0 {
+            10f64
+                .powf(region.amp_keytrack * (f64::from(note) - region.amp_keycenter) / 20.0)
+                .clamp(0.0, MAX_SAMPLE_GAIN)
+        } else {
+            1.0
+        };
         let unison_gain = sample_unison_voice_gain(voices, detune, width);
         for voice_index in 0..voices {
             let position = unison_position(voice_index, voices);
@@ -2524,7 +2599,7 @@ impl Sampler {
                 position: start,
                 reverse: false,
                 unison_pan: unison_pan(position, width),
-                velocity_gain: velocity * unison_gain,
+                velocity_gain: velocity * unison_gain * key_gain,
                 envelope,
                 env_level: 0.0,
                 env_stage: EnvStage::Attack,
@@ -2915,7 +2990,26 @@ fn render_sample_voice(
         // A fractional read at a slice boundary must stay in the same slice.
         (region.end.saturating_sub(1) as usize, None)
     };
-    let sample = read_stereo_through(&region.sample, voice.position, last_frame, loop_head);
+    let mut sample = read_stereo_through(&region.sample, voice.position, last_frame, loop_head);
+    if looping && region.loop_mode != LoopMode::LoopPingPong && region.loop_crossfade_frames > 0 {
+        let remaining = region.loop_end as f64 - voice.position;
+        let xf = region.loop_crossfade_frames as f64;
+        if remaining > 0.0 && remaining < xf {
+            // Equal-power quarter-sine crossfade into the pre-loop region
+            // maintains constant perceived loudness across pad/ambient wraps
+            // and meets `loop_start` continuously at wrap time.
+            let u = 1.0 - remaining / xf;
+            let angle = std::f64::consts::FRAC_PI_2 * u;
+            let pre_pos = (region.loop_start as f64 - remaining).max(0.0);
+            let pre =
+                read_stereo_through(&region.sample, pre_pos, region.loop_start as usize, None);
+            let (sin_a, cos_a) = angle.sin_cos();
+            sample = (
+                cos_a * sample.0 + sin_a * pre.0,
+                cos_a * sample.1 + sin_a * pre.1,
+            );
+        }
+    }
     let step = voice.increment() * pitch_multiplier;
     voice.position += if voice.reverse { -step } else { step };
     if looping {
@@ -3364,12 +3458,15 @@ mod tests {
             pitch_keycenter: 60.0,
             loop_start: None,
             loop_end: None,
+            loop_crossfade: 0.0,
             loop_mode: LoopMode::NoLoop,
             offset: None,
             end: None,
             tune_cents: 0.0,
             gain: 1.0,
             amp_veltrack: 0.0,
+            amp_keytrack: 0.0,
+            amp_keycenter: 60.0,
             pan: 0.0,
             seq_position: None,
             seq_length: None,
@@ -5306,5 +5403,48 @@ default_path=Upright Piano Samples/\n\
         ];
         let patch = patch_from_params(&params, Some(dir.0.as_path())).expect("the patch builds");
         assert_eq!(patch.regions[0].loop_mode, LoopMode::LoopPingPong);
+    }
+
+    #[test]
+    fn sfz_amp_keytrack_and_loop_crossfade_shape_playback() {
+        let dir = TempDir::new("sfz-keytrack-xfade");
+        let path = dir.join("ramp.wav");
+        write_ramp(&path, 512);
+        let sfz = format!(
+            "<region> sample={} pitch_keycenter=60 amp_keycenter=60 amp_keytrack=-0.5 loop_mode=loop_continuous loop_start=64 loop_end=256 loop_crossfade=0.001 ampeg_attack=0 ampeg_decay=0 ampeg_sustain=100",
+            path.display()
+        );
+        let patch = patch_from_sfz_text(&sfz, std::slice::from_ref(&dir.0));
+        assert!(patch.diagnostics.is_empty(), "{:?}", patch.diagnostics);
+        assert!((patch.regions[0].amp_keytrack + 0.5).abs() < 1e-6);
+        assert_eq!(patch.regions[0].amp_keycenter, 60.0);
+        assert!((patch.regions[0].loop_crossfade - 0.001).abs() < 1e-6);
+
+        let mut sampler = Sampler::from_patch(&patch).unwrap();
+        let center_out = render_note(&mut sampler, 60, 127, 400);
+        let mut sampler_hi = Sampler::from_patch(&patch).unwrap();
+        let hi_out = render_note(&mut sampler_hi, 72, 127, 400);
+        let rms = |buf: &[f32]| {
+            (buf.iter()
+                .map(|&s| f64::from(s) * f64::from(s))
+                .sum::<f64>()
+                / buf.len() as f64)
+                .sqrt()
+        };
+        let ratio = rms(&hi_out) / rms(&center_out).max(1e-9);
+        // -0.5 dB/st * 12 st = -6 dB (~0.501x linear gain).
+        assert!(
+            (ratio - 0.501).abs() < 0.08,
+            "amp_keytrack=-0.5 dB/st over +12 st should attenuate ~6 dB, got ratio {ratio}"
+        );
+        // Equal-power crossfade smooths the loop wrap boundary compared to a hard discontinuity.
+        let max_jump = center_out[100..350]
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_jump < 0.15,
+            "loop_crossfade should prevent a hard discontinuity at the wrap boundary, max_jump={max_jump}"
+        );
     }
 }

@@ -37,7 +37,7 @@ describe("OpenSynth parameter catalog", () => {
     expect(SYNTH_CATALOG.pluginId).toBe("builtin.open_synth");
     expect(SYNTH_CATALOG.waveforms.options.filter(option => option.requiresSource).map(option => option.id))
       .toEqual([5, 6]);
-    expect(SYNTH_CATALOG.params).toHaveLength(138);
+    expect(SYNTH_CATALOG.params).toHaveLength(139);
     for (const [key, value] of [["osc.a.waveform", 1], ["osc.b.waveform", 2], ["osc.c.waveform", 0],
       ["osc.a.level", 0.78], ["osc.b.level", 0], ["osc.c.level", 0]] as const) {
       expect(specForConcreteKey(key)?.ids).toEqual([key]);
@@ -45,14 +45,14 @@ describe("OpenSynth parameter catalog", () => {
     }
     expect(SYNTH_CATALOG.families).toHaveLength(7);
     expect(SYNTH_CATALOG.groups).toHaveLength(12);
-    expect(expandedKeys()).toHaveLength(1611);
-    expect(new Set(expandedKeys()).size).toBe(1611);
+    expect(expandedKeys()).toHaveLength(1612);
+    expect(new Set(expandedKeys()).size).toBe(1612);
     expect(SYNTH_CATALOG.modSources.options).toHaveLength(45);
     expect(SYNTH_CATALOG.modDestinations.options.map(option => option.id)).toEqual(
-      Array.from({ length: 94 }, (_, id) => id),
+      Array.from({ length: 125 }, (_, id) => id),
     );
     expect(SYNTH_CATALOG.modAux.options).toHaveLength(46);
-    expect(SYNTH_CATALOG.modLearnTargets).toHaveLength(77);
+    expect(SYNTH_CATALOG.modLearnTargets).toHaveLength(78);
     expect(SYNTH_CATALOG.unmappedModDestinations).toHaveLength(0);
     expect(SYNTH_CATALOG.filterModels.options.map(option => option.id)).toEqual(
       Array.from({ length: 29 }, (_, id) => id),
@@ -87,13 +87,15 @@ describe("OpenSynth parameter catalog", () => {
     expect(paramSpec("osc.a.detune")?.aliases).toContain("unison.detune");
   });
 
-  it("keeps no-op warp modes visible and marked", () => {
+  it("keeps warp mode support labels synchronized with the engine", () => {
     const plain = enumOptions("warpMode");
     const marked = enumOptions("warpMode", true);
     expect(marked).toHaveLength(70);
-    expect(marked[11].label).toBe("Remap 1 (no effect)");
+    expect(marked[11].label).toBe("Remap 1");
     expect(marked[57].label).toBe("Self PD");
-    expect([51, 52, 58, 59, 64, 65].map((id) => marked[id].label)).toEqual([
+    expect([39, 45, 51, 52, 58, 59, 64, 65].map((id) => marked[id].label)).toEqual([
+      "FMX OSC (partial)",
+      "FMP OSC (partial)",
       "PD OSC (partial)",
       "PD OSC2 (partial)",
       "AM OSC (partial)",
@@ -103,8 +105,8 @@ describe("OpenSynth parameter catalog", () => {
     ]);
     expect(marked.slice(64).every((entry) => entry.label.endsWith("(partial)"))).toBe(true);
     expect(plain.filter((option) => option.label.includes("(no effect)"))).toHaveLength(0);
-    expect(marked.filter((option) => option.label.includes("(no effect)"))).toHaveLength(13);
-    expect(SYNTH_CATALOG.warpModes.options.filter((option) => option.status === "noOp")).toHaveLength(13);
+    expect(marked.filter((option) => option.label.includes("(no effect)"))).toHaveLength(0);
+    expect(SYNTH_CATALOG.warpModes.options.filter((option) => option.status === "noOp")).toHaveLength(0);
     expect(enumOptions("modDestination").slice(65, 70)).toEqual([
       { value: 65, label: "Oscillator A Detune" },
       { value: 66, label: "Oscillator B Detune" },
@@ -118,13 +120,15 @@ describe("OpenSynth parameter catalog", () => {
     expect(enumOptions("modDestination").slice(82, 90)).toEqual(
       Array.from({ length: 8 }, (_, slot) => ({ value: 82 + slot, label: `Macro ${slot + 1} Value` })),
     );
-    expect(enumOptions("modDestination").slice(90)).toEqual([
+    expect(enumOptions("modDestination").slice(90, 96)).toEqual([
       { value: 90, label: "Filter 1 Variation" },
       { value: 91, label: "Filter 2 Variation" },
       { value: 92, label: "Sub Pan" },
       { value: 93, label: "Noise Pan" },
-
+      { value: 94, label: "Noise Color" },
+      { value: 95, label: "LFO 1 Phase" },
     ]);
+    expect(enumOptions("modDestination")[124]).toEqual({ value: 124, label: "LFO 10 Delay" });
   });
 
   it("resolves the keys the editor and the bank write", () => {

@@ -187,6 +187,48 @@ pub enum SpectralWarp {
     Mirror,
     /// Quadratic phase offset; magnitudes unchanged.
     PhaseTwist,
+    /// Two-pole resonant low-pass magnitude mask over FFT bins.
+    FilterLpf,
+    /// Two-pole resonant high-pass magnitude mask over FFT bins.
+    FilterHpf,
+    /// Magnitude-proportional self-phase-distortion per bin.
+    SelfPd,
+}
+
+impl SpectralWarp {
+    /// Convert a catalog selector index into a spectral warp mode.
+    pub fn from_value(value: f64) -> Self {
+        match value.round() as i32 {
+            1 => Self::Comb,
+            2 => Self::Gate,
+            3 => Self::Smear,
+            4 => Self::Spread,
+            5 => Self::Detune,
+            6 => Self::PitchShift,
+            7 => Self::AddHarmonics,
+            8 => Self::AddSubharmonics,
+            9 => Self::Shepard,
+            10 => Self::PeakShift,
+            11 => Self::Mirror,
+            12 => Self::PhaseTwist,
+            13 => Self::FilterLpf,
+            14 => Self::FilterHpf,
+            15 => Self::SelfPd,
+            _ => Self::Off,
+        }
+    }
+}
+
+fn default_filter_mix() -> f64 {
+    1.0
+}
+
+fn is_default_filter_mix(value: &f64) -> bool {
+    *value == 1.0
+}
+
+fn is_zero_f64(value: &f64) -> bool {
+    *value == 0.0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -207,11 +249,23 @@ pub struct SpectralPatch {
     /// First spectral warp and its 0..=1 amount.
     pub warp: SpectralWarp,
     pub morph: f64,
+    /// Optional variation parameter for the first warp (e.g., filter resonance Q).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub warp_var: f64,
     /// Second spectral warp and its 0..=1 amount.
     pub warp2: SpectralWarp,
     pub morph2: f64,
+    /// Optional variation parameter for the second warp.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub warp2_var: f64,
     /// Frequency-axis bend in semitones.
     pub bend: f64,
+    /// Dry/wet blend of the spectral band mask and frequency bend (`0 = dry`, `1 = full wet`).
+    #[serde(
+        default = "default_filter_mix",
+        skip_serializing_if = "is_default_filter_mix"
+    )]
+    pub filter_mix: f64,
     /// 0 = free-running phase, 1 = lock to the analysed phase.
     pub phase_lock: f64,
     /// Re-seed the phase accumulator on detected transients.
@@ -220,6 +274,9 @@ pub struct SpectralPatch {
     pub low_hz: f64,
     pub high_hz: f64,
     pub band_smooth: bool,
+    /// Optional source-position transfer curve remapping normalized playhead `[0, 1]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flex_curve: Option<super::ModInputCurve>,
     /// Linear source gain calibration (1.0 default; imported presets apply
     /// sample-oscillator level scaling here without changing native defaults).
     #[serde(
@@ -228,6 +285,37 @@ pub struct SpectralPatch {
     )]
     pub gain: f64,
     pub seed: u64,
+}
+
+impl Default for SpectralPatch {
+    fn default() -> Self {
+        Self {
+            sample: PathBuf::new(),
+            root_note: 60.0,
+            position: 0.0,
+            loop_start: 0.0,
+            loop_end: 0.0,
+            ping_pong: false,
+            scan_rate: 0.0,
+            pitch_track: true,
+            warp: SpectralWarp::Off,
+            morph: 0.0,
+            warp_var: 0.0,
+            warp2: SpectralWarp::Off,
+            morph2: 0.0,
+            warp2_var: 0.0,
+            bend: 0.0,
+            filter_mix: 1.0,
+            phase_lock: 0.0,
+            transients: false,
+            low_hz: 0.0,
+            high_hz: 0.0,
+            band_smooth: false,
+            flex_curve: None,
+            gain: 1.0,
+            seed: 1,
+        }
+    }
 }
 
 fn default_spectral_gain() -> f64 {
@@ -549,6 +637,7 @@ impl SpectralSource {
 #[derive(Debug, Clone)]
 pub struct SpectralVoice {
     phase: [f64; BINS],
+    dry_phase: [f64; BINS],
     ring: [f64; FFT_SIZE],
     block: [f64; HOP],
     block_pos: usize,
@@ -574,6 +663,7 @@ impl SpectralVoice {
     pub fn new() -> Self {
         Self {
             phase: [0.0; BINS],
+            dry_phase: [0.0; BINS],
             ring: [0.0; FFT_SIZE],
             block: [0.0; HOP],
             block_pos: HOP,
@@ -592,6 +682,7 @@ impl SpectralVoice {
     /// Restore the state [`SpectralVoice::new`] builds without reallocating.
     pub fn reset(&mut self) {
         self.phase.fill(0.0);
+        self.dry_phase.fill(0.0);
         self.ring.fill(0.0);
         self.block.fill(0.0);
         self.block_pos = HOP;
@@ -665,7 +756,14 @@ impl SpectralVoice {
         sample_rate: f64,
         ifft: &dyn Fft<f64>,
     ) {
-        let position = self.playhead.seconds();
+        let raw_position = self.playhead.seconds();
+        let position = if let Some(curve) = &patch.flex_curve
+            && source.duration > 0.0
+        {
+            curve.value((raw_position / source.duration).clamp(0.0, 1.0)) * source.duration
+        } else {
+            raw_position
+        };
         for bin in 0..BINS {
             self.magnitudes[bin] = source.frame_at(position, bin).magnitude;
         }
@@ -678,6 +776,8 @@ impl SpectralVoice {
             &mut self.magnitudes,
             &mut self.warp_scratch,
             morph,
+            patch.warp_var,
+            source.sample_rate,
         );
         let morph2 = patch.morph2.clamp(0.0, 1.0);
         apply_warp(
@@ -685,15 +785,35 @@ impl SpectralVoice {
             &mut self.magnitudes,
             &mut self.warp_scratch,
             morph2,
+            patch.warp2_var,
+            source.sample_rate,
         );
         // Measured advances are radians per source hop. Bin remapping and
         // phase progression use the same source-to-output frequency ratio.
-        let ratio = pitch_ratio * 2f64.powf(bend / 12.0) * source.sample_rate / sample_rate;
+        let dry_ratio = pitch_ratio * source.sample_rate / sample_rate;
+        let ratio = dry_ratio * 2f64.powf(bend / 12.0);
         let warp_ratio = frequency_scale(patch.warp, morph) * frequency_scale(patch.warp2, morph2);
-        let twist = if patch.warp == SpectralWarp::PhaseTwist {
+        let filter_mix = patch.filter_mix.clamp(0.0, 1.0);
+        let twist = (if patch.warp == SpectralWarp::PhaseTwist {
             morph * 4.0
-        } else if patch.warp2 == SpectralWarp::PhaseTwist {
+        } else {
+            0.0
+        }) + (if patch.warp2 == SpectralWarp::PhaseTwist {
             morph2 * 4.0
+        } else {
+            0.0
+        });
+        let self_pd = (if patch.warp == SpectralWarp::SelfPd {
+            morph
+        } else {
+            0.0
+        }) + (if patch.warp2 == SpectralWarp::SelfPd {
+            morph2
+        } else {
+            0.0
+        });
+        let peak_mag = if self_pd > 0.0 {
+            self.magnitudes.iter().copied().fold(0.0_f64, f64::max)
         } else {
             0.0
         };
@@ -711,51 +831,116 @@ impl SpectralVoice {
                 compressed[index + 1].add(source_bin, fraction * magnitude);
             }
         }
+        let blend_dry_bend = filter_mix < 1.0 && bend != 0.0;
+        let mut dry_compressed = [CompressedBin::default(); BINS];
+        if blend_dry_bend && dry_ratio < 1.0 {
+            for (source_bin, &magnitude) in self.magnitudes.iter().enumerate().take(BINS - 1) {
+                let destination = source_bin as f64 * dry_ratio;
+                let index = destination.floor() as usize;
+                let fraction = destination - index as f64;
+                dry_compressed[index].add(source_bin, (1.0 - fraction) * magnitude);
+                dry_compressed[index + 1].add(source_bin, fraction * magnitude);
+            }
+        }
         self.spectrum.fill(Complex::new(0.0, 0.0));
         for bin in 0..BINS {
             let frequency = bin as f64 * sample_rate / FFT_SIZE as f64;
             let band = band_gain(frequency, patch);
-            if band <= 0.0 {
-                continue;
-            }
-            let (source_bin, magnitude) = if ratio < 1.0 {
-                let compressed = compressed[bin];
-                (compressed.source_bin as f64, compressed.magnitude)
+            let eff_band = if blend_dry_bend {
+                band
             } else {
-                let source_bin = bin as f64 / ratio;
-                if !(0.0..(BINS - 1) as f64).contains(&source_bin) {
-                    continue;
-                }
-                let index = source_bin.floor() as usize;
-                let fraction = source_bin - index as f64;
-                (
-                    source_bin,
-                    lerp(self.magnitudes[index], self.magnitudes[index + 1], fraction),
-                )
+                // Without a separate bend shift, dry/wet spectral filtering is
+                // linear in the band gain: 1 at mix = 0, `band` at mix = 1.
+                1.0 + filter_mix * (band - 1.0)
             };
-            if magnitude == 0.0 {
-                continue;
-            }
-            let magnitude = magnitude * band;
-            let (centre_phase, advance) = source.phase_at(position, source_bin / warp_ratio);
             let origin = bin_centre_offset(bin);
-            // The accumulator carries the partial phase between hops; snapping
-            // it back to the absolute analysis phase every block cancels the
-            // advance when the playhead is frozen. Lock only on the first block
-            // (or on a transient), then track the instantaneous frequency.
-            if self.first_block {
-                self.phase[bin] = patch.phase_lock.clamp(0.0, 1.0) * wrap_pi(centre_phase) - origin;
-            } else {
-                self.phase[bin] += advance * ratio * warp_ratio;
+            let mut bin_complex = Complex::new(0.0, 0.0);
+            if eff_band > 0.0 {
+                let (source_bin, magnitude) = if ratio < 1.0 {
+                    let compressed = compressed[bin];
+                    (compressed.source_bin as f64, compressed.magnitude)
+                } else {
+                    let source_bin = bin as f64 / ratio;
+                    if (0.0..(BINS - 1) as f64).contains(&source_bin) {
+                        let index = source_bin.floor() as usize;
+                        let fraction = source_bin - index as f64;
+                        (
+                            source_bin,
+                            lerp(self.magnitudes[index], self.magnitudes[index + 1], fraction),
+                        )
+                    } else {
+                        (0.0, 0.0)
+                    }
+                };
+                if magnitude > 0.0 {
+                    let wet_weight = if blend_dry_bend { filter_mix } else { 1.0 };
+                    let scaled_mag = magnitude * eff_band * wet_weight;
+                    let (centre_phase, advance) =
+                        source.phase_at(position, source_bin / warp_ratio);
+                    // The accumulator carries the partial phase between hops; snapping
+                    // it back to the absolute analysis phase every block cancels the
+                    // advance when the playhead is frozen. Lock only on the first block
+                    // (or on a transient), then track the instantaneous frequency.
+                    if self.first_block {
+                        self.phase[bin] =
+                            patch.phase_lock.clamp(0.0, 1.0) * wrap_pi(centre_phase) - origin;
+                    } else {
+                        self.phase[bin] += advance * ratio * warp_ratio;
+                    }
+                    if transient {
+                        self.phase[bin] = centre_phase - origin;
+                    }
+                    let twist_phase = twist * (bin as f64 / BINS as f64).powi(2) * TAU;
+                    let pd_phase = if peak_mag > 0.0 {
+                        // Magnitude-proportional phase dispersion preserves the
+                        // spectral envelope while dispersing louder partials.
+                        2.0 * TAU * self_pd * (magnitude / (peak_mag + 1e-12))
+                    } else {
+                        0.0
+                    };
+                    let phase = self.phase[bin] + twist_phase + pd_phase;
+                    bin_complex += Complex::new(scaled_mag * phase.cos(), scaled_mag * phase.sin());
+                }
             }
-            if transient {
-                self.phase[bin] = centre_phase - origin;
+            if blend_dry_bend {
+                let (dry_source_bin, dry_mag) = if dry_ratio < 1.0 {
+                    let compressed = dry_compressed[bin];
+                    (compressed.source_bin as f64, compressed.magnitude)
+                } else {
+                    let source_bin = bin as f64 / dry_ratio;
+                    if (0.0..(BINS - 1) as f64).contains(&source_bin) {
+                        let index = source_bin.floor() as usize;
+                        let fraction = source_bin - index as f64;
+                        (
+                            source_bin,
+                            lerp(self.magnitudes[index], self.magnitudes[index + 1], fraction),
+                        )
+                    } else {
+                        (0.0, 0.0)
+                    }
+                };
+                if dry_mag > 0.0 {
+                    let (centre_phase, advance) =
+                        source.phase_at(position, dry_source_bin / warp_ratio);
+                    if self.first_block {
+                        self.dry_phase[bin] =
+                            patch.phase_lock.clamp(0.0, 1.0) * wrap_pi(centre_phase) - origin;
+                    } else {
+                        self.dry_phase[bin] += advance * dry_ratio * warp_ratio;
+                    }
+                    if transient {
+                        self.dry_phase[bin] = centre_phase - origin;
+                    }
+                    let scaled_dry = dry_mag * (1.0 - filter_mix);
+                    let phase = self.dry_phase[bin];
+                    bin_complex += Complex::new(scaled_dry * phase.cos(), scaled_dry * phase.sin());
+                }
             }
-            let twist_phase = twist * (bin as f64 / BINS as f64).powi(2) * TAU;
-            let phase = self.phase[bin] + twist_phase;
-            self.spectrum[bin] = Complex::new(magnitude * phase.cos(), magnitude * phase.sin());
-            if bin > 0 && bin < FFT_SIZE / 2 {
-                self.spectrum[FFT_SIZE - bin] = self.spectrum[bin].conj();
+            if bin_complex.re != 0.0 || bin_complex.im != 0.0 {
+                self.spectrum[bin] = bin_complex;
+                if bin > 0 && bin < FFT_SIZE / 2 {
+                    self.spectrum[FFT_SIZE - bin] = bin_complex.conj();
+                }
             }
         }
         self.first_block = false;
@@ -822,13 +1007,20 @@ fn apply_warp(
     magnitudes: &mut [f64; BINS],
     scratch: &mut [f64; BINS],
     morph: f64,
+    var: f64,
+    sample_rate: f64,
 ) {
-    if morph <= 0.0 || warp == SpectralWarp::Off || warp == SpectralWarp::PhaseTwist {
+    if warp == SpectralWarp::Off || warp == SpectralWarp::PhaseTwist || warp == SpectralWarp::SelfPd
+    {
+        return;
+    }
+    // FilterLpf maps morph = 0 to 20 Hz (closed), not bypass.
+    if morph <= 0.0 && warp != SpectralWarp::FilterLpf {
         return;
     }
     scratch.copy_from_slice(magnitudes);
     match warp {
-        SpectralWarp::Off | SpectralWarp::PhaseTwist => {}
+        SpectralWarp::Off | SpectralWarp::PhaseTwist | SpectralWarp::SelfPd => {}
         SpectralWarp::Comb => {
             let period = 1.0 + (1.0 - morph) * 32.0;
             for (bin, magnitude) in magnitudes.iter_mut().enumerate() {
@@ -903,6 +1095,30 @@ fn apply_warp(
                 magnitudes[bin] = (1.0 - morph) * scratch[bin] + morph * scratch[mirror];
             }
         }
+        SpectralWarp::FilterLpf | SpectralWarp::FilterHpf => {
+            // Two-pole resonant magnitude mask over the analysis frequency axis
+            // matching the 10-octave sweep (20 Hz .. 20480 Hz) of per-oscillator
+            // filter warps, with peak gain bounded at +12 dB (4.0) to keep STFT
+            // resynthesis headroom safe.
+            let fc = (20.0 * 2f64.powf(10.0 * morph.clamp(0.0, 1.0))).min(0.45 * sample_rate);
+            let q = 0.5 / (1.0 - 0.875 * var.clamp(0.0, 1.0)).max(0.125);
+            let bin_hz = sample_rate / FFT_SIZE as f64;
+            for (bin, magnitude) in magnitudes.iter_mut().enumerate() {
+                let freq = bin as f64 * bin_hz;
+                let response = if warp == SpectralWarp::FilterLpf {
+                    let r = freq / fc;
+                    let denom = ((1.0 - r * r).powi(2) + (r / q).powi(2)).sqrt();
+                    (1.0 / denom.max(1e-6)).min(4.0)
+                } else if freq <= 0.0 {
+                    0.0
+                } else {
+                    let r = fc / freq;
+                    let denom = ((1.0 - r * r).powi(2) + (r / q).powi(2)).sqrt();
+                    (1.0 / denom.max(1e-6)).min(4.0)
+                };
+                *magnitude *= response;
+            }
+        }
     }
 }
 
@@ -972,25 +1188,8 @@ mod tests {
     fn patch() -> SpectralPatch {
         SpectralPatch {
             sample: PathBuf::from("fixture.wav"),
-            root_note: 60.0,
-            position: 0.0,
-            loop_start: 0.0,
-            loop_end: 0.0,
-            ping_pong: false,
-            scan_rate: 0.0,
-            pitch_track: true,
-            warp: SpectralWarp::Off,
-            morph: 0.0,
-            warp2: SpectralWarp::Off,
-            morph2: 0.0,
-            bend: 0.0,
             phase_lock: 1.0,
-            transients: false,
-            low_hz: 0.0,
-            high_hz: 0.0,
-            band_smooth: false,
-            gain: 1.0,
-            seed: 1,
+            ..SpectralPatch::default()
         }
     }
 
@@ -1359,5 +1558,70 @@ mod tests {
             (best_hz - 440.0).abs() <= 2.0,
             "strided paired-frame STFT peak frequency should stay 440 Hz, got {best_hz} Hz"
         );
+    }
+
+    #[test]
+    fn spectral_filter_lpf_hpf_self_pd_and_filter_mix_operate_as_designed() {
+        let sr = 48_000.0;
+        let source = SpectralSource::analyze(
+            8_192,
+            sr,
+            |i| {
+                let t = i as f64 / sr;
+                0.5 * (TAU * 300.0 * t).sin() + 0.5 * (TAU * 4_000.0 * t).sin()
+            },
+            MAX_SOURCE_FRAMES,
+        )
+        .expect("analyze dual-tone source");
+
+        let partial = |buf: &[f64], hz: f64| {
+            let slice = &buf[2_048..6_144];
+            let (re, im) = slice
+                .iter()
+                .enumerate()
+                .fold((0.0, 0.0), |(re, im), (i, &s)| {
+                    let p = TAU * hz * i as f64 / sr;
+                    (re + s * p.cos(), im + s * p.sin())
+                });
+            re.hypot(im) / slice.len() as f64
+        };
+
+        // FilterLpf at morph = 0.0 must still cut the 4 kHz tone (exempt from morph <= 0 bypass).
+        let mut lpf = patch();
+        lpf.warp = SpectralWarp::FilterLpf;
+        lpf.morph = 0.0;
+        let lpf_out = render(&source, &lpf, 8_192, sr, 1.0);
+        assert!(partial(&lpf_out, 4_000.0) < partial(&lpf_out, 300.0) * 0.25);
+
+        // FilterHpf at morph = 0.5 attenuates 300 Hz while passing 4 kHz.
+        let mut hpf = patch();
+        hpf.warp = SpectralWarp::FilterHpf;
+        hpf.morph = 0.5;
+        let hpf_out = render(&source, &hpf, 8_192, sr, 1.0);
+        assert!(partial(&hpf_out, 300.0) < partial(&hpf_out, 4_000.0) * 0.25);
+
+        // SelfPd stays finite and preserves energy while dispersing phase.
+        let mut dry = patch();
+        dry.warp = SpectralWarp::Off;
+        let dry_out = render(&source, &dry, 8_192, sr, 1.0);
+        let mut pd = patch();
+        pd.warp = SpectralWarp::SelfPd;
+        pd.morph = 0.7;
+        let pd_out = render(&source, &pd, 8_192, sr, 1.0);
+        assert!(pd_out.iter().all(|s| s.is_finite()));
+        assert!(
+            pd_out[2048..6144]
+                .iter()
+                .zip(&dry_out[2048..6144])
+                .any(|(a, b)| (a - b).abs() > 0.05)
+        );
+
+        // filter_mix = 0.5 with bend = +12 st retains both unshifted 300 Hz and shifted 600 Hz.
+        let mut blend = patch();
+        blend.bend = 12.0;
+        blend.filter_mix = 0.5;
+        let blend_out = render(&source, &blend, 8_192, sr, 1.0);
+        assert!(partial(&blend_out, 300.0) > 0.05);
+        assert!(partial(&blend_out, 600.0) > 0.05);
     }
 }

@@ -462,26 +462,32 @@ fn squared_sustain_modulates_the_control_before_converting_to_gain() {
 
 #[test]
 fn matrix_targets_roundtrip_all_new_destinations_through_parameters_and_json() {
-    let mut patch = test_patch();
     let new_destinations = &MOD_DESTINATION_TABLE[40..];
-    patch.mod_routes = new_destinations
-        .iter()
-        .copied()
-        .map(|destination| route(destination, 0.075))
-        .collect();
-    let parameters = patch.to_ocp_params().unwrap();
-    let mut numeric = SynthPatch::default();
-    numeric.apply_params(Some(&parameters));
-    let json = serde_json::to_string(&patch).unwrap();
-    let decoded: SynthPatch = serde_json::from_str(&json).unwrap();
-    for (index, &destination) in new_destinations.iter().enumerate() {
-        assert_eq!(mod_destination_value(destination), Some((40 + index) as u8));
-        assert_eq!(numeric.mod_routes[index].destination, destination);
-        assert_eq!(decoded.mod_routes[index].destination, destination);
+    for (chunk_idx, chunk) in new_destinations.chunks(MAX_MOD_ROUTES).enumerate() {
+        let base_id = 40 + chunk_idx * MAX_MOD_ROUTES;
+        let mut patch = test_patch();
+        patch.mod_routes = chunk
+            .iter()
+            .copied()
+            .map(|destination| route(destination, 0.075))
+            .collect();
+        let parameters = patch.to_ocp_params().unwrap();
+        let mut numeric = SynthPatch::default();
+        numeric.apply_params(Some(&parameters));
+        let json = serde_json::to_string(&patch).unwrap();
+        let decoded: SynthPatch = serde_json::from_str(&json).unwrap();
+        for (index, &destination) in chunk.iter().enumerate() {
+            assert_eq!(
+                mod_destination_value(destination),
+                Some((base_id + index) as u8)
+            );
+            assert_eq!(numeric.mod_routes[index].destination, destination);
+            assert_eq!(decoded.mod_routes[index].destination, destination);
+        }
+        let expected = audio(patch, 60, RATE, 3200, 1600);
+        assert_eq!(audio(numeric, 60, RATE, 3200, 1600), expected);
+        assert_eq!(audio(decoded, 60, RATE, 3200, 1600), expected);
     }
-    let expected = audio(patch, 60, RATE, 3200, 1600);
-    assert_eq!(audio(numeric, 60, RATE, 3200, 1600), expected);
-    assert_eq!(audio(decoded, 60, RATE, 3200, 1600), expected);
 }
 
 #[test]

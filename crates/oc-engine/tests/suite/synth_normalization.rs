@@ -188,23 +188,8 @@ fn sourced_waveform_can_be_reaffirmed_by_automation_without_changing_its_audio()
         sample: "source.wav".into(),
         root_note: 48.0,
         position: 0.1,
-        loop_start: 0.0,
-        loop_end: 0.0,
-        ping_pong: false,
-        scan_rate: 0.0,
-        pitch_track: true,
-        warp: spectral::SpectralWarp::Off,
-        morph: 0.0,
-        warp2: spectral::SpectralWarp::Off,
-        morph2: 0.0,
-        bend: 0.0,
         phase_lock: 1.0,
-        transients: false,
-        low_hz: 0.0,
-        high_hz: 0.0,
-        band_smooth: false,
-        gain: 1.0,
-        seed: 1,
+        ..Default::default()
     };
     for waveform in [Waveform::Granular, Waveform::Spectral] {
         let patch = SynthPatch {

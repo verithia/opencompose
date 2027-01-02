@@ -1700,6 +1700,27 @@ const PARAMS: &[SynthParam] = &[
         aliases: &[],
     },
     SynthParam {
+        ids: &["noise.color"],
+        label: "synth.param.tone",
+        group: "amp",
+        unit: SynthUnit::Fraction,
+        min: 0.0,
+        max: 1.0,
+        step: 0.01,
+        default: 0.5,
+        curve: LIN,
+        dsp_normalization: Some(SynthDspLaw::Identity),
+        dsp_normalization_floor: None,
+        dsp_normalization_span: None,
+        dsp_runtime_bounds: None,
+        kind: CONT,
+        control: SLIDER,
+        status: WORK,
+        enum_id: None,
+        note: Some("Procedural noise spectral tilt (0 = dark, 0.5 = flat, 1 = bright) and noise-sample pitch shift."),
+        aliases: &[],
+    },
+    SynthParam {
         ids: &["voice.amp"],
         label: "synth.param.voice_amp",
         group: "amp",
@@ -4539,6 +4560,7 @@ const MOD_LEARN_TARGETS: &[ModLearnTarget] = &[
     ModLearnTarget::new("noise.level", 36),
     ModLearnTarget::new("sub.pan", 92),
     ModLearnTarget::new("noise.pan", 93),
+    ModLearnTarget::new("noise.color", 94),
     ModLearnTarget::new("sub.level", 37),
     ModLearnTarget::new("sub.semitones", 68),
     ModLearnTarget::new("sub.fine", 69),
@@ -4691,6 +4713,37 @@ const MOD_DESTINATIONS: SynthEnum = SynthEnum {
         opt(91, "Filter 2 Variation", WORK),
         opt(92, "Sub Pan", WORK),
         opt(93, "Noise Pan", WORK),
+        opt(94, "Noise Color", WORK),
+        opt(95, "LFO 1 Phase", WORK),
+        opt(96, "LFO 2 Phase", WORK),
+        opt(97, "LFO 3 Phase", WORK),
+        opt(98, "LFO 4 Phase", WORK),
+        opt(99, "LFO 5 Phase", WORK),
+        opt(100, "LFO 6 Phase", WORK),
+        opt(101, "LFO 7 Phase", WORK),
+        opt(102, "LFO 8 Phase", WORK),
+        opt(103, "LFO 9 Phase", WORK),
+        opt(104, "LFO 10 Phase", WORK),
+        opt(105, "LFO 1 Smooth", WORK),
+        opt(106, "LFO 2 Smooth", WORK),
+        opt(107, "LFO 3 Smooth", WORK),
+        opt(108, "LFO 4 Smooth", WORK),
+        opt(109, "LFO 5 Smooth", WORK),
+        opt(110, "LFO 6 Smooth", WORK),
+        opt(111, "LFO 7 Smooth", WORK),
+        opt(112, "LFO 8 Smooth", WORK),
+        opt(113, "LFO 9 Smooth", WORK),
+        opt(114, "LFO 10 Smooth", WORK),
+        opt(115, "LFO 1 Delay", WORK),
+        opt(116, "LFO 2 Delay", WORK),
+        opt(117, "LFO 3 Delay", WORK),
+        opt(118, "LFO 4 Delay", WORK),
+        opt(119, "LFO 5 Delay", WORK),
+        opt(120, "LFO 6 Delay", WORK),
+        opt(121, "LFO 7 Delay", WORK),
+        opt(122, "LFO 8 Delay", WORK),
+        opt(123, "LFO 9 Delay", WORK),
+        opt(124, "LFO 10 Delay", WORK),
     ],
 };
 
@@ -4778,12 +4831,7 @@ const WARP_MODES: SynthEnum = SynthEnum {
         opt(8, "ASYM +/-", WORK),
         opt(9, "Flip", WORK),
         opt(10, "DLM", WORK),
-        opt_note(
-            11,
-            "Remap 1",
-            SupportStatus::NoOp,
-            "One cycle preserves the input phase.",
-        ),
+        opt(11, "Remap 1", WORK),
         opt(12, "Remap 2", WORK),
         opt(13, "Remap 3", WORK),
         opt(14, "Remap 4", WORK),
@@ -4844,74 +4892,74 @@ const WARP_MODES: SynthEnum = SynthEnum {
         opt_note(
             39,
             "FMX OSC",
-            SupportStatus::NoOp,
-            "Selectable; the readout is unchanged.",
+            PART,
+            "Exponential octave-domain FM from the first other oscillator's previous-frame mono signal.",
         ),
         opt_note(
             40,
             "FMX OSC2",
-            SupportStatus::NoOp,
-            "Selectable; the readout is unchanged.",
+            PART,
+            "Exponential octave-domain FM from the second other oscillator's previous-frame mono signal.",
         ),
         opt_note(
             41,
             "FMX Noise",
-            SupportStatus::NoOp,
-            "Selectable; the readout is unchanged.",
+            PART,
+            "Exponential octave-domain FM from the noise source's previous-frame mono signal.",
         ),
         opt_note(
             42,
             "FMX Sub",
-            SupportStatus::NoOp,
-            "Selectable; the readout is unchanged.",
+            PART,
+            "Exponential octave-domain FM from the sub oscillator's previous-frame signal.",
         ),
         opt_note(
             43,
             "FMX Filt1",
-            SupportStatus::NoOp,
-            "Selectable; the readout is unchanged.",
+            PART,
+            "Exponential octave-domain FM from Filter 1's previous-frame mono output.",
         ),
         opt_note(
             44,
             "FMX Filt2",
-            SupportStatus::NoOp,
-            "Selectable; the readout is unchanged.",
+            PART,
+            "Exponential octave-domain FM from Filter 2's previous-frame mono output.",
         ),
         opt_note(
             45,
             "FMP OSC",
-            SupportStatus::NoOp,
-            "Selectable; the readout is unchanged.",
+            PART,
+            "Phase-aligned FM from the first other oscillator's previous-frame mono signal.",
         ),
         opt_note(
             46,
             "FMP OSC2",
-            SupportStatus::NoOp,
-            "Selectable; the readout is unchanged.",
+            PART,
+            "Phase-aligned FM from the second other oscillator's previous-frame mono signal.",
         ),
         opt_note(
             47,
             "FMP Noise",
-            SupportStatus::NoOp,
-            "Selectable; the readout is unchanged.",
+            PART,
+            "Phase-aligned FM from the noise source's previous-frame mono signal.",
         ),
         opt_note(
             48,
             "FMP Sub",
-            SupportStatus::NoOp,
-            "Selectable; the readout is unchanged.",
+            PART,
+            "Phase-aligned FM from the sub oscillator's previous-frame signal.",
         ),
         opt_note(
             49,
             "FMP Filt1",
-            SupportStatus::NoOp,
-            "Selectable; the readout is unchanged.",
+            PART,
+            "Phase-aligned FM from Filter 1's previous-frame mono output.",
         ),
         opt_note(
             50,
             "FMP Filt2",
-            SupportStatus::NoOp,
-            "Selectable; the readout is unchanged.",
+            PART,
+            "Phase-aligned FM from Filter 2's previous-frame mono output.",
         ),
         opt_note(
             51,
@@ -5002,25 +5050,25 @@ const WARP_MODES: SynthEnum = SynthEnum {
             66,
             "RM Noise",
             PART,
-            "Applies a fixed gain of 1 - amount. No modulator is connected.",
+            "Uses the noise source's previous-frame mono signal before its output level.",
         ),
         opt_note(
             67,
             "RM Sub",
             PART,
-            "Applies a fixed gain of 1 - amount. No modulator is connected.",
+            "Uses the sub oscillator's previous-frame signal before its output level.",
         ),
         opt_note(
             68,
             "RM Filt1",
             PART,
-            "Applies a fixed gain of 1 - amount. No modulator is connected.",
+            "Uses Filter 1's previous-frame mono output.",
         ),
         opt_note(
             69,
             "RM Filt2",
             PART,
-            "Applies a fixed gain of 1 - amount. No modulator is connected.",
+            "Uses Filter 2's previous-frame mono output.",
         ),
     ],
 };
@@ -5081,18 +5129,8 @@ const LFO_WAVEFORMS: SynthEnum = SynthEnum {
         opt(2, "Saw", WORK),
         opt(3, "Square", WORK),
         opt(4, "Sample & Hold", WORK),
-        opt_note(
-            5,
-            "Curve",
-            PART,
-            "Uses lfo.curve.0..255 on LFO 1; selects Triangle on LFO 2-10.",
-        ),
-        opt_note(
-            6,
-            "Smooth",
-            PART,
-            "Aliases Curve on LFO 1; selects Triangle on LFO 2-10.",
-        ),
+        opt(5, "Curve", WORK),
+        opt(6, "Smooth", WORK),
     ],
 };
 
@@ -7904,7 +7942,7 @@ mod tests {
     fn catalog_shape_is_pinned() {
         let catalog = synth_catalog();
         assert_eq!(catalog.version, 6);
-        assert_eq!(catalog.params.len(), 138);
+        assert_eq!(catalog.params.len(), 139);
         for (key, default) in [
             ("osc.a.waveform", 1.0),
             ("osc.b.waveform", 2.0),
@@ -7917,13 +7955,13 @@ mod tests {
             assert_eq!(param.ids, &[key]);
             assert_eq!(param.default, default, "{key}");
         }
-        assert_eq!(parameter_keys().len(), 1611);
+        assert_eq!(parameter_keys().len(), 1612);
         assert_eq!(catalog.families.len(), 7);
         assert_eq!(catalog.groups.len(), 12);
         assert_eq!(catalog.mod_sources.options.len(), 45);
-        assert_eq!(catalog.mod_destinations.options.len(), 94);
+        assert_eq!(catalog.mod_destinations.options.len(), 125);
         assert_eq!(catalog.mod_aux.options.len(), 46);
-        assert_eq!(catalog.mod_learn_targets.len(), 77);
+        assert_eq!(catalog.mod_learn_targets.len(), 78);
         assert_eq!(catalog.unmapped_mod_destinations.len(), 0);
         assert_eq!(catalog.filter_models.options.len(), 29);
         assert_eq!(catalog.filter_modes.options.len(), 14);
@@ -7945,7 +7983,7 @@ mod tests {
                 .iter()
                 .filter(|option| option.status == SupportStatus::NoOp)
                 .count(),
-            13
+            0
         );
         assert_eq!(
             catalog
@@ -7954,7 +7992,7 @@ mod tests {
                 .iter()
                 .filter(|option| option.status == SupportStatus::Working)
                 .count(),
-            33
+            34
         );
         assert_eq!(
             catalog

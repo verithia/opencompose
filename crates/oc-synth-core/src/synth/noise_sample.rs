@@ -78,6 +78,7 @@ impl NoiseSampleCursor {
         sample: &DecodedSample,
         patch: &NoiseSample,
         pitch: f64,
+        color_offset: f64,
         inv_sample_rate: f64,
     ) -> [f64; 2] {
         let frames = sample.frame_count();
@@ -99,11 +100,17 @@ impl NoiseSampleCursor {
             a + (b - a) * fraction
         });
 
-        let rate = if patch.track_pitch {
+        let mut rate = if patch.track_pitch {
             self.frames_per_second * ((pitch - f64::from(patch.root_note)) / 12.0).exp2()
         } else {
             self.frames_per_second
         };
+        if color_offset != 0.0 {
+            // Color modulation shifts noise sample playback rate asymmetrically
+            // (-32 octaves down, +8 octaves up) matching imported static color pitch.
+            let octaves = color_offset * if color_offset < 0.0 { 32.0 } else { 8.0 };
+            rate *= octaves.clamp(-8.0, 8.0).exp2();
+        }
         self.frame += rate * inv_sample_rate;
         if !patch.one_shot && self.frame >= frames as f64 {
             self.frame %= frames as f64;
@@ -206,7 +213,7 @@ mod tests {
         let mut cursor = NoiseSampleCursor::default();
         cursor.start(&decoded, settings, 72, 0.0);
         let looped: [[f64; 2]; 16] =
-            std::array::from_fn(|_| cursor.next(&decoded, settings, 72.0, 1.0 / 8_000.0));
+            std::array::from_fn(|_| cursor.next(&decoded, settings, 72.0, 0.0, 1.0 / 8_000.0));
         assert_ne!(looped[0], [0.0; 2]);
         assert_eq!(looped[..8], looped[8..]);
 

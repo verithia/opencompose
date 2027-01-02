@@ -1692,25 +1692,11 @@ fn source_patch(waveform: Waveform, sample: &std::path::Path) -> SynthPatch {
         Waveform::Spectral => {
             let settings = spectral::SpectralPatch {
                 sample: sample.to_path_buf(),
-                root_note: 60.0,
                 position: 0.1,
-                loop_start: 0.0,
-                loop_end: 0.0,
-                ping_pong: false,
-                scan_rate: 0.0,
-                pitch_track: true,
                 warp: spectral::SpectralWarp::Comb,
                 morph: 0.5,
-                warp2: spectral::SpectralWarp::Off,
-                morph2: 0.0,
-                bend: 0.0,
                 phase_lock: 1.0,
-                transients: false,
-                low_hz: 0.0,
-                high_hz: 0.0,
-                band_smooth: false,
-                gain: 1.0,
-                seed: 1,
+                ..Default::default()
             };
             patch.spectral[0] = Some(settings);
         }
@@ -7305,12 +7291,15 @@ fn sampler_tone_patch(path: &std::path::Path, frames: usize) -> super::SynthPatc
                 pitch_keycenter: 60.0,
                 loop_start: Some(0),
                 loop_end: Some(frames as u64),
+                loop_crossfade: 0.0,
                 loop_mode: crate::sampler::LoopMode::LoopContinuous,
                 offset: None,
                 end: Some(frames as u64),
                 tune_cents: 0.0,
                 gain: 1.0,
                 amp_veltrack: 0.0,
+                amp_keytrack: 0.0,
+                amp_keycenter: 60.0,
                 pan: 0.0,
                 seq_position: None,
                 seq_length: None,
@@ -8308,7 +8297,7 @@ fn warp_identity_points_preserve_the_readout() {
         (WarpMode::AsymPosNeg, 0.5),
         (WarpMode::Pwm, 0.0),
         (WarpMode::Flip, 0.0),
-        (WarpMode::Remap1, 0.5),
+        (WarpMode::Remap1, 0.0),
         (WarpMode::Quantize, 0.0),
         (WarpMode::EvenOdd, 0.5),
         (WarpMode::SelfPd, 0.0),
@@ -8365,7 +8354,21 @@ fn flip_negates_the_readout_at_half_amount() {
 #[test]
 fn remap_folds_are_amount_independent_integer_reads() {
     let off = warp_render(WarpMode::Off, 0.0);
-    assert_eq!(warp_render(WarpMode::Remap1, 0.25), off);
+    assert_eq!(warp_render(WarpMode::Remap1, 0.0), off);
+    let remap1_full = warp_render(WarpMode::Remap1, 1.0);
+    assert!(
+        correlation(&remap1_full, &off) < 0.98,
+        "Remap1 at 1.0 must warp phase away from identity"
+    );
+    let max_diff = remap1_full
+        .iter()
+        .zip(&off)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_diff > 0.02,
+        "Remap1 at 1.0 must measurably reshape the waveform: max_diff={max_diff}"
+    );
     for mode in [WarpMode::Remap2, WarpMode::Remap3, WarpMode::Remap4] {
         assert_eq!(
             warp_render(mode, 0.25),
@@ -12508,4 +12511,205 @@ fn apply_fx_params_last_fx_count_wins_for_inherited_presets() {
     patch.apply_fx_params(&params);
     assert_eq!(patch.fx.len(), 1);
     assert_eq!(patch.fx[0].fx_type, fx::SynthFxType::Drive);
+}
+
+#[test]
+fn fmx_and_fmp_cross_oscillator_warps_modulate_cleanly_and_stay_bounded() {
+    let render_cross = |mode: WarpMode, amount: f64| {
+        let patch = SynthPatch {
+            oscillator_a_waveform: Waveform::Sine,
+            oscillator_a_level: 0.8,
+            oscillator_b_waveform: Waveform::Sine,
+            oscillator_b_level: 0.0,
+            oscillator_b_semitones: 12.0,
+            oscillator_a_warp_mode: mode,
+            oscillator_a_warp_amount: amount,
+            attack: 0.0,
+            release: 0.05,
+            ..Default::default()
+        };
+        let mut synth = OpenSynth::new(patch);
+        synth.note_on(0, 57, 127);
+        let mut out = Vec::with_capacity(2048);
+        for _ in 0..2048 {
+            out.push(f64::from(synth.next_stereo(48_000)[0]));
+        }
+        out
+    };
+    let clean = render_cross(WarpMode::Off, 0.0);
+    for mode in [WarpMode::FmxOsc, WarpMode::FmpOsc] {
+        let at_zero = render_cross(mode, 0.0);
+        assert!(
+            correlation(&at_zero, &clean) > 0.9999,
+            "{mode:?} at amount 0 must match unwarped carrier"
+        );
+        let modulated = render_cross(mode, 0.5);
+        assert!(
+            modulated.iter().all(|s| s.is_finite() && s.abs() <= 1.5),
+            "{mode:?} output must stay finite and bounded"
+        );
+        assert!(
+            correlation(&modulated, &clean) < 0.95,
+            "{mode:?} at 0.5 must create sidebands relative to carrier"
+        );
+    }
+}
+
+#[test]
+fn voice_allpass_holds_unity_magnitude_across_resonance_and_variation() {
+    let rate = 48_000.0;
+    for (res, var) in [(0.0, 0.0), (0.7, 0.0), (0.75, 0.85)] {
+        for probe_hz in [200.0, 1_000.0, 4_000.0] {
+            let mut svf = StateVariableFilter::default();
+            let mut ladder = LadderFilter::default();
+            let mut moog = MoogLadder::default();
+            let coeff = FilterCoefficients::for_voice(
+                FilterModel::AllPass,
+                FilterMode::LowPass,
+                1_000.0,
+                res,
+                var,
+                rate,
+                true,
+            );
+            let mut settled_in = 0.0;
+            let mut settled_out = 0.0;
+            let mut diff_energy = 0.0;
+            for n in 0..8_192 {
+                let x = (TAU * probe_hz * n as f64 / rate).sin();
+                let y = process_voice_filter(
+                    &mut svf,
+                    &mut ladder,
+                    &mut moog,
+                    x,
+                    0.0,
+                    coeff,
+                    FilterMode::LowPass,
+                );
+                if n >= 4_096 {
+                    settled_in += x * x;
+                    settled_out += y * y;
+                    diff_energy += (y - x) * (y - x);
+                }
+            }
+            let ratio = (settled_out / settled_in).sqrt();
+            assert!(
+                (ratio - 1.0).abs() < 0.02,
+                "AllPass res={res} var={var} @ {probe_hz} Hz must keep unity gain, got {ratio}"
+            );
+            assert!(
+                diff_energy > 10.0,
+                "AllPass res={res} var={var} @ {probe_hz} Hz must shift phase"
+            );
+        }
+    }
+}
+
+#[test]
+fn noise_color_tilt_lfo_curves_and_per_voice_lfo_rate_work() {
+    // 1. Noise color tilt shifts high-vs-low energy balance around 1 kHz.
+    let noise_diff_ratio = |color: f64| {
+        let patch = SynthPatch {
+            oscillator_a_level: 0.0,
+            noise_level: 0.5,
+            noise_color: color,
+            attack: 0.0,
+            ..Default::default()
+        };
+        let mut synth = OpenSynth::new(patch);
+        synth.note_on(0, 60, 127);
+        let mut prev = 0.0;
+        let mut sum_sq = 0.0;
+        let mut diff_sq = 0.0;
+        for _ in 0..8_192 {
+            let s = f64::from(synth.next_stereo(48_000)[0]);
+            sum_sq += s * s;
+            diff_sq += (s - prev) * (s - prev);
+            prev = s;
+        }
+        diff_sq / sum_sq.max(1e-12)
+    };
+    assert!(
+        noise_diff_ratio(0.95) > noise_diff_ratio(0.05) * 2.5,
+        "higher noise.color must brighten noise spectrum"
+    );
+
+    // 2. Extra LFO custom curve distinguishes linear Curve vs Catmull-Rom Smooth.
+    let render_lfo2_curve = |waveform_id: f64| {
+        let mut patch = SynthPatch {
+            oscillator_a_waveform: Waveform::Sine,
+            oscillator_a_level: 0.8,
+            attack: 0.0,
+            ..Default::default()
+        };
+        patch.extra_lfos[0].rate = 4.0;
+        let mut table = Box::new([0.0f32; 256]);
+        for (i, slot) in table.iter_mut().enumerate() {
+            *slot = if (i / 16) % 2 == 0 { -0.8 } else { 0.8 };
+        }
+        patch.extra_lfos[0].curve = Some(table);
+        patch.set_param("lfo2.waveform", waveform_id);
+        patch.mod_routes.push(ModRoute {
+            source: ModSource::Lfo2,
+            destination: ModDestination::OscillatorALevel,
+            amount: -0.5,
+            ..ModRoute::default()
+        });
+        let mut synth = OpenSynth::new(patch);
+        synth.note_on(0, 60, 127);
+        (0..4096)
+            .map(|_| f64::from(synth.next_stereo(48_000)[0]))
+            .collect::<Vec<_>>()
+    };
+    let linear_curve = render_lfo2_curve(5.0);
+    let smooth_curve = render_lfo2_curve(6.0);
+    assert!(
+        linear_curve
+            .iter()
+            .zip(&smooth_curve)
+            .any(|(a, b)| (a - b).abs() > 1e-4),
+        "LfoWaveform::Smooth must differ from linear LfoWaveform::Curve on stepped tables"
+    );
+
+    // 3. Per-voice LFO rate modulation scales voice LFO speed independently by velocity.
+    let mut per_voice = SynthPatch {
+        oscillator_a_waveform: Waveform::Sine,
+        oscillator_a_level: 0.6,
+        attack: 0.0,
+        lfo_rate: 2.0,
+        lfo_shape: LfoShape::sine().into(),
+        ..Default::default()
+    };
+    per_voice.mod_routes.push(ModRoute {
+        source: ModSource::Velocity,
+        destination: ModDestination::Lfo1Rate,
+        amount: 0.75,
+        ..ModRoute::default()
+    });
+    let mut synth = OpenSynth::new(per_voice);
+    synth.note_on(0, 60, 20);
+    synth.note_on(0, 67, 127);
+    for _ in 0..4_800 {
+        synth.next_stereo(48_000);
+    }
+    let slow_phase = synth.voices[0].lfo_phase_accumulators[0];
+    let fast_phase = synth.voices[1].lfo_phase_accumulators[0];
+    assert!(
+        fast_phase > slow_phase + slow_phase / 3,
+        "high-velocity voice LFO must run faster than low-velocity voice: fast={fast_phase}, slow={slow_phase}"
+    );
+
+    // 4. ModInputCurve accepts legacy 8-point JSON and 32-point high-resolution tables.
+    let legacy_json = r#"{"points":[[0.0,0.0],[0.2,0.2],[0.4,0.4],[0.6,0.6],[0.7,0.7],[0.8,0.8],[0.9,0.9],[1.0,1.0]],"log_ratios":[0.0,0.0,0.0,0.0,0.0,0.0,0.0],"len":8}"#;
+    let decoded: ModInputCurve = serde_json::from_str(legacy_json).expect("8-pt legacy JSON");
+    assert!((decoded.value(0.0) - 0.0).abs() < 1e-6);
+    assert!((decoded.value(1.0) - 1.0).abs() < 1e-6);
+    let pts32: Vec<[f32; 2]> = (0..32)
+        .map(|i| {
+            let x = i as f32 / 31.0;
+            [x, x]
+        })
+        .collect();
+    let hires = ModInputCurve::from_points(&pts32).expect("32-pt curve");
+    assert!((hires.value(0.5) - 0.5).abs() < 1e-6);
 }

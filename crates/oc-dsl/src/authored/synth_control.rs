@@ -198,3 +198,54 @@ impl SynthControl {
             .then_some(native)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn synthetic_no_op_control_and_option_emit_no_op_advisory() {
+        static OPTIONS: [synth::SynthEnumOption; 2] = [
+            synth::SynthEnumOption {
+                id: 0,
+                label: "Active",
+                status: SupportStatus::Working,
+                uses_pitch_range: false,
+                requires_source: false,
+                note: None,
+            },
+            synth::SynthEnumOption {
+                id: 1,
+                label: "Stub",
+                status: SupportStatus::NoOp,
+                uses_pitch_range: false,
+                requires_source: false,
+                note: None,
+            },
+        ];
+        let control = SynthControl {
+            domain: SynthNumericDomain {
+                min: 0.0,
+                max: 1.0,
+                default: 0.0,
+            },
+            unit: SynthUnit::None,
+            kind: SynthValueKind::Enum,
+            status: SupportStatus::Working,
+            options: &OPTIONS,
+        };
+        assert!(control.advisory(&Value::Number(0.0), false).is_none());
+        assert!(matches!(
+            control.advisory(&Value::Number(1.0), false),
+            Some(Advisory::NoOp(Some("Stub")))
+        ));
+        let whole_no_op = SynthControl {
+            status: SupportStatus::NoOp,
+            ..control
+        };
+        assert!(matches!(
+            whole_no_op.advisory(&Value::Number(0.0), false),
+            Some(Advisory::NoOp(None))
+        ));
+    }
+}

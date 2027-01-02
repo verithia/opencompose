@@ -6,7 +6,7 @@
 //! Threading: [`OpenSynth`] is single-threaded; track parallelism lives in the
 //! renderer, not in the audio callback.
 
-use self::lfo_rate_modulation::{LfoClockRate, LfoRateModulation};
+use self::lfo_rate_modulation::{LfoClockRate, LfoControlModulation, LfoRateModulation};
 pub use self::lfo_rate_modulation::{LfoRateState, LfoSyncGrid};
 use self::macro_modulation::MacroModulation;
 use self::matrix_targets::{
@@ -333,7 +333,7 @@ impl LfoShapeType {
 }
 
 /// Numeric waveform controls resolve to shapes for the shared LFO evaluator.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum LfoWaveform {
     Sine,
     Triangle,
@@ -569,9 +569,7 @@ pub enum WarpMode {
     Remap4 = 14,
     Quantize = 15,
     EvenOdd = 16,
-    /// Selectable but not implemented: the coefficient law is unresolved.
     FilterLpf = 17,
-    /// Selectable but not implemented: see [`WarpMode::FilterLpf`].
     FilterHpf = 18,
     DistTube = 19,
     DistSoftClip = 20,
@@ -587,7 +585,6 @@ pub enum WarpMode {
     DistStompBox = 30,
     DistTapeSat = 31,
     DistSoftSat = 32,
-    // Class 0: selectable, no readout effect.
     #[serde(alias = "Fm")]
     FmOsc = 33,
     FmOsc2 = 34,
@@ -781,8 +778,9 @@ impl FilterModel {
     }
 
     /// Whether the model uses the voice filter Variation control (damped comb
-    /// damping, nonlinear SVF saturation, morph/formant/reject modes, or
-    /// resonant passband compensation on SVF, Moog and ladder models).
+    /// damping, nonlinear SVF saturation, resonant all-pass stage spread,
+    /// morph/formant/reject modes, or resonant passband compensation on SVF,
+    /// Moog and ladder models).
     pub fn has_variation(self) -> bool {
         matches!(
             self,
@@ -792,6 +790,7 @@ impl FilterModel {
                 | Self::HighpassCombNegative
                 | Self::LowpassCombPositive
                 | Self::LowpassCombNegative
+                | Self::AllPass
                 | Self::Svf1
         ) || self.has_resonance()
             || self.is_moog()
@@ -1116,6 +1115,37 @@ pub enum ModDestination {
     Filter2Variation,
     SubPan,
     NoisePan,
+    NoiseColor,
+    Lfo1Phase,
+    Lfo2Phase,
+    Lfo3Phase,
+    Lfo4Phase,
+    Lfo5Phase,
+    Lfo6Phase,
+    Lfo7Phase,
+    Lfo8Phase,
+    Lfo9Phase,
+    Lfo10Phase,
+    Lfo1Smooth,
+    Lfo2Smooth,
+    Lfo3Smooth,
+    Lfo4Smooth,
+    Lfo5Smooth,
+    Lfo6Smooth,
+    Lfo7Smooth,
+    Lfo8Smooth,
+    Lfo9Smooth,
+    Lfo10Smooth,
+    Lfo1Delay,
+    Lfo2Delay,
+    Lfo3Delay,
+    Lfo4Delay,
+    Lfo5Delay,
+    Lfo6Delay,
+    Lfo7Delay,
+    Lfo8Delay,
+    Lfo9Delay,
+    Lfo10Delay,
 }
 
 impl ModDestination {
@@ -1168,7 +1198,7 @@ impl ModDestination {
 }
 
 /// Maximum number of breakpoints on a modulation input transfer curve.
-pub const MOD_INPUT_CURVE_POINTS: usize = 8;
+pub const MOD_INPUT_CURVE_POINTS: usize = 32;
 
 /// Bounded, segmented transfer of a normalized modulation input.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -1183,9 +1213,9 @@ pub struct ModInputCurve {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ModInputCurveState {
-    points: [[f32; 2]; MOD_INPUT_CURVE_POINTS],
+    points: Vec<[f32; 2]>,
     #[serde(default)]
-    log_ratios: [f32; MOD_INPUT_CURVE_POINTS - 1],
+    log_ratios: Vec<f32>,
     len: u8,
 }
 
@@ -1193,9 +1223,16 @@ impl TryFrom<ModInputCurveState> for ModInputCurve {
     type Error = &'static str;
 
     fn try_from(state: ModInputCurveState) -> Result<Self, Self::Error> {
+        let len = usize::from(state.len);
+        if len > MOD_INPUT_CURVE_POINTS
+            || state.points.len() > MOD_INPUT_CURVE_POINTS
+            || state.log_ratios.len() > MOD_INPUT_CURVE_POINTS - 1
+        {
+            return Err("modulation input curve exceeds maximum breakpoint count");
+        }
         let mut curve = state
             .points
-            .get(..usize::from(state.len))
+            .get(..len)
             .and_then(Self::from_points)
             .ok_or("modulation input curve needs ordered, finite breakpoints")?;
         if state
@@ -1205,7 +1242,9 @@ impl TryFrom<ModInputCurveState> for ModInputCurve {
         {
             return Err("invalid modulation segment curvature");
         }
-        curve.log_ratios = state.log_ratios;
+        for (dst, &src) in curve.log_ratios.iter_mut().zip(&state.log_ratios) {
+            *dst = src;
+        }
         Ok(curve)
     }
 }
@@ -1244,7 +1283,7 @@ impl ModInputCurve {
     }
 
     #[inline]
-    fn value(&self, input: f64) -> f64 {
+    pub(super) fn value(&self, input: f64) -> f64 {
         let points = &self.points[..usize::from(self.len).clamp(2, MOD_INPUT_CURVE_POINTS)];
         let input = input.clamp(0.0, 1.0);
         let high = points.partition_point(|point| f64::from(point[0]) <= input);
@@ -1689,6 +1728,51 @@ impl Default for FxModRoute {
     }
 }
 
+mod option_lfo_curve_points {
+    use super::LFO_CURVE_POINTS;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+
+    pub(super) fn serialize<S>(
+        value: &Option<Box<[f32; LFO_CURVE_POINTS]>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match value {
+            Some(points) => points.as_slice().serialize(serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> Result<Option<Box<[f32; LFO_CURVE_POINTS]>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let values = Option::<Vec<f32>>::deserialize(deserializer)?;
+        let Some(values) = values else {
+            return Ok(None);
+        };
+        if values.len() != LFO_CURVE_POINTS {
+            return Err(D::Error::custom(format!(
+                "expected {LFO_CURVE_POINTS} LFO curve points, got {}",
+                values.len()
+            )));
+        }
+        let mut points = Box::new([0.0; LFO_CURVE_POINTS]);
+        for (dst, src) in points.iter_mut().zip(values) {
+            *dst = if src.is_finite() {
+                src.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+        }
+        Ok(Some(points))
+    }
+}
+
 /// Per-LFO settings for LFO 2..LFO 10. LFO 1 uses the flat fields in [`SynthPatch`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1723,6 +1807,13 @@ pub struct LfoSettings {
     /// Free-running rate multiplied by ten.
     #[serde(default)]
     pub rate_x10: bool,
+    /// Optional 256-point user contour backing `LfoWaveform::Curve` / `Smooth` on LFO 2..=10.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "option_lfo_curve_points"
+    )]
+    pub curve: Option<Box<[f32; LFO_CURVE_POINTS]>>,
 }
 
 impl Default for LfoSettings {
@@ -1741,6 +1832,7 @@ impl Default for LfoSettings {
             bend: schema_dsp_default("lfo2.bend"),
             phase: schema_dsp_default("lfo2.phase"),
             rate_x10: schema_discrete_default("lfo2.rate_x10") >= 0.5,
+            curve: None,
         }
     }
 }
@@ -1850,6 +1942,14 @@ fn default_filter_routing() -> FilterRouting {
 
 fn default_oscillator_pitch_track() -> [bool; 3] {
     [true; 3]
+}
+
+fn default_noise_color() -> f64 {
+    0.5
+}
+
+fn is_default_noise_color(value: &f64) -> bool {
+    *value == 0.5
 }
 
 fn default_filter_output_level() -> f64 {
@@ -2013,6 +2113,12 @@ pub struct SynthPatch {
     pub noise_sample: Option<NoiseSample>,
     #[serde(default)]
     pub noise_pan: f64,
+    /// Procedural noise tilt / noise-sample pitch color (`0.0 = dark`, `0.5 = neutral`, `1.0 = bright`).
+    #[serde(
+        default = "default_noise_color",
+        skip_serializing_if = "is_default_noise_color"
+    )]
+    pub noise_color: f64,
     /// Initial voice fader position, before matrix offsets and the FX rack.
     #[serde(default = "default_voice_amp")]
     pub voice_amp: f64,
@@ -2313,6 +2419,7 @@ impl Default for SynthPatch {
             noise_level: schema_dsp_default("noise.level"),
             noise_sample: None,
             noise_pan: schema_discrete_default("noise.pan"),
+            noise_color: default_noise_color(),
             voice_amp: default_voice_amp(),
             squared_sustain_controls: false,
             gain: schema_dsp_default("output.gain"),
@@ -2606,20 +2713,32 @@ impl SynthPatch {
 
     /// Resolve the numeric waveform selection to the shape the engine reads.
     fn apply_lfo_waveform(&mut self, index: usize, waveform: LfoWaveform) {
-        let rebuild_curve = index == 0
-            && matches!(
-                waveform,
-                LfoWaveform::Curve | LfoWaveform::Smooth | LfoWaveform::Stepped
-            );
+        if matches!(
+            waveform,
+            LfoWaveform::Curve | LfoWaveform::Smooth | LfoWaveform::Stepped
+        ) {
+            let target_type = if waveform == LfoWaveform::Smooth {
+                // Smooth evaluates the user contour with cyclic Catmull-Rom splines.
+                LfoShapeType::Path
+            } else {
+                LfoShapeType::Curve
+            };
+            let has_curve = index == 0 || self.extra_lfos[index - 1].curve.is_some();
+            if has_curve {
+                self.rebuild_lfo_curve_shape(index, target_type);
+            } else if index > 0 {
+                // Preserve an already-authored custom shape on LFO 2..=10.
+                self.extra_lfos[index - 1].shape_type = target_type;
+            }
+            return;
+        }
         let (new_shape, new_type) = match waveform {
             LfoWaveform::Sine => (LfoShape::sine(), LfoShapeType::Curve),
             LfoWaveform::Triangle => (LfoShape::triangle(), LfoShapeType::Curve),
             LfoWaveform::Saw => (LfoShape::saw(), LfoShapeType::Curve),
             LfoWaveform::Square => (LfoShape::square(), LfoShapeType::Curve),
             LfoWaveform::SampleAndHold => (LfoShape::triangle(), LfoShapeType::RandomHold),
-            LfoWaveform::Curve | LfoWaveform::Smooth | LfoWaveform::Stepped => {
-                (LfoShape::triangle(), LfoShapeType::Curve)
-            }
+            LfoWaveform::Curve | LfoWaveform::Smooth | LfoWaveform::Stepped => unreachable!(),
         };
         if index == 0 {
             self.lfo_shape = Arc::new(new_shape);
@@ -2628,23 +2747,32 @@ impl SynthPatch {
             self.extra_lfos[index - 1].shape = Arc::new(new_shape);
             self.extra_lfos[index - 1].shape_type = new_type;
         }
-        if rebuild_curve {
-            self.rebuild_lfo_curve_shape();
-        }
     }
 
-    /// Build LFO 1's shape from the 256-point curve controls.
-    fn rebuild_lfo_curve_shape(&mut self) {
+    /// Build an LFO lane's shape from its 256-point curve controls.
+    fn rebuild_lfo_curve_shape(&mut self, lane: usize, shape_type: LfoShapeType) {
         let x: Vec<f64> = (0..LFO_CURVE_POINTS)
             .map(|index| index as f64 / LFO_CURVE_POINTS as f64)
             .collect();
-        let y: Vec<f64> = self
-            .lfo_curve
+        let samples: &[f32; LFO_CURVE_POINTS] = if lane == 0 {
+            &self.lfo_curve
+        } else if let Some(curve) = self.extra_lfos[lane - 1].curve.as_deref() {
+            curve
+        } else {
+            return;
+        };
+        let y: Vec<f64> = samples
             .iter()
             .map(|value| 0.5 * (*value as f64 + 1.0))
             .collect();
-        self.lfo_shape = Arc::new(LfoShape::from_points(&x, &y, &[0.5; LFO_CURVE_POINTS]));
-        self.lfo_shape_type = LfoShapeType::Curve;
+        let shape = Arc::new(LfoShape::from_points(&x, &y, &[0.5; LFO_CURVE_POINTS]));
+        if lane == 0 {
+            self.lfo_shape = shape;
+            self.lfo_shape_type = shape_type;
+        } else {
+            self.extra_lfos[lane - 1].shape = shape;
+            self.extra_lfos[lane - 1].shape_type = shape_type;
+        }
     }
 
     /// Keep every active shape sorted; array params may arrive in any order.
@@ -2848,9 +2976,28 @@ impl SynthPatch {
             *waveforms[index] = waveform_from_value(value);
             return true;
         }
-        if let Some(index) = lfo_curve_index(name) {
-            self.lfo_curve[index] = value.clamp(-1.0, 1.0) as f32;
-            self.rebuild_lfo_curve_shape();
+        if let Some((lane, index)) = lfo_curve_index(name) {
+            if lane == 0 {
+                self.lfo_curve[index] = value.clamp(-1.0, 1.0) as f32;
+                let shape_type = if self.lfo_shape_type == LfoShapeType::Path {
+                    LfoShapeType::Path
+                } else {
+                    LfoShapeType::Curve
+                };
+                self.rebuild_lfo_curve_shape(0, shape_type);
+            } else {
+                let settings = &mut self.extra_lfos[lane - 1];
+                let curve = settings
+                    .curve
+                    .get_or_insert_with(|| Box::new([0.0; LFO_CURVE_POINTS]));
+                curve[index] = value.clamp(-1.0, 1.0) as f32;
+                let shape_type = if settings.shape_type == LfoShapeType::Path {
+                    LfoShapeType::Path
+                } else {
+                    LfoShapeType::Curve
+                };
+                self.rebuild_lfo_curve_shape(lane, shape_type);
+            }
             return true;
         }
         if name == "fx.count" {
@@ -2927,6 +3074,7 @@ impl SynthPatch {
             "sub.contiguous_phase" => self.sub_contiguous_phase = value >= 0.5,
             "noise.level" => self.noise_level = schema_dsp_clamp(name, value),
             "noise.pan" => self.noise_pan = value.clamp(-1.0, 1.0),
+            "noise.color" => self.noise_color = value.clamp(0.0, 1.0),
             "output.gain" | "gain" => self.gain = schema_dsp_clamp(name, value),
             "output.loudness_trim_db" => {
                 let db = value.clamp(-60.0, 24.0);
@@ -4500,9 +4648,16 @@ fn waveform_from_value(value: f64) -> Waveform {
     }
 }
 
-fn lfo_curve_index(name: &str) -> Option<usize> {
-    let index: usize = name.strip_prefix("lfo.curve.")?.parse().ok()?;
-    (index < LFO_CURVE_POINTS).then_some(index)
+fn lfo_curve_index(name: &str) -> Option<(usize, usize)> {
+    if let Some(rest) = name.strip_prefix("lfo.curve.") {
+        let index: usize = rest.parse().ok()?;
+        return (index < LFO_CURVE_POINTS).then_some((0, index));
+    }
+    let rest = name.strip_prefix("lfo")?;
+    let (slot, rest) = rest.split_once(".curve.")?;
+    let one_based: usize = slot.parse().ok()?;
+    let index: usize = rest.parse().ok()?;
+    ((2..=10).contains(&one_based) && index < LFO_CURVE_POINTS).then_some((one_based - 1, index))
 }
 
 /// `lfo.shape.x` / `lfoN.shape.x` -> (LFO index, array field).
@@ -4595,7 +4750,7 @@ fn mod_source_from_value(value: f64) -> ModSource {
 }
 
 /// Project-parameter destination order. Append entries to preserve stored ids.
-const MOD_DESTINATION_TABLE: [ModDestination; 94] = [
+const MOD_DESTINATION_TABLE: [ModDestination; 125] = [
     ModDestination::FilterCutoff,
     ModDestination::Pitch,
     ModDestination::OscillatorMix,
@@ -4690,6 +4845,37 @@ const MOD_DESTINATION_TABLE: [ModDestination; 94] = [
     ModDestination::Filter2Variation,
     ModDestination::SubPan,
     ModDestination::NoisePan,
+    ModDestination::NoiseColor,
+    ModDestination::Lfo1Phase,
+    ModDestination::Lfo2Phase,
+    ModDestination::Lfo3Phase,
+    ModDestination::Lfo4Phase,
+    ModDestination::Lfo5Phase,
+    ModDestination::Lfo6Phase,
+    ModDestination::Lfo7Phase,
+    ModDestination::Lfo8Phase,
+    ModDestination::Lfo9Phase,
+    ModDestination::Lfo10Phase,
+    ModDestination::Lfo1Smooth,
+    ModDestination::Lfo2Smooth,
+    ModDestination::Lfo3Smooth,
+    ModDestination::Lfo4Smooth,
+    ModDestination::Lfo5Smooth,
+    ModDestination::Lfo6Smooth,
+    ModDestination::Lfo7Smooth,
+    ModDestination::Lfo8Smooth,
+    ModDestination::Lfo9Smooth,
+    ModDestination::Lfo10Smooth,
+    ModDestination::Lfo1Delay,
+    ModDestination::Lfo2Delay,
+    ModDestination::Lfo3Delay,
+    ModDestination::Lfo4Delay,
+    ModDestination::Lfo5Delay,
+    ModDestination::Lfo6Delay,
+    ModDestination::Lfo7Delay,
+    ModDestination::Lfo8Delay,
+    ModDestination::Lfo9Delay,
+    ModDestination::Lfo10Delay,
 ];
 
 fn mod_destination_value(destination: ModDestination) -> Option<u8> {
@@ -4866,6 +5052,12 @@ struct Voice {
     noise_cursor: NoiseSampleCursor,
     /// Two cascaded one-pole high-passes remove the noise oscillator's rumble.
     noise_hp: [f64; 2],
+    noise_tilt: f64,
+    lfo_phase_accumulators: [u64; 10],
+    lfo_phases: [f64; 10],
+    lfo_hold_values: [f64; 10],
+    lfo_random_states: [u64; 10],
+    lfo_runtime: [LfoRuntime; 10],
     /// Coefficients for both filters; refreshed at control rate.
     filter_coefficients: FilterCoefficients,
     filter2_coefficients: FilterCoefficients,
@@ -5053,6 +5245,16 @@ impl Voice {
                 ^ ((note as u64) << 24)
                 ^ age,
             noise_hp: [0.0; 2],
+            noise_tilt: 0.0,
+            lfo_phase_accumulators: [0; 10],
+            lfo_phases: [0.0; 10],
+            lfo_hold_values: [0.0; 10],
+            lfo_random_states: std::array::from_fn(|index| {
+                0xd1b5_4a32_d192_ed03_u64
+                    .wrapping_add((index as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                    ^ age
+            }),
+            lfo_runtime: [LfoRuntime::default(); 10],
             filter_coefficients: FilterCoefficients::default(),
             filter2_coefficients: FilterCoefficients::default(),
             filter_coefficient_age: 0,
@@ -5147,21 +5349,14 @@ impl Voice {
     }
 
     fn reset_source(&mut self, patch: &SynthPatch, slot: usize) {
+        // Real-time note-on must never allocate or drop a boxed source engine;
+        // unprepared slots degrade cleanly to silence until prepared off-thread.
         let waveform = patch.waveforms()[slot];
-        let keep = matches!(
-            (waveform, self.source_voices[slot].as_deref()),
-            (Waveform::Granular, Some(SourceVoice::Granular(_)))
-                | (Waveform::Spectral, Some(SourceVoice::Spectral(_)))
-        );
-        if !keep {
-            self.prepare_source(patch, slot);
-            return;
-        }
         let seed = source_seed(patch, waveform, self.age, slot, self.note);
-        match self.source_voices[slot].as_deref_mut() {
-            Some(SourceVoice::Granular(engine)) => engine.reset(seed),
-            Some(SourceVoice::Spectral(engine)) => engine.reset(),
-            None => {}
+        match (waveform, self.source_voices[slot].as_deref_mut()) {
+            (Waveform::Granular, Some(SourceVoice::Granular(engine))) => engine.reset(seed),
+            (Waveform::Spectral, Some(SourceVoice::Spectral(engine))) => engine.reset(),
+            _ => {}
         }
     }
 
@@ -5941,6 +6136,7 @@ struct VoiceControls {
     filter2_variation: f64,
     oscillator_a_level: f64,
     noise_level: f64,
+    noise_color: f64,
     sub_level: f64,
     filter_wet: f64,
     filter2_wet: f64,
@@ -5977,6 +6173,7 @@ impl VoiceControls {
             filter2_variation: patch.filter2_variation,
             oscillator_a_level: slot(patch.oscillator_a_level),
             noise_level: slot(patch.noise_level),
+            noise_color: patch.noise_color.clamp(0.0, 1.0),
             sub_level: slot(patch.sub_level),
             filter_wet: patch.filter_wet,
             filter2_wet: patch.filter2_wet,
@@ -6009,6 +6206,7 @@ impl VoiceControls {
             .clamp(UNIT_FRACTION.min, UNIT_FRACTION.max);
         self.oscillator_b_tuning = self.oscillator_b_tuning.clamp(-48.0, 48.0);
         self.filter_drive = self.filter_drive.clamp(0.0, 1.0);
+        self.filter_variation = self.filter_variation.clamp(0.0, 1.0);
         self.oscillator_c_level = self
             .oscillator_c_level
             .clamp(AMPLITUDE_FRACTION.min, AMPLITUDE_FRACTION.max);
@@ -6020,12 +6218,14 @@ impl VoiceControls {
             .clamp(UNIT_FRACTION.min, UNIT_FRACTION.max);
         self.filter2_resonance = self.filter2_resonance.clamp(0.0, 1.0);
         self.filter2_drive = self.filter2_drive.clamp(0.0, 1.0);
+        self.filter2_variation = self.filter2_variation.clamp(0.0, 1.0);
         self.oscillator_a_level = self
             .oscillator_a_level
             .clamp(AMPLITUDE_FRACTION.min, AMPLITUDE_FRACTION.max);
         self.noise_level = self
             .noise_level
             .clamp(AMPLITUDE_FRACTION.min, AMPLITUDE_FRACTION.max);
+        self.noise_color = self.noise_color.clamp(0.0, 1.0);
         self.sub_level = self
             .sub_level
             .clamp(AMPLITUDE_FRACTION.min, AMPLITUDE_FRACTION.max);
@@ -6102,6 +6302,7 @@ pub struct OpenSynth {
     envelope_route_group_count: usize,
     envelope_modulation: EnvelopeModulation,
     lfo_rate_modulation: LfoRateModulation,
+    lfo_control_modulation: LfoControlModulation,
     lfo_point_modulation: LfoPointModulation,
     macro_modulation: MacroModulation,
     dynamic_voice_controls: bool,
@@ -6138,6 +6339,7 @@ pub struct OpenSynth {
     render_sample_rate: u32,
     inv_sample_rate: f64,
     noise_hp_coeff: f64,
+    noise_tilt_coeff: f64,
     glide_coefficient: f64,
     /// Frames rendered so far; note-on and note-off stamp it for damping.
     rendered_frames: u64,
@@ -6250,6 +6452,12 @@ struct PhaseCoefficients {
     reflection: f64,
     transmission: f64,
     resonance: f64,
+    /// Prewarped bilinear corner `tan(pi * fc / fs)` for resonant TPT all-pass sections.
+    allpass_g: f64,
+    /// Damping `k = max(2 - 1.9 * r, 0.1)` controlling group-delay dispersion at `fc`.
+    allpass_damping: f64,
+    /// Variation `0..=1` smoothly activating 1..=4 cascaded 2-pole all-pass stages (2..8 poles).
+    allpass_variation: f64,
 }
 
 impl PhaseCascade {
@@ -6267,6 +6475,39 @@ impl PhaseCascade {
             wet = next;
         }
         wet
+    }
+
+    /// 1..=4 cascaded 2nd-order TPT SVF all-pass sections using `states[0..8]`.
+    /// Each section implements `H_AP2(s) = (s^2 - k*w0*s + w0^2) / (s^2 + k*w0*s + w0^2)`,
+    /// guaranteeing exact unity magnitude `|H(e^{j*w})| == 1` across every
+    /// cutoff, resonance, and variation value; at `r = 0, v = 0` (`k = 2`), stage 0
+    /// reduces identically to the 2-pole lattice.
+    fn shift_allpass(&mut self, input: f64, c: PhaseCoefficients) -> f64 {
+        let k = c.allpass_damping;
+        let mut y = input;
+        for stage in 0..4 {
+            let g = if stage == 0 {
+                c.allpass_g
+            } else {
+                let scale = (3.0 * c.allpass_variation - (stage - 1) as f64).clamp(0.0, 1.0);
+                if scale <= 0.0 {
+                    continue;
+                }
+                c.allpass_g * scale
+            };
+            let a1 = 1.0 / (1.0 + g * (g + k));
+            let a2 = g * a1;
+            let a3 = g * a2;
+            let s1 = self.states[stage * 2];
+            let s2 = self.states[stage * 2 + 1];
+            let v3 = y - s2;
+            let v1 = a1 * s1 + a2 * v3;
+            let v2 = s2 + a2 * s1 + a3 * v3;
+            self.states[stage * 2] = 2.0 * v1 - s1;
+            self.states[stage * 2 + 1] = 2.0 * v2 - s2;
+            y -= 2.0 * k * v1;
+        }
+        y
     }
 }
 
@@ -6852,7 +7093,7 @@ impl FilterCoefficients {
             ..Self::default()
         };
         if model == FilterModel::AllPass || model.phase_parameters().is_some() {
-            let (pivot, resonance) = if model == FilterModel::AllPass {
+            let (pivot, fb_resonance) = if model == FilterModel::AllPass {
                 (angle, 0.0)
             } else {
                 (angle * 0.5, resonance.clamp(0.0, 0.95))
@@ -6862,9 +7103,12 @@ impl FilterCoefficients {
             coefficients.kind = FilterCoeffKind::Phase(PhaseCoefficients {
                 reflection,
                 transmission: (1.0 - reflection * reflection).max(0.0).sqrt(),
-                resonance,
+                resonance: fb_resonance,
+                allpass_g: g,
+                allpass_damping: (2.0 - 1.9 * resonance.clamp(0.0, 1.0)).max(0.1),
+                allpass_variation: 0.0,
             });
-            coefficients.input_gain = (1.0 + resonance).recip();
+            coefficients.input_gain = (1.0 + fb_resonance).recip();
         } else if model.is_moog() {
             let tan_g = angle.tan();
             let moog_g = tan_g / (1.0 + tan_g);
@@ -6932,6 +7176,12 @@ impl FilterCoefficients {
         let mut coefficients = Self::new(model, cutoff, resonance, sample_rate);
         let variation = variation.clamp(0.0, 1.0);
         let resonance = resonance.clamp(0.0, 1.0);
+        if model == FilterModel::AllPass
+            && let FilterCoeffKind::Phase(phase) = &mut coefficients.kind
+        {
+            phase.allpass_variation = variation;
+            return coefficients;
+        }
         let svf_family = matches!(
             model,
             FilterModel::Svf | FilterModel::Svf1 | FilterModel::Svf3 | FilterModel::Svf4
@@ -7590,6 +7840,7 @@ impl OpenSynth {
             envelope_route_group_count: 0,
             envelope_modulation: EnvelopeModulation::default(),
             lfo_rate_modulation: LfoRateModulation::default(),
+            lfo_control_modulation: LfoControlModulation::default(),
             lfo_point_modulation: LfoPointModulation::default(),
             macro_modulation: MacroModulation::default(),
             dynamic_voice_controls: false,
@@ -7624,6 +7875,7 @@ impl OpenSynth {
             render_sample_rate: 0,
             inv_sample_rate: 0.0,
             noise_hp_coeff: 0.0,
+            noise_tilt_coeff: 0.0,
             glide_coefficient: 0.0,
             rendered_frames: 0,
             modulator_increments: [0; 11],
@@ -8439,6 +8691,7 @@ impl OpenSynth {
         });
         self.lfo_runtime.fill(LfoRuntime::default());
         self.lfo_rate_modulation.reset();
+        self.lfo_control_modulation.reset();
         self.lfo_point_modulation.reset();
         self.macro_modulation.reset(&self.patch);
         for index in 0..10 {
@@ -8458,6 +8711,7 @@ impl OpenSynth {
         self.render_sample_rate = 0;
         self.inv_sample_rate = 0.0;
         self.noise_hp_coeff = 0.0;
+        self.noise_tilt_coeff = 0.0;
         self.glide_coefficient = 0.0;
         self.modulator_increments_sample_rate = 0;
         self.modulator_increments.fill(0);
@@ -9018,6 +9272,7 @@ impl OpenSynth {
         self.dynamic_voice_controls = false;
         self.compiled_mod_route_count = 0;
         self.lfo_rate_modulation.clear_routes();
+        self.lfo_control_modulation.clear_routes();
         self.lfo_point_modulation.clear_routes();
         self.macro_modulation.clear_routes();
         let mut macro_graph = MacroRouteGraph::default();
@@ -9036,9 +9291,10 @@ impl OpenSynth {
                 _ => None,
             };
             let lfo_slot = route.destination.lfo_rate_slot();
+            let lfo_control = route.destination.lfo_control_slot();
             let macro_slot = route.destination.macro_slot();
             if route.amount == 0.0
-                || ((lfo_slot.is_some() || point_bus.is_some())
+                || ((point_bus.is_some() || lfo_control.is_some())
                     && !route.supports_lfo_rate_sources())
                 || (matches!(route.destination, ModDestination::LfoPointBus(_))
                     && point_bus.is_none())
@@ -9130,6 +9386,11 @@ impl OpenSynth {
                 sources |= 1 << (auxiliary as usize);
             }
             self.active_source_mask |= sources;
+            if let Some((slot, kind)) = lfo_control {
+                self.lfo_control_modulation
+                    .add_route(compiled_index, index, slot, kind, sources);
+                continue;
+            }
             if let Some((bus, lane)) = point_bus {
                 self.lfo_point_modulation
                     .add_route(compiled_index, index, bus, lane, sources);
@@ -9161,6 +9422,7 @@ impl OpenSynth {
         while first < self.compiled_mod_route_count {
             let destination = self.compiled_mod_routes[first].destination;
             if destination.lfo_rate_slot().is_some()
+                || destination.lfo_control_slot().is_some()
                 || destination.macro_slot().is_some()
                 || matches!(destination, ModDestination::LfoPointBus(_))
             {
@@ -9368,6 +9630,37 @@ impl OpenSynth {
             values[ModSource::Keytrack as usize] = (voice.note as f64 - 60.0) / 60.0;
             values[ModSource::PitchBend as usize] = voice.pitch_bend;
             values[ModSource::Timbre as usize] = voice.expressive_timbre() * 2.0 - 1.0;
+            let mut pv_lanes = self.lfo_rate_modulation.per_voice_lanes();
+            while pv_lanes != 0 {
+                let slot = pv_lanes.trailing_zeros() as usize;
+                pv_lanes &= pv_lanes - 1;
+                const LFO_X: [ModSource; 10] = [
+                    ModSource::Lfo,
+                    ModSource::Lfo2,
+                    ModSource::Lfo3,
+                    ModSource::Lfo4,
+                    ModSource::Lfo5,
+                    ModSource::Lfo6,
+                    ModSource::Lfo7,
+                    ModSource::Lfo8,
+                    ModSource::Lfo9,
+                    ModSource::Lfo10,
+                ];
+                const LFO_Y: [ModSource; 10] = [
+                    ModSource::LfoY,
+                    ModSource::Lfo2Y,
+                    ModSource::Lfo3Y,
+                    ModSource::Lfo4Y,
+                    ModSource::Lfo5Y,
+                    ModSource::Lfo6Y,
+                    ModSource::Lfo7Y,
+                    ModSource::Lfo8Y,
+                    ModSource::Lfo9Y,
+                    ModSource::Lfo10Y,
+                ];
+                values[LFO_X[slot] as usize] = voice.lfo_runtime[slot].output;
+                values[LFO_Y[slot] as usize] = voice.lfo_runtime[slot].path_y;
+            }
         }
         values[ModSource::Aftertouch as usize] = aftertouch;
         if self.macro_modulation.has_per_voice() {
@@ -9602,6 +9895,7 @@ impl OpenSynth {
             runtime.triangle = shape.is_triangle();
             runtime.smooth_coeff = smoothing_coefficient(smooth, MAX_LFO_SMOOTH_SECONDS, sr);
             runtime.direct_triangle = !self.lfo_point_modulation.moves_lane(index)
+                && !self.lfo_control_modulation.moves_lane(index)
                 && self.patch.lfo_path_y[index].is_none()
                 && runtime.triangle
                 && matches!(kind, LfoShapeType::Curve | LfoShapeType::Path)
@@ -10019,6 +10313,14 @@ impl OpenSynth {
     /// Shape each running LFO for the current sample.
     fn update_lfo_runtime(&mut self, inv_sample_rate: f64, increments: &[u64; 11], mut lanes: u16) {
         self.update_lfo_point_modulation();
+        let control_offsets = if self.lfo_control_modulation.is_active() {
+            let sources = self.global_modulation_sources(self.lfo_control_modulation.source_mask());
+            self.lfo_control_modulation
+                .evaluate(&self.compiled_mod_routes, &sources)
+        } else {
+            [[0.0; 3]; 10]
+        };
+        let sr = (1.0 / inv_sample_rate.max(f64::MIN_POSITIVE)).max(1.0);
         while lanes != 0 {
             let index = lanes.trailing_zeros() as usize;
             lanes &= lanes - 1;
@@ -10038,7 +10340,7 @@ impl OpenSynth {
                 runtime.path_y = 0.0;
                 continue;
             }
-            let (shape_type, phase, hold, rise, delay, bend) = if index == 0 {
+            let (shape_type, raw_phase, hold, rise, base_delay, bend, base_smooth) = if index == 0 {
                 (
                     self.patch.lfo_shape_type,
                     self.lfo_phase,
@@ -10046,6 +10348,7 @@ impl OpenSynth {
                     self.patch.lfo_rise,
                     self.patch.lfo_delay,
                     self.patch.lfo_bend,
+                    self.patch.lfo_smooth,
                 )
             } else {
                 let settings = &self.patch.extra_lfos[index - 1];
@@ -10056,7 +10359,19 @@ impl OpenSynth {
                     settings.rise,
                     settings.delay,
                     settings.bend,
+                    settings.smooth,
                 )
+            };
+            let [phase_offset, smooth_offset, delay_offset] = control_offsets[index];
+            let phase = if phase_offset != 0.0 {
+                (raw_phase + phase_offset).rem_euclid(1.0)
+            } else {
+                raw_phase
+            };
+            let delay = if delay_offset != 0.0 {
+                (base_delay + delay_offset * 5.0).clamp(0.0, 5.0)
+            } else {
+                base_delay
             };
             let shape = if index == 0 {
                 &self.patch.lfo_shape
@@ -10100,6 +10415,12 @@ impl OpenSynth {
             // reset sentinel would introduce a glide from the centre.
             let smooth = if first_frame && second.is_some() {
                 1.0
+            } else if smooth_offset != 0.0 {
+                smoothing_coefficient(
+                    (base_smooth + smooth_offset).clamp(0.0, 1.0),
+                    MAX_LFO_SMOOTH_SECONDS,
+                    sr,
+                )
             } else {
                 runtime.smooth_coeff
             };
@@ -10184,10 +10505,13 @@ impl OpenSynth {
             self.render_sample_rate = sample_rate;
             self.inv_sample_rate = 1.0 / sr;
             self.noise_hp_coeff = 1.0 - (-std::f64::consts::TAU * NOISE_HP_HZ / sr).exp();
+            // 1 kHz pivot for procedural noise tilt (dark..bright).
+            self.noise_tilt_coeff = 1.0 - (-std::f64::consts::TAU * 1000.0 / sr).exp();
             self.glide_coefficient = Voice::glide_coefficient(self.patch.glide_time, sr);
         }
         let inv_sr = self.inv_sample_rate;
         let noise_hp_coeff = self.noise_hp_coeff;
+        let noise_tilt_coeff = self.noise_tilt_coeff;
         if self.modulator_increments_sample_rate != sample_rate {
             self.rebuild_modulator_increments(sample_rate);
         }
@@ -10210,6 +10534,11 @@ impl OpenSynth {
         let lfo_pitch =
             (2.0 * self.lfo_runtime[0].output - 1.0) * self.patch.lfo_pitch_cents / 100.0;
         let per_voice_macros = !FIXED && self.macro_modulation.has_per_voice();
+        let per_voice_lfo_lanes = if FIXED {
+            0
+        } else {
+            self.lfo_rate_modulation.per_voice_lanes()
+        };
         let macro_base = if per_voice_macros {
             MacroModulation::base(&self.patch)
         } else {
@@ -10280,6 +10609,121 @@ impl OpenSynth {
             step,
         };
         for voice in &mut self.voices {
+            if per_voice_lfo_lanes != 0 {
+                // Advance per-voice LFO lanes driven by per-voice sources (e.g. velocity,
+                // keytrack, envelopes) independently on each voice without heap allocation.
+                let mask = self.lfo_rate_modulation.per_voice_source_mask()
+                    | if per_voice_macros {
+                        self.macro_modulation.per_voice_source_mask()
+                    } else {
+                        0
+                    };
+                let mut pv_sources = matrix_sources.values(mask, voice);
+                if per_voice_macros {
+                    self.macro_modulation.apply_for_fx_snapshot(
+                        macro_base,
+                        &mut pv_sources,
+                        &self.compiled_mod_routes,
+                    );
+                }
+                let voice_inc = self.lfo_rate_modulation.voice_increments(
+                    &increments,
+                    &self.compiled_mod_routes,
+                    &pv_sources,
+                    &mut voice.route_slew,
+                    inv_sr,
+                );
+                let mut pending = per_voice_lfo_lanes;
+                while pending != 0 {
+                    let slot = pending.trailing_zeros() as usize;
+                    pending &= pending - 1;
+                    let (shape_type, shape, rise, delay, bend) = if slot == 0 {
+                        (
+                            self.patch.lfo_shape_type,
+                            &self.patch.lfo_shape,
+                            self.patch.lfo_rise,
+                            self.patch.lfo_delay,
+                            self.patch.lfo_bend,
+                        )
+                    } else {
+                        let s = &self.patch.extra_lfos[slot - 1];
+                        (s.shape_type, &s.shape, s.rise, s.delay, s.bend)
+                    };
+                    let rt = &mut voice.lfo_runtime[slot];
+                    let first_frame = rt.age == 0.0;
+                    if first_frame {
+                        rt.triangle = self.lfo_runtime[slot].triangle;
+                        rt.smooth_coeff = self.lfo_runtime[slot].smooth_coeff;
+                        let start = if slot == 0 {
+                            self.patch.lfo_phase / 360.0
+                        } else {
+                            self.patch.extra_lfos[slot - 1].phase / 360.0
+                        };
+                        voice.lfo_phase_accumulators[slot] = phase_accumulator(start);
+                        voice.lfo_phases[slot] =
+                            phase_from_accumulator(voice.lfo_phase_accumulators[slot]);
+                    }
+                    rt.age += inv_sr;
+                    let phase = warp_lfo_phase(voice.lfo_phases[slot], bend);
+                    let second = self.patch.lfo_path_y[slot]
+                        .as_ref()
+                        .filter(|_| shape_type == LfoShapeType::Path);
+                    let shaped = match shape_type {
+                        LfoShapeType::Path if second.is_some() => {
+                            path_shape_value_with(shape, phase, None, LfoPointAxis::X)
+                        }
+                        LfoShapeType::Curve | LfoShapeType::Path if rt.triangle => {
+                            triangle_value(phase)
+                        }
+                        LfoShapeType::Curve => curve_shape_value(shape, phase),
+                        LfoShapeType::Path => path_shape_value(shape, phase),
+                        LfoShapeType::ChaosA | LfoShapeType::ChaosB => {
+                            rt.advance_chaos(shape_type, voice_inc[slot], 1);
+                            rt.chaos_output()
+                        }
+                        LfoShapeType::RandomHold => voice.lfo_hold_values[slot].clamp(0.0, 1.0),
+                    };
+                    let fade = lfo_fade(rt.age, delay, rise);
+                    let smooth = if first_frame && second.is_some() {
+                        1.0
+                    } else {
+                        rt.smooth_coeff
+                    };
+                    if let Some(second) = second {
+                        let y_val = path_shape_value_with(second, phase, None, LfoPointAxis::Y);
+                        let target = 0.5 + (y_val - 0.5) * fade;
+                        rt.path_y += (target - rt.path_y) * smooth;
+                    } else {
+                        rt.path_y = 0.0;
+                    }
+                    let faded = if fade >= 1.0 {
+                        shaped
+                    } else if fade <= 0.0 {
+                        0.5
+                    } else {
+                        0.5 + (shaped - 0.5) * fade
+                    };
+                    if smooth >= 1.0 {
+                        rt.smooth_state = faded;
+                        rt.output = faded;
+                    } else {
+                        rt.smooth_state += (faded - rt.smooth_state) * smooth;
+                        rt.output = rt.smooth_state;
+                    }
+                    let (next_acc, wrapped) =
+                        voice.lfo_phase_accumulators[slot].overflowing_add(voice_inc[slot]);
+                    voice.lfo_phase_accumulators[slot] = next_acc;
+                    voice.lfo_phases[slot] = phase_from_accumulator(next_acc);
+                    if wrapped && shape_type == LfoShapeType::RandomHold {
+                        let state = &mut voice.lfo_random_states[slot];
+                        *state = state
+                            .wrapping_mul(6_364_136_223_846_793_005)
+                            .wrapping_add(1_442_695_040_888_963_407);
+                        voice.lfo_hold_values[slot] =
+                            ((*state >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+                    }
+                }
+            }
             let modulated_steps;
             let envelope_steps = if !FIXED && self.envelope_route_group_count != 0 {
                 // Envelope-to-envelope routes read the previous frame, so a
@@ -10370,6 +10814,39 @@ impl OpenSynth {
                     self.audio_source_mask
                 };
                 let mut source_values = matrix_sources.values(mask, voice);
+                if per_voice_lfo_lanes != 0 {
+                    const LFO_X: [ModSource; 10] = [
+                        ModSource::Lfo,
+                        ModSource::Lfo2,
+                        ModSource::Lfo3,
+                        ModSource::Lfo4,
+                        ModSource::Lfo5,
+                        ModSource::Lfo6,
+                        ModSource::Lfo7,
+                        ModSource::Lfo8,
+                        ModSource::Lfo9,
+                        ModSource::Lfo10,
+                    ];
+                    const LFO_Y: [ModSource; 10] = [
+                        ModSource::LfoY,
+                        ModSource::Lfo2Y,
+                        ModSource::Lfo3Y,
+                        ModSource::Lfo4Y,
+                        ModSource::Lfo5Y,
+                        ModSource::Lfo6Y,
+                        ModSource::Lfo7Y,
+                        ModSource::Lfo8Y,
+                        ModSource::Lfo9Y,
+                        ModSource::Lfo10Y,
+                    ];
+                    let mut pending = per_voice_lfo_lanes;
+                    while pending != 0 {
+                        let slot = pending.trailing_zeros() as usize;
+                        pending &= pending - 1;
+                        source_values[LFO_X[slot] as usize] = voice.lfo_runtime[slot].output;
+                        source_values[LFO_Y[slot] as usize] = voice.lfo_runtime[slot].path_y;
+                    }
+                }
                 if per_voice_macros {
                     self.macro_modulation.apply_for_voice(
                         macro_base,
@@ -10429,6 +10906,7 @@ impl OpenSynth {
                                 controls.oscillator_a_level += value
                             }
                             ModDestination::NoiseLevel => controls.noise_level += value,
+                            ModDestination::NoiseColor => controls.noise_color += value,
                             ModDestination::SubLevel => controls.sub_level += value,
                             ModDestination::FilterWet => controls.filter_wet += value,
                             ModDestination::Filter2Wet => controls.filter2_wet += value,
@@ -10517,6 +10995,36 @@ impl OpenSynth {
                             | ModDestination::Lfo8Rate
                             | ModDestination::Lfo9Rate
                             | ModDestination::Lfo10Rate
+                            | ModDestination::Lfo1Phase
+                            | ModDestination::Lfo2Phase
+                            | ModDestination::Lfo3Phase
+                            | ModDestination::Lfo4Phase
+                            | ModDestination::Lfo5Phase
+                            | ModDestination::Lfo6Phase
+                            | ModDestination::Lfo7Phase
+                            | ModDestination::Lfo8Phase
+                            | ModDestination::Lfo9Phase
+                            | ModDestination::Lfo10Phase
+                            | ModDestination::Lfo1Smooth
+                            | ModDestination::Lfo2Smooth
+                            | ModDestination::Lfo3Smooth
+                            | ModDestination::Lfo4Smooth
+                            | ModDestination::Lfo5Smooth
+                            | ModDestination::Lfo6Smooth
+                            | ModDestination::Lfo7Smooth
+                            | ModDestination::Lfo8Smooth
+                            | ModDestination::Lfo9Smooth
+                            | ModDestination::Lfo10Smooth
+                            | ModDestination::Lfo1Delay
+                            | ModDestination::Lfo2Delay
+                            | ModDestination::Lfo3Delay
+                            | ModDestination::Lfo4Delay
+                            | ModDestination::Lfo5Delay
+                            | ModDestination::Lfo6Delay
+                            | ModDestination::Lfo7Delay
+                            | ModDestination::Lfo8Delay
+                            | ModDestination::Lfo9Delay
+                            | ModDestination::Lfo10Delay
                             | ModDestination::LfoPointBus(_) => {
                                 debug_assert!(false, "global route in the voice matrix");
                             }
@@ -10609,6 +11117,7 @@ impl OpenSynth {
                 filter2_variation,
                 oscillator_a_level,
                 noise_level,
+                noise_color,
                 sub_level,
                 filter_wet,
                 filter2_wet,
@@ -10806,15 +11315,20 @@ impl OpenSynth {
                 self.sampled_oscillators
             };
             let mut source_out = [[0.0f64; 2]; 3];
+            let mut source_mono = [0.0f64; 3];
             if sampled != [false; 3]
                 && let Some(sample) = sample_frame
             {
                 source_out = sample
                     .slots
                     .map(|[left, right]| [left / velocity_gain, right / velocity_gain]);
+                for slot in 0..3 {
+                    if sampled[slot] {
+                        source_mono[slot] = 0.5 * (source_out[slot][0] + source_out[slot][1]);
+                    }
+                }
             }
             // The continuous source oscillators render through their own engine.
-            let mut source_mono = [0.0f64; 3];
             let mut source_active = sampled;
             if has_source_oscillator {
                 for slot in 0..3 {
@@ -11027,7 +11541,10 @@ impl OpenSynth {
                 unison_right = source_out[0][1];
                 unison_mono = source_mono[0];
             }
-            if warp_a_params.has_filter_warp || (source_active[0] && warp_a_params.has_dist()) {
+            if warp_a_params.has_filter_warp
+                || (source_active[0]
+                    && (warp_a_params.has_dist() || warp_a_params.cross_oscillator.gain != 1.0))
+            {
                 let [l, r] = apply_post_unison_warp(
                     [unison_left, unison_right],
                     warp_a_params,
@@ -11148,7 +11665,10 @@ impl OpenSynth {
                 b_right = source_out[1][1];
                 sample_b = source_mono[1];
             }
-            if warp_b_params.has_filter_warp || (source_active[1] && warp_b_params.has_dist()) {
+            if warp_b_params.has_filter_warp
+                || (source_active[1]
+                    && (warp_b_params.has_dist() || warp_b_params.cross_oscillator.gain != 1.0))
+            {
                 let [l, r] = apply_post_unison_warp(
                     [b_left, b_right],
                     warp_b_params,
@@ -11270,7 +11790,10 @@ impl OpenSynth {
                 c_left = source_out[2][0];
                 c_right = source_out[2][1];
             }
-            if warp_c_params.has_filter_warp || (source_active[2] && warp_c_params.has_dist()) {
+            if warp_c_params.has_filter_warp
+                || (source_active[2]
+                    && (warp_c_params.has_dist() || warp_c_params.cross_oscillator.gain != 1.0))
+            {
                 let [l, r] = apply_post_unison_warp(
                     [c_left, c_right],
                     warp_c_params,
@@ -11282,6 +11805,7 @@ impl OpenSynth {
                 c_right = r;
             }
             let noise = if let Some(settings) = &self.patch.noise_sample {
+                let color_offset = noise_color - self.patch.noise_color;
                 self.sources
                     .noise_sample
                     .as_deref()
@@ -11290,6 +11814,7 @@ impl OpenSynth {
                             sample,
                             settings,
                             voice.pitch_note + pitch_semitones + global_tuning,
+                            color_offset,
                             inv_sr,
                         )
                     })
@@ -11302,7 +11827,21 @@ impl OpenSynth {
                 let noise_raw = voice.next_noise();
                 voice.noise_hp[0] += noise_hp_coeff * (noise_raw - voice.noise_hp[0]);
                 voice.noise_hp[1] += noise_hp_coeff * (voice.noise_hp[0] - voice.noise_hp[1]);
-                [(noise_raw - voice.noise_hp[1]) * NOISE_RMS_SCALE; 2]
+                let mut sample = (noise_raw - voice.noise_hp[1]) * NOISE_RMS_SCALE;
+                if (noise_color - 0.5).abs() > 1e-9 {
+                    // 1 kHz one-pole complementary tilt filter normalized to unit
+                    // white-noise RMS: color = 0 tilts dark (-6 dB/oct), 0.5 is flat,
+                    // 1.0 tilts bright (+6 dB/oct).
+                    voice.noise_tilt += noise_tilt_coeff * (sample - voice.noise_tilt);
+                    let lp = voice.noise_tilt;
+                    let hp = sample - lp;
+                    let tilt = 2.0 * (noise_color - 0.5);
+                    let g_lo = (-2.0 * tilt).exp2();
+                    let g_hi = (2.0 * tilt).exp2();
+                    let norm = (0.5 * (g_lo * g_lo + g_hi * g_hi)).sqrt();
+                    sample = (g_lo * lp + g_hi * hp) / norm;
+                }
+                [sample; 2]
             };
             let ring = unison_mono * sample_b;
             // Matrix level offsets are in the square-root domain. This
@@ -12998,12 +13537,16 @@ impl WarpParams {
 fn apply_post_unison_warp(
     mut stereo: [f64; 2],
     warp: &WarpParams,
-    apply_dist: bool,
+    apply_source_warps: bool,
     filter_states: &mut [[[f64; 2]; 2]; 2],
     sample_rate: f64,
 ) -> [f64; 2] {
+    if apply_source_warps && warp.cross_oscillator.gain != 1.0 {
+        stereo[0] *= warp.cross_oscillator.gain;
+        stereo[1] *= warp.cross_oscillator.gain;
+    }
     for (slot_idx, slot) in [&warp.slot1, &warp.slot2].into_iter().enumerate() {
-        if apply_dist && slot.has(WARP_DIST) {
+        if apply_source_warps && slot.has(WARP_DIST) {
             let id = slot.mode.dist_id();
             stereo[0] = warp_mod::shaper(stereo[0], slot.amount, id);
             stereo[1] = warp_mod::shaper(stereo[1], slot.amount, id);
@@ -13205,8 +13748,17 @@ fn apply_warp(
             gain *= warp_mod::flip_sign(warped, slot.amount);
         }
     }
+    let mut fmp_step_dt = 0.0;
     if flags & WARP_CROSS_OSC != 0 {
         warped = wrap_unit(warped + warp.cross_oscillator.phase);
+        if warp.cross_oscillator.fmp_depth != 0.0 || warp.cross_oscillator.fmp_step != 0.0 {
+            let pi_phi = std::f64::consts::PI * warped;
+            let (sin_p, cos_p) = pi_phi.sin_cos();
+            let d = warp.cross_oscillator.fmp_depth;
+            warped = wrap_unit(warped + d * sin_p);
+            slope *= (1.0 + std::f64::consts::PI * d * cos_p).abs().max(1e-3);
+            fmp_step_dt = (warp.cross_oscillator.fmp_step * sin_p).abs();
+        }
         gain *= warp.cross_oscillator.gain;
     }
     for slot in [&warp.slot1, &warp.slot2] {
@@ -13230,8 +13782,10 @@ fn apply_warp(
     let slope = readout_slope(slope);
     let mut read_dt = output_dt * slope;
     let mut phase_dt = dt * slope;
-    if flags & WARP_CROSS_OSC != 0 && warp.cross_oscillator.phase_step != 0.0 {
-        read_dt = (read_dt + warp.cross_oscillator.phase_step).abs();
+    if flags & WARP_CROSS_OSC != 0
+        && (warp.cross_oscillator.phase_step != 0.0 || fmp_step_dt != 0.0)
+    {
+        read_dt = (read_dt + warp.cross_oscillator.phase_step).abs() + fmp_step_dt;
         phase_dt = read_dt * (dt / output_dt.max(f64::MIN_POSITIVE)).clamp(0.0, 1.0);
     }
     let mut output = read_warped(
@@ -13570,7 +14124,7 @@ fn process_voice_filter(
         FilterCoeffKind::Comb(comb) => svf.comb.process(input, comb),
         FilterCoeffKind::Phase(phase) => {
             if model == FilterModel::AllPass {
-                svf.phase.shift(input, phase, model.poles())
+                svf.phase.shift_allpass(input, phase)
             } else {
                 let (stages, sign) = model.phase_parameters().expect("phase filter family");
                 svf.phase.process(input, phase, stages, sign)

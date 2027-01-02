@@ -83,25 +83,11 @@ fn source_engines_render_without_allocating() {
     let spectral_source = spectral::SpectralSource::load(&path).unwrap();
     let spectral_patch = SpectralPatch {
         sample: path.clone(),
-        root_note: 60.0,
         position: 0.05,
-        loop_start: 0.0,
-        loop_end: 0.0,
-        ping_pong: false,
-        scan_rate: 0.0,
-        pitch_track: true,
         warp: SpectralWarp::Comb,
         morph: 0.5,
-        warp2: SpectralWarp::Off,
-        morph2: 0.0,
-        bend: 0.0,
         phase_lock: 1.0,
-        transients: false,
-        low_hz: 0.0,
-        high_hz: 0.0,
-        band_smooth: false,
-        gain: 1.0,
-        seed: 1,
+        ..Default::default()
     };
     let mut spectral_voice = SpectralVoice::new();
     let ifft = rustfft::FftPlanner::<f64>::new().plan_fft_inverse(spectral::FFT_SIZE);
@@ -177,25 +163,11 @@ fn source_patch(waveform: Waveform, sample: &std::path::Path) -> SynthPatch {
         Waveform::Spectral => {
             patch.spectral[0] = Some(SpectralPatch {
                 sample: sample.to_path_buf(),
-                root_note: 60.0,
                 position: 0.1,
-                loop_start: 0.0,
-                loop_end: 0.0,
-                ping_pong: false,
-                scan_rate: 0.0,
-                pitch_track: true,
                 warp: SpectralWarp::Comb,
                 morph: 0.5,
-                warp2: SpectralWarp::Off,
-                morph2: 0.0,
-                bend: 0.0,
                 phase_lock: 1.0,
-                transients: false,
-                low_hz: 0.0,
-                high_hz: 0.0,
-                band_smooth: false,
-                gain: 1.0,
-                seed: 1,
+                ..Default::default()
             });
         }
         _ => unreachable!("source patch needs a source waveform"),

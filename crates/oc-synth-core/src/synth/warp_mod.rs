@@ -2,7 +2,7 @@
 //! waveshapers and the sync window. The mode ids are the import ABI.
 
 use super::{UNIT_FRACTION, WarpMode};
-use std::f64::consts::PI;
+use std::f64::consts::{PI, TAU};
 
 /// Wrap into `[0, 1)`. Most phase-map outputs already land in the range, so
 /// the guarded path skips the `fmod` sequence and still returns the exact value.
@@ -89,6 +89,7 @@ pub(super) enum PhaseWarp {
         first_slope: f64,
         second_slope: f64,
     },
+    Remap1(f64),
     Remap(f64),
     Quantize(f64),
 }
@@ -121,6 +122,10 @@ impl PhaseWarp {
                 first_slope: 1.0 / amount,
                 second_slope: 1.0 / (1.0 - amount),
             },
+            // Smooth 1-cycle sinusoidal phase curve: strictly monotonic since
+            // depth <= 0.95 < 1, with fixed cycle endpoints and exact slope
+            // `1 + depth * cos(2*pi*phase)` in [0.05, 1.95].
+            WarpMode::Remap1 if amount > 0.0 => Self::Remap1(0.95 * amount),
             WarpMode::Remap2 => Self::Remap(2.0),
             WarpMode::Remap3 => Self::Remap(3.0),
             WarpMode::Remap4 => Self::Remap(4.0),
@@ -197,6 +202,13 @@ impl PhaseWarp {
                         second_slope,
                     )
                 }
+            }
+            Self::Remap1(depth) => {
+                let angle = TAU * phase;
+                (
+                    frac(phase + depth * angle.sin() / TAU),
+                    1.0 + depth * angle.cos(),
+                )
             }
             Self::Remap(amount) => (frac(amount * phase), amount),
             Self::Quantize(steps) => (frac((phase * steps + 0.5).floor() / steps), 1.0),
@@ -405,7 +417,11 @@ mod tests {
     #[test]
     fn remap_folds_are_integer_phase_multiples() {
         for phase in [0.0, 0.13, 0.4, 0.77, 0.99] {
-            close(phase_warp(WarpMode::Remap1, 0.5, phase).0, phase, 0.0);
+            close(phase_warp(WarpMode::Remap1, 0.0, phase).0, phase, 0.0);
+            let (warped, slope) = phase_warp(WarpMode::Remap1, 0.5, phase);
+            let expected = (phase + 0.475 * (TAU * phase).sin() / TAU).rem_euclid(1.0);
+            close(warped, expected, 1.0e-12);
+            close(slope, 1.0 + 0.475 * (TAU * phase).cos(), 1.0e-12);
             close(
                 phase_warp(WarpMode::Remap2, 0.5, phase).0,
                 (2.0 * phase).fract(),
@@ -525,24 +541,42 @@ pub(super) const CROSS_TAP_FILT2: usize = 6;
 /// Resolve the modulator tap index for any cross-modulation warp mode.
 pub(super) fn cross_oscillator_source(mode: WarpMode, carrier: usize) -> Option<usize> {
     match mode {
-        WarpMode::FmOsc | WarpMode::PdOsc | WarpMode::AmOsc | WarpMode::RmOsc => {
-            Some([[1, 2], [0, 2], [0, 1]][carrier][0])
-        }
-        WarpMode::FmOsc2 | WarpMode::PdOsc2 | WarpMode::AmOsc2 | WarpMode::RmOsc2 => {
-            Some([[1, 2], [0, 2], [0, 1]][carrier][1])
-        }
-        WarpMode::FmSub | WarpMode::PdSub | WarpMode::AmSub | WarpMode::RmSub => {
-            Some(CROSS_TAP_SUB)
-        }
-        WarpMode::FmNoise | WarpMode::PdNoise | WarpMode::AmNoise | WarpMode::RmNoise => {
-            Some(CROSS_TAP_NOISE)
-        }
-        WarpMode::FmFilt1 | WarpMode::PdFilt1 | WarpMode::AmFilt1 | WarpMode::RmFilt1 => {
-            Some(CROSS_TAP_FILT1)
-        }
-        WarpMode::FmFilt2 | WarpMode::PdFilt2 | WarpMode::AmFilt2 | WarpMode::RmFilt2 => {
-            Some(CROSS_TAP_FILT2)
-        }
+        WarpMode::FmOsc
+        | WarpMode::FmxOsc
+        | WarpMode::FmpOsc
+        | WarpMode::PdOsc
+        | WarpMode::AmOsc
+        | WarpMode::RmOsc => Some([[1, 2], [0, 2], [0, 1]][carrier][0]),
+        WarpMode::FmOsc2
+        | WarpMode::FmxOsc2
+        | WarpMode::FmpOsc2
+        | WarpMode::PdOsc2
+        | WarpMode::AmOsc2
+        | WarpMode::RmOsc2 => Some([[1, 2], [0, 2], [0, 1]][carrier][1]),
+        WarpMode::FmSub
+        | WarpMode::FmxSub
+        | WarpMode::FmpSub
+        | WarpMode::PdSub
+        | WarpMode::AmSub
+        | WarpMode::RmSub => Some(CROSS_TAP_SUB),
+        WarpMode::FmNoise
+        | WarpMode::FmxNoise
+        | WarpMode::FmpNoise
+        | WarpMode::PdNoise
+        | WarpMode::AmNoise
+        | WarpMode::RmNoise => Some(CROSS_TAP_NOISE),
+        WarpMode::FmFilt1
+        | WarpMode::FmxFilt1
+        | WarpMode::FmpFilt1
+        | WarpMode::PdFilt1
+        | WarpMode::AmFilt1
+        | WarpMode::RmFilt1 => Some(CROSS_TAP_FILT1),
+        WarpMode::FmFilt2
+        | WarpMode::FmxFilt2
+        | WarpMode::FmpFilt2
+        | WarpMode::PdFilt2
+        | WarpMode::AmFilt2
+        | WarpMode::RmFilt2 => Some(CROSS_TAP_FILT2),
         _ => None,
     }
 }
@@ -574,8 +608,12 @@ pub(super) struct CrossOscillatorWarp {
     pub(super) phase: f64,
     pub(super) phase_step: f64,
     pub(super) gain: f64,
-    /// Instantaneous phase-increment multiplier for through-zero linear FM (1.0 is unmodulated).
+    /// Instantaneous phase-increment multiplier for through-zero linear or exponential FM (1.0 is unmodulated).
     pub(super) fm_rate: f64,
+    /// Endpoint-locked sinusoidal phase modulation depth (FMP) keeping cycle boundaries pinned.
+    pub(super) fmp_depth: f64,
+    /// Frame-to-frame delta of `fmp_depth` for band-limit slope estimation.
+    pub(super) fmp_step: f64,
 }
 
 impl Default for CrossOscillatorWarp {
@@ -585,6 +623,8 @@ impl Default for CrossOscillatorWarp {
             phase_step: 0.0,
             gain: 1.0,
             fm_rate: 1.0,
+            fmp_depth: 0.0,
+            fmp_step: 0.0,
         }
     }
 }
@@ -614,6 +654,32 @@ impl CrossOscillatorWarp {
                     // curve yields fine low-index resolution and deep phase-reversing
                     // sidebands at full travel; clamp bounds Nyquist excursions.
                     result.fm_rate = (result.fm_rate + 8.0 * amount * tap).clamp(-16.0, 16.0);
+                }
+                WarpMode::FmxOsc
+                | WarpMode::FmxOsc2
+                | WarpMode::FmxSub
+                | WarpMode::FmxNoise
+                | WarpMode::FmxFilt1
+                | WarpMode::FmxFilt2 => {
+                    // Exponential octave-domain FM multiplies the instantaneous
+                    // carrier ratio by `2^(4 * a * m)` in [1/16, 16], staying
+                    // strictly positive (no phase reversal) while producing
+                    // classic analog asymmetric FM sidebands.
+                    let ratio = (4.0 * amount * tap).exp2();
+                    result.fm_rate = (result.fm_rate * ratio).clamp(-16.0, 16.0);
+                }
+                WarpMode::FmpOsc
+                | WarpMode::FmpOsc2
+                | WarpMode::FmpSub
+                | WarpMode::FmpNoise
+                | WarpMode::FmpFilt1
+                | WarpMode::FmpFilt2 => {
+                    // Phase-aligned FM modulates interior cycle phase weighted by
+                    // `sin(pi * phi)`, keeping cycle endpoints `phi in {0, 1}`
+                    // strictly locked so DC-biased modulators cause zero pitch drift.
+                    let depth = 2.0 * amount;
+                    result.fmp_depth += depth * tap;
+                    result.fmp_step += depth * (tap - history.previous[source]);
                 }
                 WarpMode::PdOsc
                 | WarpMode::PdOsc2
@@ -660,7 +726,12 @@ impl CrossOscillatorWarp {
     }
 
     pub(super) fn neutral(self) -> bool {
-        self.phase == 0.0 && self.phase_step == 0.0 && self.gain == 1.0 && self.fm_rate == 1.0
+        self.phase == 0.0
+            && self.phase_step == 0.0
+            && self.gain == 1.0
+            && self.fm_rate == 1.0
+            && self.fmp_depth == 0.0
+            && self.fmp_step == 0.0
     }
 }
 

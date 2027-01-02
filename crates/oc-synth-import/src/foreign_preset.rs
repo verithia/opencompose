@@ -671,6 +671,11 @@ impl ForeignPreset {
         }
         let noise = data.get("Oscillator3");
         patch.noise_pan = oscillator_pan(noise);
+        if let Some(noise_mode) = noise.and_then(|module| module.get("NoiseOsc3"))
+            && let Some(color) = plain_num(Some(noise_mode), "kParamColor")
+        {
+            patch.noise_color = normalize_percent(color);
+        }
         if enabled(noise, false) {
             let volume = plain_num(noise, "kParamVolume").unwrap_or(0.0625);
             patch.noise_level = volume.clamp(0.0, 1.0);
@@ -1140,21 +1145,27 @@ impl ForeignPreset {
                 .flatten()
                 .and_then(|slot| usize::try_from(slot).ok())
                 .filter(|&slot| ModDestination::lfo_rate(slot).is_some());
-            if lfo_rate_slot.is_some()
+            let lfo_control_route = matches!(
+                (destination_module, destination_param),
+                ("LFO", "kParamPhase" | "kParamSmooth" | "kParamDelay")
+            );
+            if lfo_control_route
                 && (!source.can_modulate_lfo_rate()
                     || auxiliary.is_some_and(|source| !source.can_modulate_lfo_rate()))
             {
                 diagnostics.record(
-                    "mod-lfo-rate:source-scope",
-                    "An LFO clock needs global modulation sources; the per-voice route is omitted.",
+                    "mod-lfo-control:source-scope",
+                    "Global LFO phase/smooth/delay routes need global modulation sources; the per-voice route is omitted.",
                     context,
                 );
                 continue;
             }
             let macro_value_route =
                 (destination_module, destination_param) == ("Macro", "kParamValue");
-            let needs_instance =
-                lfo_rate_route || macro_value_route || destination_module == "RoutingSlot";
+            let needs_instance = lfo_rate_route
+                || lfo_control_route
+                || macro_value_route
+                || destination_module == "RoutingSlot";
             let oscillator_control =
                 oscillator_route_control(destination_module, destination_param);
             let wavetable_control =
@@ -1306,6 +1317,23 @@ impl ForeignPreset {
                 } else {
                     0.0
                 };
+            let amount = match destination {
+                ModDestination::FilterVariation => {
+                    let f1_id = data
+                        .get("VoiceFilter0")
+                        .and_then(|m| plain_str(Some(m), "kParamType"))
+                        .unwrap_or("");
+                    amount * two_way_morph_variation_scale(f1_id)
+                }
+                ModDestination::Filter2Variation => {
+                    let f2_id = data
+                        .get("VoiceFilter1")
+                        .and_then(|m| plain_str(Some(m), "kParamType"))
+                        .unwrap_or("");
+                    amount * two_way_morph_variation_scale(f2_id)
+                }
+                _ => amount,
+            };
             let route = ModRoute {
                 source,
                 destination,
@@ -2172,6 +2200,9 @@ fn spectral_warp(name: &str) -> Option<SpectralWarp> {
         }
         "kMirror" => SpectralWarp::Mirror,
         "kSpectralPhaseTwist" => SpectralWarp::PhaseTwist,
+        "kFilterLPF" => SpectralWarp::FilterLpf,
+        "kFilterHPF" => SpectralWarp::FilterHpf,
+        "kSelfPD" => SpectralWarp::SelfPd,
         _ => return None,
     })
 }
@@ -2191,59 +2222,49 @@ fn spectral_patch(
     let (position, loop_start, loop_end, ping_pong, scan_rate, pitch_track) =
         source_playhead_settings(mode, oscillator, trim_head, duration);
     let gain = source_calibration_gain(mode);
-    let mut warp_slot = |menu: &str, amount: &str| -> (SpectralWarp, f64) {
+    let mut warp_slot = |menu: &str, amount: &str, var: &str| -> (SpectralWarp, f64, f64) {
         let name = plain_str(params, menu);
         let Some(name) = name else {
-            return (SpectralWarp::Off, 0.0);
+            return (SpectralWarp::Off, 0.0, 0.0);
         };
         match spectral_warp(name) {
             Some(warp) => {
                 let amount = plain_num(params, amount).unwrap_or(0.0).clamp(0.0, 1.0);
-                (warp, amount)
+                let var = plain_num(params, var).map(normalize_percent).unwrap_or(0.0);
+                (warp, amount, var)
             }
             None => {
                 diagnostics.warn(
                     format!("spectral:warp:{name}"),
                     format!("{label} SpectralOsc warp '{name}' has no spectral-engine mapping"),
                 );
-                (SpectralWarp::Off, 0.0)
+                (SpectralWarp::Off, 0.0, 0.0)
             }
         }
     };
-    let (warp, morph) = warp_slot("kParamWarpMenu", "kParamWarp");
-    let (warp2, morph2) = warp_slot("kParamWarpMenu2", "kParamWarp2");
-    if plain_num(params, "kParamWarpVar").is_some() || plain_num(params, "kParamWarpVar2").is_some()
-    {
-        diagnostics.warn(
-            "spectral:warp-var",
-            format!("{label} SpectralOsc warp variation is folded out"),
-        );
-    }
-    if plain_num(params, "kParamSpecFltWetDry").is_some_and(|wet| wet < 100.0) {
-        diagnostics.warn(
-            "spectral:filter-mix",
-            format!("{label} SpectralOsc spectral-filter mix applies the shift at full depth"),
-        );
-    }
-    if mode
+    let (warp, morph, warp_var) = warp_slot("kParamWarpMenu", "kParamWarp", "kParamWarpVar");
+    let (warp2, morph2, warp2_var) = warp_slot("kParamWarpMenu2", "kParamWarp2", "kParamWarpVar2");
+    let flex_curve = mode
         .get("flex")
-        .and_then(Value::as_object)
-        .is_some_and(|flex| !flex.is_empty())
-    {
-        diagnostics.warn(
-            "spectral:flex",
-            format!("{label} SpectralOsc custom source-position curve is not modelled"),
-        );
-    }
-    // The spectral filter mix scales the shift; at the default 0 the shift is
-    // inaudible, so folding the mix into `bend` keeps the preset's depth.
-    let wet = plain_num(params, "kParamSpecFltWetDry")
+        .filter(|flex| flex.as_object().is_some_and(|obj| !obj.is_empty()))
+        .and_then(|flex| {
+            let curve = mod_input_curve(flex);
+            if curve.is_none() {
+                diagnostics.warn(
+                    "spectral:flex",
+                    format!("{label} SpectralOsc custom source-position curve is not modelled"),
+                );
+            }
+            curve
+        });
+    // Spectral filter mix blends dry and wet band-masked/shifted bins linearly.
+    // An omitted mix defaults to 0.0 (unshifted dry pass-through).
+    let filter_mix = plain_num(params, "kParamSpecFltWetDry")
         .unwrap_or(0.0)
         .clamp(0.0, 100.0)
         / 100.0;
-    let bend = (plain_num(params, "kParamSpecFltShift").unwrap_or(0.0)
-        + plain_num(Some(mode), "baseDetune").unwrap_or(0.0) / 100.0)
-        * wet;
+    let bend = plain_num(params, "kParamSpecFltShift").unwrap_or(0.0)
+        + plain_num(Some(mode), "baseDetune").unwrap_or(0.0) / 100.0;
     Some(SpectralPatch {
         sample,
         root_note,
@@ -2255,9 +2276,12 @@ fn spectral_patch(
         pitch_track,
         warp,
         morph,
+        warp_var,
         warp2,
         morph2,
+        warp2_var,
         bend: bend.clamp(-48.0, 48.0),
+        filter_mix,
         phase_lock: if flag(params, "kParamPhaseLock", false) {
             1.0
         } else {
@@ -2271,6 +2295,7 @@ fn spectral_patch(
             .unwrap_or(20_000.0)
             .clamp(0.0, 24_000.0),
         band_smooth: flag(params, "kParamLoHiIsSmooth", false),
+        flex_curve,
         gain,
         seed,
     })
@@ -2496,12 +2521,15 @@ fn sample_layer_patch(
                     pitch_keycenter: root_note,
                     loop_start,
                     loop_end,
+                    loop_crossfade: 0.0,
                     loop_mode,
                     offset,
                     end,
                     tune_cents: 0.0,
                     gain: 1.0,
                     amp_veltrack: 100.0,
+                    amp_keytrack: 0.0,
+                    amp_keycenter: 60.0,
                     pan: 0.0,
                     seq_position: None,
                     seq_length: None,
@@ -2725,7 +2753,7 @@ fn detune_route_amount(oscillator: Option<&Value>, amount: f64, bipolar: bool) -
     let stored = plain_num(oscillator, "kParamDetune").unwrap_or(0.0);
     let native = oc_device_schema::synth::UNISON_DETUNE_HALF_SPAN;
     // Legacy values store cents directly. Their modulation coordinate is unknown.
-    if !(0.0..=1.0).contains(&stored) || preset_detune_cents(stored) > native.max {
+    if !(0.0..=1.0).contains(&stored) {
         return None;
     }
     let amount = amount.clamp(-1.0, 1.0);
@@ -2844,7 +2872,7 @@ fn report_cross_oscillator_warp(
         if mode.is_cross_oscillator() {
             diagnostics.record(
                 "oscillator:cross-warp",
-                "Cross-oscillator PD and AM use a bounded previous-frame oscillator signal.",
+                "Cross-oscillator FM, FMX, FMP, PD, AM and RM use a bounded previous-frame oscillator signal.",
                 ImportContext {
                     kind: ImportWarningKind::Approximation,
                     scope: ImportScope::Oscillator,
@@ -3465,20 +3493,44 @@ fn mod_input_curve(data: &Value) -> Option<oc_synth_core::synth::ModInputCurve> 
     let y = data.get("yVals")?.as_array()?;
     let points = number_as_i64(data.get("numPoints")?)?.checked_add(1)?;
     let points = usize::try_from(points).ok()?;
-    if points > MOD_INPUT_CURVE_POINTS || points > x.len().min(y.len()) {
+    if !(2..=MOD_INPUT_CURVE_POINTS).contains(&points) || points > x.len().min(y.len()) {
         return None;
     }
     let mut coordinates = [[0.0; 2]; MOD_INPUT_CURVE_POINTS];
-    for (coordinate, (x, y)) in coordinates[..points].iter_mut().zip(x.iter().zip(y)) {
-        *coordinate = [x.as_f64()? as f32, (1.0 - y.as_f64()?) as f32];
+    let mut prev_x = 0.0_f32;
+    for (i, (coordinate, (xv, yv))) in coordinates[..points]
+        .iter_mut()
+        .zip(x.iter().zip(y))
+        .enumerate()
+    {
+        let xf = xv.as_f64()?;
+        let yf = yv.as_f64()?;
+        if !xf.is_finite() || !yf.is_finite() {
+            return None;
+        }
+        let mut x_clamped = xf.clamp(0.0, 1.0) as f32;
+        if i > 0 && x_clamped < prev_x {
+            // Clamp sub-microsecond floating-point jitter without accepting wildly unordered points.
+            if prev_x - x_clamped <= 1e-4 {
+                x_clamped = prev_x;
+            } else {
+                return None;
+            }
+        }
+        prev_x = x_clamped;
+        *coordinate = [x_clamped, (1.0 - yf).clamp(0.0, 1.0) as f32];
     }
     let curve = ModInputCurve::from_points(&coordinates[..points])?;
-    let Some(values) = data.get("curveVals") else {
+    let Some(values) = data.get("curveVals").and_then(Value::as_array) else {
         return Some(curve);
     };
     let mut bends = [0.5; MOD_INPUT_CURVE_POINTS - 1];
-    for (bend, value) in bends.iter_mut().zip(values.as_array()?) {
-        *bend = value.as_f64()?;
+    for (bend, value) in bends.iter_mut().zip(values) {
+        let v = value.as_f64()?;
+        if !v.is_finite() {
+            return None;
+        }
+        *bend = v.clamp(0.0, 1.0);
     }
     curve.with_bends(&bends[..points - 1])
 }
@@ -3770,9 +3822,11 @@ fn mod_destination(module: &str, instance: i64, parameter: &str) -> Option<ModDe
             "kParamVolume" => oscillator_level_destination(instance),
             _ => None,
         },
-        "NoiseOsc" if instance == 3 && parameter == "kParamVolume" => {
-            Some(ModDestination::NoiseLevel)
-        }
+        "NoiseOsc" if instance == 3 => match parameter {
+            "kParamVolume" => Some(ModDestination::NoiseLevel),
+            "kParamColor" => Some(ModDestination::NoiseColor),
+            _ => None,
+        },
         "SubOsc" if instance == 4 && parameter == "kParamVolume" => Some(ModDestination::SubLevel),
         "SampleOsc" | "MultiSampleOsc" => match parameter {
             "kParamWarp" => Some(match instance {
@@ -3799,6 +3853,7 @@ fn mod_destination(module: &str, instance: i64, parameter: &str) -> Option<ModDe
                 0 => Some(ModDestination::WavetablePositionA),
                 _ => None,
             },
+            "kParamColor" if instance == 3 => Some(ModDestination::NoiseColor),
             "kParamVolume" => match instance {
                 3 => Some(ModDestination::NoiseLevel),
                 4 => Some(ModDestination::SubLevel),
@@ -3843,8 +3898,15 @@ fn mod_destination(module: &str, instance: i64, parameter: &str) -> Option<ModDe
             (0, "kParamDrive") => Some(ModDestination::FilterDrive),
             _ => None,
         },
-        "LFO" if parameter == "kParamRate" => {
-            ModDestination::lfo_rate(usize::try_from(instance).ok()?)
+        "LFO" => {
+            let slot = usize::try_from(instance).ok()?;
+            match parameter {
+                "kParamRate" => ModDestination::lfo_rate(slot),
+                "kParamPhase" => ModDestination::lfo_phase(slot),
+                "kParamSmooth" => ModDestination::lfo_smooth(slot),
+                "kParamDelay" => ModDestination::lfo_delay(slot),
+                _ => None,
+            }
         }
         "Macro" if parameter == "kParamValue" => {
             ModDestination::macro_value(usize::try_from(instance).ok()?)
@@ -5430,6 +5492,14 @@ fn remap_two_way_morph_variation(id: &str, v: f64) -> f64 {
     }
 }
 
+fn two_way_morph_variation_scale(id: &str) -> f64 {
+    match id.to_ascii_uppercase().as_str() {
+        "LB12" | "LN12" | "LP12" | "BP12" | "PN12" => 0.5,
+        "HB12" | "HN12" => -0.5,
+        _ => 1.0,
+    }
+}
+
 fn imported_filter_variation(id: &str, model: FilterModel, raw: Option<f64>) -> f64 {
     let upper = id.to_ascii_uppercase();
     let default_pct = if matches!(
@@ -5580,7 +5650,7 @@ fn report_voice_filter_approximation(id: &str, diagnostics: &mut ImportDiagnosti
     if filter_model(id) == FilterModel::AllPass {
         diagnostics.record(
             format!("voice-filter-model:{id}"),
-            format!("Voice Filter type '{id}' uses an approximate all-pass phase response. Resonance and variation are unavailable."),
+            format!("Voice Filter type '{id}' uses an approximate resonant TPT all-pass cascade."),
             ImportContext {
                 kind: ImportWarningKind::Approximation,
                 scope: ImportScope::Preset,
@@ -7968,9 +8038,7 @@ mod tests {
         assert!(diagnostics.warnings().iter().any(|warning| {
             warning.class == "voice-filter-model:Allpasses"
                 && warning.context.kind == ImportWarningKind::Approximation
-                && warning
-                    .message
-                    .contains("Resonance and variation are unavailable")
+                && warning.message.contains("resonant TPT all-pass cascade")
         }));
     }
 
@@ -9050,7 +9118,7 @@ mod tests {
         });
         let mut diagnostics = ImportDiagnostics::default();
         let patch = synthetic_preset(data).to_synth_patch_diagnosed(None, &mut diagnostics);
-        assert_eq!(patch.mod_routes.len(), 5);
+        assert_eq!(patch.mod_routes.len(), 7);
         let first = patch.mod_routes[0];
         assert_eq!(first.destination, ModDestination::Lfo1Rate);
         assert_eq!(first.source, ModSource::Lfo2);
@@ -9070,29 +9138,29 @@ mod tests {
         let divisions = oc_synth_core::synth::LFO_SYNC_DIVISIONS;
         assert_eq!(divisions[patch.extra_lfos[0].sync_div.unwrap()], 2.0 / 3.0);
         assert_eq!(divisions[patch.extra_lfos[2].sync_div.unwrap()], 128.0);
-        assert_eq!(patch.mod_routes[3].destination, ModDestination::Lfo3Rate);
-        assert_eq!(patch.mod_routes[4].destination, ModDestination::Lfo4Rate);
+        assert_eq!(patch.mod_routes[3].destination, ModDestination::Lfo1Rate);
+        assert_eq!(patch.mod_routes[3].source, ModSource::AmpEnvelope);
+        assert_eq!(patch.mod_routes[4].destination, ModDestination::Lfo1Rate);
+        assert_eq!(patch.mod_routes[4].auxiliary, Some(ModSource::Velocity));
+        assert_eq!(patch.mod_routes[5].destination, ModDestination::Lfo3Rate);
+        assert_eq!(patch.mod_routes[6].destination, ModDestination::Lfo4Rate);
         assert_eq!(patch.lfo_rate_states[0], Some(LfoRateState::NormalizedFree));
         assert_eq!(patch.lfo_rate_states[2], Some(LfoRateState::NormalizedFree));
         let Some(LfoRateState::SyncGrid(grid)) = patch.lfo_rate_states[1] else {
             panic!("expected a retained triplet grid");
         };
         assert_eq!(grid.beats(0.125), 0.25);
-        for (class, kind, count) in [
-            (
-                "mod-lfo-rate:source-scope",
-                ImportWarningKind::Unsupported,
-                2,
-            ),
-            ("mod-dest:LFO.kParamRate", ImportWarningKind::Unsupported, 2),
-        ] {
-            assert!(
-                diagnostics.warnings().iter().any(|warning| {
-                    warning.class == class && warning.context.kind == kind && warning.count == count
-                }),
-                "{class}"
-            );
-        }
+        assert!(
+            !diagnostics
+                .warnings()
+                .iter()
+                .any(|warning| warning.class == "mod-lfo-rate:source-scope")
+        );
+        assert!(diagnostics.warnings().iter().any(|warning| {
+            warning.class == "mod-dest:LFO.kParamRate"
+                && warning.context.kind == ImportWarningKind::Unsupported
+                && warning.count == 2
+        }));
     }
 
     #[test]
@@ -10165,7 +10233,8 @@ mod tests {
         assert_eq!(spectral.morph, 0.6);
         assert_eq!(spectral.warp2, SpectralWarp::Mirror);
         assert_eq!(spectral.morph2, 0.4);
-        assert!((spectral.bend + 6.0).abs() < 1.0e-9);
+        assert!((spectral.bend + 12.0).abs() < 1.0e-9);
+        assert!((spectral.filter_mix - 0.5).abs() < 1.0e-9);
         assert_eq!(spectral.low_hz, 200.0);
         assert_eq!(spectral.high_hz, 8_000.0);
         assert_eq!(spectral.phase_lock, 1.0);

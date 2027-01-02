@@ -194,8 +194,6 @@ fn synth_invalid_values_name_the_owner_key_units_and_range() {
 fn synth_capability_warnings_use_the_authored_assignment_or_point() {
     let preset = format!("@preset p | source: {SYNTH}");
     for (key, value, code, label) in [
-        ("osc.a.warp_mode", "39", "authored.synth_no_effect", "FMX"),
-        ("osc.c.warp2_mode", "60%", "authored.synth_no_effect", "FMX"),
         ("waveform", "5", "authored.synth_missing_source", "Granular"),
         (
             "osc.b.waveform",
@@ -215,13 +213,13 @@ fn synth_capability_warnings_use_the_authored_assignment_or_point() {
     }
 
     let lane = format!(
-        "{preset}\n@clip c\n  - x | preset: p\n    @0 C4\n@clip lane | automation: preset(p).osc.a.warp_mode\n  @0 1\n  @1 39\n  @2 18\n@track t\n  clip: c [0 - 4]"
+        "{preset}\n@clip c\n  - x | preset: p\n    @0 C4\n@clip lane | automation: preset(p).osc.a.waveform\n  @0 1\n  @1 5\n  @2 2\n@track t\n  clip: c [0 - 4]"
     );
-    let warning = one(&lane, "authored.synth_no_effect", "lane", "39");
+    let warning = one(&lane, "authored.synth_missing_source", "lane", "5");
     assert_eq!(warning.severity(), Severity::Warning);
 
     valid(&format!(
-        "{preset}\n  params: {{osc.a.warp_mode: 1, waveform: 4}}"
+        "{preset}\n  params: {{osc.a.warp_mode: 1, osc.b.warp_mode: 39, waveform: 4}}"
     ));
     valid(&format!(
         "{preset}\n  state: \"patch.ocpatch\"\n  params: {{waveform: 5}}"

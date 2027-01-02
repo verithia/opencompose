@@ -196,7 +196,7 @@ impl SynthPatch {
             "osc.c.width" => oscillator_c_stereo_width,
             "ring.level" => ring_mod_level,
             "sub.level" => sub_level, "sub.semitones" => sub_semitones,
-            "noise.level" => noise_level, "noise.pan" => noise_pan, "output.gain" => gain, "voice.amp" => voice_amp,
+            "noise.level" => noise_level, "noise.pan" => noise_pan, "noise.color" => noise_color, "output.gain" => gain, "voice.amp" => voice_amp,
             "velocity.to_amp" => velocity_to_amp,
             "amp.attack" => attack, "amp.hold" => amp_hold, "amp.decay" => decay, "amp.sustain" => sustain,
             "amp.release" => release, "amp.damping" => amp_damping,
@@ -725,6 +725,7 @@ pub(super) fn validate_signal_patch(p: &SynthPatch) -> Result<(), String> {
     range!(0.0, 127.0; filter_keytrack_origin);
     range!(400.0, 480.0; tuning_reference_hz);
     range!(-1.0, 1.0; noise_pan);
+    range!(0.0, 1.0; noise_color);
     range!(-100.0, 100.0; tuning_fine_cents);
     if !(1..=7).contains(&p.unison_voices)
         || !(1..=32).contains(&p.polyphony)

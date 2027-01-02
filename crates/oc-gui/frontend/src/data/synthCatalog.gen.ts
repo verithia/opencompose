@@ -991,6 +991,25 @@ export const SYNTH_CATALOG: SynthCatalog = {
     },
     {
       "ids": [
+        "noise.color"
+      ],
+      "label": "synth.param.tone",
+      "group": "amp",
+      "unit": "fraction",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "default": 0.5,
+      "curve": "linear",
+      "dspNormalization": "identity",
+      "kind": "continuous",
+      "control": "slider",
+      "status": "working",
+      "note": "Procedural noise spectral tilt (0 = dark, 0.5 = flat, 1 = bright) and noise-sample pitch shift.",
+      "aliases": []
+    },
+    {
+      "ids": [
         "voice.amp"
       ],
       "label": "synth.param.voice_amp",
@@ -2998,7 +3017,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "label": "synth.param.mod_destination",
           "unit": "none",
           "min": 0.0,
-          "max": 93.0,
+          "max": 124.0,
           "step": 1.0,
           "default": 0.0,
           "curve": "linear",
@@ -4018,6 +4037,161 @@ export const SYNTH_CATALOG: SynthCatalog = {
         "id": 93,
         "label": "Noise Pan",
         "status": "working"
+      },
+      {
+        "id": 94,
+        "label": "Noise Color",
+        "status": "working"
+      },
+      {
+        "id": 95,
+        "label": "LFO 1 Phase",
+        "status": "working"
+      },
+      {
+        "id": 96,
+        "label": "LFO 2 Phase",
+        "status": "working"
+      },
+      {
+        "id": 97,
+        "label": "LFO 3 Phase",
+        "status": "working"
+      },
+      {
+        "id": 98,
+        "label": "LFO 4 Phase",
+        "status": "working"
+      },
+      {
+        "id": 99,
+        "label": "LFO 5 Phase",
+        "status": "working"
+      },
+      {
+        "id": 100,
+        "label": "LFO 6 Phase",
+        "status": "working"
+      },
+      {
+        "id": 101,
+        "label": "LFO 7 Phase",
+        "status": "working"
+      },
+      {
+        "id": 102,
+        "label": "LFO 8 Phase",
+        "status": "working"
+      },
+      {
+        "id": 103,
+        "label": "LFO 9 Phase",
+        "status": "working"
+      },
+      {
+        "id": 104,
+        "label": "LFO 10 Phase",
+        "status": "working"
+      },
+      {
+        "id": 105,
+        "label": "LFO 1 Smooth",
+        "status": "working"
+      },
+      {
+        "id": 106,
+        "label": "LFO 2 Smooth",
+        "status": "working"
+      },
+      {
+        "id": 107,
+        "label": "LFO 3 Smooth",
+        "status": "working"
+      },
+      {
+        "id": 108,
+        "label": "LFO 4 Smooth",
+        "status": "working"
+      },
+      {
+        "id": 109,
+        "label": "LFO 5 Smooth",
+        "status": "working"
+      },
+      {
+        "id": 110,
+        "label": "LFO 6 Smooth",
+        "status": "working"
+      },
+      {
+        "id": 111,
+        "label": "LFO 7 Smooth",
+        "status": "working"
+      },
+      {
+        "id": 112,
+        "label": "LFO 8 Smooth",
+        "status": "working"
+      },
+      {
+        "id": 113,
+        "label": "LFO 9 Smooth",
+        "status": "working"
+      },
+      {
+        "id": 114,
+        "label": "LFO 10 Smooth",
+        "status": "working"
+      },
+      {
+        "id": 115,
+        "label": "LFO 1 Delay",
+        "status": "working"
+      },
+      {
+        "id": 116,
+        "label": "LFO 2 Delay",
+        "status": "working"
+      },
+      {
+        "id": 117,
+        "label": "LFO 3 Delay",
+        "status": "working"
+      },
+      {
+        "id": 118,
+        "label": "LFO 4 Delay",
+        "status": "working"
+      },
+      {
+        "id": 119,
+        "label": "LFO 5 Delay",
+        "status": "working"
+      },
+      {
+        "id": 120,
+        "label": "LFO 6 Delay",
+        "status": "working"
+      },
+      {
+        "id": 121,
+        "label": "LFO 7 Delay",
+        "status": "working"
+      },
+      {
+        "id": 122,
+        "label": "LFO 8 Delay",
+        "status": "working"
+      },
+      {
+        "id": 123,
+        "label": "LFO 9 Delay",
+        "status": "working"
+      },
+      {
+        "id": 124,
+        "label": "LFO 10 Delay",
+        "status": "working"
       }
     ]
   },
@@ -4567,8 +4741,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 11,
         "label": "Remap 1",
-        "status": "noOp",
-        "note": "One cycle preserves the input phase."
+        "status": "working"
       },
       {
         "id": 12,
@@ -4714,74 +4887,74 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 39,
         "label": "FMX OSC",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Exponential octave-domain FM from the first other oscillator's previous-frame mono signal."
       },
       {
         "id": 40,
         "label": "FMX OSC2",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Exponential octave-domain FM from the second other oscillator's previous-frame mono signal."
       },
       {
         "id": 41,
         "label": "FMX Noise",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Exponential octave-domain FM from the noise source's previous-frame mono signal."
       },
       {
         "id": 42,
         "label": "FMX Sub",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Exponential octave-domain FM from the sub oscillator's previous-frame signal."
       },
       {
         "id": 43,
         "label": "FMX Filt1",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Exponential octave-domain FM from Filter 1's previous-frame mono output."
       },
       {
         "id": 44,
         "label": "FMX Filt2",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Exponential octave-domain FM from Filter 2's previous-frame mono output."
       },
       {
         "id": 45,
         "label": "FMP OSC",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Phase-aligned FM from the first other oscillator's previous-frame mono signal."
       },
       {
         "id": 46,
         "label": "FMP OSC2",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Phase-aligned FM from the second other oscillator's previous-frame mono signal."
       },
       {
         "id": 47,
         "label": "FMP Noise",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Phase-aligned FM from the noise source's previous-frame mono signal."
       },
       {
         "id": 48,
         "label": "FMP Sub",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Phase-aligned FM from the sub oscillator's previous-frame signal."
       },
       {
         "id": 49,
         "label": "FMP Filt1",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Phase-aligned FM from Filter 1's previous-frame mono output."
       },
       {
         "id": 50,
         "label": "FMP Filt2",
-        "status": "noOp",
-        "note": "Selectable; the readout is unchanged."
+        "status": "partial",
+        "note": "Phase-aligned FM from Filter 2's previous-frame mono output."
       },
       {
         "id": 51,
@@ -4876,25 +5049,25 @@ export const SYNTH_CATALOG: SynthCatalog = {
         "id": 66,
         "label": "RM Noise",
         "status": "partial",
-        "note": "Applies a fixed gain of 1 - amount. No modulator is connected."
+        "note": "Uses the noise source's previous-frame mono signal before its output level."
       },
       {
         "id": 67,
         "label": "RM Sub",
         "status": "partial",
-        "note": "Applies a fixed gain of 1 - amount. No modulator is connected."
+        "note": "Uses the sub oscillator's previous-frame signal before its output level."
       },
       {
         "id": 68,
         "label": "RM Filt1",
         "status": "partial",
-        "note": "Applies a fixed gain of 1 - amount. No modulator is connected."
+        "note": "Uses Filter 1's previous-frame mono output."
       },
       {
         "id": 69,
         "label": "RM Filt2",
         "status": "partial",
-        "note": "Applies a fixed gain of 1 - amount. No modulator is connected."
+        "note": "Uses Filter 2's previous-frame mono output."
       }
     ]
   },
@@ -5042,14 +5215,12 @@ export const SYNTH_CATALOG: SynthCatalog = {
       {
         "id": 5,
         "label": "Curve",
-        "status": "partial",
-        "note": "Uses lfo.curve.0..255 on LFO 1; selects Triangle on LFO 2-10."
+        "status": "working"
       },
       {
         "id": 6,
         "label": "Smooth",
-        "status": "partial",
-        "note": "Aliases Curve on LFO 1; selects Triangle on LFO 2-10."
+        "status": "working"
       }
     ]
   },
@@ -8375,6 +8546,10 @@ export const SYNTH_CATALOG: SynthCatalog = {
     {
       "control": "noise.pan",
       "destination": 93
+    },
+    {
+      "control": "noise.color",
+      "destination": 94
     },
     {
       "control": "sub.level",
