@@ -12875,3 +12875,43 @@ fn spectral_warp2_amount_route_opens_second_warp_independently_of_warp1() {
         "Macro2 -> Warp2AmountB must open spectral FilterLpf without moving warp1 HPF: closed={closed} opened={opened}"
     );
 }
+
+#[test]
+fn schema_aware_params_decode_enum_labels_and_percentages() {
+    let mut symbolic = SynthPatch::default();
+    symbolic
+        .try_apply_project_params(&[
+            (
+                "osc.a.waveform".into(),
+                ParamValue::String("Triangle".into()),
+            ),
+            ("osc.a.level".into(), ParamValue::Percentage(70.0)),
+            (
+                "filter.routing".into(),
+                ParamValue::String("reverse_serial".into()),
+            ),
+        ])
+        .expect("apply symbolic and percentage synth params");
+
+    let mut numeric = SynthPatch::default();
+    numeric
+        .try_apply_project_params(&[
+            ("osc.a.waveform".into(), ParamValue::Number(3.0)),
+            ("osc.a.level".into(), ParamValue::Number(0.7)),
+            ("filter.routing".into(), ParamValue::Number(2.0)),
+        ])
+        .expect("apply numeric synth params");
+
+    assert_eq!(symbolic.oscillator_a_waveform, Waveform::Triangle);
+    assert_eq!(
+        symbolic.oscillator_a_waveform,
+        numeric.oscillator_a_waveform
+    );
+    assert!(
+        (symbolic.oscillator_a_level - 0.7).abs() < 1e-9,
+        "70% on 0..=1 osc.a.level must denormalize to 0.7, got {}",
+        symbolic.oscillator_a_level
+    );
+    assert_eq!(symbolic.filter_routing, FilterRouting::SerialReverse);
+    assert_eq!(symbolic.filter_routing, numeric.filter_routing);
+}

@@ -1,4 +1,5 @@
 import { formatParameterValue } from "../utils/parameterUnits";
+import { paramValueToRawString } from "../utils/authoredAdapters";
 import type { UnitId } from "../data/units.gen";
 import { For, Show, createMemo, createSignal } from "solid-js";
 import type { ParamValue, PresetDef } from "../types/project";
@@ -21,7 +22,7 @@ interface ParamSpec {
   unit: UnitId;
   control: SynthControl;
   /** Discrete choices render a select instead of a range slider. */
-  choices?: { value: number; label: string }[];
+  choices?: { value: number; label: string; rawLabel: string }[];
 }
 
 interface FileParamSpec {
@@ -60,7 +61,7 @@ function catalogSpecs(kind: FxKind): ParamSpec[] {
       unit: param.unit,
       control: param.control,
       choices: param.options.length > 0
-        ? param.options.map((option) => ({ value: option.id, label: synthOptionLabel(option.label) }))
+        ? param.options.map((option) => ({ value: option.id, label: synthOptionLabel(option.label), rawLabel: option.label }))
         : undefined,
     }));
 }
@@ -89,20 +90,45 @@ function paramText(value: ParamValue): string {
   return "";
 }
 
-/** Preserve JSON string quoting for path-backed FX fields such as `ir_file`. */
+/** Preserve authored units and JSON string quoting across rack rebuilds. */
 function rackFieldText(value: ParamValue): string {
-  if ("String" in value) return JSON.stringify(value.String);
-  return paramText(value);
+  return paramValueToRawString(value);
 }
 
-function numberFromParam(value: ParamValue | undefined, fallback: number, unit?: UnitId): number {
+function numberFromParam(
+  value: ParamValue | undefined,
+  fallback: number,
+  spec?: Pick<ParamSpec, "min" | "max" | "unit" | "choices">,
+): number {
   if (!value) return fallback;
-  if ("Time" in value && unit === "ms") {
+  if ("Bool" in value) return value.Bool ? 1 : 0;
+  if ("Time" in value && spec?.unit === "ms") {
     return Number.isFinite(value.Time) ? value.Time * 1000 : fallback;
+  }
+  if ("Percentage" in value && spec && spec.unit !== "%") {
+    const pct = value.Percentage;
+    if (Number.isFinite(pct) && pct >= 0 && pct <= 100) {
+      return spec.min + (pct / 100) * (spec.max - spec.min);
+    }
   }
   if ("String" in value) {
     const parsed = Number.parseFloat(value.String);
-    return Number.isFinite(parsed) ? parsed : fallback;
+    if (Number.isFinite(parsed)) return parsed;
+    const choices = spec?.choices;
+    if (choices && choices.length > 0) {
+      const trimmed = value.String.trim().toLowerCase();
+      const exact = choices.find((choice) =>
+        choice.rawLabel.toLowerCase() === trimmed || choice.label.toLowerCase() === trimmed,
+      );
+      if (exact) return exact.value;
+      const normalize = (text: string) => text.trim().toLowerCase().replaceAll(/[\s_-]+/g, "");
+      const needle = normalize(value.String);
+      const fuzzy = choices.find((choice) =>
+        normalize(choice.rawLabel) === needle || normalize(choice.label) === needle,
+      );
+      if (fuzzy) return fuzzy.value;
+    }
+    return fallback;
   }
   const parsed = Number.parseFloat(paramText(value));
   return Number.isFinite(parsed) ? parsed : fallback;
@@ -216,7 +242,7 @@ export function SynthFxEditor(props: {
     return map;
   });
   const value = (key: string, spec: ParamSpec) =>
-    drafts()[key] ?? numberFromParam(rawValues().get(key), spec.fallback, spec.unit);
+    drafts()[key] ?? numberFromParam(rawValues().get(key), spec.fallback, spec);
   const stringValue = (key: string): string | null => {
     const raw = rawValues().get(key);
     return raw && "String" in raw && raw.String.trim() ? raw.String : null;

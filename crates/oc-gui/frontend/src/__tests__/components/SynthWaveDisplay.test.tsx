@@ -9,6 +9,7 @@ import { invokeMock } from "../setup";
 import type { ParamValue, PresetDef } from "../../types/project";
 import {
   PREVIEW_DEBOUNCE_MS,
+  previewParams,
   SynthWaveDisplay,
   type WaveformPreview,
 } from "../../components/synth/SynthWaveDisplay";
@@ -108,5 +109,27 @@ describe("SynthWaveDisplay", () => {
     await new Promise((resolve) => setTimeout(resolve, PREVIEW_DEBOUNCE_MS + 60));
     expect(previewCalls()).toHaveLength(1);
     unmount();
+  });
+
+  it("preserves parameter units and quoted asset paths when serializing preview params", () => {
+    const authoredPreset: PresetDef = {
+      ...PRESET,
+      params: [
+        ["osc.a.waveform", { String: "Saw" }],
+        ["osc.a.level", { Percentage: 70 }],
+        ["osc.a.detune", { Cents: 12 }],
+        ["fx.1.attack", { Time: 0.01 }],
+        ["osc.a.wavetable_file", { String: "tables/My Wave.wav" }],
+      ],
+    };
+    const serialized = previewParams(authoredPreset, { "osc.a.warp_amount": 0.25 });
+    expect(serialized).toEqual([
+      ["osc.a.waveform", "\"Saw\""],
+      ["osc.a.level", "70%"],
+      ["osc.a.detune", "12ct"],
+      ["fx.1.attack", "0.01s"],
+      ["osc.a.wavetable_file", "\"tables/My Wave.wav\""],
+      ["osc.a.warp_amount", "0.25"],
+    ]);
   });
 });

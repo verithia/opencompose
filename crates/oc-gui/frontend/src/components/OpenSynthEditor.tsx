@@ -173,8 +173,33 @@ function storedParameter(preset: PresetDef, name: string) {
 
 function storedValue(preset: PresetDef, name: string, fallback: number): number {
   const found = storedParameter(preset, name);
-  if (found && "Bool" in found[1]) return found[1].Bool ? 1 : 0;
-  const value = found ? Number.parseFloat(paramText(found[1])) : Number.NaN;
+  if (!found) return fallback;
+  const raw = found[1];
+  if ("Bool" in raw) return raw.Bool ? 1 : 0;
+  const spec = specForConcreteKey(name);
+  if ("Time" in raw && spec?.unit === "ms") {
+    return Number.isFinite(raw.Time) ? raw.Time * 1000 : fallback;
+  }
+  if ("Percentage" in raw && spec && spec.unit !== "%") {
+    const pct = raw.Percentage;
+    if (Number.isFinite(pct) && pct >= 0 && pct <= 100) {
+      return spec.min + (pct / 100) * (spec.max - spec.min);
+    }
+  }
+  if ("String" in raw) {
+    const numeric = Number.parseFloat(raw.String);
+    if (Number.isFinite(numeric)) return numeric;
+    const options = spec?.enumId ? enumOptions(spec.enumId) : undefined;
+    const trimmed = raw.String.trim().toLowerCase();
+    const exact = options?.find((option) => option.label.toLowerCase() === trimmed);
+    if (exact) return exact.value;
+    const normalize = (text: string) => text.trim().toLowerCase().replaceAll(/[\s_-]+/g, "");
+    const needle = normalize(raw.String);
+    const fuzzy = options?.find((option) => normalize(option.label) === needle);
+    if (fuzzy) return fuzzy.value;
+    return fallback;
+  }
+  const value = Number.parseFloat(paramText(raw));
   return Number.isFinite(value) ? value : fallback;
 }
 
@@ -919,6 +944,7 @@ export function OpenSynthEditor(props: {
 
   /** One write surface for a patch parameter; null when it cannot be written. */
   const writeSurface = (key: string, owner = store.parameterRequestOwner()): AutomationWriteSurface | null => {
+    if (store.authored()) return null;
     const target = automationTarget(key);
     const trackIndex = automationTrack();
     if (!target.available || trackIndex < 0) return null;
@@ -1015,6 +1041,7 @@ export function OpenSynthEditor(props: {
   };
 
   const openAutomationMenu = (event: MouseEvent, key: string, physical: number) => {
+    if (store.authored()) return;
     const target = automationTarget(key);
     const label = automationLabel(key);
     const trackIndex = automationTrack();
@@ -1052,6 +1079,10 @@ export function OpenSynthEditor(props: {
 
   /** One floating "A" affordance, positioned next to the hovered control. */
   const trackAutomationAffordance = (event: PointerEvent) => {
+    if (store.authored()) {
+      if (affordance()) setAffordance(null);
+      return;
+    }
     if (event.target instanceof Element && event.target.closest(".synth-automate-affordance")) return;
     const key = automationKeyFrom(event.target);
     if (!key) {
@@ -1631,10 +1662,10 @@ export function OpenSynthEditor(props: {
   };
 
   const importPresetAt = async (path: string, owner = store.parameterRequestOwner()) => {
-    if (busy() || !owner()) return;
+    if (busy() || (!store.authored() && !owner())) return;
     const presetName = props.preset.name;
     const sameDocument = store.captureDocumentAuthority();
-    const canApply = () => ownsCurrentPreset() && owner() && sameDocument();
+    const canApply = () => ownsCurrentPreset() && (store.authored() || owner()) && sameDocument();
     setImporting(true);
     setPatchError("");
     try {
@@ -1885,8 +1916,8 @@ export function OpenSynthEditor(props: {
 
   /** Discrete controls write one lane point per choice. */
   const commitDiscrete = async (name: string, next: number, owner: ParameterRequestOwner) => {
-    if (!ownsCurrentPreset() || !owner()) return;
-    if (writeArmed()) {
+    if (!ownsCurrentPreset() || (!store.authored() && !owner())) return;
+    if (!store.authored() && writeArmed()) {
       const surface = writeSurface(name, owner);
       if (surface) {
         const handle = writeAutomationOnce(surface, next, store.transport().position_beats);
@@ -1998,7 +2029,7 @@ export function OpenSynthEditor(props: {
             const restore = () => {
               if (version === interactionVersion) input.checked = value(control.name, control.fallback) >= 0.5;
             };
-            if (canceled || !owner() || !ownsCurrentPreset()) { canceled = false; restore(); return; }
+            if (canceled || (!store.authored() && !owner()) || !ownsCurrentPreset()) { canceled = false; restore(); return; }
             void commitDiscrete(control.name, next, owner).finally(restore);
           }}
         />
@@ -2400,6 +2431,7 @@ export function OpenSynthEditor(props: {
       </header>
 
       <div class="synth-performance-toolbar">
+        <Show when={!store.authored()}>
         <div class="synth-automation-bar">
           <button
             type="button"
@@ -2422,6 +2454,7 @@ export function OpenSynthEditor(props: {
         </div>
 
         <ControlLinkEditor />
+        </Show>
 
         <Show when={expanded()}>
         <div class="synth-learn-bar" data-learn-ui>

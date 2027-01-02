@@ -408,6 +408,10 @@ pub(super) fn stage(
                 PresetSource::Device { .. } => {
                     if replace_synth {
                         preset.params.clear();
+                        // Replacing the whole synth patch detaches any prior
+                        // external state or origin so it cannot bleed underneath.
+                        preset.state = None;
+                        preset.create_from = None;
                     }
                     for (key, value) in &params {
                         let id = param_identity(key)?;
@@ -506,8 +510,16 @@ pub(crate) async fn apply(state: &AppState, request: Request) -> Result<EditRepl
         Action::Randomize { .. } => "Randomize preset",
         Action::MacroLearn { .. } => "Macro learn",
     };
+    let patch_label_to_record = match &request.action {
+        Action::SetParams {
+            replace_synth: true,
+            patch_label: Some(name),
+            ..
+        } if !name.trim().is_empty() => Some(name.clone()),
+        _ => None,
+    };
     let base = request.base;
-    edit_staged(
+    let reply = edit_staged(
         state,
         base,
         label,
@@ -526,7 +538,11 @@ pub(crate) async fn apply(state: &AppState, request: Request) -> Result<EditRepl
         },
         |_| Ok(()),
     )
-    .await
+    .await?;
+    if let Some(patch_label) = patch_label_to_record {
+        super::patch::record_patch_use(&patch_label);
+    }
+    Ok(reply)
 }
 
 #[tauri::command]
@@ -1066,5 +1082,111 @@ mod tests {
         assert_eq!(param_of("fxmod.1.amount"), Some(Value::Number(0.5)));
         assert_eq!(param_of("fx.2.ir_file"), None);
         assert_eq!(param_of("lfo.shape.points"), Some(Value::Number(3.0)));
+    }
+
+    #[tokio::test]
+    async fn whole_patch_replace_clears_prior_state_and_undo_restores_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_file = dir.path().join("base.json");
+        let document = oc_synth::synth::document::PatchDocument {
+            version: oc_synth::synth::document::PatchDocument::PORTABLE_VERSION,
+            name: "Base".into(),
+            author: "OpenCompose".into(),
+            category: "Synth".into(),
+            use_policy: "free".into(),
+            patch: oc_synth::synth::SynthPatch::default(),
+        };
+        std::fs::write(&state_file, document.to_json().expect("serialize patch"))
+            .expect("write portable patch state");
+
+        let source = r#"@ocp "0.1.0"
+@project "Replace State Test"
+@preset Lead | source: builtin, plugin: "builtin.open_synth", state: "base.json"
+  params: {filter.cutoff: 800Hz}
+"#;
+        let path = dir.path().join("replace-state.ocp");
+        let state = AppState::new();
+        {
+            let mut inner = state.lock_inner();
+            crate::commands::install_clip_project(
+                &mut inner,
+                path,
+                Candidate::parse(source.into()).expect("parse fixture"),
+                true,
+            )
+            .expect("install fixture");
+        }
+        let base = Base::capture(&state.lock_inner());
+        apply(
+            &state,
+            Request {
+                base,
+                preset_name: "Lead".into(),
+                action: Action::SetParams {
+                    params: vec![("filter.cutoff".into(), Some("2400".into()))],
+                    replace_synth: true,
+                    effects: Some(vec![]),
+                    patch_label: Some("Init".into()),
+                },
+            },
+        )
+        .await
+        .expect("replace synth patch");
+
+        {
+            let inner = state.lock_inner();
+            let lead = &inner.authored.as_ref().unwrap().project.presets[0];
+            assert_eq!(
+                lead.state, None,
+                "replace_synth must detach prior state file"
+            );
+            assert_eq!(lead.create_from, None);
+        }
+
+        state.lock_inner().undo_step().expect("undo replace");
+        {
+            let inner = state.lock_inner();
+            let lead = &inner.authored.as_ref().unwrap().project.presets[0];
+            assert_eq!(lead.state.as_deref(), Some("base.json"));
+        }
+    }
+
+    #[test]
+    fn authored_audition_resolves_unplaced_opensynth_preset_and_inserts() {
+        let source = r#"@ocp "0.1.0"
+@project "Unplaced Audition"
+@preset UnplacedLead | source: builtin, plugin: "builtin.open_synth"
+  params: {osc.a.waveform: saw, osc.a.level: 70%, fx.count: 1, fx.1.type: delay, fx.1.time: 375ms}
+  effects:
+    - reverb: mix=25%
+"#;
+        let (_dir, state, _base) = open_state(source);
+        let inner = state.lock_inner();
+        assert!(
+            inner
+                .project
+                .presets
+                .iter()
+                .all(|p| p.name != "UnplacedLead"),
+            "lowered score omits unplaced authored presets"
+        );
+        let resolved = crate::commands::resolve_audition_preset(&inner, "UnplacedLead")
+            .expect("resolve unplaced authored OpenSynth preset");
+        assert_eq!(resolved.plugin.as_deref(), Some(oc_synth::synth::PLUGIN_ID));
+        let param = |key: &str| {
+            resolved
+                .params
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(param("osc.a.waveform"), Some(ParamValue::Number(1.0)));
+        assert_eq!(param("osc.a.level"), Some(ParamValue::Number(0.7)));
+        assert_eq!(param("fx.1.time"), Some(ParamValue::Number(0.375)));
+        assert_eq!(
+            resolved.effects.len(),
+            1,
+            "main-port preset insert must be preserved for audition"
+        );
     }
 }

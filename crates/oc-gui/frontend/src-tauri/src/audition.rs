@@ -524,17 +524,30 @@ fn apply_audition_level(buffer: &mut [f32], sample_rate: u32) -> f64 {
     applied_db
 }
 
-fn snapshot(state: &AppState, _preset_name: &str) -> RequestSnapshot {
+fn snapshot(state: &AppState, preset_name: &str) -> Result<RequestSnapshot, String> {
     let inner = state.lock_inner();
-    let project = inner.project.clone();
-    RequestSnapshot {
+    let mut project = inner.project.clone();
+    // Authored clip projects lower presets under per-performance keys and omit
+    // unplaced presets from `inner.project`; inject the authored preset under
+    // its declared name so `preview_preset` auditions it accurately.
+    if inner.authored.is_some()
+        && inner
+            .authored
+            .as_ref()
+            .is_some_and(|doc| doc.project.presets.iter().any(|p| p.name == preset_name))
+    {
+        let authored = crate::commands::resolve_audition_preset(&inner, preset_name)?;
+        project.presets.retain(|preset| preset.name != preset_name);
+        project.presets.push(authored);
+    }
+    Ok(RequestSnapshot {
         project,
         media: crate::commands::shared::ProjectMedia::capture(&inner),
         revision: inner.revision,
         epoch: state.audition.epoch(),
         soundfont_path: inner.audio.soundfont_path.clone(),
         spec: inner.audio.audio_io.spec(),
-    }
+    })
 }
 
 fn prepare(
@@ -544,7 +557,7 @@ fn prepare(
 ) -> Result<Option<PreparedAudition>, String> {
     #[cfg(test)]
     let phase = Instant::now();
-    let request = snapshot(state, preset_name);
+    let request = snapshot(state, preset_name)?;
     #[cfg(test)]
     crate::profile_phase("audition_snapshot", phase);
     if !state.audition.is_current(generation) || state.audition.epoch() != request.epoch {
@@ -2237,5 +2250,38 @@ mod tests {
             loudest.0,
             bank.len()
         );
+    }
+
+    #[test]
+    fn preview_preset_auditions_unplaced_authored_opensynth_preset() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("unplaced-audition.ocp");
+        let source = r#"@ocp "0.1.0"
+@project "Unplaced Preview"
+@preset SoloLead | source: builtin, plugin: "builtin.open_synth"
+  params: {osc.a.waveform: saw, osc.a.level: 70%, fx.count: 1, fx.1.type: delay, fx.1.time: 375ms}
+"#;
+        let state = AppState::new();
+        {
+            let mut inner = state.lock_inner();
+            crate::commands::install_clip_project(
+                &mut inner,
+                path,
+                crate::state::clip_document::Candidate::parse(source.into()).expect("parse"),
+                true,
+            )
+            .expect("install clip project");
+        }
+        let generation = state.audition.begin("SoloLead");
+        let prepared = prepare(&state, "SoloLead", generation)
+            .expect("prepare authored preset audition")
+            .expect("audition remained current");
+        let PreparedAudition::Stream { project, .. } = prepared;
+        let preset = project
+            .presets
+            .iter()
+            .find(|p| p.name == "SoloLead")
+            .expect("injected authored preset in audition project");
+        assert_eq!(preset.plugin.as_deref(), Some(oc_synth::synth::PLUGIN_ID));
     }
 }

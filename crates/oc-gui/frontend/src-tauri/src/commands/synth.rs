@@ -711,38 +711,34 @@ fn apply_preset_param(preset: &mut ast::PresetDef, key: String, parsed: Option<a
     }
 }
 
-/// Resolve a preset for live audition, checking authored definitions first so
-/// newly-created or unplaced presets in clip mode can still be auditioned.
-fn resolve_audition_preset(
+/// Resolve a preset for live keyboard or preset audition. In authored clip
+/// projects, read the authored `@preset` directly so unplaced presets,
+/// symbolic/unit-bearing parameters, and main-port inserts match playback.
+pub(crate) fn resolve_audition_preset(
     inner: &crate::state::AppStateInner,
     preset_name: &str,
 ) -> Result<ast::PresetDef, String> {
-    if let Ok(preset) = oc_dsl::preset::resolve_preset(&inner.project.presets, preset_name) {
-        return Ok(preset);
+    if let Some(doc) = inner.authored.as_ref()
+        && let Some(def) = doc.project.presets.iter().find(|p| p.name == preset_name)
+    {
+        return authored_preset_to_audition_def(def);
     }
-    let Some(doc) = inner.authored.as_ref() else {
-        return Err(format!("Preset '{preset_name}' not found"));
-    };
-    let def = doc
-        .project
-        .presets
-        .iter()
-        .find(|p| p.name == preset_name)
-        .ok_or_else(|| format!("Preset '{preset_name}' not found"))?;
-    let mut params: Vec<(String, ast::ParamValue)> = def
-        .params
-        .iter()
-        .filter_map(|(k, v)| {
-            super::clip_effects::authored_to_param_value(v).map(|pv| (k.canonical_text(), pv))
-        })
-        .collect();
-    let (source, plugin, program, file) = match &def.source {
+    oc_dsl::preset::resolve_preset(&inner.project.presets, preset_name)
+}
+
+fn authored_preset_to_audition_def(
+    def: &oc_dsl::authored::PresetDefinition,
+) -> Result<ast::PresetDef, String> {
+    let mut params = def
+        .playback_parameters()
+        .map_err(|error| format!("Preset '{}' cannot be auditioned: {error}", def.name))?;
+    let (source, plugin, program, file, root_note) = match &def.source {
         oc_dsl::authored::PresetSource::Device {
             kind,
             plugin,
             program,
             file,
-            ..
+            root_note,
         } => {
             let kind_str = match kind {
                 oc_dsl::authored::DeviceKind::Builtin => "builtin",
@@ -759,6 +755,7 @@ fn resolve_audition_preset(
                 plugin.clone(),
                 *program,
                 file.clone(),
+                *root_note,
             )
         }
         oc_dsl::authored::PresetSource::Kit {
@@ -825,9 +822,25 @@ fn resolve_audition_preset(
                 Some(oc_synth::drumkit::PLUGIN_ID.to_owned()),
                 None,
                 None,
+                None,
             )
         }
     };
+    let mut effects = Vec::new();
+    if let Some(main_group) = def
+        .effects
+        .iter()
+        .find(|group| group.selector.is_main_port())
+        .or_else(|| def.effects.first())
+    {
+        for effect in &main_group.chain {
+            effects.push(
+                effect
+                    .playback_definition()
+                    .map_err(|error| format!("Preset '{}' insert error: {error}", def.name))?,
+            );
+        }
+    }
     Ok(ast::PresetDef {
         name: def.name.clone(),
         source,
@@ -836,9 +849,9 @@ fn resolve_audition_preset(
         bend_range: def.bend_range,
         patch: None,
         file,
-        root_note: None,
+        root_note,
         params,
-        effects: Vec::new(),
+        effects,
         extends: None,
         create_from: def.create_from.clone(),
         state: def.state.clone(),

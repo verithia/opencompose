@@ -2,7 +2,7 @@
 use super::{
     Issue, MacroLearnResult, MacroLearnStatus, ParameterIdentity, PresetDefinition, Value,
     authored_to_param_value, is_opensynth_preset, param_identity, param_value_to_authored,
-    remove_param, upsert_param,
+    upsert_param,
 };
 use oc_synth::synth::{
     MAX_MOD_ROUTES, macro_mod_source, mod_source_value, random::randomize_params,
@@ -71,23 +71,24 @@ pub(crate) fn macro_learn_preset_params(
         });
     };
     let routes = modulation_routes(&preset.params);
-    let existing = routes
-        .iter()
-        .position(|&route| route == (source, destination));
-    let free = routes.iter().position(|&route| route == (0, 0));
+    let existing = routes.iter().position(|route| {
+        route.source.unwrap_or(0) == source
+            && route.destination.unwrap_or(0) == destination
+            && route.amount.is_some_and(|amount| amount.abs() >= 0.0001)
+    });
+    let free = routes.iter().position(|route| {
+        !route.has_params || route.amount.is_some_and(|amount| amount.abs() < 0.0001)
+    });
     let (status, slot, params) = if let Some(index) = existing {
         let slot = index + 1;
         let mut params = preset.params.clone();
-        for field in ["source", "destination", "amount", "bipolar", "aux"] {
-            remove_param(
-                &mut params,
-                &param_identity(&format!("mod.{slot}.{field}"))?,
-            );
-        }
+        clear_mod_slot(&mut params, slot);
         (MacroLearnStatus::Unbound, Some(slot), Some(params))
     } else if let Some(index) = free {
         let slot = index + 1;
         let mut params = preset.params.clone();
+        // Clear any residual zeroed route attributes before writing the fresh binding.
+        clear_mod_slot(&mut params, slot);
         for (field, value) in [
             ("source", source as f64),
             ("destination", destination as f64),
@@ -111,8 +112,59 @@ pub(crate) fn macro_learn_preset_params(
     })
 }
 
-fn modulation_routes(params: &[(ParameterIdentity, Value)]) -> [(usize, usize); MAX_MOD_ROUTES] {
-    let mut routes = [(0, 0); MAX_MOD_ROUTES];
+#[derive(Clone, Copy, Default)]
+struct ModSlotState {
+    source: Option<usize>,
+    destination: Option<usize>,
+    amount: Option<f64>,
+    has_params: bool,
+}
+
+fn clear_mod_slot(params: &mut PresetParams, slot: usize) {
+    let slot_text = slot.to_string();
+    params.retain(|(key, _)| {
+        !matches!(
+            key.schema_path(),
+            Some([kind, index, _]) if kind == "mod" && index == &slot_text
+        )
+    });
+}
+
+fn decode_enum_index(enum_id: &str, value: &Value) -> Option<usize> {
+    if let Some(number) = authored_to_param_value(value).and_then(|pv| pv.as_f64()) {
+        return (number.is_finite() && number >= 0.0).then_some(number.round() as usize);
+    }
+    let label = match value {
+        Value::Symbol(text) | Value::Text(text) => text.trim(),
+        _ => return None,
+    };
+    if let Ok(number) = label.parse::<f64>() {
+        return (number.is_finite() && number >= 0.0).then_some(number.round() as usize);
+    }
+    let enumeration = oc_engine::dsp::schema::synth::find_enum(enum_id)?;
+    let normalize = |text: &str| {
+        text.chars()
+            .filter(|ch| !matches!(ch, ' ' | '_' | '-'))
+            .map(|ch| ch.to_ascii_lowercase())
+            .collect::<String>()
+    };
+    let exact = enumeration
+        .options
+        .iter()
+        .find(|option| option.label.eq_ignore_ascii_case(label));
+    if let Some(option) = exact {
+        return Some(option.id);
+    }
+    let needle = normalize(label);
+    enumeration
+        .options
+        .iter()
+        .find(|option| normalize(option.label) == needle)
+        .map(|option| option.id)
+}
+
+fn modulation_routes(params: &[(ParameterIdentity, Value)]) -> [ModSlotState; MAX_MOD_ROUTES] {
+    let mut routes = [ModSlotState::default(); MAX_MOD_ROUTES];
     for (key, value) in params {
         let Some([kind, slot, field]) = key.schema_path() else {
             continue;
@@ -128,14 +180,20 @@ fn modulation_routes(params: &[(ParameterIdentity, Value)]) -> [(usize, usize); 
         else {
             continue;
         };
-        let field = match field.as_str() {
-            "source" => &mut route.0,
-            "destination" => &mut route.1,
-            _ => continue,
-        };
-        *field = authored_to_param_value(value)
-            .and_then(|value| value.as_f64())
-            .map_or(0, |value| value.round() as usize);
+        route.has_params = true;
+        match field.as_str() {
+            "source" => route.source = decode_enum_index("modSource", value),
+            "destination" => route.destination = decode_enum_index("modDestination", value),
+            "amount" => {
+                route.amount = authored_to_param_value(value).and_then(|pv| match pv {
+                    oc_dsl::ast::ParamValue::Percentage(p) if (0.0..=100.0).contains(&p) => {
+                        Some(-1.0 + (p / 100.0) * 2.0)
+                    }
+                    other => other.as_f64(),
+                });
+            }
+            _ => {}
+        }
     }
     routes
 }
@@ -180,5 +238,67 @@ mod tests {
         assert_eq!(learned.result.status, MacroLearnStatus::Unbound);
         assert_eq!(learned.result.slot, Some(slot));
         assert_eq!(learned.params.unwrap(), preset.params[..slot - 1]);
+    }
+
+    #[test]
+    fn macro_learn_protects_active_slot_zero_zero_reuses_zeroed_slots_and_decodes_enum_names() {
+        let project = oc_dsl::authored::parse(
+            "@preset lead | source: builtin, plugin: \"builtin.open_synth\"",
+        )
+        .unwrap();
+        let mut preset = project.presets[0].as_ref().clone();
+
+        // Slot 1: active LFO 1 (0) -> Osc A Pitch (0) with non-zero amount.
+        // Slot 2: previously removed route (amount = 0) with stale attributes.
+        // Slot 3: active symbolic route Macro 2 -> Filter Cutoff.
+        for (key, value) in [
+            ("mod.1.source", Value::Number(0.0)),
+            ("mod.1.destination", Value::Number(0.0)),
+            ("mod.1.amount", Value::Number(0.5)),
+            ("mod.2.source", Value::Number(18.0)),
+            ("mod.2.destination", Value::Number(4.0)),
+            ("mod.2.amount", Value::Number(0.0)),
+            ("mod.2.curve", Value::Number(0.4)),
+            ("mod.2.bipolar", Value::Bool(true)),
+            ("mod.3.source", Value::Text("Macro 2".into())),
+            ("mod.3.destination", Value::Text("Filter Cutoff".into())),
+            ("mod.3.amount", Value::Number(0.4)),
+        ] {
+            upsert_param(&mut preset.params, param_identity(key).unwrap(), value);
+        }
+
+        // Macro 1 -> filter.cutoff must NOT overwrite active slot 1 (0, 0) and
+        // must NOT falsely unbind zeroed slot 2; it should reuse slot 2 cleanly.
+        let bound = macro_learn_preset_params(&preset, 1, "filter.cutoff").unwrap();
+        assert_eq!(bound.result.status, MacroLearnStatus::Bound);
+        assert_eq!(bound.result.slot, Some(2));
+        let next_params = bound.params.expect("bound params");
+        assert!(
+            next_params
+                .iter()
+                .any(|(k, v)| k.canonical_text() == "mod.1.amount" && *v == Value::Number(0.5)),
+            "active slot 1 (0, 0) must stay untouched"
+        );
+        assert!(
+            !next_params
+                .iter()
+                .any(|(k, _)| k.canonical_text() == "mod.2.curve"
+                    || k.canonical_text() == "mod.2.bipolar"),
+            "reusing zeroed slot 2 must clear stale route attributes"
+        );
+
+        // Macro 2 -> filter.cutoff matches symbolic slot 3 and unbinds it.
+        preset.params = next_params;
+        let unbound = macro_learn_preset_params(&preset, 2, "filter.cutoff").unwrap();
+        assert_eq!(unbound.result.status, MacroLearnStatus::Unbound);
+        assert_eq!(unbound.result.slot, Some(3));
+        assert!(
+            !unbound
+                .params
+                .expect("unbound params")
+                .iter()
+                .any(|(k, _)| k.canonical_text().starts_with("mod.3.")),
+            "unbinding symbolic slot 3 must remove all mod.3.* keys"
+        );
     }
 }

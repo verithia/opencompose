@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@solidjs/testing-library";
 import { synthPointer } from "../helpers/synthRange";
 import { OpenSynthEditor } from "../../components/OpenSynthEditor";
+import { PresetEditor } from "../../components/PresetEditor";
 import { store } from "../../stores/project";
 import { resetAutomationWriteForTests, setAutomationWriteArmed } from "../../stores/automationWrite";
 import type { ParameterTargetStamp, PresetDef, ProjectSnapshot } from "../../types/project";
@@ -214,7 +215,13 @@ describe("authored OpenSynth parameter edits", () => {
         ? { Text: (val as { String: string }).String }
         : typeof val === "object" && val !== null && "Number" in val
           ? { Number: (val as { Number: number }).Number }
-          : { Number: 0 };
+          : typeof val === "object" && val !== null && "Bool" in val
+            ? { Bool: (val as { Bool: boolean }).Bool }
+            : typeof val === "object" && val !== null && "Time" in val
+              ? { Seconds: (val as { Time: number }).Time }
+              : typeof val === "object" && val !== null && "Percentage" in val
+                ? { Level: { Percent: (val as { Percentage: number }).Percentage } }
+                : { Number: 0 };
       return [{ SchemaPath: segments }, authoredVal];
     });
     const base = makeSnapshot({
@@ -263,6 +270,12 @@ describe("authored OpenSynth parameter edits", () => {
         currentParams.delete(key);
       } else if (raw.startsWith("\"") && raw.endsWith("\"")) {
         currentParams.set(key, { String: JSON.parse(raw) });
+      } else if (raw === "true" || raw === "false") {
+        currentParams.set(key, { Bool: raw === "true" });
+      } else if (/^-?\d+(\.\d+)?%$/.test(raw)) {
+        currentParams.set(key, { Percentage: Number(raw.slice(0, -1)) });
+      } else if (/^-?\d+(\.\d+)?s$/.test(raw)) {
+        currentParams.set(key, { Time: Number(raw.slice(0, -1)) });
       } else if (!Number.isNaN(Number(raw))) {
         currentParams.set(key, { Number: Number(raw) });
       } else {
@@ -400,5 +413,133 @@ describe("authored OpenSynth parameter edits", () => {
     expect(calls("begin_parameter_gesture")).toHaveLength(0);
     expect(calls("end_owned_undo_gesture")).toHaveLength(0);
     expect(store.error()).toBeNull();
+  });
+
+  it("decodes authored enum labels and percentages, hides score-only automation UI, and ignores write arm", async () => {
+    authoredSnapshot = makeAuthoredPreset([
+      ["osc.a.waveform", { String: "Triangle" }],
+      ["osc.a.level", { Percentage: 70 }],
+      ["filter.routing", { String: "reverse_serial" }],
+      ["voice.mono", { Bool: false }],
+    ]);
+    await store.initProject();
+    // Even if score write-arm was previously armed, authored mode must never
+    // invoke score-only track-lane automation gestures.
+    setAutomationWriteArmed(true);
+    mountAuthored();
+
+    expect(document.querySelector(".synth-automation-bar")).toBeNull();
+    expect(document.querySelector(".control-link-editor")).toBeNull();
+    expect(document.querySelector('[data-param="osc.a.waveform"] .oc-dropdown-trigger')?.textContent)
+      .toContain("Triangle");
+    expect(document.querySelector('[data-param="osc.a.level"] .synth-param-value')?.textContent)
+      .toContain("70");
+
+    fireEvent.click(screen.getByRole("button", { name: "FILTER" }));
+    expect(document.querySelector('[data-param="filter.routing"] .oc-dropdown-trigger')?.textContent)
+      .toContain("Reverse serial");
+
+    // Toggle commits via clip_edit_preset even after parameter_target_stamp rotates.
+    openVoice();
+    const monoCheckbox = mono();
+    expect(monoCheckbox.checked).toBe(false);
+    fireEvent.pointerDown(monoCheckbox, { button: 0 });
+    authoredSnapshot = {
+      ...authoredSnapshot,
+      parameter_target_stamp: `authored-stamp-${++stampCounter}` as ParameterTargetStamp,
+      revision: authoredSnapshot.revision + 1,
+    };
+    store.applyAiSnapshot(authoredSnapshot);
+    fireEvent.click(monoCheckbox);
+    await vi.waitFor(() => expect(calls("clip_edit_preset")).toHaveLength(1));
+    expect(calls("clip_edit_preset")[0][1]).toMatchObject({
+      request: {
+        preset_name: "Tone",
+        action: { kind: "set_params", params: [["voice.mono", "1"]] },
+      },
+    });
+    expect(calls("begin_guarded_synth_param_gesture")).toHaveLength(0);
+    expect(calls("begin_parameter_gesture")).toHaveLength(0);
+  });
+
+  it("displays dimensioned FX params, symbolic FX mod routes, and preserves units on rack rebuild", async () => {
+    authoredSnapshot = makeAuthoredPreset([
+      ["fx.count", { Number: 3 }],
+      ["fx.1.type", { String: "delay" }],
+      ["fx.1.time", { Time: 0.375 }],
+      ["fx.1.mix", { Percentage: 50 }],
+      ["fx.2.type", { String: "compressor" }],
+      ["fx.2.attack", { Time: 0.01 }],
+      ["fx.2.limiter", { Bool: false }],
+      ["fx.3.type", { String: "multiband" }],
+      ["fx.3.phase_mode", { String: "dynamic" }],
+      ["fxmod.1.source", { String: "LFO 2" }],
+      ["fxmod.1.fx_index", { Number: 0 }],
+      ["fxmod.1.parameter", { String: "Mix" }],
+      ["fxmod.1.amount", { Percentage: 50 }],
+    ]);
+    await store.initProject();
+    mountAuthored();
+
+    fireEvent.click(screen.getByRole("button", { name: "FX" }));
+    expect(document.querySelector('[data-param="fx.1.mix"] output')?.textContent).toContain("50");
+    expect(document.querySelector('[data-param="fx.2.attack"] output')?.textContent).toContain("10");
+    expect(document.querySelector<HTMLInputElement>('[data-param="fx.2.limiter"] input')?.checked)
+      .toBe(false);
+    expect(document.querySelector('[data-param="fx.3.phase_mode"] .oc-dropdown-trigger')?.textContent)
+      .toContain("Dynamic");
+    expect(document.querySelector('[data-param="fxmod.1.source"] .oc-dropdown-trigger')?.textContent)
+      .toContain("LFO 2");
+    expect(document.querySelector('[data-param="fxmod.1.parameter"] .oc-dropdown-trigger')?.textContent)
+      .toContain("Mix");
+
+    // Adding another FX module rebuilds the rack batch while keeping units intact.
+    const addFxButton = document.querySelector<HTMLButtonElement>(".synth-fx-rack .synth-fx-add-button")!;
+    fireEvent.click(addFxButton);
+    await vi.waitFor(() => expect(calls("clip_edit_preset")).toHaveLength(1));
+    const batch = (calls("clip_edit_preset")[0][1] as { request: { action: { params: [string, string | null][] } } })
+      .request.action.params;
+    expect(batch).toContainEqual(["fx.1.time", "0.375s"]);
+    expect(batch).toContainEqual(["fx.1.mix", "50%"]);
+    expect(batch).toContainEqual(["fx.2.attack", "0.01s"]);
+  });
+
+  it("shows authored clip usage in PresetEditor detail instead of score track usage", async () => {
+    authoredSnapshot = {
+      ...makeAuthoredPreset([]),
+      project: { ...makeAuthoredPreset([]).project, tracks: [] },
+      authored: {
+        project: {
+          presets: [{
+            id: 1,
+            name: "Tone",
+            source: {
+              Device: {
+                kind: "Builtin",
+                plugin: "builtin.open_synth",
+                program: null,
+                file: null,
+                root_note: null,
+              },
+            },
+            params: [],
+            effects: [],
+          }],
+          clips: [{
+            name: "Hook",
+            content: { Instrument: { instruments: [{ name: "Lead", preset: "Tone" }] } },
+          }],
+          tracks: [],
+        },
+        playback_gap: null,
+        dormant_hosted_automation: [],
+      } as unknown as ProjectSnapshot["authored"],
+    };
+    await store.initProject();
+    render(() => <PresetEditor />);
+    fireEvent.click(screen.getByText("Tone"));
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Hook · Lead");
+    });
   });
 });

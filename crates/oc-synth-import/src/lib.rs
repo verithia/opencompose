@@ -341,9 +341,7 @@ pub fn apply_project_patch_params(
         .filter(|(key, _)| !is_project_asset_key(key))
         .cloned()
         .collect();
-    patch
-        .try_apply_params(&numeric)
-        .map_err(|error| error.to_string())?;
+    patch.try_apply_project_params(&numeric)?;
     Ok(patch)
 }
 
@@ -740,5 +738,105 @@ mod tests {
         assert!(!super::has_relative_project_patch_assets(&anchored));
 
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn file_backed_fx_overrides_resolve_seconds_and_millis_against_concrete_slot_schema() {
+        let root = temp_dir("fx-file-units");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let write_state = |file: &str, params: &[(String, ParamValue)]| {
+            let patch = load_project_patch(params, Some(&root)).unwrap();
+            let doc = PatchDocument {
+                version: PatchDocument::PORTABLE_VERSION,
+                name: file.into(),
+                author: "Test".into(),
+                category: "Test".into(),
+                use_policy: "Test".into(),
+                patch,
+            };
+            std::fs::write(root.join(file), doc.to_json().unwrap()).unwrap();
+        };
+
+        write_state(
+            "delay.json",
+            &[
+                ("fx.count".into(), ParamValue::Number(1.0)),
+                ("fx.1.type".into(), ParamValue::String("delay".into())),
+                ("fx.1.time".into(), ParamValue::Number(0.25)),
+                ("fx.1.feedback".into(), ParamValue::Number(0.45)),
+                ("fx.1.mix".into(), ParamValue::Number(0.35)),
+            ],
+        );
+        write_state(
+            "comp.json",
+            &[
+                ("fx.count".into(), ParamValue::Number(1.0)),
+                ("fx.1.type".into(), ParamValue::String("compressor".into())),
+                ("fx.1.attack".into(), ParamValue::Number(5.0)),
+                ("fx.1.ratio".into(), ParamValue::Number(4.0)),
+            ],
+        );
+
+        let lower_and_load = |params: &str| {
+            let source = format!(
+                r#"@ocp "0.1.0"
+@project "File-backed FX units"
+  tempo: 120
+@preset Tone | source: builtin, plugin: "builtin.open_synth"
+  params: {{{params}}}
+@clip Note
+  - tone | preset: Tone
+    @0 C4 q mf
+@track Synth
+  clip: Note [1:1 - 2:1]
+"#
+            );
+            let parsed = oc_dsl::authored::parse_document(&source).unwrap();
+            let findings = oc_dsl::authored::validate(&parsed);
+            assert!(findings.is_empty(), "unexpected findings: {findings:?}");
+            let checked = oc_dsl::authored::lowering::Checked::new(parsed.project).unwrap();
+            let (_, playback) = checked.prepare_playback();
+            let score = playback.expect("file-backed authored preset must lower");
+            load_project_patch(&score.presets[0].params, Some(&root))
+        };
+
+        // Delay slot (Seconds): 0.375, 0.375s, and 375ms all preserve the inherited module
+        // and resolve to 0.375 seconds.
+        for literal in ["0.375", "0.375s", "375ms"] {
+            let patch = lower_and_load(&format!(
+                "open_synth_state_file: \"delay.json\", fx.1.time: {literal}"
+            ))
+            .expect("delay override must load");
+            assert_eq!(patch.fx.len(), 1);
+            assert_eq!(patch.fx[0].fx_type, super::SynthFxType::Delay);
+            assert_eq!(patch.fx[0].param("time"), Some(0.375));
+            assert_eq!(patch.fx[0].param("feedback"), Some(0.45));
+        }
+
+        // Compressor slot (Ms): 10, 10ms, and 0.01s all preserve the inherited module
+        // and resolve to 10.0 ms.
+        for literal in ["10", "10ms", "0.01s"] {
+            let patch = lower_and_load(&format!(
+                "open_synth_state_file: \"comp.json\", fx.1.attack: {literal}"
+            ))
+            .expect("compressor override must load");
+            assert_eq!(patch.fx.len(), 1);
+            assert_eq!(patch.fx[0].fx_type, super::SynthFxType::Compressor);
+            assert!((patch.fx[0].param("attack").unwrap() - 10.0).abs() < 1e-9);
+            assert_eq!(patch.fx[0].param("ratio"), Some(4.0));
+        }
+
+        // Concrete schema mismatches are refused cleanly when loading against the state file.
+        assert!(
+            lower_and_load("open_synth_state_file: \"comp.json\", fx.1.time: 0.375s").is_err(),
+            "delay-only time override on a compressor slot must be refused"
+        );
+        assert!(
+            lower_and_load("open_synth_state_file: \"delay.json\", fx.2.time: 0.375s").is_err(),
+            "dimensioned override targeting an unpopulated slot must be refused"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

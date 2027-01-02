@@ -585,13 +585,14 @@ pub(super) fn params(
     values: &[(ParameterIdentity, Value)],
     budget: &mut Budget,
 ) -> Result<Vec<(String, ParamValue)>> {
-    device_params(values, budget, None)
+    device_params(values, budget, None, false)
 }
 
 fn device_params(
     values: &[(ParameterIdentity, Value)],
     budget: &mut Budget,
     plugin: Option<&str>,
+    declares_synth_patch: bool,
 ) -> Result<Vec<(String, ParamValue)>> {
     budget.charge(values.len())?;
     let is_open_synth = plugin == Some(oc_device_schema::synth::SYNTH_PLUGIN_ID);
@@ -621,26 +622,35 @@ fn device_params(
             } else {
                 None
             };
-            // Resolve catalogue labels and dimensioned values (including rack
-            // slot parameters resolved against their active `fx.<slot>.type`)
-            // through the same owner as validation. Textual metadata and
-            // loader-specific names still travel verbatim.
-            let param = if is_open_synth
-                && matches!(v, Value::Text(_) | Value::Symbol(_))
-                && let Some(n) = control.as_ref().and_then(|c| c.native(v))
-            {
-                ParamValue::Number(n)
-            } else if is_open_synth
-                && !matches!(v, Value::Text(_) | Value::Symbol(_) | Value::Array(_))
-                && (control.is_some() || !matches!(v, Value::Number(_) | Value::Bool(_)))
-            {
-                let native = control
-                    .as_ref()
-                    .and_then(|c| c.native(v))
-                    .ok_or_else(|| gap(&key, PlaybackGap::ParameterValue))?;
-                ParamValue::Number(native)
+            // When an OpenSynth preset inherits its rack from an external state
+            // file (`open_synth_state_file`, `state:`, `create_from:`, etc.),
+            // keep dimensioned `fx.<slot>.<field>` overrides typed so the patch
+            // loader resolves units against the state file's concrete slot type.
+            let deferred_fx = if is_open_synth && declares_synth_patch && control.is_none() {
+                synth_control::SynthControl::accepts_deferred_fx_assignment(&key, v, &fx_slots)
             } else {
-                value(v)?
+                None
+            };
+            let param = match deferred_fx {
+                Some(true) => value(v)?,
+                Some(false) => return Err(gap(&key, PlaybackGap::ParameterValue)),
+                None if is_open_synth
+                    && matches!(v, Value::Text(_) | Value::Symbol(_))
+                    && let Some(n) = control.as_ref().and_then(|c| c.native(v)) =>
+                {
+                    ParamValue::Number(n)
+                }
+                None if is_open_synth
+                    && !matches!(v, Value::Text(_) | Value::Symbol(_) | Value::Array(_))
+                    && (control.is_some() || !matches!(v, Value::Number(_) | Value::Bool(_))) =>
+                {
+                    let native = control
+                        .as_ref()
+                        .and_then(|c| c.native(v))
+                        .ok_or_else(|| gap(&key, PlaybackGap::ParameterValue))?;
+                    ParamValue::Number(native)
+                }
+                None => value(v)?,
             };
             Ok((key, param))
         })
@@ -655,7 +665,12 @@ impl PresetDefinition {
             PresetSource::Device { plugin, .. } => plugin.as_deref(),
             PresetSource::Kit { .. } => None,
         };
-        device_params(&self.params, &mut control_discovery_budget(), plugin)
+        device_params(
+            &self.params,
+            &mut control_discovery_budget(),
+            plugin,
+            self.declares_synth_patch(),
+        )
     }
 }
 
@@ -737,6 +752,7 @@ fn preset(
         p.source
             .is_open_synth()
             .then_some(oc_device_schema::synth::SYNTH_PLUGIN_ID),
+        p.declares_synth_patch(),
     )?;
     Ok(score::PresetDef {
         name: key.into(),

@@ -36,6 +36,32 @@ function numericValue(value: ParamValue | undefined, fallback: number): number {
   return fallback;
 }
 
+function enumValue(
+  value: ParamValue | undefined,
+  options: readonly { value: number; label: string }[],
+  fallback: number,
+): number {
+  if (!value) return fallback;
+  if ("String" in value) {
+    const parsed = Number.parseFloat(value.String);
+    if (Number.isFinite(parsed)) return Math.round(parsed);
+    const trimmed = value.String.trim().toLowerCase();
+    const exact = options.find((option) => option.label.toLowerCase() === trimmed);
+    if (exact) return exact.value;
+    const normalize = (text: string) => text.trim().toLowerCase().replaceAll(/[\s_-]+/g, "");
+    const needle = normalize(value.String);
+    const fuzzy = options.find((option) => normalize(option.label) === needle);
+    if (fuzzy) return fuzzy.value;
+    return fallback;
+  }
+  return Math.round(numericValue(value, fallback));
+}
+
+const FX_PARAM_OPTIONS = SYNTH_CATALOG.fxParamKinds.options.map((option) => ({
+  value: option.id,
+  label: option.label,
+}));
+
 function readFxModRoutes(preset: PresetDef): FxModRoute[] {
   const slots = new Set<number>();
   const raw = new Map<string, ParamValue>();
@@ -51,9 +77,9 @@ function readFxModRoutes(preset: PresetDef): FxModRoute[] {
     .sort((left, right) => left - right)
     .map((slot) => ({
       slot,
-      source: Math.round(numericValue(raw.get(`fxmod.${slot}.source`), 0)),
+      source: enumValue(raw.get(`fxmod.${slot}.source`), MOD_SOURCES, 0),
       fxIndex: Math.round(numericValue(raw.get(`fxmod.${slot}.fx_index`), 0)),
-      parameter: Math.round(numericValue(raw.get(`fxmod.${slot}.parameter`), 0)),
+      parameter: enumValue(raw.get(`fxmod.${slot}.parameter`), FX_PARAM_OPTIONS, 0),
       amount: numericValue(raw.get(`fxmod.${slot}.amount`), 0),
       bipolar: numericValue(raw.get(`fxmod.${slot}.bipolar`), 0) >= 0.5,
     }));

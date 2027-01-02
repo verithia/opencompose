@@ -2,7 +2,8 @@ import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "so
 import { i18n } from "../../stores/i18n";
 import { synthWaveformPreview, type WaveformPreview } from "../../stores/api";
 export type { WaveformPreview };
-import type { ParamValue, PresetDef } from "../../types/project";
+import type { PresetDef } from "../../types/project";
+import { paramValueToRawString } from "../../utils/authoredAdapters";
 import "./SynthWaveDisplay.css";
 
 /** Samples the backend renders; ~2.8 cycles of C3 at 48 kHz. */
@@ -13,26 +14,13 @@ const MAX_TRACES = 8;
 const MAX_POINTS = 256;
 const TAU = Math.PI * 2;
 
-function paramText(value: ParamValue): string {
-  if ("Number" in value) return String(value.Number);
-  if ("Db" in value) return String(value.Db);
-  if ("Percentage" in value) return String(value.Percentage);
-  if ("Frequency" in value) return String(value.Frequency);
-  if ("Cents" in value) return String(value.Cents);
-  if ("Time" in value) return String(value.Time);
-  if ("String" in value) return value.String;
-  if ("Bool" in value) return value.Bool ? "1" : "0";
-  if ("Array" in value) return `[${value.Array.join(",")}]`;
-  return "";
-}
-
 /** Every stored patch value with live slider drafts layered on top. */
 export function previewParams(
   preset: PresetDef,
   drafts: Record<string, number>,
 ): [string, string | null][] {
   const merged = new Map<string, string | null>();
-  for (const [key, value] of preset.params) merged.set(key, paramText(value));
+  for (const [key, value] of preset.params) merged.set(key, paramValueToRawString(value));
   for (const [key, value] of Object.entries(drafts)) merged.set(key, String(value));
   return [...merged];
 }

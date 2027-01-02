@@ -234,6 +234,51 @@ fn concrete_fx_slot_units_validate_and_lower_identically_to_bare_values() {
         "p",
         "99s",
     );
+
+    // State-backed OpenSynth presets inherit rack slot types from the state file:
+    // keep dimensioned overrides typed through lowering so the loader resolves
+    // seconds/milliseconds against the concrete slot schema, while still refusing
+    // units that no FX parameter accepts.
+    let file_seconds = valid(&project(
+        "open_synth_state_file: \"delay.json\", fx.1.time: 0.375s",
+    ))
+    .lower()
+    .unwrap();
+    let file_millis = valid(&project(
+        "open_synth_state_file: \"delay.json\", fx.1.time: 375ms",
+    ))
+    .lower()
+    .unwrap();
+    let file_bare = valid(&project(
+        "open_synth_state_file: \"delay.json\", fx.1.time: 0.375",
+    ))
+    .lower()
+    .unwrap();
+    let raw_param = |score: &oc_dsl::ast::Project, name: &str| {
+        score.presets[0]
+            .params
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+    };
+    assert_eq!(
+        raw_param(&file_seconds, "fx.1.time"),
+        Some(oc_dsl::ast::ParamValue::Time(0.375))
+    );
+    assert_eq!(
+        raw_param(&file_millis, "fx.1.time"),
+        Some(oc_dsl::ast::ParamValue::Time(0.375))
+    );
+    assert_eq!(
+        raw_param(&file_bare, "fx.1.time"),
+        Some(oc_dsl::ast::ParamValue::Number(0.375))
+    );
+    one(
+        &project("open_synth_state_file: \"delay.json\", fx.1.time: 440Hz"),
+        "authored.invalid_value",
+        "p",
+        "440Hz",
+    );
 }
 
 #[test]

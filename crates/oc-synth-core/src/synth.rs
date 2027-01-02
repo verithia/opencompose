@@ -2799,6 +2799,33 @@ impl SynthPatch {
 
     /// Apply preset parameters together so the final layout determines whether
     /// MPE endpoints can move or a zone can be added.
+    /// Apply project parameters on top of a loaded patch, refusing MPE layout
+    /// conflicts or FX overrides incompatible with the concrete rack slot schema
+    /// atomically without mutating `self`.
+    pub fn try_apply_project_params(
+        &mut self,
+        params: &[(String, ParamValue)],
+    ) -> Result<(), String> {
+        let next_mpe = MpeConfig::with_params(self.mpe, params).map_err(|e| e.to_string())?;
+        let next_fx = self.resolve_fx_params(params)?;
+        self.mpe = next_mpe;
+        if let Some((_, ParamValue::String(path))) =
+            params.iter().find(|(name, _)| name == "wavetable.file")
+        {
+            match CustomWavetable::load(path) {
+                Ok(table) => self.custom_wavetable = Some(table),
+                Err(error) => {
+                    log::warn!("OpenSynth could not load wavetable '{}': {}", path, error)
+                }
+            }
+        }
+        if let Some(chain) = next_fx {
+            self.fx = chain;
+        }
+        self.apply_non_fx_params(params);
+        Ok(())
+    }
+
     pub fn try_apply_params(
         &mut self,
         params: &[(String, ParamValue)],
@@ -2815,25 +2842,24 @@ impl SynthPatch {
             }
         }
         self.apply_fx_params(params);
+        self.apply_non_fx_params(params);
+        Ok(())
+    }
+
+    fn apply_non_fx_params(&mut self, params: &[(String, ParamValue)]) {
         self.apply_lfo_shape_params(params);
         for (name, value) in params {
-            // `apply_fx_params` already owns `fx.count` and `fx.N.*` with
-            // last-write-wins count and module-aware unit conversion.
+            // `apply_fx_params` / `resolve_fx_params` already owns `fx.count` and `fx.N.*`
+            // with last-write-wins count and module-aware unit conversion.
             if name == "fx.count" || parse_fx_param_name(name).is_some() {
                 continue;
             }
-            let unit = oc_dsp::schema::synth::find_param(name)
-                .map(|param| param.unit)
-                .or_else(|| {
-                    oc_dsp::schema::synth::find_family_field(name).map(|(_, field)| field.unit)
-                });
-            let Some(value) = param_as_f64_for_unit(value, unit) else {
+            let Some(value) = param_as_f64_for_schema(name, value) else {
                 continue;
             };
             self.set_signal_param(name, value);
         }
         self.normalize_shapes();
-        Ok(())
     }
 
     /// Shape point arrays arrive as `ParamValue::Array`, not as one number.
@@ -2935,10 +2961,14 @@ impl SynthPatch {
         }
     }
 
-    /// Rebuild the rack from `fx.N.type`/`fx.N.enabled`/`fx.N.<param>` project
-    /// parameters. Missing indexes are removed, so deleting the keys deletes
-    /// the module. Called only on load/edit paths.
-    fn apply_fx_params(&mut self, params: &[(String, ParamValue)]) {
+    /// Resolve `fx.count` / `fx.N.*` parameters into a replacement rack without
+    /// mutating `self`. When neither `fx.count` nor any `fx.N.type` is supplied,
+    /// field and `enabled` entries apply in place onto the existing rack loaded
+    /// from a state file, converting units against each concrete slot's schema.
+    fn resolve_fx_params(
+        &self,
+        params: &[(String, ParamValue)],
+    ) -> Result<Option<Vec<SynthFx>>, String> {
         let mut present = false;
         let declared_count = params
             .iter()
@@ -2969,11 +2999,54 @@ impl SynthPatch {
             }
         }
         if !present && declared_count.is_none() {
-            return;
+            return Ok(None);
+        }
+        if declared_count.is_none() && types.iter().all(Option::is_none) {
+            let mut chain = self.fx.clone();
+            for (index, slot_values) in values.into_iter().enumerate() {
+                let Some(module) = chain.get_mut(index) else {
+                    if let Some((field, _)) = slot_values
+                        .iter()
+                        .find(|(field, raw)| *field != "ir_file" && is_dimensioned_param(raw))
+                    {
+                        return Err(format!(
+                            "fx.{}.{field}: FX slot {} is not populated in the loaded patch",
+                            index + 1,
+                            index + 1
+                        ));
+                    }
+                    continue;
+                };
+                if let Some(flag) = enabled[index] {
+                    module.enabled = flag;
+                }
+                if module.fx_type == SynthFxType::Conv
+                    && let Some(impulse) = &self.fx_slot_impulses[index]
+                {
+                    module.impulse = Some(Arc::clone(impulse));
+                }
+                for (field, raw_value) in slot_values {
+                    let Some(value) =
+                        resolve_fx_param_value(index + 1, module.fx_type, field, raw_value)?
+                    else {
+                        continue;
+                    };
+                    if module.param(field).is_some() {
+                        module.set_param(field, value);
+                    } else {
+                        module.params.push((field.to_string(), value));
+                    }
+                }
+            }
+            return Ok(Some(chain));
         }
         let count = declared_count.unwrap_or(fx::MAX_SYNTH_FX);
         let mut chain = Vec::new();
-        for index in 0..count.min(fx::MAX_SYNTH_FX) {
+        for (index, slot_values) in values
+            .into_iter()
+            .enumerate()
+            .take(count.min(fx::MAX_SYNTH_FX))
+        {
             let Some(fx_type) = types[index] else {
                 continue;
             };
@@ -2995,24 +3068,30 @@ impl SynthPatch {
                 module.impulse = Some(Arc::clone(impulse));
             }
             module.enabled = enabled[index].unwrap_or(true);
-            for (name, raw_value) in std::mem::take(&mut values[index]) {
-                if name == "ir_file" {
-                    continue;
-                }
-                let unit = oc_dsp::schema::synth::find_fx_param(fx_type.label(), name)
-                    .map(|spec| spec.unit);
-                let Some(value) = param_as_f64_for_unit(raw_value, unit) else {
+            for (field, raw_value) in slot_values {
+                let Some(value) = resolve_fx_param_value(index + 1, fx_type, field, raw_value)?
+                else {
                     continue;
                 };
-                if module.param(name).is_some() {
-                    module.set_param(name, value);
+                if module.param(field).is_some() {
+                    module.set_param(field, value);
                 } else {
-                    module.params.push((name.to_string(), value));
+                    module.params.push((field.to_string(), value));
                 }
             }
             chain.push(module);
         }
-        self.fx = chain;
+        Ok(Some(chain))
+    }
+
+    /// Rebuild or override the rack from `fx.N.*` project parameters.
+    /// Called only on load/edit paths.
+    fn apply_fx_params(&mut self, params: &[(String, ParamValue)]) {
+        match self.resolve_fx_params(params) {
+            Ok(Some(chain)) => self.fx = chain,
+            Ok(None) => {}
+            Err(error) => log::warn!("OpenSynth ignored invalid FX parameter override: {error}"),
+        }
     }
 
     fn lfo_point_assignment(&self, bus: u8) -> Option<LfoPointAssignment> {
@@ -14544,19 +14623,158 @@ fn param_as_f64(value: &ParamValue) -> Option<f64> {
     }
 }
 
+fn is_dimensioned_param(value: &ParamValue) -> bool {
+    matches!(
+        value,
+        ParamValue::Time(_)
+            | ParamValue::Frequency(_)
+            | ParamValue::Db(_)
+            | ParamValue::Percentage(_)
+            | ParamValue::Cents(_)
+    )
+}
+
+/// Convert one `ParamValue` against a concrete FX module's schema in
+/// `oc-device-schema`. Dimensioned values convert into the module's native unit
+/// and reject unit or range mismatches against the concrete slot type.
+fn resolve_fx_param_value(
+    slot: usize,
+    fx_type: SynthFxType,
+    field: &str,
+    raw: &ParamValue,
+) -> Result<Option<f64>, String> {
+    use oc_dsp::schema::synth::{SynthUnit, SynthValueKind, find_fx_param};
+    if field == "ir_file" {
+        return Ok(None);
+    }
+    let Some(spec) = find_fx_param(fx_type.label(), field) else {
+        if is_dimensioned_param(raw) {
+            return Err(format!(
+                "fx.{slot}.{field}: parameter is not defined on FX type '{}'",
+                fx_type.label()
+            ));
+        }
+        return Ok(param_as_f64(raw));
+    };
+    if spec.kind == SynthValueKind::String {
+        return Ok(None);
+    }
+    let converted = match (spec.unit, raw) {
+        (_, ParamValue::Number(n)) if n.is_finite() => Some(*n),
+        (_, ParamValue::Bool(b)) if spec.kind == SynthValueKind::Bool => {
+            Some(if *b { 1.0 } else { 0.0 })
+        }
+        (_, ParamValue::String(label)) if !spec.options.is_empty() => {
+            let label = label.trim();
+            label.parse::<f64>().ok().or_else(|| {
+                let mut matching = spec
+                    .options
+                    .iter()
+                    .filter(|o| o.label.eq_ignore_ascii_case(label));
+                let first = matching.next()?;
+                matching.next().is_none().then_some(first.id as f64)
+            })
+        }
+        (_, ParamValue::String(text)) => text.trim().parse::<f64>().ok(),
+        (SynthUnit::Percent, ParamValue::Percentage(p)) if p.is_finite() => Some(*p),
+        (_, ParamValue::Percentage(p)) if (0.0..=100.0).contains(p) => {
+            Some(spec.min + (*p / 100.0) * (spec.max - spec.min))
+        }
+        (SynthUnit::Seconds, ParamValue::Time(secs)) if secs.is_finite() => Some(*secs),
+        (SynthUnit::Ms, ParamValue::Time(secs)) if secs.is_finite() => Some(*secs * 1000.0),
+        (SynthUnit::Hz, ParamValue::Frequency(hz)) if hz.is_finite() => Some(*hz),
+        (SynthUnit::Db, ParamValue::Db(db)) if db.is_finite() => Some(*db),
+        (SynthUnit::Cents, ParamValue::Cents(c)) if c.is_finite() => Some(*c),
+        (SynthUnit::Semitones, ParamValue::Cents(c)) if c.is_finite() => Some(*c / 100.0),
+        _ => None,
+    };
+    let Some(value) = converted else {
+        return Err(format!(
+            "fx.{slot}.{field}: incompatible value for FX type '{}' ({}..={}{})",
+            fx_type.label(),
+            spec.min,
+            spec.max,
+            spec.unit.definition().write_suffix
+        ));
+    };
+    let dimensioned = !matches!(raw, ParamValue::Number(_) | ParamValue::Bool(_));
+    if dimensioned && !(spec.min..=spec.max).contains(&value) {
+        return Err(format!(
+            "fx.{slot}.{field}: value {value} is outside {}..={}{} for FX type '{}'",
+            spec.min,
+            spec.max,
+            spec.unit.definition().write_suffix,
+            fx_type.label()
+        ));
+    }
+    Ok(Some(value))
+}
+
 /// Convert a score `ParamValue` into the physical unit the DSP engine reads.
 /// `.ocp` parses `ms` suffixes into `ParamValue::Time(seconds)`, so millisecond
 /// controls multiply by 1000 here to stay aligned with schema validation.
-fn param_as_f64_for_unit(
-    value: &ParamValue,
-    unit: Option<oc_dsp::schema::synth::SynthUnit>,
+fn match_synth_enum_label(
+    options: &[oc_dsp::schema::synth::SynthEnumOption],
+    label: &str,
 ) -> Option<f64> {
-    match (unit, value) {
-        (Some(oc_dsp::schema::synth::SynthUnit::Ms), ParamValue::Time(seconds)) => {
-            Some(*seconds * 1000.0)
-        }
-        _ => param_as_f64(value),
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return None;
     }
+    let mut exact = options
+        .iter()
+        .filter(|option| option.label.eq_ignore_ascii_case(trimmed));
+    if let Some(first) = exact.next() {
+        return exact.next().is_none().then_some(first.id as f64);
+    }
+    let normalize = |text: &str| {
+        text.chars()
+            .filter(|ch| !matches!(ch, ' ' | '_' | '-'))
+            .map(|ch| ch.to_ascii_lowercase())
+            .collect::<String>()
+    };
+    let needle = normalize(trimmed);
+    let mut fuzzy = options
+        .iter()
+        .filter(|option| normalize(option.label) == needle);
+    let first = fuzzy.next()?;
+    fuzzy.next().is_none().then_some(first.id as f64)
+}
+
+fn param_as_f64_for_schema(name: &str, value: &ParamValue) -> Option<f64> {
+    let schema = oc_dsp::schema::synth::find_param(name)
+        .map(|param| (param.unit, param.min, param.max, param.enum_id))
+        .or_else(|| {
+            oc_dsp::schema::synth::find_family_field(name)
+                .map(|(_, field)| (field.unit, field.min, field.max, field.enum_id))
+        });
+    if let Some((unit, min, max, enum_id)) = schema {
+        match (unit, value) {
+            (oc_dsp::schema::synth::SynthUnit::Ms, ParamValue::Time(seconds)) => {
+                return Some(*seconds * 1000.0);
+            }
+            (unit, ParamValue::Percentage(percent))
+                if unit != oc_dsp::schema::synth::SynthUnit::Percent
+                    && (0.0..=100.0).contains(percent) =>
+            {
+                return Some(min + (*percent / 100.0) * (max - min));
+            }
+            (_, ParamValue::String(label)) => {
+                if let Ok(parsed) = label.trim().parse::<f64>() {
+                    return Some(parsed);
+                }
+                if let Some(options) = enum_id
+                    .and_then(oc_dsp::schema::synth::find_enum)
+                    .map(|enumeration| enumeration.options)
+                {
+                    return match_synth_enum_label(options, label);
+                }
+                return None;
+            }
+            _ => {}
+        }
+    }
+    param_as_f64(value)
 }
 
 /// Slots with delay storage reserved for comb processing.

@@ -188,6 +188,54 @@ impl SynthControl {
         })
     }
 
+    /// Check a rack slot parameter `fx.<slot>.<field>` when `fx.<slot>.type`
+    /// is inherited from an external patch state rather than declared inline.
+    /// Returns `None` if the slot is already typed inline or `field` is not a
+    /// schema FX parameter, `Some(true)` if at least one FX schema accepts
+    /// `value`, or `Some(false)` if no FX schema accepts it.
+    pub fn accepts_deferred_fx_assignment(
+        key: &str,
+        value: &Value,
+        fx_slots: &[Option<&'static synth::FxTypeSpec>; 16],
+    ) -> Option<bool> {
+        let (slot, field) = synth::parse_fx_key(key)?;
+        if fx_slots
+            .get(slot.checked_sub(1)?)
+            .copied()
+            .flatten()
+            .is_some()
+        {
+            return None;
+        }
+        let mut found = false;
+        for (fx_type, spec) in synth::fx_param_specs(field) {
+            found = true;
+            if spec.kind == SynthValueKind::String {
+                if matches!(value, Value::Text(_)) {
+                    return Some(true);
+                }
+                continue;
+            }
+            if let Some(control) = Self::for_fx_param(fx_type, field)
+                && control.accepts_assignment(value)
+            {
+                return Some(true);
+            }
+        }
+        found.then_some(false)
+    }
+
+    /// Human-readable expectation for a deferred rack slot parameter.
+    pub fn deferred_fx_expectation(key: &str) -> String {
+        if let Some((_, field)) = synth::parse_fx_key(key)
+            && let Some((fx_type, _)) = synth::fx_param_specs(field).next()
+            && let Some(control) = Self::for_fx_param(fx_type, field)
+        {
+            return control.expectation();
+        }
+        "a value matching the slot's FX parameter schema".to_owned()
+    }
+
     pub(super) fn requires_patch_for_some_options(&self) -> bool {
         self.options.iter().any(|option| option.requires_source)
     }

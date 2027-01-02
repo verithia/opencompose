@@ -376,7 +376,8 @@ impl<'a> Context<'a> {
                 CanonicalParameter::Schema(key) if let Some(preset) = synth_preset => {
                     synth_control::bind(key);
                     let slots = fx_slots.as_ref().expect("resolved alongside synth_preset");
-                    synth_control::SynthControl::for_preset_param(key, slots).and_then(|control| {
+                    if let Some(control) = synth_control::SynthControl::for_preset_param(key, slots)
+                    {
                         if !control.accepts_assignment(value) {
                             Some((ValueDomain::Synth, control.expectation(), key.clone()))
                         } else {
@@ -385,7 +386,19 @@ impl<'a> Context<'a> {
                                 .map(|advisory| advisory.finding(key));
                             None
                         }
-                    })
+                    } else if preset.declares_synth_patch()
+                        && synth_control::SynthControl::accepts_deferred_fx_assignment(
+                            key, value, slots,
+                        ) == Some(false)
+                    {
+                        Some((
+                            ValueDomain::Synth,
+                            synth_control::SynthControl::deferred_fx_expectation(key),
+                            key.clone(),
+                        ))
+                    } else {
+                        None
+                    }
                 }
                 CanonicalParameter::Hosted(_) if !values::ValueRule::Hosted.accepts(value) => {
                     Some((

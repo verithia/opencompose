@@ -456,7 +456,10 @@ function HostedAudition(props: { preset: string }) {
 function PresetDetail(props: { preset: PresetDef; onSelect?: (name: string | null) => void }) {
   const p = () => props.preset;
   let disposed = false;
-  const effective = createMemo(() => resolvePresetForDisplay(p(), store.project.presets));
+  const allPresets = createMemo(() =>
+    store.authored() ? authoredPresetsToDefs(store.authored()) : store.project.presets,
+  );
+  const effective = createMemo(() => resolvePresetForDisplay(p(), allPresets()));
   const keyboardCalibration = createMemo(() => {
     const preset = effective();
     return preset?.plugin === "builtin.open_synth" ? JSON.stringify(preset) : null;
@@ -547,7 +550,9 @@ function PresetDetail(props: { preset: PresetDef; onSelect?: (name: string | nul
   };
 
   const usedBy = createMemo(() =>
-    store.project.tracks.filter((t) => t.preset === p().name).map((t) => t.name)
+    store.authored()
+      ? (authoredPresetUsage(store.authored())[p().name] ?? [])
+      : store.project.tracks.filter((t) => t.preset === p().name).map((t) => t.name),
   );
 
   const isExternalPlugin = () => ["clap", "vst3", "vst2"].includes(p().source ?? "") && !p().plugin?.startsWith("builtin.");
