@@ -135,6 +135,7 @@ fn named_synth_choices_lower_to_their_numeric_controls() {
         ("osc.a.waveform", 0.),
         ("osc.b.waveform", 2.),
         ("sub.waveform", 1.),
+        ("fx.1.type", 3.),
     ] {
         assert!(
             params
@@ -142,8 +143,6 @@ fn named_synth_choices_lower_to_their_numeric_controls() {
                 .any(|(k, v)| k == key && v.as_f64() == Some(value))
         );
     }
-    assert!(params.iter().any(|(k, v)| k == "fx.1.type"
-        && matches!(v, oc_dsl::ast::ParamValue::String(name) if name == "delay")));
     one(
         &project.replace("sine", "invalid_mode"),
         "authored.invalid_value",
@@ -195,8 +194,8 @@ fn synth_invalid_values_name_the_owner_key_units_and_range() {
 fn synth_capability_warnings_use_the_authored_assignment_or_point() {
     let preset = format!("@preset p | source: {SYNTH}");
     for (key, value, code, label) in [
-        ("osc.a.warp_mode", "17", "authored.synth_no_effect", "LPF"),
-        ("osc.c.warp2_mode", "48%", "authored.synth_no_effect", "FM"),
+        ("osc.a.warp_mode", "39", "authored.synth_no_effect", "FMX"),
+        ("osc.c.warp2_mode", "60%", "authored.synth_no_effect", "FMX"),
         ("waveform", "5", "authored.synth_missing_source", "Granular"),
         (
             "osc.b.waveform",
@@ -216,9 +215,9 @@ fn synth_capability_warnings_use_the_authored_assignment_or_point() {
     }
 
     let lane = format!(
-        "{preset}\n@clip c\n  - x | preset: p\n    @0 C4\n@clip lane | automation: preset(p).osc.a.warp_mode\n  @0 1\n  @1 17\n  @2 18\n@track t\n  clip: c [0 - 4]"
+        "{preset}\n@clip c\n  - x | preset: p\n    @0 C4\n@clip lane | automation: preset(p).osc.a.warp_mode\n  @0 1\n  @1 39\n  @2 18\n@track t\n  clip: c [0 - 4]"
     );
-    let warning = one(&lane, "authored.synth_no_effect", "lane", "17");
+    let warning = one(&lane, "authored.synth_no_effect", "lane", "39");
     assert_eq!(warning.severity(), Severity::Warning);
 
     valid(&format!(

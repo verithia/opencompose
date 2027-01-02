@@ -1828,10 +1828,11 @@ fn terminal_can_insert_a_factory_patch_from_its_catalog_id() {
         key.canonical_text() == "mod.1.amount"
             && matches!(value, oc_dsl::authored::Value::Number(n) if *n == 0.2)
     }));
-    assert!(params.iter().any(|(key, value)| {
-        key.canonical_text() == "mod.64.amount"
-            && matches!(value, oc_dsl::authored::Value::Number(n) if *n == 0.0)
-    }));
+    assert!(
+        !params
+            .iter()
+            .any(|(key, _)| key.canonical_text() == "mod.64.amount")
+    );
 }
 
 #[test]

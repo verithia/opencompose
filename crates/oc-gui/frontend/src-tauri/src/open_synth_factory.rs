@@ -378,8 +378,10 @@ mod tests {
             })
             .unwrap();
         let state_path = dir.path().join("state.json");
-        let mut asset_patch = oc_synth::synth::SynthPatch::default();
-        asset_patch.filter_cutoff = 880.0;
+        let asset_patch = oc_synth::synth::SynthPatch {
+            filter_cutoff: 880.0,
+            ..Default::default()
+        };
         std::fs::write(
             &state_path,
             json!({

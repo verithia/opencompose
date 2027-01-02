@@ -696,7 +696,7 @@ fn pitch_parameter_units_survive_static_patch_automation_and_reset() {
     )
     .unwrap();
     for (key, min, span, base) in [
-        ("osc.b.semitones", -24., 48., 0.1),
+        ("osc.b.semitones", -48., 96., 0.1),
         ("osc.a.detune", 0., 100., 10.),
     ] {
         let preset = &score.presets[0].params;

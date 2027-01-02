@@ -521,13 +521,13 @@ mod tests {
     fn validate_preserves_synth_capability_warning_spans_and_remains_valid() {
         let dir = tempfile::tempdir().unwrap();
         let ocp = dir.path().join("synth.ocp");
-        let source = "@project \"Probe\"\n@preset p | source: builtin, plugin: \"builtin.open_synth\"\n  params: {osc.a.warp_mode: 17, osc.b.waveform: 5}\n";
+        let source = "@project \"Probe\"\n@preset p | source: builtin, plugin: \"builtin.open_synth\"\n  params: {osc.a.warp_mode: 39, osc.b.waveform: 5}\n";
         std::fs::write(&ocp, source).unwrap();
 
         let mut diagnostics = Vec::new();
         assert!(collect(&ocp, false, &mut diagnostics).is_ok());
         for (code, token) in [
-            ("authored.synth_no_effect", "17"),
+            ("authored.synth_no_effect", "39"),
             ("authored.synth_missing_source", "5"),
         ] {
             let item = diagnostics.iter().find(|d| d["code"] == code).unwrap();

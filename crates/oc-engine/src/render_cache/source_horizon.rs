@@ -467,7 +467,7 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(wet, 57_600 + 3_000 + 240);
+        assert_eq!(wet, 57_600 + 240);
         std::fs::remove_file(path).unwrap();
         let dry = synth_tail(
             &mut assets,
