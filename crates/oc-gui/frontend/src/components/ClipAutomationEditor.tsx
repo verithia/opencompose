@@ -246,6 +246,7 @@ export function ClipAutomationEditor(props: Props) {
   createEffect(on(sourceIdentity, () => {
     setEdit(undefined);
     setError(undefined);
+    setShapeOpen(false);
   }, { defer: true }));
   createEffect(on(context, () => stopDrag?.(), { defer: true }));
   createEffect(() => { if (terminalEditing() || store.documentLoadPending) stopDrag?.(); });
@@ -559,16 +560,17 @@ export function ClipAutomationEditor(props: Props) {
     const codec = chartScalar(sample);
     if (!codec) return;
     const cycles = Math.max(1, Math.min(MAX_AUTOMATION_SHAPE_CYCLES, Math.round(Number(shapeCycles()) || 1)));
-    const parsedMin = Number(shapeMin());
-    const parsedMax = Number(shapeMax());
+    const parsedMin = shapeMin().trim() === "" ? NaN : Number(shapeMin());
+    const parsedMax = shapeMax().trim() === "" ? NaN : Number(shapeMax());
     const fallback = domain();
     const limits = bounds(sample);
     const min = clampToBounds(Number.isFinite(parsedMin) ? parsedMin : fallback.min, limits);
     const max = clampToBounds(Number.isFinite(parsedMax) ? parsedMax : fallback.max, limits);
+    const span = props.length > 0 ? props.length : end();
     const points = generateAutomationShape({
       preset: shapePreset(),
       cycles,
-      lengthQuarters: end(),
+      lengthQuarters: span,
       min,
       max,
       invert: shapeInvert(),
@@ -622,6 +624,42 @@ export function ClipAutomationEditor(props: Props) {
       update("curve", "linear");
     } else if (!exact) {
       void commit({ action: "update", point_id: segment.id, shape: { curve: "linear" } });
+    }
+  }
+
+  function bendKeyDown(event: KeyboardEvent) {
+    const segment = segmentBend();
+    if (!segment || blocked()) return;
+    if (event.key === "Delete" || event.key === "Backspace" || event.key === "0") {
+      event.preventDefault();
+      event.stopPropagation();
+      resetBend();
+      return;
+    }
+    if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+    event.preventDefault();
+    event.stopPropagation();
+    const point = selected();
+    if (!point) return;
+    const start = plotted(point);
+    const current = start.curve === "exponential" ? (start.curvature ?? 0) : 0;
+    const dir = segment.b >= segment.a ? -1 : 1;
+    const delta = (event.shiftKey ? 0.25 : 1) * (event.key === "ArrowUp" ? 1 : -1) * dir;
+    const { min, max } = AUTOMATION_CURVES.curvature;
+    const next = Number(clamp(current + delta, min, max).toFixed(2));
+    const shape: ClipAutomationShape = Math.abs(next) < 0.15
+      ? { curve: "linear" }
+      : { curve: "exponential", curvature: next };
+    const exact = edit();
+    if (exact && exact.point?.id === segment.id) {
+      batch(() => {
+        update("curve", shape.curve ?? "linear");
+        if (shape.curve === "exponential" && shape.curvature !== undefined) {
+          update("shaping", String(shape.curvature));
+        }
+      });
+    } else if (!exact) {
+      void commit({ action: "update", point_id: segment.id, shape });
     }
   }
 
@@ -897,6 +935,7 @@ export function ClipAutomationEditor(props: Props) {
           aria-label={t("clipEditor.automationSegmentBend")}
           disabled={blocked() || (!!edit() && edit()?.point?.id !== segment().id)}
           onPointerDown={dragBend}
+          onKeyDown={bendKeyDown}
           onDblClick={event => { event.preventDefault(); event.stopPropagation(); resetBend(); }}>
           <span class="ce-envelope-bend-dot" aria-hidden="true" />
         </button>}</Show>

@@ -1,6 +1,8 @@
+import { createSignal } from "solid-js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@solidjs/testing-library";
 import { CurveCanvas } from "../../components/CurveCanvas";
+import { SynthEnvelopeEditor } from "../../components/synth/SynthEnvelopeEditor";
 import { SynthLfoCurveEditor } from "../../components/synth/SynthLfoCurveEditor";
 import { synthPointer } from "../helpers/synthRange";
 
@@ -95,7 +97,7 @@ describe("CurveCanvas", () => {
       <SynthLfoCurveEditor
         lfoIndex={1}
         label="LFO 1"
-        shapeType={1}
+        shapeType={0}
         xVals={[0, 0.5, 1]}
         yVals={[0, 1, 0]}
         curveVals={[0.5, 0.5, 0.5]}
@@ -117,5 +119,107 @@ describe("CurveCanvas", () => {
       expect(onCommitShape).toHaveBeenCalledTimes(1);
       expect(point2.style.left).toBe(initialLeft);
     });
+  });
+
+  it("shows bend handles only in Curve mode (0), hides them in Path mode (1), and switches preset stamps to Curve", () => {
+    const onCommitShape = vi.fn();
+    const [shapeType, setShapeType] = createSignal(0);
+    const { container } = render(() => (
+      <SynthLfoCurveEditor
+        lfoIndex={1}
+        label="LFO 1"
+        shapeType={shapeType()}
+        xVals={[0, 0.25, 0.5, 0.75]}
+        yVals={[0, 1, 0.2, 0.8]}
+        curveVals={[0.25, 0.75, 0.25, 0.75]}
+        points={4}
+        onCommitShape={onCommitShape}
+      />
+    ));
+    // Curve mode (0) renders interior + wrap-around bend handles (4 segments).
+    expect(container.querySelectorAll(".curve-canvas-midpoint")).toHaveLength(4);
+    const curvePath = container.querySelector(".curve-canvas-line")?.getAttribute("d");
+
+    // Path mode (1) hides bend handles and switches to Catmull-Rom preview.
+    setShapeType(1);
+    expect(container.querySelectorAll(".curve-canvas-midpoint")).toHaveLength(0);
+    const pathModePath = container.querySelector(".curve-canvas-line")?.getAttribute("d");
+    expect(pathModePath).not.toBe(curvePath);
+
+    // Stamping a Curve preset while in Path mode requests shapeType: 0 atomically.
+    fireEvent.click(container.querySelector<HTMLButtonElement>('[data-curve-preset="sine"]')!);
+    expect(onCommitShape).toHaveBeenCalledWith(expect.objectContaining({ shapeType: 0 }));
+  });
+
+  it("keeps >64-point LFO shapes read-only without truncating and cancels drags when disabled mid-drag", () => {
+    const denseX = Array.from({ length: 80 }, (_, i) => i / 79);
+    const denseY = denseX.map((x) => Math.sin(x * Math.PI));
+    const denseView = render(() => (
+      <SynthLfoCurveEditor
+        lfoIndex={1}
+        label="LFO 1"
+        shapeType={0}
+        xVals={denseX}
+        yVals={denseY}
+        curveVals={Array(80).fill(0.5)}
+        points={80}
+        onCommitShape={() => {}}
+      />
+    ));
+    expect(denseView.container.querySelectorAll(".curve-canvas-node")).toHaveLength(0);
+    expect(denseView.container.querySelectorAll(".curve-canvas-midpoint")).toHaveLength(0);
+    expect(denseView.container.querySelector(".curve-canvas-line")?.getAttribute("d")).toBeTruthy();
+
+    const onNodeDragEnd = vi.fn();
+    const [disabled, setDisabled] = createSignal(false);
+    const dragView = render(() => (
+      <CurveCanvas
+        ariaLabel="Disable test"
+        path="M0,46 L50,6 L100,46"
+        disabled={disabled()}
+        nodes={[{ id: 0, x: 0.5, y: 1, ariaLabel: "Handle 1" }]}
+        onNodeDrag={() => {}}
+        onNodeDragEnd={onNodeDragEnd}
+      />
+    ));
+    const host = dragView.container.querySelector(".curve-canvas") as HTMLDivElement;
+    vi.spyOn(host, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 200, 100));
+    const btn = dragView.getByRole("button", { name: "Handle 1" });
+    synthPointer(btn, "pointerdown", 9, 10, { clientX: 100 });
+    synthPointer(window, "pointermove", 9, 30, { clientX: 120 });
+    setDisabled(true);
+    expect(onNodeDragEnd).toHaveBeenLastCalledWith(0, false);
+  });
+
+  it("respects schema stage max bounds above 10s in SynthEnvelopeEditor", () => {
+    const onCommit = vi.fn();
+    const { container } = render(() => (
+      <SynthEnvelopeEditor
+        label="Amp"
+        attack={0.5}
+        decay={25}
+        sustain={0.5}
+        release={18}
+        curve={0}
+        attackMax={10}
+        decayMax={32}
+        releaseMax={20}
+        onDraft={() => {}}
+        onClearDraft={() => {}}
+        onCommit={onCommit}
+      />
+    ));
+    const nodes = container.querySelectorAll<HTMLButtonElement>(".curve-canvas-node");
+    // Nudging Decay (already at 25s) rightward keeps decay > 10s (up to 32s).
+    fireEvent.keyDown(nodes[1], { key: "ArrowRight" });
+    expect(onCommit).toHaveBeenCalledTimes(1);
+    expect(onCommit.mock.calls[0][0].decay).toBeGreaterThan(25);
+    expect(onCommit.mock.calls[0][0].decay).toBeLessThanOrEqual(32);
+
+    // Nudging Release (already at 18s) rightward keeps release > 10s (up to 20s).
+    fireEvent.keyDown(nodes[2], { key: "ArrowRight" });
+    expect(onCommit).toHaveBeenCalledTimes(2);
+    expect(onCommit.mock.calls[1][0].release).toBeGreaterThan(18);
+    expect(onCommit.mock.calls[1][0].release).toBeLessThanOrEqual(20);
   });
 });

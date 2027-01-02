@@ -6,7 +6,7 @@
  * and pointer capture; overlays crisp HTML handles so dots and diamonds stay
  * geometrically circular/square at any canvas aspect ratio or UI scale.
  */
-import { For, Show, createMemo, createSignal, onCleanup } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { isSecondaryClick } from "../stores/gesture";
 import { beginPointerDrag } from "../utils/pointerDrag";
 import "../styles/curve-canvas.css";
@@ -110,6 +110,10 @@ export function CurveCanvas(props: CurveCanvasProps) {
   const padTop = () => props.padTop ?? 6;
   const padBottom = () => props.padBottom ?? 6;
   const interactive = () => (props.interactive ?? true) && !props.disabled;
+
+  createEffect(() => {
+    if (!interactive()) stopDrag?.();
+  });
 
   const nodeMap = createMemo(() => {
     const map = new Map<string | number, CurveNode>();

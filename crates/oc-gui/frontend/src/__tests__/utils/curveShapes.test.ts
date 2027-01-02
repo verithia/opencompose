@@ -3,14 +3,18 @@ import { exponentialShape } from "../../utils/automationRow";
 import {
   CURVE_PRESETS,
   bendToMidRatio,
+  buildBreakpointSvgPaths,
+  buildPathSvgPaths,
   curvatureToMidRatio,
   evaluateBentSegment,
   evaluateLfoCurve,
+  evaluateLfoPath,
   formatLfoArrayParam,
   generateAutomationShape,
   midRatioToBend,
   midRatioToCurvature,
   presetLfoShape,
+  resolveLfoPointCount,
 } from "../../utils/curveShapes";
 
 function parseRationalQuarters(pos: string): number {
@@ -116,5 +120,50 @@ describe("curveShapes shared math", () => {
     });
     expect(inverted[0].value).toEqual({ Number: 1 });
     expect(inverted[1].value).toEqual({ Number: 0 });
+  });
+
+  it("infers LFO point counts, evaluates Path mode, samples bent wrap-around, and bounds short/triplet clips", () => {
+    // Point count inference matches oc-synth-core (explicit > array pair > default 3, up to 480).
+    expect(resolveLfoPointCount(undefined, [0, 0.2, 0.5, 0.8, 1], [0, 1, 0.2, 0.8, 0])).toBe(5);
+    expect(resolveLfoPointCount(3, [0, 0.2, 0.5, 0.8, 1], [0, 1, 0.2, 0.8, 0])).toBe(3);
+    expect(resolveLfoPointCount(undefined, Array(80).fill(0), Array(80).fill(0))).toBe(80);
+    expect(resolveLfoPointCount(undefined, [], [])).toBe(3);
+
+    // Path mode (<4 points is linear; >=4 points is cyclic Catmull-Rom, ignoring shape.curve).
+    expect(evaluateLfoPath([0, 0.5, 1], [0, 1, 0], 3, 0.25)).toBeCloseTo(0.5, 6);
+    const xs4 = [0, 0.25, 0.5, 0.75];
+    const ys4 = [0, 1, 0.2, 0.8];
+    const pathMid = evaluateLfoPath(xs4, ys4, 4, 0.125);
+    // Catmull-Rom at u=0.5 between y[0]=0 and y[1]=1 with prev=y[3]=0.8, next=y[2]=0.2:
+    // 0.5 * (0 + 0.2*0.5 + (1.6 - 0 + 4 - 0.2)*0.25 + (0 - 0.8 - 3 + 0.2)*0.125) = 0.5
+    expect(pathMid).toBeCloseTo(0.5, 6);
+    const pts4 = xs4.map((x, i) => ({ x, y: ys4[i], bend: 0.2 }));
+    const curvePaths = buildBreakpointSvgPaths(pts4);
+    const pathPaths = buildPathSvgPaths(pts4);
+    expect(pathPaths.line).not.toBe(curvePaths.line);
+    // Bent wrap-around tail (x=0.75..1.0) produces curved intermediate samples (>2 vertices after 75.00).
+    expect(curvePaths.line.split("L").length).toBeGreaterThan(10);
+
+    // Short (<0.25q), triplet (2/3q), and irrational-divisor (1/7q) clips never exceed authored_length.
+    const encode = (v: number) => ({ Number: v });
+    for (const lengthQuarters of [0.125, 2 / 3, 1 / 7]) {
+      for (const preset of CURVE_PRESETS) {
+        const points = generateAutomationShape({
+          preset,
+          cycles: 2,
+          lengthQuarters,
+          min: 0,
+          max: 1,
+          encode,
+        });
+        let prev = -1;
+        for (const pt of points) {
+          const q = parseRationalQuarters(pt.position);
+          expect(q).toBeGreaterThan(prev);
+          expect(q).toBeLessThanOrEqual(lengthQuarters + 1e-9);
+          prev = q;
+        }
+      }
+    }
   });
 });

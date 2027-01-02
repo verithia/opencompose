@@ -21,9 +21,10 @@ const VIEW_WIDTH = 100;
 const VIEW_HEIGHT = 52;
 const PAD_TOP = 6;
 const PAD_BOTTOM = 6;
-const MAX_STAGE_SECONDS = 10;
+const DEFAULT_ATTACK_MAX = 10;
+const DEFAULT_DECAY_MAX = 32;
+const DEFAULT_RELEASE_MAX = 20;
 const LOG_GAIN = 30;
-const LOG_NORM = Math.log1p(MAX_STAGE_SECONDS * LOG_GAIN);
 
 const ATTACK_START = 0.02;
 const ATTACK_SPAN = 0.27;
@@ -39,19 +40,21 @@ export type EnvUpdates = Partial<Record<EnvField, number>>;
 const clamp = (value: number, low: number, high: number) =>
   Math.min(high, Math.max(low, value));
 
-const roundTime = (seconds: number) =>
-  Number(clamp(seconds, 0, MAX_STAGE_SECONDS).toFixed(3));
+const roundTime = (seconds: number, maxSeconds: number) =>
+  Number(clamp(seconds, 0, maxSeconds).toFixed(3));
 
 const roundUnit = (value: number) => Number(clamp(value, 0, 1).toFixed(3));
 const roundCurve = (value: number) => Number(clamp(value, -1, 1).toFixed(2));
 
-/** Perceptual time-to-width curve so both 10 ms plucks and 4 s swells drag smoothly. */
-function normTime(seconds: number): number {
-  return Math.log1p(clamp(seconds, 0, MAX_STAGE_SECONDS) * LOG_GAIN) / LOG_NORM;
+/** Perceptual time-to-width curve parameterized by each stage's schema max. */
+function normTime(seconds: number, maxSeconds: number): number {
+  const span = Math.max(0.01, maxSeconds);
+  return Math.log1p(clamp(seconds, 0, span) * LOG_GAIN) / Math.log1p(span * LOG_GAIN);
 }
 
-function invNormTime(normalized: number): number {
-  return Math.expm1(clamp(normalized, 0, 1) * LOG_NORM) / LOG_GAIN;
+function invNormTime(normalized: number, maxSeconds: number): number {
+  const span = Math.max(0.01, maxSeconds);
+  return Math.expm1(clamp(normalized, 0, 1) * Math.log1p(span * LOG_GAIN)) / LOG_GAIN;
 }
 
 function formatMsOrSec(seconds: number): string {
@@ -66,6 +69,9 @@ export interface SynthEnvelopeEditorProps {
   sustain: number;
   release: number;
   curve: number;
+  attackMax?: number;
+  decayMax?: number;
+  releaseMax?: number;
   disabled?: boolean;
   onDraft: (updates: EnvUpdates) => void;
   onClearDraft: (fields: readonly EnvField[]) => void;
@@ -78,13 +84,16 @@ export function SynthEnvelopeEditor(props: SynthEnvelopeEditorProps) {
   let pendingUpdates: EnvUpdates | null = null;
   let dragAnchorX = 0;
 
+  const attackMax = () => props.attackMax ?? DEFAULT_ATTACK_MAX;
+  const decayMax = () => props.decayMax ?? DEFAULT_DECAY_MAX;
+  const releaseMax = () => props.releaseMax ?? DEFAULT_RELEASE_MAX;
   const bend = () => clamp((1 - clamp(props.curve, -1, 1)) * 0.5, 0, 1);
 
   const geometry = createMemo(() => {
-    const xA = ATTACK_START + normTime(props.attack) * ATTACK_SPAN;
-    const xD = xA + DECAY_MIN_GAP + normTime(props.decay) * DECAY_SPAN;
+    const xA = ATTACK_START + normTime(props.attack, attackMax()) * ATTACK_SPAN;
+    const xD = xA + DECAY_MIN_GAP + normTime(props.decay, decayMax()) * DECAY_SPAN;
     const xS = xD + SUSTAIN_HOLD_SPAN;
-    const xR = Math.min(0.99, xS + RELEASE_MIN_GAP + normTime(props.release) * RELEASE_SPAN);
+    const xR = Math.min(0.99, xS + RELEASE_MIN_GAP + normTime(props.release, releaseMax()) * RELEASE_SPAN);
     const sustain = clamp(props.sustain, 0, 1);
     return { xA, xD, xS, xR, sustain };
   });
@@ -182,7 +191,7 @@ export function SynthEnvelopeEditor(props: SynthEnvelopeEditorProps) {
   ) => {
     const key = String(id);
     if (key === "attack") {
-      const nextAttack = roundTime(invNormTime((x - ATTACK_START) / ATTACK_SPAN));
+      const nextAttack = roundTime(invNormTime((x - ATTACK_START) / ATTACK_SPAN, attackMax()), attackMax());
       pendingUpdates = { attack: nextAttack };
       props.onDraft(pendingUpdates);
       setStatus(`A ${formatMsOrSec(nextAttack)}`);
@@ -190,7 +199,7 @@ export function SynthEnvelopeEditor(props: SynthEnvelopeEditorProps) {
     }
     if (key === "decay_sustain") {
       const baseXA = dragAnchorX || geometry().xA;
-      const nextDecay = roundTime(invNormTime((x - baseXA - DECAY_MIN_GAP) / DECAY_SPAN));
+      const nextDecay = roundTime(invNormTime((x - baseXA - DECAY_MIN_GAP) / DECAY_SPAN, decayMax()), decayMax());
       const nextSustain = roundUnit(modifiers.shiftKey ? y : Math.round(y * 100) / 100);
       pendingUpdates = { decay: nextDecay, sustain: nextSustain };
       props.onDraft(pendingUpdates);
@@ -199,7 +208,7 @@ export function SynthEnvelopeEditor(props: SynthEnvelopeEditorProps) {
     }
     if (key === "release") {
       const baseXS = dragAnchorX || geometry().xS;
-      const nextRelease = roundTime(invNormTime((x - baseXS - RELEASE_MIN_GAP) / RELEASE_SPAN));
+      const nextRelease = roundTime(invNormTime((x - baseXS - RELEASE_MIN_GAP) / RELEASE_SPAN, releaseMax()), releaseMax());
       pendingUpdates = { release: nextRelease };
       props.onDraft(pendingUpdates);
       setStatus(`R ${formatMsOrSec(nextRelease)}`);
@@ -240,15 +249,15 @@ export function SynthEnvelopeEditor(props: SynthEnvelopeEditorProps) {
   const handleNodeKeyStep = (id: string | number, dx: number, dy: number) => {
     const key = String(id);
     if (key === "attack") {
-      const next = roundTime(invNormTime(normTime(props.attack) + dx * 2));
+      const next = roundTime(invNormTime(normTime(props.attack, attackMax()) + dx * 2, attackMax()), attackMax());
       props.onCommit({ attack: next });
     } else if (key === "decay_sustain") {
       const updates: EnvUpdates = {};
-      if (dx !== 0) updates.decay = roundTime(invNormTime(normTime(props.decay) + dx * 2));
+      if (dx !== 0) updates.decay = roundTime(invNormTime(normTime(props.decay, decayMax()) + dx * 2, decayMax()), decayMax());
       if (dy !== 0) updates.sustain = roundUnit(props.sustain + dy);
       if (Object.keys(updates).length) props.onCommit(updates);
     } else if (key === "release") {
-      const next = roundTime(invNormTime(normTime(props.release) + dx * 2));
+      const next = roundTime(invNormTime(normTime(props.release, releaseMax()) + dx * 2, releaseMax()), releaseMax());
       props.onCommit({ release: next });
     }
   };

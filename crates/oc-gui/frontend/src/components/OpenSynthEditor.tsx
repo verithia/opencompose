@@ -19,7 +19,7 @@ import { SynthWaveDisplay } from "./synth/SynthWaveDisplay";
 import { SynthEnvelopeEditor, type EnvField, type EnvUpdates } from "./synth/SynthEnvelopeEditor";
 import { SynthLfoCurveEditor } from "./synth/SynthLfoCurveEditor";
 import { SynthParameterButton } from "./synth/SynthParameterButton";
-import { formatLfoArrayParam } from "../utils/curveShapes";
+import { formatLfoArrayParam, resolveLfoPointCount } from "../utils/curveShapes";
 import { parameterFromPosition, parameterKeyValue, parameterPosition, parameterValue } from "./synth/numericRange";
 import { SYNTH_CATALOG, enumOptions, filterModelHasVariation, paramLabel, paramSpec, specForConcreteKey } from "../data/synthCatalog";
 import { openContextMenu, type ContextMenuItem } from "./ContextMenu";
@@ -250,9 +250,11 @@ function storedValue(preset: PresetDef, name: string, fallback: number): number 
   return Number.isFinite(value) ? value : fallback;
 }
 
+const EMPTY_NUMBERS: number[] = [];
+
 function storedArray(preset: PresetDef, name: string): number[] {
   const found = preset.params.findLast(([key]) => key === name)?.[1];
-  if (!found) return [];
+  if (!found) return EMPTY_NUMBERS;
   if ("Array" in found) return found.Array;
   if ("String" in found) {
     return found.String
@@ -263,7 +265,7 @@ function storedArray(preset: PresetDef, name: string): number[] {
       .map(Number)
       .filter(Number.isFinite);
   }
-  return [];
+  return EMPTY_NUMBERS;
 }
 
 function storedString(preset: PresetDef, name: string): string | null {
@@ -830,18 +832,43 @@ export function OpenSynthEditor(props: {
     touchDraft(name);
     setDrafts((current) => ({ ...current, [name]: next }));
   };
+  const lfoPointCount = (index: number, xs: readonly number[], ys: readonly number[]) => {
+    const key = lfoParamName(index, "shape.points");
+    const hasExplicit = drafts()[key] !== undefined || storedParameter(props.preset, key) !== undefined;
+    return resolveLfoPointCount(hasExplicit ? value(key, 3) : undefined, xs, ys);
+  };
   const commitLfoShape = (
     index: number,
-    shape: { x: number[]; y: number[]; curve: number[]; points: number },
+    shape: { x: number[]; y: number[]; curve: number[]; points: number; shapeType?: number },
   ): Promise<string | null> => {
     if (busy() || !ownsCurrentPreset()) return Promise.resolve(null);
-    return setBatch([
+    const prefix = index === 1 ? "lfo." : `lfo${index}.`;
+    const updates: [string, string | null][] = [
       [lfoParamName(index, "shape.x"), formatLfoArrayParam(shape.x)],
       [lfoParamName(index, "shape.y"), formatLfoArrayParam(shape.y)],
       [lfoParamName(index, "shape.curve"), formatLfoArrayParam(shape.curve)],
       [lfoParamName(index, "shape.points"), String(shape.points)],
-    ]);
+    ];
+    if (shape.shapeType !== undefined) {
+      updates.push([lfoParamName(index, "shape"), String(shape.shapeType)]);
+    }
+    // Atomically clear any competing legacy `lfo*.waveform` or `lfo*.curve.*`
+    // keys on this lane so saving, reloading, and playback keep the drawn contour.
+    const waveformKey = lfoParamName(index, "waveform");
+    const cleared = new Set<string>();
+    for (const [key] of props.preset.params) {
+      if ((key === waveformKey || key.startsWith(`${prefix}curve.`)) && !cleared.has(key)) {
+        cleared.add(key);
+        updates.push([key, null]);
+      }
+    }
+    return setBatch(updates);
   };
+  const envelopeBounds = (prefix: string) => ({
+    attackMax: specForConcreteKey(`${prefix}.attack`)?.max,
+    decayMax: specForConcreteKey(`${prefix}.decay`)?.max,
+    releaseMax: specForConcreteKey(`${prefix}.release`)?.max,
+  });
   const envelopeHandlers = (prefix: string) => ({
     onDraft: (updates: EnvUpdates) => {
       for (const [field, next] of Object.entries(updates)) {
@@ -852,11 +879,14 @@ export function OpenSynthEditor(props: {
       for (const field of fields) clearDraft(`${prefix}.${field}`);
     },
     onCommit: (updates: EnvUpdates) => {
-      if (busy() || !ownsCurrentPreset()) return;
       const entries = Object.entries(updates).filter(
         (pair): pair is [EnvField, number] => typeof pair[1] === "number",
       );
       if (!entries.length) return;
+      if (busy() || !ownsCurrentPreset()) {
+        for (const [field] of entries) clearDraft(`${prefix}.${field}`);
+        return;
+      }
       const versions = entries.map(([field]) => {
         const key = `${prefix}.${field}`;
         return [key, touchDraft(key)] as const;
@@ -2820,6 +2850,7 @@ export function OpenSynthEditor(props: {
                   <header><span>{i18n.t("synth.ui.ampEnv").toUpperCase()}</span></header>
                   <SynthEnvelopeEditor
                     {...amp()}
+                    {...envelopeBounds("amp")}
                     label={i18n.t("synth.ui.amplitude")}
                     disabled={busy()}
                     {...envelopeHandlers("amp")}
@@ -2836,6 +2867,7 @@ export function OpenSynthEditor(props: {
                   <header><span>{i18n.t("synth.ui.filterEnv").toUpperCase()}</span></header>
                   <SynthEnvelopeEditor
                     {...filterEnv()}
+                    {...envelopeBounds("filter_env")}
                     label={i18n.t("synth.ui.filter")}
                     disabled={busy()}
                     {...envelopeHandlers("filter_env")}
@@ -2856,7 +2888,7 @@ export function OpenSynthEditor(props: {
                     xVals={storedArray(props.preset, "lfo.shape.x")}
                     yVals={storedArray(props.preset, "lfo.shape.y")}
                     curveVals={storedArray(props.preset, "lfo.shape.curve")}
-                    points={Math.round(value("lfo.shape.points", 3))}
+                    points={lfoPointCount(1, storedArray(props.preset, "lfo.shape.x"), storedArray(props.preset, "lfo.shape.y"))}
                     label="LFO 1"
                     disabled={busy()}
                     compact={true}
@@ -3043,6 +3075,7 @@ export function OpenSynthEditor(props: {
                     sustain={value(`env${env}.sustain`, 0.5)}
                     release={value(`env${env}.release`, 0.5)}
                     curve={value(`env${env}.curve`, 0)}
+                    {...envelopeBounds(`env${env}`)}
                     label={`Env ${env}`}
                     disabled={busy()}
                     {...envelopeHandlers(`env${env}`)}
@@ -3079,7 +3112,11 @@ export function OpenSynthEditor(props: {
                       xVals={storedArray(props.preset, lfoParamName(selected, "shape.x"))}
                       yVals={storedArray(props.preset, lfoParamName(selected, "shape.y"))}
                       curveVals={storedArray(props.preset, lfoParamName(selected, "shape.curve"))}
-                      points={Math.round(value(lfoParamName(selected, "shape.points"), 3))}
+                      points={lfoPointCount(
+                        selected,
+                        storedArray(props.preset, lfoParamName(selected, "shape.x")),
+                        storedArray(props.preset, lfoParamName(selected, "shape.y")),
+                      )}
                       label={`LFO ${selected}`}
                       disabled={busy()}
                       onCommitShape={(shape) => commitLfoShape(selected, shape)}

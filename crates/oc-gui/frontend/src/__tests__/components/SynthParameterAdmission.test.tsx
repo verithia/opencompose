@@ -831,4 +831,49 @@ describe("authored OpenSynth parameter edits", () => {
     expect(calls("end_owned_undo_gesture")).toHaveLength(0);
     expect(store.error()).toBeNull();
   });
+
+  it("infers LFO point count when shape.points is omitted and clears competing lfo*.waveform on edit", async () => {
+    authoredSnapshot = makeAuthoredPreset([
+      ["lfo.waveform", { Number: 2 }],
+      ["lfo.shape.x", { Array: [0, 0.2, 0.5, 0.8, 1] }],
+      ["lfo.shape.y", { Array: [0, 1, 0.15, 0.85, 0] }],
+      ["lfo.shape.curve", { Array: [0.5, 0.5, 0.5, 0.5, 0.5] }],
+      ["lfo2.waveform", { Number: 2 }],
+      ["lfo2.shape.x", { Array: [0, 0.25, 0.5, 0.75, 1] }],
+      ["lfo2.shape.y", { Array: [0, 0.9, 0.2, 0.8, 0] }],
+    ]);
+    await store.initProject();
+    mountAuthored();
+
+    // Amp page LFO 1 infers all 5 breakpoints instead of truncating to default 3.
+    fireEvent.click(screen.getByRole("button", { name: "AMP" }));
+    const ampNodes = document.querySelectorAll<HTMLButtonElement>(".synth-lfo-curve-editor .curve-canvas-node");
+    expect(ampNodes).toHaveLength(5);
+
+    // Nudging point 2 preserves all 5 breakpoints and atomically clears competing `lfo.waveform`.
+    fireEvent.keyDown(ampNodes[1], { key: "ArrowUp" });
+    await vi.waitFor(() => expect(calls("clip_edit_preset")).toHaveLength(1));
+    const batch1 = (calls("clip_edit_preset")[0][1] as { request: { action: { params: [string, string | null][] } } })
+      .request.action.params;
+    expect(batch1).toContainEqual(["lfo.shape.points", "5"]);
+    expect(batch1).toContainEqual(["lfo.waveform", null]);
+
+    // Mod -> LFOs -> LFO 2 also infers 5 points and clears `lfo2.waveform` on preset stamp.
+    fireEvent.click(screen.getByRole("button", { name: "MOD" }));
+    fireEvent.click(screen.getByRole("button", { name: "LFOS" }));
+    const picker = document.querySelector<HTMLButtonElement>(".synth-lfo-picker .oc-dropdown-trigger")!;
+    fireEvent.click(picker);
+    const lfo2Option = await screen.findByRole("option", { name: "LFO 2" });
+    fireEvent.click(lfo2Option);
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll(".synth-lfo-curve-editor .curve-canvas-node")).toHaveLength(5);
+    });
+    const pluck = document.querySelector<HTMLButtonElement>('[data-curve-preset="pluck"]')!;
+    fireEvent.click(pluck);
+    await vi.waitFor(() => expect(calls("clip_edit_preset")).toHaveLength(2));
+    const batch2 = (calls("clip_edit_preset")[1][1] as { request: { action: { params: [string, string | null][] } } })
+      .request.action.params;
+    expect(batch2).toContainEqual(["lfo2.waveform", null]);
+    expect(batch2).toContainEqual(["lfo2.shape.points", "2"]);
+  });
 });

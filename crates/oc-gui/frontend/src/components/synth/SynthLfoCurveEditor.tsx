@@ -8,7 +8,7 @@
  * - One-click preset shape stamps write `shape.x`, `shape.y`, `shape.curve`, `shape.points` atomically
  * - Procedural shapes (`shapeType >= 2`) render read-only without handles
  */
-import { Show, createEffect, createMemo, createSignal } from "solid-js";
+import { Show, createEffect, createMemo, createSignal, on } from "solid-js";
 import { enumOptions } from "../../data/synthCatalog";
 import { i18n } from "../../stores/i18n";
 import { synthOptionLabel } from "../../utils/synthOptionLabel";
@@ -16,6 +16,7 @@ import {
   MAX_LFO_UI_POINTS,
   bendToMidRatio,
   buildBreakpointSvgPaths,
+  buildPathSvgPaths,
   lfoBreakpointsFromArrays,
   midRatioToBend,
   presetLfoShape,
@@ -71,7 +72,7 @@ export interface SynthLfoCurveEditorProps {
   /** Compact mode omits snap dropdown label text to fit narrow Amp cards cleanly. */
   compact?: boolean;
   onCommitShape: (
-    shape: { x: number[]; y: number[]; curve: number[]; points: number },
+    shape: { x: number[]; y: number[]; curve: number[]; points: number; shapeType?: number },
   ) => Promise<string | null> | void;
 }
 
@@ -93,22 +94,24 @@ export function SynthLfoCurveEditor(props: SynthLfoCurveEditorProps) {
     lfoBreakpointsFromArrays(props.xVals, props.yVals, props.curveVals, props.points),
   );
 
-  // Drop stale drafts whenever the slot or external stored arrays change.
-  createEffect(() => {
-    props.lfoIndex;
-    props.xVals;
-    props.yVals;
-    props.curveVals;
-    props.points;
-    props.shapeType;
+  // Compare serialized stored shape state so unrelated snapshot refreshes do
+  // not discard an active drag draft.
+  const storedSignature = createMemo(() =>
+    `${props.lfoIndex}|${props.shapeType}|${props.points}|${props.xVals.join(",")}|${props.yVals.join(",")}|${props.curveVals.join(",")}`,
+  );
+  createEffect(on(storedSignature, () => {
     setLiveDraft(null);
     setStatus(null);
-  });
+  }, { defer: true }));
 
   const activePoints = () => draft() ?? storedPoints();
 
   const paths = createMemo(() => {
     if (props.shapeType >= 2) return generatorPreviewPaths(props.shapeType);
+    // `lfo*.shape = 1` is Path (linear < 4 pts, cyclic Catmull-Rom >= 4 pts, ignoring `shape.curve`).
+    if (props.shapeType === 1) {
+      return buildPathSvgPaths(activePoints(), VIEW_WIDTH, VIEW_HEIGHT, PAD_TOP, PAD_BOTTOM);
+    }
     return buildBreakpointSvgPaths(activePoints(), VIEW_WIDTH, VIEW_HEIGHT, PAD_TOP, PAD_BOTTOM);
   });
 
@@ -150,7 +153,9 @@ export function SynthLfoCurveEditor(props: SynthLfoCurveEditorProps) {
   });
 
   const midpoints = createMemo<CurveMidpoint[]>(() => {
-    if (!canDragHandles()) return [];
+    // Only Curve mode (`shapeType === 0`) evaluates `shape.curve` segment bends;
+    // Path mode (`shapeType === 1`) uses linear / cyclic Catmull-Rom and ignores `shape.curve`.
+    if (!canDragHandles() || props.shapeType !== 0) return [];
     const pts = activePoints();
     if (pts.length > 24) return [];
     const result: CurveMidpoint[] = [];
@@ -165,6 +170,22 @@ export function SynthLfoCurveEditor(props: SynthLfoCurveEditorProps) {
         y: a.y + (b.y - a.y) * ratio,
         ariaLabel: i18n.t("curve.bendHandle", { n: i + 1 }),
       });
+    }
+    // Expose the wrap-around segment bend when endpoints leave a visible wrap span.
+    if (pts.length >= 2) {
+      const first = pts[0];
+      const last = pts[pts.length - 1];
+      const wrapSpan = first.x + 1 - last.x;
+      if (wrapSpan >= 0.04 && Math.abs(first.y - last.y) >= 0.04) {
+        const ratio = bendToMidRatio(last.bend);
+        const rawMidX = last.x + wrapSpan / 2;
+        result.push({
+          id: pts.length - 1,
+          x: rawMidX >= 1 ? rawMidX - 1 : rawMidX,
+          y: last.y + (first.y - last.y) * ratio,
+          ariaLabel: i18n.t("curve.bendHandle", { n: pts.length }),
+        });
+      }
     }
     return result;
   });
@@ -185,9 +206,9 @@ export function SynthLfoCurveEditor(props: SynthLfoCurveEditorProps) {
 
   const updateMidpoint = (segIndex: number, rawY: number, shiftKey: boolean) => {
     const pts = activePoints().slice();
-    if (segIndex < 0 || segIndex + 1 >= pts.length) return;
+    if (pts.length < 2 || segIndex < 0 || segIndex >= pts.length) return;
     const a = pts[segIndex];
-    const b = pts[segIndex + 1];
+    const b = pts[(segIndex + 1) % pts.length];
     const dy = b.y - a.y;
     if (Math.abs(dy) < 1e-4) return;
     const ratio = (rawY - a.y) / dy;
@@ -231,6 +252,9 @@ export function SynthLfoCurveEditor(props: SynthLfoCurveEditorProps) {
       y: shape.y,
       curve: shape.curve,
       points: shape.x.length,
+      // Curve presets (especially bent Sine / Pluck) author `shape.curve`;
+      // switch Path mode back to Curve (`0`) so playback matches the preview.
+      ...(props.shapeType === 1 ? { shapeType: 0 } : {}),
     })).catch(() => {});
   };
 
@@ -295,9 +319,9 @@ export function SynthLfoCurveEditor(props: SynthLfoCurveEditorProps) {
         onMidpointKeyStep={(id, dy) => {
           const idx = Number(id);
           const pts = activePoints().slice();
+          if (pts.length < 2 || idx < 0 || idx >= pts.length) return;
           const a = pts[idx];
-          const b = pts[idx + 1];
-          if (!a || !b) return;
+          const b = pts[(idx + 1) % pts.length];
           const dir = b.y >= a.y ? 1 : -1;
           const nextBend = clamp01(a.bend - dy * dir);
           pts[idx] = { ...a, bend: nextBend };
