@@ -6,7 +6,7 @@
  * and pointer capture; overlays crisp HTML handles so dots and diamonds stay
  * geometrically circular/square at any canvas aspect ratio or UI scale.
  */
-import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, on, onCleanup } from "solid-js";
 import { isSecondaryClick } from "../stores/gesture";
 import { beginPointerDrag } from "../utils/pointerDrag";
 import "../styles/curve-canvas.css";
@@ -74,6 +74,8 @@ export interface CurveCanvasProps {
   interactive?: boolean;
   /** Optional transient readout pill displayed in the corner during active edits. */
   statusText?: string | null;
+  /** Changing this key cancels any active drag (for example on external undo or target switch). */
+  dragResetKey?: string | number;
   onNodeSelect?: (id: string | number) => void;
   onNodeDrag?: (id: string | number, x: number, y: number, modifiers: { shiftKey: boolean }) => void;
   onNodeDragEnd?: (id: string | number, committed: boolean) => void;
@@ -114,6 +116,10 @@ export function CurveCanvas(props: CurveCanvasProps) {
   createEffect(() => {
     if (!interactive()) stopDrag?.();
   });
+
+  createEffect(on(() => props.dragResetKey, () => {
+    stopDrag?.();
+  }, { defer: true }));
 
   const nodeMap = createMemo(() => {
     const map = new Map<string | number, CurveNode>();
@@ -178,6 +184,7 @@ export function CurveCanvas(props: CurveCanvasProps) {
     if (!interactive() || isSecondaryClick(event) || event.button !== 0) return;
     const node = nodeMap().get(id);
     if (!node || node.locked) return;
+    stopDrag?.();
     event.preventDefault();
     event.stopPropagation();
     event.currentTarget.focus({ preventScroll: true });
@@ -218,6 +225,7 @@ export function CurveCanvas(props: CurveCanvasProps) {
     id: string | number,
   ) => {
     if (!interactive() || isSecondaryClick(event) || event.button !== 0) return;
+    stopDrag?.();
     event.preventDefault();
     event.stopPropagation();
     event.currentTarget.focus({ preventScroll: true });

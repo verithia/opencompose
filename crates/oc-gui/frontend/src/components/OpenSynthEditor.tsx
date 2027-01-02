@@ -19,7 +19,7 @@ import { SynthWaveDisplay } from "./synth/SynthWaveDisplay";
 import { SynthEnvelopeEditor, type EnvField, type EnvUpdates } from "./synth/SynthEnvelopeEditor";
 import { SynthLfoCurveEditor } from "./synth/SynthLfoCurveEditor";
 import { SynthParameterButton } from "./synth/SynthParameterButton";
-import { formatLfoArrayParam, resolveLfoPointCount } from "../utils/curveShapes";
+import { formatLfoArrayParam, presetLfoShape, resolveLfoPointCount } from "../utils/curveShapes";
 import { parameterFromPosition, parameterKeyValue, parameterPosition, parameterValue } from "./synth/numericRange";
 import { SYNTH_CATALOG, enumOptions, filterModelHasVariation, paramLabel, paramSpec, specForConcreteKey } from "../data/synthCatalog";
 import { openContextMenu, type ContextMenuItem } from "./ContextMenu";
@@ -837,12 +837,81 @@ export function OpenSynthEditor(props: {
     const hasExplicit = drafts()[key] !== undefined || storedParameter(props.preset, key) !== undefined;
     return resolveLfoPointCount(hasExplicit ? value(key, 3) : undefined, xs, ys);
   };
+  const effectiveLfoShapeType = (index: number): number => {
+    const shapeKey = lfoParamName(index, "shape");
+    if (drafts()[shapeKey] !== undefined || storedParameter(props.preset, shapeKey) !== undefined) {
+      return Math.round(value(shapeKey, 0));
+    }
+    const waveformKey = lfoParamName(index, "waveform");
+    if (storedParameter(props.preset, waveformKey) !== undefined) {
+      const waveform = Math.round(storedValue(props.preset, waveformKey, -1));
+      if (waveform === 6) return 1;
+      if (waveform === 4) return 4;
+    }
+    return 0;
+  };
+  const effectiveLfoDisplay = (index: number) => {
+    const xVals = storedArray(props.preset, lfoParamName(index, "shape.x"));
+    const yVals = storedArray(props.preset, lfoParamName(index, "shape.y"));
+    const curveVals = storedArray(props.preset, lfoParamName(index, "shape.curve"));
+    const shapeType = effectiveLfoShapeType(index);
+    const shapeKey = lfoParamName(index, "shape");
+    const hasExplicitShape =
+      drafts()[shapeKey] !== undefined || storedParameter(props.preset, shapeKey) !== undefined;
+    if (xVals.length === 0 && yVals.length === 0 && !hasExplicitShape) {
+      const waveformKey = lfoParamName(index, "waveform");
+      if (storedParameter(props.preset, waveformKey) !== undefined) {
+        const waveform = Math.round(storedValue(props.preset, waveformKey, -1));
+        const presetId =
+          waveform === 0
+            ? "sine"
+            : waveform === 1
+              ? "triangle"
+              : waveform === 2
+                ? "ramp_up"
+                : waveform === 3
+                  ? "square"
+                  : null;
+        if (presetId) {
+          const fallbackShape = presetLfoShape(presetId);
+          return {
+            shapeType,
+            xVals: fallbackShape.x,
+            yVals: fallbackShape.y,
+            curveVals: fallbackShape.curve,
+            points: fallbackShape.x.length,
+          };
+        }
+      }
+    }
+    return {
+      shapeType,
+      xVals,
+      yVals,
+      curveVals,
+      points: lfoPointCount(index, xVals, yVals),
+    };
+  };
+  const commitLfoShapeType = (index: number, next: number, owner: ParameterRequestOwner) => {
+    const shapeKey = lfoParamName(index, "shape");
+    const waveformKey = lfoParamName(index, "waveform");
+    if (!automationWriteArmed() && storedParameter(props.preset, waveformKey) !== undefined) {
+      if (busy() || !ownsCurrentPreset()) return;
+      void setBatch([
+        [shapeKey, String(next)],
+        [waveformKey, null],
+      ]);
+      return;
+    }
+    void commitDiscrete(shapeKey, next, owner);
+  };
   const commitLfoShape = (
     index: number,
     shape: { x: number[]; y: number[]; curve: number[]; points: number; shapeType?: number },
   ): Promise<string | null> => {
     if (busy() || !ownsCurrentPreset()) return Promise.resolve(null);
     const prefix = index === 1 ? "lfo." : `lfo${index}.`;
+    const shapeKey = lfoParamName(index, "shape");
     const updates: [string, string | null][] = [
       [lfoParamName(index, "shape.x"), formatLfoArrayParam(shape.x)],
       [lfoParamName(index, "shape.y"), formatLfoArrayParam(shape.y)],
@@ -850,7 +919,12 @@ export function OpenSynthEditor(props: {
       [lfoParamName(index, "shape.points"), String(shape.points)],
     ];
     if (shape.shapeType !== undefined) {
-      updates.push([lfoParamName(index, "shape"), String(shape.shapeType)]);
+      updates.push([shapeKey, String(shape.shapeType)]);
+    } else if (storedParameter(props.preset, shapeKey) === undefined) {
+      const implicitShapeType = effectiveLfoShapeType(index);
+      if (implicitShapeType !== 0) {
+        updates.push([shapeKey, String(implicitShapeType)]);
+      }
     }
     // Atomically clear any competing legacy `lfo*.waveform` or `lfo*.curve.*`
     // keys on this lane so saving, reloading, and playback keep the drawn contour.
@@ -2021,10 +2095,14 @@ export function OpenSynthEditor(props: {
   const Select = (control: {
     name: string; label: string; options: string[]; fallback: number; compact?: boolean;
     hint?: () => string;
+    valueOverride?: () => number;
+    onSelectOverride?: (next: number, owner: ParameterRequestOwner) => void;
   }) => {
     let menuOwner: ParameterRequestOwner | null = null;
     const modulation = modulationProps(control.name);
     const hintTooltip = control.hint ? useTooltip(control.hint) : null;
+    const currentValue = () =>
+      control.valueOverride ? control.valueOverride() : Math.round(value(control.name, control.fallback));
     return (
       <Dropdown
         class="synth-select-control"
@@ -2032,15 +2110,20 @@ export function OpenSynthEditor(props: {
         disabled={busy()}
         label={control.label}
         stack={control.compact}
-        value={Math.round(value(control.name, control.fallback))}
+        value={currentValue()}
         options={control.options.map((label, index) => ({ value: index, label: synthOptionLabel(label) }))}
-        triggerAttrs={{ "data-automation-value": String(Math.round(value(control.name, control.fallback))) }}
+        triggerAttrs={{ "data-automation-value": String(currentValue()) }}
         triggerProps={{ ...(hintTooltip ?? {}), ...(modulation?.attrs ?? {}) }}
         onOpen={() => { menuOwner = store.parameterRequestOwner(); }}
         onClose={() => { menuOwner = null; }}
         onSelect={(next) => {
           const owner = menuOwner;
-          if (owner) void commitDiscrete(control.name, next, owner);
+          if (!owner) return;
+          if (control.onSelectOverride) {
+            control.onSelectOverride(next, owner);
+            return;
+          }
+          void commitDiscrete(control.name, next, owner);
         }}
       />
     );
@@ -2884,11 +2967,11 @@ export function OpenSynthEditor(props: {
                   <header><span>LFO 1</span></header>
                   <SynthLfoCurveEditor
                     lfoIndex={1}
-                    shapeType={Math.round(value("lfo.shape", 0))}
-                    xVals={storedArray(props.preset, "lfo.shape.x")}
-                    yVals={storedArray(props.preset, "lfo.shape.y")}
-                    curveVals={storedArray(props.preset, "lfo.shape.curve")}
-                    points={lfoPointCount(1, storedArray(props.preset, "lfo.shape.x"), storedArray(props.preset, "lfo.shape.y"))}
+                    shapeType={effectiveLfoDisplay(1).shapeType}
+                    xVals={effectiveLfoDisplay(1).xVals}
+                    yVals={effectiveLfoDisplay(1).yVals}
+                    curveVals={effectiveLfoDisplay(1).curveVals}
+                    points={effectiveLfoDisplay(1).points}
                     label="LFO 1"
                     disabled={busy()}
                     compact={true}
@@ -2897,7 +2980,15 @@ export function OpenSynthEditor(props: {
                   <div class="synth-param-row">
                     {Range({ name: "lfo.rate", label: paramLabel("lfo.rate") })}
                     {Range({ name: "lfo.phase", label: paramLabel("lfo.phase") })}
-                    <Select name="lfo.shape" label={paramLabel("lfo.shape")} options={LFO_SHAPES} fallback={0} compact={true} />
+                    <Select
+                      name="lfo.shape"
+                      label={paramLabel("lfo.shape")}
+                      options={LFO_SHAPES}
+                      fallback={0}
+                      compact={true}
+                      valueOverride={() => effectiveLfoShapeType(1)}
+                      onSelectOverride={(next, owner) => commitLfoShapeType(1, next, owner)}
+                    />
                     <Select name="lfo.sync_div" label={paramLabel("lfo.sync_div")} options={LFO_DIVISIONS} fallback={22} compact={true} />
                   </div>
                   <div class="synth-param-row">
@@ -3108,15 +3199,11 @@ export function OpenSynthEditor(props: {
                     <header><i>{`LFO ${selected}`}</i></header>
                     <SynthLfoCurveEditor
                       lfoIndex={selected}
-                      shapeType={Math.round(value(lfoParamName(selected, "shape"), 0))}
-                      xVals={storedArray(props.preset, lfoParamName(selected, "shape.x"))}
-                      yVals={storedArray(props.preset, lfoParamName(selected, "shape.y"))}
-                      curveVals={storedArray(props.preset, lfoParamName(selected, "shape.curve"))}
-                      points={lfoPointCount(
-                        selected,
-                        storedArray(props.preset, lfoParamName(selected, "shape.x")),
-                        storedArray(props.preset, lfoParamName(selected, "shape.y")),
-                      )}
+                      shapeType={effectiveLfoDisplay(selected).shapeType}
+                      xVals={effectiveLfoDisplay(selected).xVals}
+                      yVals={effectiveLfoDisplay(selected).yVals}
+                      curveVals={effectiveLfoDisplay(selected).curveVals}
+                      points={effectiveLfoDisplay(selected).points}
                       label={`LFO ${selected}`}
                       disabled={busy()}
                       onCommitShape={(shape) => commitLfoShape(selected, shape)}
@@ -3130,7 +3217,15 @@ export function OpenSynthEditor(props: {
                       <Show when={selected === 1}>
                         {Range({ name: "lfo.pitch", label: paramLabel("lfo.pitch") })}
                       </Show>
-                      <Select name={lfoParamName(selected, "shape")} label={paramLabel(lfoParamName(selected, "shape"))} options={LFO_SHAPES} fallback={0} compact={true} />
+                      <Select
+                        name={lfoParamName(selected, "shape")}
+                        label={paramLabel(lfoParamName(selected, "shape"))}
+                        options={LFO_SHAPES}
+                        fallback={0}
+                        compact={true}
+                        valueOverride={() => effectiveLfoShapeType(selected)}
+                        onSelectOverride={(next, owner) => commitLfoShapeType(selected, next, owner)}
+                      />
                       <Select name={lfoParamName(selected, "sync_div")} label={paramLabel(lfoParamName(selected, "sync_div"))} options={LFO_DIVISIONS} fallback={22} compact={true} />
                     </div>
                     <div class="synth-toggle-row">

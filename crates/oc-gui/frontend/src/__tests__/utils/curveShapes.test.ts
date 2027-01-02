@@ -165,5 +165,34 @@ describe("curveShapes shared math", () => {
         }
       }
     }
+
+    // Unsorted breakpoints sort by phase before Curve/Path evaluation, matching Rust.
+    expect(evaluateLfoCurve([0.5, 0, 1], [1, 0, 0], [0.5, 0.5, 0.5], 3, 0.25)).toBeCloseTo(0.5, 6);
+    expect(evaluateLfoPath([0.75, 0, 0.5, 0.25], [0.8, 0, 0.2, 1], 4, 0.125)).toBeCloseTo(pathMid, 6);
+
+    // Degenerate 1-point input never produces a trailing bare "L" command in SVG paths.
+    const single = [{ x: 0.5, y: 0.5, bend: 0.5 }];
+    expect(buildBreakpointSvgPaths(single).line).not.toMatch(/\bL\s*$/);
+    expect(buildPathSvgPaths(single).line).not.toMatch(/\bL\s*$/);
+
+    // Multi-cycle shapes on a 4q clip keep every rational denominator <= 128.
+    for (const preset of ["ramp_up", "ramp_down", "pluck", "square", "pulse"] as const) {
+      for (const cycles of [1, 3, 5, 16]) {
+        const pts = generateAutomationShape({
+          preset,
+          cycles,
+          lengthQuarters: 4,
+          min: 0,
+          max: 1,
+          encode,
+        });
+        for (const pt of pts) {
+          const match = /\/(\d+)q$/.exec(pt.position);
+          if (match) {
+            expect(Number(match[1])).toBeLessThanOrEqual(128);
+          }
+        }
+      }
+    }
   });
 });

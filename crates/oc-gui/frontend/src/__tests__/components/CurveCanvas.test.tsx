@@ -222,4 +222,63 @@ describe("CurveCanvas", () => {
     expect(onCommit.mock.calls[1][0].release).toBeGreaterThan(18);
     expect(onCommit.mock.calls[1][0].release).toBeLessThanOrEqual(20);
   });
+
+  it("cancels active drags on dragResetKey changes, preserves Shift on superseding drag, and skips no-op envelope commits", () => {
+    const onNodeDrag = vi.fn();
+    const onNodeDragEnd = vi.fn();
+    const [resetKey, setResetKey] = createSignal("v1");
+    const { container } = render(() => (
+      <CurveCanvas
+        ariaLabel="Reset key test"
+        path="M0,46 L50,6 L100,46"
+        dragResetKey={resetKey()}
+        nodes={[
+          { id: 0, x: 0.25, y: 0.5, ariaLabel: "Node A" },
+          { id: 1, x: 0.75, y: 0.5, ariaLabel: "Node B" },
+        ]}
+        onNodeDrag={onNodeDrag}
+        onNodeDragEnd={onNodeDragEnd}
+      />
+    ));
+    const host = container.querySelector(".curve-canvas") as HTMLDivElement;
+    vi.spyOn(host, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 200, 100));
+    const nodeA = screen.getByRole("button", { name: "Node A" });
+    const nodeB = screen.getByRole("button", { name: "Node B" });
+
+    // Superseding an active drag cancels Node A and keeps Shift tracking on Node B.
+    synthPointer(nodeA, "pointerdown", 1, 50, { clientX: 50 });
+    synthPointer(window, "pointermove", 1, 40, { clientX: 60 });
+    synthPointer(nodeB, "pointerdown", 2, 50, { clientX: 150 });
+    expect(onNodeDragEnd).toHaveBeenCalledWith(0, false);
+    fireEvent.keyDown(window, { key: "Shift", shiftKey: true });
+    synthPointer(window, "pointermove", 2, 30, { clientX: 170 });
+    expect(onNodeDrag.mock.calls.at(-1)?.[3]).toEqual({ shiftKey: true });
+
+    // External dragResetKey update cancels Node B cleanly.
+    setResetKey("v2");
+    expect(onNodeDragEnd).toHaveBeenLastCalledWith(1, false);
+
+    // SynthEnvelopeEditor skips no-op keyboard commits at stage maxima and fits Release at 99% x.
+    const onCommit = vi.fn();
+    const envView = render(() => (
+      <SynthEnvelopeEditor
+        label="Amp"
+        attack={10}
+        decay={32}
+        sustain={1}
+        release={20}
+        curve={0}
+        attackMax={10}
+        decayMax={32}
+        releaseMax={20}
+        onDraft={() => {}}
+        onClearDraft={() => {}}
+        onCommit={onCommit}
+      />
+    ));
+    const envNodes = envView.container.querySelectorAll<HTMLButtonElement>(".curve-canvas-node");
+    expect(Number.parseFloat(envNodes[2].style.left)).toBeCloseTo(99, 1);
+    fireEvent.keyDown(envNodes[2], { key: "ArrowRight" });
+    expect(onCommit).not.toHaveBeenCalled();
+  });
 });

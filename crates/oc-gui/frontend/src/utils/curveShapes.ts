@@ -112,6 +112,28 @@ export function midRatioToCurvature(midRatio: number): number {
   return clamp(k, min, max);
 }
 
+function sortedLfoPoints(
+  xs: readonly number[],
+  ys: readonly number[],
+  curves: readonly number[],
+  points: number,
+): { xs: readonly number[]; ys: readonly number[]; curves: readonly number[] } {
+  let sorted = true;
+  for (let i = 1; i < points; i += 1) {
+    if (xs[i] < xs[i - 1]) {
+      sorted = false;
+      break;
+    }
+  }
+  if (sorted) return { xs, ys, curves };
+  const order = Array.from({ length: points }, (_, i) => i).sort((a, b) => xs[a] - xs[b]);
+  return {
+    xs: order.map((i) => xs[i]),
+    ys: order.map((i) => ys[i]),
+    curves: order.map((i) => curves[i] ?? 0.5),
+  };
+}
+
 /** Sample a drawn OpenSynth LFO curve at `phase ∈ [0, 1)`, matching the engine. */
 export function evaluateLfoCurve(
   xs: readonly number[],
@@ -121,9 +143,13 @@ export function evaluateLfoCurve(
   phase: number,
 ): number {
   const points = Math.max(2, Math.min(count, xs.length, ys.length));
+  const ordered = sortedLfoPoints(xs, ys, curves, points);
+  const sxs = ordered.xs;
+  const sys = ordered.ys;
+  const scurves = ordered.curves;
   const wrapped = ((phase % 1) + 1) % 1;
-  const first = xs[0];
-  const last = xs[points - 1];
+  const first = sxs[0];
+  const last = sxs[points - 1];
   let low: number;
   let high: number;
   let u: number;
@@ -138,15 +164,15 @@ export function evaluateLfoCurve(
     high = points - 1;
     while (high - low > 1) {
       const mid = (low + high) >> 1;
-      if (xs[mid] <= wrapped) low = mid;
+      if (sxs[mid] <= wrapped) low = mid;
       else high = mid;
     }
-    const span = xs[high] - xs[low];
-    u = span <= 0 ? 0 : clamp((wrapped - xs[low]) / span, 0, 1);
+    const span = sxs[high] - sxs[low];
+    u = span <= 0 ? 0 : clamp((wrapped - sxs[low]) / span, 0, 1);
   }
-  const bend = clamp(curves[low] ?? 0.5, 0, 1);
+  const bend = clamp(scurves[low] ?? 0.5, 0, 1);
   const shaped = evaluateBentSegment(u, bend);
-  return clamp(ys[low] + (ys[high] - ys[low]) * shaped, 0, 1);
+  return clamp(sys[low] + (sys[high] - sys[low]) * shaped, 0, 1);
 }
 
 /**
@@ -177,9 +203,12 @@ export function evaluateLfoPath(
   phase: number,
 ): number {
   const points = Math.max(2, Math.min(count, xs.length, ys.length));
+  const ordered = sortedLfoPoints(xs, ys, [], points);
+  const sxs = ordered.xs;
+  const sys = ordered.ys;
   const wrapped = ((phase % 1) + 1) % 1;
-  const first = xs[0];
-  const last = xs[points - 1];
+  const first = sxs[0];
+  const last = sxs[points - 1];
   let low: number;
   let high: number;
   let u: number;
@@ -194,19 +223,19 @@ export function evaluateLfoPath(
     high = points - 1;
     while (high - low > 1) {
       const mid = (low + high) >> 1;
-      if (xs[mid] <= wrapped) low = mid;
+      if (sxs[mid] <= wrapped) low = mid;
       else high = mid;
     }
-    const span = xs[high] - xs[low];
-    u = span <= 0 ? 0 : clamp((wrapped - xs[low]) / span, 0, 1);
+    const span = sxs[high] - sxs[low];
+    u = span <= 0 ? 0 : clamp((wrapped - sxs[low]) / span, 0, 1);
   }
   if (points < 4) {
-    return clamp(ys[low] + (ys[high] - ys[low]) * u, 0, 1);
+    return clamp(sys[low] + (sys[high] - sys[low]) * u, 0, 1);
   }
-  const previous = ys[(low + points - 1) % points];
-  const firstY = ys[low];
-  const secondY = ys[high];
-  const next = ys[(high + 1) % points];
+  const previous = sys[(low + points - 1) % points];
+  const firstY = sys[low];
+  const secondY = sys[high];
+  const next = sys[(high + 1) % points];
   const u2 = u * u;
   const u3 = u2 * u;
   const value = 0.5 * (
@@ -316,10 +345,14 @@ export function buildBreakpointSvgPaths(
     }
   }
 
-  const line = coords.length ? `M${coords[0]} L${coords.slice(1).join(" L")}` : "";
+  const line = coords.length > 1
+    ? `M${coords[0]} L${coords.slice(1).join(" L")}`
+    : coords.length === 1
+      ? `M${coords[0]}`
+      : "";
   const firstX = coords[0]?.split(",")[0] ?? "0";
   const lastX = coords[coords.length - 1]?.split(",")[0] ?? String(viewWidth);
-  const fill = line ? `${line} L${lastX},${bottom.toFixed(2)} L${firstX},${bottom.toFixed(2)} Z` : "";
+  const fill = coords.length > 1 ? `${line} L${lastX},${bottom.toFixed(2)} L${firstX},${bottom.toFixed(2)} Z` : "";
   return { line, fill };
 }
 
@@ -404,10 +437,14 @@ export function buildPathSvgPaths(
     }
   }
 
-  const line = coords.length ? `M${coords[0]} L${coords.slice(1).join(" L")}` : "";
+  const line = coords.length > 1
+    ? `M${coords[0]} L${coords.slice(1).join(" L")}`
+    : coords.length === 1
+      ? `M${coords[0]}`
+      : "";
   const firstX = coords[0]?.split(",")[0] ?? "0";
   const lastX = coords[coords.length - 1]?.split(",")[0] ?? String(viewWidth);
-  const fill = line ? `${line} L${lastX},${bottom.toFixed(2)} L${firstX},${bottom.toFixed(2)} Z` : "";
+  const fill = coords.length > 1 ? `${line} L${lastX},${bottom.toFixed(2)} L${firstX},${bottom.toFixed(2)} Z` : "";
   return { line, fill };
 }
 
@@ -490,12 +527,15 @@ export function generateAutomationShape(
   options: AutomationShapeOptions,
 ): ClipAutomationReplacePoint[] {
   const cycles = Math.max(1, Math.min(MAX_AUTOMATION_SHAPE_CYCLES, Math.round(options.cycles)));
-  // 192 ticks/quarter is divisible by both binary (64) and triplet (3) grids,
-  // and flooring guarantees the last anchor never exceeds `lengthQuarters`.
-  const ticksPerQuarter = 192;
   const safeLength = Number.isFinite(options.lengthQuarters) && options.lengthQuarters > 0
     ? options.lengthQuarters
     : 0.25;
+  // Keep generated fractions within `.ocp`'s denominator budget (<= 128) while
+  // never exceeding `safeLength`, falling back to a smaller power-of-2 grid
+  // only for ultra-short clips below 1/128q.
+  const ticksPerQuarter = safeLength < 1 / 128
+    ? 2 ** Math.ceil(Math.log2(1 / safeLength))
+    : 96;
   const lengthTicks = Math.max(1, Math.floor(safeLength * ticksPerQuarter + 1e-9));
   const low = options.invert ? options.max : options.min;
   const high = options.invert ? options.min : options.max;
@@ -571,9 +611,16 @@ export function generateAutomationShape(
         return points;
       }
       // Automation clips require strictly increasing timestamps, so repeated
-      // saw/pluck cycles place a brief stair-held peak 1/32 of a cycle before
-      // the next cycle reset.
-      const subSteps = 32;
+      // saw/pluck cycles place a brief stair-held peak just before the next
+      // cycle reset while keeping reduced denominators within the 128 limit.
+      let subSteps = 2;
+      for (const candidate of [32, 16, 8, 4, 2]) {
+        const candidateDen = ticksPerQuarter * cycles * candidate;
+        if (candidateDen / gcd(lengthTicks, candidateDen) <= 128) {
+          subSteps = candidate;
+          break;
+        }
+      }
       const den = ticksPerQuarter * cycles * subSteps;
       for (let c = 0; c < cycles; c += 1) {
         push(lengthTicks * (subSteps * c), den, start, segmentShape);

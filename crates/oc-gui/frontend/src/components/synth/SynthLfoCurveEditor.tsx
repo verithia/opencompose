@@ -102,6 +102,10 @@ export function SynthLfoCurveEditor(props: SynthLfoCurveEditorProps) {
   createEffect(on(storedSignature, () => {
     setLiveDraft(null);
     setStatus(null);
+    setSelectedIndex((current) => (current !== null && current >= storedPoints().length ? null : current));
+  }, { defer: true }));
+  createEffect(on(() => props.lfoIndex, () => {
+    setSelectedIndex(null);
   }, { defer: true }));
 
   const activePoints = () => draft() ?? storedPoints();
@@ -282,6 +286,7 @@ export function SynthLfoCurveEditor(props: SynthLfoCurveEditorProps) {
         selectedNodeId={selectedIndex()}
         disabled={props.disabled}
         interactive={canDragHandles()}
+        dragResetKey={storedSignature()}
         statusText={status()}
         onNodeSelect={(id) => setSelectedIndex(Number(id))}
         onNodeDrag={(id, x, y, mod) => updateNode(Number(id), x, y, mod.shiftKey)}

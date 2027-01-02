@@ -241,7 +241,7 @@ export function ClipAutomationEditor(props: Props) {
   }));
   const sourceIdentity = createMemo(() => {
     const { generation, path, revision, target, timingPlacement } = context();
-    return JSON.stringify([generation, path, revision, target.placement_id, target.clip_id, timingPlacement]);
+    return JSON.stringify([generation, path, revision, target.scope, target.placement_id, target.clip_id, timingPlacement]);
   });
   createEffect(on(sourceIdentity, () => {
     setEdit(undefined);
@@ -536,16 +536,34 @@ export function ClipAutomationEditor(props: Props) {
     return !!sample && !!chartScalar(sample) && !("Bool" in sample);
   });
 
+  function shapeDefaultRange(sample: AuthoredAutomationValue | undefined): LaneDomain {
+    const limits = sample ? bounds(sample) : undefined;
+    let min = Infinity;
+    let max = -Infinity;
+    for (const point of anchors()) {
+      const n = chartScalar(point.value)?.value;
+      if (n !== undefined && Number.isFinite(n)) {
+        min = Math.min(min, n);
+        max = Math.max(max, n);
+      }
+    }
+    const anchorMin = Number.isFinite(min) ? min : 0;
+    const anchorMax = Number.isFinite(max) ? max : 1;
+    const low = limits && Number.isFinite(limits.min)
+      ? clampToBounds(Math.min(anchorMin, limits.min), limits)
+      : anchorMin;
+    const high = limits && Number.isFinite(limits.max)
+      ? clampToBounds(Math.max(anchorMax, limits.max), limits)
+      : anchorMax;
+    return low <= high ? { min: low, max: high } : { min: high, max: low };
+  }
+
   function toggleShapeBar() {
     if (shapeOpen()) {
       setShapeOpen(false);
       return;
     }
-    const sample = shapeSampleValue();
-    const range = domain();
-    const limits = sample ? bounds(sample) : undefined;
-    const low = limits && Number.isFinite(limits.min) ? clampToBounds(range.min, limits) : range.min;
-    const high = limits && Number.isFinite(limits.max) ? clampToBounds(range.max, limits) : range.max;
+    const { min: low, max: high } = shapeDefaultRange(shapeSampleValue());
     batch(() => {
       setShapeMin(compact(low));
       setShapeMax(compact(high));
@@ -562,7 +580,7 @@ export function ClipAutomationEditor(props: Props) {
     const cycles = Math.max(1, Math.min(MAX_AUTOMATION_SHAPE_CYCLES, Math.round(Number(shapeCycles()) || 1)));
     const parsedMin = shapeMin().trim() === "" ? NaN : Number(shapeMin());
     const parsedMax = shapeMax().trim() === "" ? NaN : Number(shapeMax());
-    const fallback = domain();
+    const fallback = shapeDefaultRange(sample);
     const limits = bounds(sample);
     const min = clampToBounds(Number.isFinite(parsedMin) ? parsedMin : fallback.min, limits);
     const max = clampToBounds(Number.isFinite(parsedMax) ? parsedMax : fallback.max, limits);
@@ -990,13 +1008,13 @@ export function ClipAutomationEditor(props: Props) {
               onInput={e => setShapeCycles(e.currentTarget.value)} />
           </label>
           <label>
-            <span>{t("clipEditor.automationShapeMin")}</span>
+            <span>{t("clipEditor.automationShapeMin")}{axisUnit() ? ` (${axisUnit()})` : ""}</span>
             <input type="number" step="any"
               value={shapeMin()} disabled={blocked() || !!edit()}
               onInput={e => setShapeMin(e.currentTarget.value)} />
           </label>
           <label>
-            <span>{t("clipEditor.automationShapeMax")}</span>
+            <span>{t("clipEditor.automationShapeMax")}{axisUnit() ? ` (${axisUnit()})` : ""}</span>
             <input type="number" step="any"
               value={shapeMax()} disabled={blocked() || !!edit()}
               onInput={e => setShapeMax(e.currentTarget.value)} />

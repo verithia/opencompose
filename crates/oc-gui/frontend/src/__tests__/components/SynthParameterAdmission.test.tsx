@@ -876,4 +876,49 @@ describe("authored OpenSynth parameter edits", () => {
     expect(batch2).toContainEqual(["lfo2.waveform", null]);
     expect(batch2).toContainEqual(["lfo2.shape.points", "2"]);
   });
+
+  it("renders legacy lfo.waveform Smooth as Path mode, preserves shape=1 on node edit, and clears waveform on shape select", async () => {
+    authoredSnapshot = makeAuthoredPreset([
+      ["lfo.waveform", { String: "Smooth" }],
+      ["lfo.shape.x", { Array: [0, 0.25, 0.5, 0.75] }],
+      ["lfo.shape.y", { Array: [0, 1, 0.2, 0.8] }],
+      ["lfo2.waveform", { Number: 3 }],
+    ]);
+    await store.initProject();
+    mountAuthored();
+
+    fireEvent.click(screen.getByRole("button", { name: "AMP" }));
+    // Smooth implies Path mode (shapeType=1), hiding midpoint bend diamonds and showing Path in dropdown.
+    expect(document.querySelectorAll(".synth-lfo-curve-editor .curve-canvas-midpoint")).toHaveLength(0);
+    expect(document.querySelector('[data-param="lfo.shape"] .oc-dropdown-trigger')?.textContent)
+      .toContain("Path");
+
+    // Nudging a node keeps Path mode (`lfo.shape: "1"`) while clearing legacy `lfo.waveform`.
+    const ampNodes = document.querySelectorAll<HTMLButtonElement>(".synth-lfo-curve-editor .curve-canvas-node");
+    fireEvent.keyDown(ampNodes[1], { key: "ArrowDown" });
+    await vi.waitFor(() => expect(calls("clip_edit_preset")).toHaveLength(1));
+    const batch1 = (calls("clip_edit_preset")[0][1] as { request: { action: { params: [string, string | null][] } } })
+      .request.action.params;
+    expect(batch1).toContainEqual(["lfo.shape", "1"]);
+    expect(batch1).toContainEqual(["lfo.waveform", null]);
+
+    // LFO 2 with legacy Square waveform (3) and no shape arrays displays 4 Square nodes,
+    // and switching its shape dropdown clears `lfo2.waveform`.
+    fireEvent.click(screen.getByRole("button", { name: "MOD" }));
+    fireEvent.click(screen.getByRole("button", { name: "LFOS" }));
+    const picker = document.querySelector<HTMLButtonElement>(".synth-lfo-picker .oc-dropdown-trigger")!;
+    fireEvent.click(picker);
+    fireEvent.click(await screen.findByRole("option", { name: "LFO 2" }));
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll(".synth-lfo-curve-editor .curve-canvas-node")).toHaveLength(4);
+    });
+    const shapePicker = document.querySelector<HTMLButtonElement>('[data-param="lfo2.shape"] .oc-dropdown-trigger')!;
+    fireEvent.click(shapePicker);
+    fireEvent.click(await screen.findByRole("option", { name: "Chaos A" }));
+    await vi.waitFor(() => expect(calls("clip_edit_preset")).toHaveLength(2));
+    const batch2 = (calls("clip_edit_preset")[1][1] as { request: { action: { params: [string, string | null][] } } })
+      .request.action.params;
+    expect(batch2).toContainEqual(["lfo2.shape", "2"]);
+    expect(batch2).toContainEqual(["lfo2.waveform", null]);
+  });
 });
