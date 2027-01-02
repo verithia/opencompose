@@ -3,12 +3,13 @@ import type { UnitId } from "../data/units.gen";
 import { For, Show, createMemo, createSignal } from "solid-js";
 import type { ParamValue, PresetDef } from "../types/project";
 import { Dropdown } from "./Dropdown";
+import { useTooltip } from "./Tooltip";
 import { SYNTH_CATALOG } from "../data/synthCatalog";
 import type { SynthControl } from "../data/synthCatalog.gen";
 import { synthOptionLabel } from "../utils/synthOptionLabel";
 import { i18n, type I18nKey } from "../stores/i18n";
 
-type FxKind = string;
+export type FxKind = string;
 
 interface ParamSpec {
   key: string;
@@ -23,7 +24,12 @@ interface ParamSpec {
   choices?: { value: number; label: string }[];
 }
 
-interface FxModule {
+interface FileParamSpec {
+  key: string;
+  label: string;
+}
+
+export interface FxModule {
   /** Project parameter index (1-based, matching `fx.N.*`). */
   index: number;
   kind: FxKind;
@@ -36,7 +42,7 @@ interface FxModule {
 // catalog; the extra nine modules are rack-ready but have no editor controls.
 const FX_TYPES = SYNTH_CATALOG.fxTypes.map((entry) => ({ id: entry.id, label: entry.label }));
 
-const effectLabel = (kind: FxKind) =>
+export const effectLabel = (kind: FxKind) =>
   synthOptionLabel(FX_TYPES.find(entry => entry.id === kind)?.label ?? kind);
 
 function catalogSpecs(kind: FxKind): ParamSpec[] {
@@ -56,6 +62,17 @@ function catalogSpecs(kind: FxKind): ParamSpec[] {
       choices: param.options.length > 0
         ? param.options.map((option) => ({ value: option.id, label: synthOptionLabel(option.label) }))
         : undefined,
+    }));
+}
+
+function fileSpecs(kind: FxKind): FileParamSpec[] {
+  const entry = SYNTH_CATALOG.fxTypes.find((fx) => fx.id === kind);
+  if (!entry) return [];
+  return entry.params
+    .filter((param) => param.kind === "string")
+    .map((param) => ({
+      key: param.key,
+      label: i18n.t(param.label as I18nKey),
     }));
 }
 
@@ -113,7 +130,7 @@ function defaultFields(kind: FxKind): [string, string][] {
   return catalogSpecs(kind).map((spec): [string, string] => [spec.key, String(spec.fallback)]);
 }
 
-function readModules(preset: PresetDef): FxModule[] {
+export function readModules(preset: PresetDef): FxModule[] {
   const indexes = new Set<number>();
   for (const [key] of preset.params) {
     const match = /^fx\.(\d+)\./.exec(key);
@@ -176,9 +193,17 @@ function displayParam(spec: ParamSpec, value: number): string {
   return choice?.label ?? displayValue(spec, value);
 }
 
+function sliderFillPercent(spec: ParamSpec, current: number): string {
+  const span = spec.max - spec.min;
+  if (!(span > 0)) return "0%";
+  const ratio = Math.max(0, Math.min(1, (current - spec.min) / span));
+  return `${Math.round(ratio * 1000) / 10}%`;
+}
+
 export function SynthFxEditor(props: {
   preset: PresetDef;
   setParams: (params: [string, string | null][], replaceSynth?: boolean) => Promise<string | null>;
+  onError?: (message: string, key?: I18nKey) => void;
 }) {
   const [newType, setNewType] = createSignal<FxKind>("drive");
   const [drafts, setDrafts] = createSignal<Record<string, number>>({});
@@ -192,6 +217,10 @@ export function SynthFxEditor(props: {
   });
   const value = (key: string, spec: ParamSpec) =>
     drafts()[key] ?? numberFromParam(rawValues().get(key), spec.fallback, spec.unit);
+  const stringValue = (key: string): string | null => {
+    const raw = rawValues().get(key);
+    return raw && "String" in raw && raw.String.trim() ? raw.String : null;
+  };
   const commitRack = async (next: FxModule[]) => {
     await props.setParams(rackParams(modules(), next));
     setDrafts({});
@@ -206,6 +235,24 @@ export function SynthFxEditor(props: {
       delete copy[`fx.${module.index}.${key}`];
       return copy;
     });
+  };
+  const browseFile = async (module: FxModule, field: string) => {
+    try {
+      const { open } = await import("@tauri-apps/plugin-dialog");
+      const path = await open({
+        multiple: false,
+        filters: [{ name: i18n.t("synth.ui.audioFiles"), extensions: ["wav", "flac", "aiff", "aif"] }],
+      });
+      if (!path || Array.isArray(path)) return;
+      const error = await props.setParams([[`fx.${module.index}.${field}`, JSON.stringify(path)]]);
+      if (error) props.onError?.(error, "synth.ui.irFailure");
+    } catch (error) {
+      props.onError?.(String(error), "synth.ui.irFailure");
+    }
+  };
+  const clearFile = async (module: FxModule, field: string) => {
+    const error = await props.setParams([[`fx.${module.index}.${field}`, null]]);
+    if (error) props.onError?.(error, "synth.ui.irFailure");
   };
   const setDraft = (key: string, next: number) =>
     setDrafts((current) => ({ ...current, [key]: next }));
@@ -296,8 +343,43 @@ export function SynthFxEditor(props: {
                     >×</button>
                   </div>
                 </header>
-                <Show when={catalogSpecs(module.kind).length === 0}>
+                <Show when={catalogSpecs(module.kind).length === 0 && fileSpecs(module.kind).length === 0}>
                   <p class="synth-fx-note">{i18n.t("synth.ui.fxNoControls")}</p>
+                </Show>
+                <Show when={fileSpecs(module.kind).length > 0}>
+                  <div class="synth-fx-files">
+                    <For each={fileSpecs(module.kind)}>
+                      {(spec) => {
+                        const fullKey = `fx.${module.index}.${spec.key}`;
+                        const currentPath = () => stringValue(fullKey);
+                        const tip = useTooltip(() => currentPath() ?? i18n.t("synth.ui.builtinIr"));
+                        return (
+                          <div class="synth-fx-file-row" data-param={fullKey}>
+                            <span class="synth-fx-file-label">{spec.label}</span>
+                            <button
+                              type="button"
+                              class="synth-fx-file-browse"
+                              aria-label={i18n.t("synth.ui.fxParam", { effect: effectLabel(module.kind), param: spec.label })}
+                              onClick={() => void browseFile(module, spec.key)}
+                            >
+                              {i18n.t("synth.ui.loadIr")}
+                            </button>
+                            <span class="synth-fx-file-name" classList={{ empty: !currentPath() }} {...tip}>
+                              {currentPath()?.split(/[\\/]/).pop() ?? i18n.t("synth.ui.builtinIr")}
+                            </span>
+                            <Show when={currentPath()}>
+                              <button
+                                type="button"
+                                class="synth-fx-file-clear"
+                                aria-label={i18n.t("synth.ui.clearIr")}
+                                onClick={() => void clearFile(module, spec.key)}
+                              >×</button>
+                            </Show>
+                          </div>
+                        );
+                      }}
+                    </For>
+                  </div>
                 </Show>
                 <div class="synth-fx-params">
                   <For each={catalogSpecs(module.kind)}>
@@ -305,51 +387,59 @@ export function SynthFxEditor(props: {
                       const key = `${module.index}.${spec.key}`;
                       const current = () => value(`fx.${key}`, spec);
                       return (
-                        <div class="synth-fx-param" data-param={`fx.${key}`}>
-                          <span>
-                            <em>{spec.label}</em>
-                            <output>
-                              {spec.control === "toggle"
-                                ? (current() >= 0.5 ? i18n.t("synth.ui.fxEnabled") : i18n.t("synth.ui.off"))
-                                : displayParam(spec, current())}
-                            </output>
-                          </span>
+                        <div
+                          class="synth-fx-param"
+                          classList={{ "is-select": !!spec.choices, "is-toggle": spec.control === "toggle" }}
+                          data-param={`fx.${key}`}
+                        >
                           <Show
-                            when={spec.choices}
+                            when={spec.control === "toggle"}
                             fallback={
-                              <Show
-                                when={spec.control === "toggle"}
-                                fallback={
-                                  <input
-                                    type="range"
-                                    aria-label={i18n.t("synth.ui.fxParam", { effect: effectLabel(module.kind), param: spec.label })}
-                                    min={spec.min}
-                                    max={spec.max}
-                                    step={spec.step}
-                                    value={current()}
-                                    onInput={(event) => setDraft(`fx.${key}`, Number(event.currentTarget.value))}
-                                    onChange={(event) => void setParam(module, spec.key, Number(event.currentTarget.value))}
-                                    onDblClick={() => void setParam(module, spec.key, spec.fallback)}
+                              <>
+                                <span>
+                                  <em>{spec.label}</em>
+                                  <Show when={!spec.choices}>
+                                    <output>{displayParam(spec, current())}</output>
+                                  </Show>
+                                </span>
+                                <Show
+                                  when={spec.choices}
+                                  fallback={
+                                    <input
+                                      type="range"
+                                      aria-label={i18n.t("synth.ui.fxParam", { effect: effectLabel(module.kind), param: spec.label })}
+                                      min={spec.min}
+                                      max={spec.max}
+                                      step={spec.step}
+                                      value={current()}
+                                      style={{ "--slider-fill": sliderFillPercent(spec, current()) }}
+                                      onInput={(event) => setDraft(`fx.${key}`, Number(event.currentTarget.value))}
+                                      onChange={(event) => void setParam(module, spec.key, Number(event.currentTarget.value))}
+                                      onDblClick={() => void setParam(module, spec.key, spec.fallback)}
+                                    />
+                                  }
+                                >
+                                  <Dropdown
+                                    label={i18n.t("synth.ui.fxParam", { effect: effectLabel(module.kind), param: spec.label })}
+                                    hideLabel
+                                    class="synth-fx-select"
+                                    value={Math.round(current())}
+                                    options={(spec.choices ?? []).map((choice) => ({ value: choice.value, label: choice.label }))}
+                                    onSelect={(next) => void setParam(module, spec.key, next)}
                                   />
-                                }
-                              >
-                                <input
-                                  type="checkbox"
-                                  aria-label={i18n.t("synth.ui.fxParam", { effect: effectLabel(module.kind), param: spec.label })}
-                                  checked={current() >= 0.5}
-                                  onChange={(event) => void setParam(module, spec.key, event.currentTarget.checked ? 1 : 0)}
-                                />
-                              </Show>
+                                </Show>
+                              </>
                             }
                           >
-                            <Dropdown
-                              label={i18n.t("synth.ui.fxParam", { effect: effectLabel(module.kind), param: spec.label })}
-                              hideLabel
-                              class="synth-fx-select"
-                              value={Math.round(current())}
-                              options={(spec.choices ?? []).map((choice) => ({ value: choice.value, label: choice.label }))}
-                              onSelect={(next) => void setParam(module, spec.key, next)}
-                            />
+                            <label class="synth-fx-toggle">
+                              <input
+                                type="checkbox"
+                                aria-label={i18n.t("synth.ui.fxParam", { effect: effectLabel(module.kind), param: spec.label })}
+                                checked={current() >= 0.5}
+                                onChange={(event) => void setParam(module, spec.key, event.currentTarget.checked ? 1 : 0)}
+                              />
+                              <span>{spec.label}</span>
+                            </label>
                           </Show>
                         </div>
                       );

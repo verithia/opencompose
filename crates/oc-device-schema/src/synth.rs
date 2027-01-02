@@ -8773,6 +8773,14 @@ pub fn fx_param_supports_type(param_id: usize, fx_type_index: usize) -> bool {
     }
 }
 
+/// True when the voice filter model at `model_id` uses the `filter.variation`
+/// control (damped comb damping, nonlinear SVF saturation, resonant all-pass
+/// stage spread, or resonant passband compensation on SVF, Moog and ladder
+/// models). Single source of truth shared by the DSP engine and GUI editor.
+pub fn filter_model_has_variation(model_id: usize) -> bool {
+    matches!(model_id, 0..=11 | 20..=28)
+}
+
 /// True for unmapped raw foreign FX parameter keys preserved by preset import.
 pub fn is_raw_imported_fx_field(field: &str) -> bool {
     field.strip_prefix("kParam").is_some_and(|rest| {
@@ -8999,7 +9007,34 @@ export const SYNTH_CATALOG: SynthCatalog = "#;
 pub fn render_typescript() -> String {
     let json = serde_json::to_string_pretty(&SYNTH_CATALOG)
         .expect("the synth catalog is static serializable data");
-    format!("{TS_HEADER}{json};\n")
+    let fx_mod_params: std::collections::BTreeMap<&str, Vec<usize>> = SYNTH_CATALOG
+        .fx_types
+        .iter()
+        .map(|fx| {
+            let ids = SYNTH_CATALOG
+                .fx_param_kinds
+                .options
+                .iter()
+                .filter(|opt| fx_param_supports_type(opt.id, fx.index))
+                .map(|opt| opt.id)
+                .collect();
+            (fx.id, ids)
+        })
+        .collect();
+    let fx_mod_json = serde_json::to_string_pretty(&fx_mod_params)
+        .expect("FX modulation support map is static serializable data");
+    let variation_models: Vec<usize> = SYNTH_CATALOG
+        .filter_models
+        .options
+        .iter()
+        .filter(|opt| filter_model_has_variation(opt.id))
+        .map(|opt| opt.id)
+        .collect();
+    let variation_json = serde_json::to_string(&variation_models)
+        .expect("filter variation model list is static serializable data");
+    format!(
+        "{TS_HEADER}{json};\n\nexport const FX_MOD_PARAMS_BY_TYPE: Readonly<Record<string, readonly number[]>> = {fx_mod_json};\n\nexport const FILTER_MODELS_WITH_VARIATION: readonly number[] = {variation_json};\n"
+    )
 }
 
 #[cfg(test)]
@@ -9557,6 +9592,14 @@ mod tests {
         assert!(!fx_param_supports_type(3, 4)); // Gain1 not on Reverb
         assert!(fx_param_supports_type(44, 4)); // ReverbLow on Reverb
         assert!(!fx_param_supports_type(44, 2)); // ReverbLow not on EQ3
+        assert!(filter_model_has_variation(0)); // SVF
+        assert!(filter_model_has_variation(20)); // Damped Comb +
+        assert!(filter_model_has_variation(27)); // Scream
+        assert!(!filter_model_has_variation(12)); // Phaser 4-stage +
+        assert!(!filter_model_has_variation(18)); // Comb +
+        let rendered_ts = render_typescript();
+        assert!(rendered_ts.contains("FX_MOD_PARAMS_BY_TYPE"));
+        assert!(rendered_ts.contains("FILTER_MODELS_WITH_VARIATION"));
         assert_eq!(
             catalog
                 .warp_modes

@@ -4,6 +4,8 @@ import { EXTRA_PRESETS, FACTORY_INIT, FACTORY_RESET, FACTORY_PRESETS } from "../
 import {
   SYNTH_CATALOG,
   enumOptions,
+  filterModelHasVariation,
+  fxModParamsForType,
   isKnownParam,
   paramSpec,
   specForConcreteKey,
@@ -66,6 +68,14 @@ describe("OpenSynth parameter catalog", () => {
     expect(SYNTH_CATALOG.readModes.options).toHaveLength(2);
     expect(SYNTH_CATALOG.spectralWarps.options).toHaveLength(16);
     expect(SYNTH_CATALOG.fxTypes).toHaveLength(19);
+    expect(fxModParamsForType("eq3")).toContain(3);
+    expect(fxModParamsForType("eq3")).not.toContain(44);
+    expect(fxModParamsForType("reverb")).toContain(44);
+    expect(fxModParamsForType("reverb")).not.toContain(3);
+    expect(filterModelHasVariation(0)).toBe(true);
+    expect(filterModelHasVariation(27)).toBe(true);
+    expect(filterModelHasVariation(12)).toBe(false);
+    expect(filterModelHasVariation(18)).toBe(false);
     expect(paramSpec("fxmod.1.fx_index")?.note).toContain("Zero-based");
     expect(paramSpec("mod.1.aux")?.note).toContain("Offset by +1");
   });

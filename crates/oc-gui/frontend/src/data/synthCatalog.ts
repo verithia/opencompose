@@ -1,4 +1,6 @@
 import {
+  FILTER_MODELS_WITH_VARIATION,
+  FX_MOD_PARAMS_BY_TYPE,
   SYNTH_CATALOG,
   type FxTypeSpec,
   type SynthEnum,
@@ -6,8 +8,20 @@ import {
 } from "./synthCatalog.gen";
 import { i18n, type I18nKey } from "../stores/i18n";
 
-export { SYNTH_CATALOG };
+export { FILTER_MODELS_WITH_VARIATION, FX_MOD_PARAMS_BY_TYPE, SYNTH_CATALOG };
 export type { FxTypeSpec, SynthEnum, SynthParamSpec };
+
+const VARIATION_MODELS = new Set<number>(FILTER_MODELS_WITH_VARIATION);
+
+/** Whether `filter.model` / `filter2.model` uses the `variation` parameter. */
+export function filterModelHasVariation(modelId: number): boolean {
+  return VARIATION_MODELS.has(Math.round(modelId));
+}
+
+/** Valid `fxmod.N.parameter` ids for a given synth FX module type id. */
+export function fxModParamsForType(fxTypeId: string): readonly number[] {
+  return FX_MOD_PARAMS_BY_TYPE[fxTypeId] ?? [];
+}
 
 /** Enum vocabulary is technical and stays English in every locale, including
  * the status marker; parameter labels below do go through i18n. */

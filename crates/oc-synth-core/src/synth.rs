@@ -780,21 +780,10 @@ impl FilterModel {
     /// Whether the model uses the voice filter Variation control (damped comb
     /// damping, nonlinear SVF saturation, resonant all-pass stage spread,
     /// morph/formant/reject modes, or resonant passband compensation on SVF,
-    /// Moog and ladder models).
+    /// Moog and ladder models). Delegated to `oc-device-schema` so the DSP
+    /// engine and GUI share one rule.
     pub fn has_variation(self) -> bool {
-        matches!(
-            self,
-            Self::DampedCombPositive
-                | Self::DampedCombNegative
-                | Self::HighpassCombPositive
-                | Self::HighpassCombNegative
-                | Self::LowpassCombPositive
-                | Self::LowpassCombNegative
-                | Self::AllPass
-                | Self::Svf1
-        ) || self.has_resonance()
-            || self.is_moog()
-            || self.is_ladder()
+        oc_device_schema::synth::filter_model_has_variation(self as usize)
     }
 
     /// Numeric ABI: 0 = SVF (legacy), 1 = 4-pole ladder, 2 = dirty ladder,
