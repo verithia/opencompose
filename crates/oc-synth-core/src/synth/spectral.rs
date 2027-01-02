@@ -260,7 +260,8 @@ pub struct SpectralPatch {
     pub warp2_var: f64,
     /// Frequency-axis bend in semitones.
     pub bend: f64,
-    /// Dry/wet blend of the spectral band mask and frequency bend (`0 = dry`, `1 = full wet`).
+    /// Dry/wet blend of the spectral filter (`flex_curve` EQ and `bend` shift;
+    /// `0 = dry`, `1 = full wet`). Does not bypass `low_hz`/`high_hz` band limits.
     #[serde(
         default = "default_filter_mix",
         skip_serializing_if = "is_default_filter_mix"
@@ -274,7 +275,8 @@ pub struct SpectralPatch {
     pub low_hz: f64,
     pub high_hz: f64,
     pub band_smooth: bool,
-    /// Optional source-position transfer curve remapping normalized playhead `[0, 1]`.
+    /// Optional frequency-axis spectral filter EQ curve (`0..1` over log frequency
+    /// 20 Hz..20 kHz, centered at `0.5 = 0 dB` unity; gated by `filter_mix`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flex_curve: Option<super::ModInputCurve>,
     /// Linear source gain calibration (1.0 default; imported presets apply
@@ -756,14 +758,7 @@ impl SpectralVoice {
         sample_rate: f64,
         ifft: &dyn Fft<f64>,
     ) {
-        let raw_position = self.playhead.seconds();
-        let position = if let Some(curve) = &patch.flex_curve
-            && source.duration > 0.0
-        {
-            curve.value((raw_position / source.duration).clamp(0.0, 1.0)) * source.duration
-        } else {
-            raw_position
-        };
+        let position = self.playhead.seconds();
         for bin in 0..BINS {
             self.magnitudes[bin] = source.frame_at(position, bin).magnitude;
         }
@@ -843,19 +838,43 @@ impl SpectralVoice {
             }
         }
         self.spectrum.fill(Complex::new(0.0, 0.0));
+        let log_min = 20.0_f64.ln();
+        let log_span = (20_000.0_f64 / 20.0_f64).ln();
         for bin in 0..BINS {
             let frequency = bin as f64 * sample_rate / FFT_SIZE as f64;
             let band = band_gain(frequency, patch);
-            let eff_band = if blend_dry_bend {
-                band
+            if band <= 0.0 {
+                continue;
+            }
+            // Frequency-axis spectral filter EQ curve (`flex_curve`): 0.5 is exact
+            // unity, 0.0 cuts to silence, 1.0 boosts +6 dB; blended by `filter_mix`.
+            let flex_wet_gain = if let Some(curve) = &patch.flex_curve
+                && filter_mix > 0.0
+            {
+                let norm_x = if frequency > 20.0 {
+                    ((frequency.ln() - log_min) / log_span).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let y = curve.value(norm_x).clamp(0.0, 1.0);
+                if (y - 0.5).abs() <= 1e-6 {
+                    1.0
+                } else if y < 0.5 {
+                    (2.0 * y).powi(2)
+                } else {
+                    2.0_f64.powf(2.0 * (y - 0.5))
+                }
             } else {
-                // Without a separate bend shift, dry/wet spectral filtering is
-                // linear in the band gain: 1 at mix = 0, `band` at mix = 1.
-                1.0 + filter_mix * (band - 1.0)
+                1.0
             };
             let origin = bin_centre_offset(bin);
             let mut bin_complex = Complex::new(0.0, 0.0);
-            if eff_band > 0.0 {
+            let wet_gain = if blend_dry_bend {
+                band * flex_wet_gain * filter_mix
+            } else {
+                band * (1.0 + filter_mix * (flex_wet_gain - 1.0))
+            };
+            if wet_gain > 0.0 {
                 let (source_bin, magnitude) = if ratio < 1.0 {
                     let compressed = compressed[bin];
                     (compressed.source_bin as f64, compressed.magnitude)
@@ -873,8 +892,7 @@ impl SpectralVoice {
                     }
                 };
                 if magnitude > 0.0 {
-                    let wet_weight = if blend_dry_bend { filter_mix } else { 1.0 };
-                    let scaled_mag = magnitude * eff_band * wet_weight;
+                    let scaled_mag = magnitude * wet_gain;
                     let (centre_phase, advance) =
                         source.phase_at(position, source_bin / warp_ratio);
                     // The accumulator carries the partial phase between hops; snapping
@@ -931,7 +949,7 @@ impl SpectralVoice {
                     if transient {
                         self.dry_phase[bin] = centre_phase - origin;
                     }
-                    let scaled_dry = dry_mag * (1.0 - filter_mix);
+                    let scaled_dry = dry_mag * band * (1.0 - filter_mix);
                     let phase = self.dry_phase[bin];
                     bin_complex += Complex::new(scaled_dry * phase.cos(), scaled_dry * phase.sin());
                 }
@@ -1623,5 +1641,55 @@ mod tests {
         let blend_out = render(&source, &blend, 8_192, sr, 1.0);
         assert!(partial(&blend_out, 300.0) > 0.05);
         assert!(partial(&blend_out, 600.0) > 0.05);
+
+        // low_hz/high_hz band mask stays active even when filter_mix == 0.0.
+        let mut masked = patch();
+        masked.high_hz = 1_000.0;
+        masked.filter_mix = 0.0;
+        let masked_out = render(&source, &masked, 8_192, sr, 1.0);
+        assert!(partial(&masked_out, 4_000.0) < partial(&masked_out, 300.0) * 0.1);
+
+        // Flat flex_curve ([0.5, 0.5]) is unity and does not stall playhead evolution;
+        // a low-cut flex_curve attenuates 300 Hz when filter_mix = 1.0 and is bypassed at 0.0.
+        let flat = super::super::ModInputCurve::from_points(&[[0.0, 0.5], [1.0, 0.5]]).unwrap();
+        let mut with_flat = patch();
+        with_flat.flex_curve = Some(flat);
+        with_flat.filter_mix = 1.0;
+        let flat_out = render(&source, &with_flat, 8_192, sr, 1.0);
+        assert!(
+            flat_out
+                .iter()
+                .zip(&dry_out)
+                .all(|(a, b)| (a - b).abs() < 1e-12),
+            "flat flex_curve at 0.5 must be bit-exact unity"
+        );
+
+        let low_cut = super::super::ModInputCurve::from_points(&[
+            [0.0, 0.0],
+            [0.55, 0.0],
+            [0.7, 0.5],
+            [1.0, 0.5],
+        ])
+        .unwrap();
+        let mut cut_wet = patch();
+        cut_wet.flex_curve = Some(low_cut);
+        cut_wet.filter_mix = 1.0;
+        let cut_wet_out = render(&source, &cut_wet, 8_192, sr, 1.0);
+        assert!(
+            partial(&cut_wet_out, 300.0) < partial(&cut_wet_out, 4_000.0) * 0.2,
+            "low-cut flex_curve at filter_mix=1 must attenuate 300 Hz"
+        );
+
+        let mut cut_dry = patch();
+        cut_dry.flex_curve = Some(low_cut);
+        cut_dry.filter_mix = 0.0;
+        let cut_dry_out = render(&source, &cut_dry, 8_192, sr, 1.0);
+        assert!(
+            cut_dry_out
+                .iter()
+                .zip(&dry_out)
+                .all(|(a, b)| (a - b).abs() < 1e-12),
+            "flex_curve at filter_mix=0 must be bypassed"
+        );
     }
 }

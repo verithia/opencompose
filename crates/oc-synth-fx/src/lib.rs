@@ -1725,11 +1725,10 @@ impl DistortionState {
             let cutoff = (250.0 * (18_000.0_f64 / 250.0).powf(tone)).min(sr * 0.45);
             self.tone_coeff = (1.0 - (-TAU * cutoff / sr).exp()).clamp(0.0, 1.0);
             let g = (PI * cutoff / sr).tan();
-            let k = if bw > 0.0 {
-                (2.0 * (0.5 * LN_2 * bw).sinh()).clamp(0.15, 4.0)
-            } else {
-                SQRT_2
-            };
+            // `bw = 0` keeps a flat Butterworth SVF (`k = sqrt(2)`), and higher
+            // values tighten focus monotonically without self-oscillating on small
+            // imported default values (`~0.075`).
+            let k = (SQRT_2 / (1.0 + 0.25 * bw)).clamp(0.5, SQRT_2);
             let a1 = 1.0 / (1.0 + g * (g + k));
             let a2 = g * a1;
             self.svf_a1 = a1;
@@ -1876,7 +1875,10 @@ impl PhaserState {
         dual_bank: bool,
         coeffs: [f64; 2],
     ) -> f64 {
-        let mut signal = feedback_guard(input + self.feedback[channel] * feedback);
+        // Inverting feedback prevents DC and even-order 0-degree passband
+        // blowups (`1/(1 - fb)`) while sharpening the 180-degree notch pairs.
+        // Negative `feedback` values flip to non-inverting feedback.
+        let mut signal = feedback_guard(input - self.feedback[channel] * feedback);
         for stage in 0..poles {
             let coefficient = if dual_bank && stage % 2 == 1 {
                 coeffs[1]
@@ -1912,6 +1914,8 @@ impl PhaserState {
         let poles = (values[PHASER_POLES_SLOT].round() as usize).clamp(2, MAX_PHASER_STAGES);
         let depth2 = values[PHASER_DEPTH2_SLOT].clamp(0.0, 1.0);
         let dual_bank = depth2 > 0.0;
+        // Secondary notch bank tracks the same LFO shifted upward by up to 2 octaves.
+        let cutoff2 = (cutoff * 2.0_f64.powf(depth2 * 2.0)).clamp(20.0, 20_000.0);
         let step_phase = rate / sr;
         self.phase = (self.phase + step_phase).fract();
         // Refresh all-pass coefficients every 8 samples (6 kHz at 48 kHz) and
@@ -1924,8 +1928,8 @@ impl PhaserState {
                 Self::target_coeff(cutoff, depth, lfo_r, sr),
             ];
             self.coeff2 = [
-                Self::target_coeff(cutoff, depth2, 1.0 - lfo_l, sr),
-                Self::target_coeff(cutoff, depth2, 1.0 - lfo_r, sr),
+                Self::target_coeff(cutoff2, depth, lfo_l, sr),
+                Self::target_coeff(cutoff2, depth, lfo_r, sr),
             ];
             let next_phase = (self.phase + step_phase * PHASER_CONTROL_INTERVAL as f64).fract();
             let nl = 0.5 + 0.5 * fast_sin_turns(next_phase);
@@ -1936,8 +1940,8 @@ impl PhaserState {
                 (Self::target_coeff(cutoff, depth, nr, sr) - self.coeff[1]) * inv,
             ];
             self.coeff2_step = [
-                (Self::target_coeff(cutoff, depth2, 1.0 - nl, sr) - self.coeff2[0]) * inv,
-                (Self::target_coeff(cutoff, depth2, 1.0 - nr, sr) - self.coeff2[1]) * inv,
+                (Self::target_coeff(cutoff2, depth, nl, sr) - self.coeff2[0]) * inv,
+                (Self::target_coeff(cutoff2, depth, nr, sr) - self.coeff2[1]) * inv,
             ];
             self.countdown = PHASER_CONTROL_INTERVAL;
             self.initialized = true;
@@ -1952,8 +1956,8 @@ impl PhaserState {
             ];
             if dual_bank {
                 self.coeff2_step = [
-                    (Self::target_coeff(cutoff, depth2, 1.0 - nl, sr) - self.coeff2[0]) * inv,
-                    (Self::target_coeff(cutoff, depth2, 1.0 - nr, sr) - self.coeff2[1]) * inv,
+                    (Self::target_coeff(cutoff2, depth, nl, sr) - self.coeff2[0]) * inv,
+                    (Self::target_coeff(cutoff2, depth, nr, sr) - self.coeff2[1]) * inv,
                 ];
             }
             self.countdown = PHASER_CONTROL_INTERVAL;

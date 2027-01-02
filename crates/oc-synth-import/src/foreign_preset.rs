@@ -261,11 +261,9 @@ impl ForeignPreset {
 
     /// Best-effort transfer into the OpenSynth patch model.
     ///
-    /// `content_root` is the preset's `Tables` directory (or the directory that
-    /// contains it); it is only used to load the referenced `.wav` wavetable. Without
-    /// it the patch uses OpenSynth's built-in table. OpenSynth has a single
-    /// `custom_wavetable` slot, so oscillator C reuses the table loaded for A
-    /// (or the built-in table) rather than loading a second table of its own.
+    /// `content_root` is the preset's `Tables` directory or the library root
+    /// directory that contains `Tables`, `Samples` and `Multisamples`. Without
+    /// it, oscillators fall back to OpenSynth's built-in wavetables.
     pub fn to_synth_patch(&self, content_root: Option<&Path>) -> SynthPatch {
         let mut diagnostics = ImportDiagnostics::default();
         let patch = self.to_synth_patch_diagnosed(content_root, &mut diagnostics);
@@ -674,7 +672,7 @@ impl ForeignPreset {
         if let Some(noise_mode) = noise.and_then(|module| module.get("NoiseOsc3"))
             && let Some(color) = plain_num(Some(noise_mode), "kParamColor")
         {
-            patch.noise_color = normalize_percent(color);
+            patch.noise_color = percent_or_normalized(color);
         }
         if enabled(noise, false) {
             let volume = plain_num(noise, "kParamVolume").unwrap_or(0.0625);
@@ -2252,22 +2250,23 @@ fn spectral_patch(
             if curve.is_none() {
                 diagnostics.warn(
                     "spectral:flex",
-                    format!("{label} SpectralOsc custom source-position curve is not modelled"),
+                    format!("{label} SpectralOsc custom spectral filter curve is not modelled"),
                 );
             }
             curve
         });
-    // Spectral filter mix blends dry and wet band-masked/shifted bins linearly.
-    // An omitted mix defaults to 0.0 (unshifted dry pass-through).
+    // Spectral filter mix blends dry and wet spectral filter EQ / shift bins.
+    // An omitted mix defaults to 0.0 (unshifted dry pass-through); `baseDetune`
+    // tunes the source's root note independently of `filter_mix`.
     let filter_mix = plain_num(params, "kParamSpecFltWetDry")
         .unwrap_or(0.0)
         .clamp(0.0, 100.0)
         / 100.0;
-    let bend = plain_num(params, "kParamSpecFltShift").unwrap_or(0.0)
-        + plain_num(Some(mode), "baseDetune").unwrap_or(0.0) / 100.0;
+    let base_detune_semitones = plain_num(Some(mode), "baseDetune").unwrap_or(0.0) / 100.0;
+    let bend = plain_num(params, "kParamSpecFltShift").unwrap_or(0.0);
     Some(SpectralPatch {
         sample,
-        root_note,
+        root_note: (root_note - base_detune_semitones).clamp(0.0, 127.0),
         position,
         loop_start,
         loop_end,
@@ -3954,10 +3953,7 @@ fn load_wavetable(
         activity,
         scope: ImportScope::Oscillator,
     };
-    let Some(path) = root
-        .map(|root| resolve_asset(root, relative))
-        .filter(|path| path.is_file())
-    else {
+    let Some(path) = root.and_then(|root| resolve_wavetable_asset(root, relative)) else {
         diagnostics.asset_failure(
             format!("wavetable:{label}"),
             format!("{label} could not find wavetable '{relative}'."),
@@ -3983,14 +3979,35 @@ fn load_wavetable(
     }
 }
 
-fn resolve_asset(root: &Path, relative: &str) -> PathBuf {
-    let relative = relative.trim_start_matches(['/', '\\']);
+/// Resolve a wavetable relative to either the `Tables` directory itself or its
+/// parent library root (matching [`infer_content_root`]). Rejects `..` escapes.
+fn resolve_wavetable_asset(root: &Path, relative: &str) -> Option<PathBuf> {
+    let relative = relative.replace('\\', "/");
+    let relative = relative.trim_start_matches('/');
+    if relative.is_empty() {
+        return None;
+    }
     let path = Path::new(relative);
     if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        root.join(path)
+        return path.is_file().then(|| path.to_path_buf());
     }
+    if !path
+        .components()
+        .all(|part| matches!(part, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    let mut candidates = Vec::with_capacity(3);
+    candidates.push(root.join(path));
+    candidates.push(root.join("Tables").join(path));
+    if root
+        .file_name()
+        .is_some_and(|name| matches!(name.to_str(), Some("Samples" | "Multisamples")))
+        && let Some(parent) = root.parent()
+    {
+        candidates.push(parent.join("Tables").join(path));
+    }
+    candidates.into_iter().find(|candidate| candidate.is_file())
 }
 
 /// Imported FX rack plus the preset module-ID lookup needed by ModSlots.
@@ -4485,7 +4502,7 @@ fn fx_mod_param(fx_type: SynthFxType, parameter: &str) -> Option<FxParam> {
         }
         (SynthFxType::Distortion | SynthFxType::Drive, "kParamLevel") => FxParam::Level,
         (SynthFxType::Distortion | SynthFxType::Delay, "kParamBW") => FxParam::Bandwidth,
-        (SynthFxType::Distortion, "kParamFilterShape") => FxParam::FilterShape,
+        (SynthFxType::Distortion, "kParamFilterShape" | "kParamLPHP") => FxParam::FilterShape,
         (SynthFxType::Distortion | SynthFxType::Delay, "kParamFreq") => FxParam::Tone,
         (SynthFxType::Filter, "kParamFreq") => FxParam::Cutoff,
         (SynthFxType::Filter, "kParamReso") => FxParam::Resonance,
@@ -4495,7 +4512,7 @@ fn fx_mod_param(fx_type: SynthFxType, parameter: &str) -> Option<FxParam> {
         }
         (SynthFxType::HyperD, "kParamRate") => FxParam::Rate,
         (SynthFxType::HyperD, "kParamDetune") => FxParam::Depth,
-        (SynthFxType::HyperD, "kParamSize") => FxParam::DimSize,
+        (SynthFxType::HyperD, "kParamSize" | "kParamDimESize") => FxParam::DimSize,
         (SynthFxType::HyperD, "kParamWet2" | "kParamDimMix" | "kParamDimEWet") => FxParam::DimWet,
         (SynthFxType::HyperD, "kParamSpread") => FxParam::Spread,
         (SynthFxType::Bode, "kParamShift") => FxParam::Shift,
@@ -4514,7 +4531,9 @@ fn fx_mod_param(fx_type: SynthFxType, parameter: &str) -> Option<FxParam> {
         (SynthFxType::Delay | SynthFxType::Flanger | SynthFxType::Chorus, "kParamTimeL") => {
             FxParam::Time
         }
-        (SynthFxType::Compressor, "kParamThreshold") => FxParam::CompressorThreshold,
+        (SynthFxType::Compressor, "kParamThreshold" | "kParamThresh") => {
+            FxParam::CompressorThreshold
+        }
         (SynthFxType::Compressor | SynthFxType::Multiband, "kParamMakeup") => FxParam::Makeup,
         (SynthFxType::Multiband, "kParamGain0") => FxParam::Band1Makeup,
         (SynthFxType::Multiband, "kParamGain1") => FxParam::Band2Makeup,
@@ -4895,11 +4914,12 @@ fn preset_fx_params(
             set("mix", number("kParamWet").map(|value| value / 100.0));
         }
         SynthFxType::Distortion => {
+            let raw_freq = number("kParamFreq");
             set("drive", number("kParamDrive").map(|value| value / 100.0));
-            set("tone", number("kParamFreq").map(frequency_to_tone));
+            set("tone", raw_freq.map(frequency_to_tone));
             set("level", Some(1.0));
             set("mix", number("kParamWet").map(|value| value / 100.0));
-            // Bandwidth in octaves (`kParamBW`); 0 keeps the one-pole tone.
+            // Bandwidth / focus (`kParamBW`); 0 keeps the one-pole tone / flat SVF.
             set("bw", number("kParamBW").map(|value| value.clamp(0.0, 8.0)));
             // 2..16 shaper stages. The mode is not mapped: the stored value is
             // a family name with no established correspondence to our palette.
@@ -4907,19 +4927,38 @@ fn preset_fx_params(
                 "stages",
                 number("kParamNumStages").map(|value| value.round().clamp(2.0, 16.0)),
             );
-            let filter_pos = plain_str(Some(module), "kParamFilterPos")
-                .and_then(|label| match label.trim().to_ascii_lowercase().as_str() {
-                    "post" | "0" => Some(0.0),
-                    "pre" | "1" => Some(1.0),
-                    "off" | "none" | "2" => Some(2.0),
-                    _ => None,
+            // `kParamPrePost` uses 0 (or omitted) = Off, 1 = Pre, 2 = Post,
+            // whereas native `filter_pos` uses 0 = Post, 1 = Pre, 2 = Off.
+            let filter_pos = number("kParamPrePost")
+                .map(|v| match v.round() as i32 {
+                    1 => 1.0,
+                    2 => 0.0,
+                    _ => 2.0,
                 })
-                .or_else(|| number("kParamFilterPos").map(|v| v.round().clamp(0.0, 2.0)));
-            set("filter_pos", filter_pos);
-            set(
-                "filter_shape",
-                number("kParamFilterShape").map(percent_or_normalized),
-            );
+                .or_else(|| {
+                    plain_str(Some(module), "kParamFilterPos").and_then(|label| {
+                        match label.trim().to_ascii_lowercase().as_str() {
+                            "post" | "0" => Some(0.0),
+                            "pre" | "1" => Some(1.0),
+                            "off" | "none" | "2" => Some(2.0),
+                            _ => None,
+                        }
+                    })
+                })
+                .or_else(|| number("kParamFilterPos").map(|v| v.round().clamp(0.0, 2.0)))
+                .unwrap_or(2.0);
+            set("filter_pos", Some(filter_pos));
+            // `kParamLPHP` runs 0 = LP, 50 = BP, 100 = HP, matching native
+            // `filter_shape` (0 = LP, 0.5 = BP, 1 = HP). When the filter is
+            // active (`Pre`/`Post`) and `kParamFreq` is omitted, default cutoff
+            // to the bottom of the tone range so HP-biased shapes stay open.
+            let filter_shape = number("kParamLPHP")
+                .or_else(|| number("kParamFilterShape"))
+                .map(percent_or_normalized);
+            set("filter_shape", filter_shape);
+            if filter_pos != 2.0 && raw_freq.is_none() && filter_shape.is_some_and(|s| s > 0.5) {
+                set("tone", Some(0.0));
+            }
         }
         SynthFxType::Compressor => {
             // The preset has no lookahead output limiter. Native rack modules
@@ -5102,21 +5141,19 @@ fn preset_fx_params(
                     .or_else(|| number("kParamFreq").map(percent_or_normalized))
                     .map(|value| value.clamp(0.0, 1.0)),
             );
-            let beat_sync = number("kParamBeatSync").is_some_and(|v| v >= 0.5);
-            if let Some(delay) = number("kParamDelay") {
-                if beat_sync {
+            let predelay_sync = number("kParamPreDelayBeatSync")
+                .or_else(|| number("kParamBeatSync"))
+                .is_some_and(|v| v >= 0.5);
+            if let Some(predelay) = number("kParamPreDelay") {
+                if predelay_sync {
                     set(
                         "predelay_quarters",
-                        Some(import_delay_quarters(delay).clamp(0.0, 1.0)),
+                        Some(import_delay_quarters(predelay).clamp(0.0, 1.0)),
                     );
                 } else {
-                    set("predelay", Some(seconds(delay).clamp(0.0, 0.2)));
+                    set("predelay", Some(seconds(predelay).clamp(0.0, 0.2)));
                 }
             }
-            set(
-                "predelay",
-                number("kParamPreDelay").map(|v| seconds(v).clamp(0.0, 0.2)),
-            );
             set(
                 "low_freq",
                 number("kParamFreqB").map(|v| {
@@ -5140,6 +5177,7 @@ fn preset_fx_params(
                 }),
             );
             let vintage_scales = [
+                number("kParamVintageScale"),
                 number("kParamVintageScaleA"),
                 number("kParamVintageScaleB"),
                 number("kParamVintageScaleC"),
@@ -5162,7 +5200,8 @@ fn preset_fx_params(
                 number("kParamWet").map(|value| (value / 100.0).clamp(0.0, 1.0)),
             );
             if let Some(kind) = plain_str(Some(module), "kParamType") {
-                let mapped = match kind.trim().to_ascii_lowercase().as_str() {
+                let lower = kind.trim().to_ascii_lowercase();
+                let mapped = match lower.strip_prefix('k').unwrap_or(&lower) {
                     "hall" => Some(0.0),
                     "plate" => Some(1.0),
                     "vintage" => Some(2.0),
@@ -5221,7 +5260,9 @@ fn preset_fx_params(
             set("cutoff", number("kParamFreq").map(fx_cutoff));
             set(
                 "poles",
-                number("kParamPoles").map(|v| v.round().clamp(2.0, 12.0)),
+                number("kParamNumPoles")
+                    .or_else(|| number("kParamPoles"))
+                    .map(|v| v.round().clamp(2.0, 12.0)),
             );
             set("depth2", number("kParamDepth2").map(percent_or_normalized));
         }
@@ -5463,7 +5504,12 @@ fn preset_fx_params(
             );
             set("depth", number("kParamDetune").map(percent_or_normalized));
             set("mix", number("kParamWet").map(|value| value / 100.0));
-            set("dim_size", number("kParamSize").map(percent_or_normalized));
+            set(
+                "dim_size",
+                number("kParamDimESize")
+                    .or_else(|| number("kParamSize"))
+                    .map(percent_or_normalized),
+            );
             let dim_wet = number("kParamWet2")
                 .or_else(|| number("kParamDimMix"))
                 .or_else(|| number("kParamDimEWet"))
@@ -5498,7 +5544,19 @@ fn preset_fx_params(
             set("width", number("kParamWidth").map(|value| value / 100.0));
             set("tone", number("kParamTone").map(|value| value / 100.0));
             set("mix", number("kParamWet").map(|value| value / 100.0));
-            set("decay", number("kParamDecay").map(percent_or_normalized));
+            // `kParamDecay` is stored in seconds (0..40 s); invert `ConvState`'s
+            // exponential decay time constant (`0.015 * (2.0 / 0.015)^decay`),
+            // leaving values >= 2 s at 1.0 (untrimmed impulse).
+            set(
+                "decay",
+                number("kParamDecay").map(|secs| {
+                    if secs >= 2.0 {
+                        1.0
+                    } else {
+                        ((secs.max(0.015) / 0.015).ln() / (2.0_f64 / 0.015).ln()).clamp(0.0, 1.0)
+                    }
+                }),
+            );
         }
     }
     // Every the preset FX module exposes the same post-mix output trim; an omitted
@@ -10618,14 +10676,107 @@ mod tests {
                 .find(|warning| warning.class == class)
         };
         assert_eq!(warning("fx-param:reverb:kParamType").unwrap().count, 2);
+        assert_eq!(warning("fx-param:reverb:kParamDelay").unwrap().count, 1);
         assert_eq!(
             diagnostics
                 .warnings()
                 .iter()
                 .filter(|warning| warning.class.starts_with("fx-param:reverb:"))
                 .count(),
-            1
+            2
         );
+    }
+
+    #[test]
+    fn imports_library_root_wavetables_noise_color_and_real_fx_keys() {
+        let dir = source_content_root("step6-real-keys");
+        let tables_dir = dir.join("Tables").join("Analog");
+        std::fs::create_dir_all(&tables_dir).unwrap();
+        let wt_path = tables_dir.join("Basic.wav");
+        // Write a minimal valid 16-bit mono 2048-sample single-frame wavetable.
+        let mut wav = Vec::new();
+        let frames: u32 = 2048;
+        let data_bytes = frames * 2;
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&44_100u32.to_le_bytes());
+        wav.extend_from_slice(&(44_100u32 * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..frames {
+            let s = ((std::f64::consts::TAU * i as f64 / frames as f64).sin() * 16_000.0) as i16;
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+        std::fs::write(&wt_path, wav).unwrap();
+        let preset_path = dir.join("Presets").join("Factory").join("test.SerumPreset");
+        std::fs::create_dir_all(preset_path.parent().unwrap()).unwrap();
+        let inferred = infer_content_root(&preset_path).expect("inferred library root");
+        assert_eq!(inferred, dir);
+
+        let data = serde_json::json!({
+            "Oscillator0": {
+                "plainParams": { "kParamEnable": 1.0, "kParamType": "kOsc_Wavetable", "kParamVolume": 0.7 },
+                "WTOsc0": { "relativePathToWT": "Analog/Basic.wav", "plainParams": {} }
+            },
+            "Oscillator3": {
+                "plainParams": { "kParamEnable": 1.0, "kParamVolume": 0.2 },
+                "NoiseOsc3": { "plainParams": { "kParamColor": 0.75 } }
+            },
+            "FXRack0": {
+                "FX": [
+                    { "type": 1, "FXDistortion": { "plainParams": { "kParamPrePost": 1.0, "kParamLPHP": 75.0, "kParamDrive": 40.0 } } },
+                    { "type": 2, "FXHyperD": { "plainParams": { "kParamDimESize": 60.0, "kParamDimEWet": 30.0 } } },
+                    { "type": 3, "FXPhaser": { "plainParams": { "kParamNumPoles": 8.0, "kParamFreq": 300.0 } } },
+                    { "type": 5, "FXComp": { "plainParams": { "kParamThresh": 0.5 } } },
+                    { "type": 6, "FXReverb": { "plainParams": { "kParamType": "kVintage", "kParamVintageScale": 40.0, "kParamPreDelay": 0.06, "kParamPreDelayBeatSync": 1.0 } } },
+                    { "type": 12, "FXConv": { "plainParams": { "kParamDecay": 4.0 } } }
+                ]
+            },
+            "ModSlot0": {
+                "source": [25, 0],
+                "destModuleTypeString": "FXComp",
+                "destModuleID": 3,
+                "destModuleParamName": "kParamThresh",
+                "plainParams": { "kParamAmount": 50.0 }
+            },
+            "ModSlot1": {
+                "source": [25, 0],
+                "destModuleTypeString": "FXHyperD",
+                "destModuleID": 1,
+                "destModuleParamName": "kParamDimESize",
+                "plainParams": { "kParamAmount": 40.0 }
+            }
+        });
+        let mut diagnostics = ImportDiagnostics::default();
+        let patch =
+            synthetic_preset(data).to_synth_patch_diagnosed(Some(&inferred), &mut diagnostics);
+        assert!(
+            patch.custom_wavetable.is_some(),
+            "inferred library root must resolve Tables/"
+        );
+        assert!((patch.noise_color - 0.75).abs() < 1e-9);
+        assert_eq!(patch.fx[0].param("filter_pos"), Some(1.0));
+        assert!((patch.fx[0].param("filter_shape").unwrap() - 0.75).abs() < 1e-9);
+        assert_eq!(patch.fx[0].param("tone"), Some(0.0));
+        assert!((patch.fx[1].param("dim_size").unwrap() - 0.6).abs() < 1e-9);
+        assert_eq!(patch.fx[2].param("poles"), Some(8.0));
+        assert_eq!(patch.fx[4].param("mode"), Some(2.0));
+        assert!((patch.fx[4].param("vintage").unwrap() - 0.4).abs() < 1e-9);
+        assert!(patch.fx[4].param("predelay_quarters").unwrap() > 0.0);
+        assert_eq!(patch.fx[5].param("decay"), Some(1.0));
+        assert_eq!(patch.fx_mod_routes.len(), 2);
+        assert_eq!(
+            patch.fx_mod_routes[0].parameter,
+            FxParam::CompressorThreshold
+        );
+        assert_eq!(patch.fx_mod_routes[1].parameter, FxParam::DimSize);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
