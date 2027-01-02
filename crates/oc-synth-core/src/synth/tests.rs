@@ -10134,6 +10134,9 @@ fn log_rate_schema_preserves_exact_existing_laws_and_actual_physical_writes() {
                 0.01 * 3000f64.powf(normalized)
             } else if key.contains("cutoff") {
                 20.0 * 1000f64.powf(normalized)
+            } else if key.ends_with(".granular.grain_length") {
+                let len = oc_device_schema::granular::LENGTH;
+                len.min * (len.max / len.min).powf(normalized)
             } else {
                 0.01 * 10_000f64.powf(normalized)
             };
@@ -10146,6 +10149,9 @@ fn log_rate_schema_preserves_exact_existing_laws_and_actual_physical_writes() {
                 (expected / 0.01).ln() / 3000f64.ln()
             } else if key.contains("cutoff") {
                 (expected / 20.0).log10() / 3.0
+            } else if key.ends_with(".granular.grain_length") {
+                let len = oc_device_schema::granular::LENGTH;
+                (expected / len.min).ln() / (len.max / len.min).ln()
             } else {
                 (expected / 0.01).log10() / 4.0
             };
