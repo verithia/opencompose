@@ -38,7 +38,7 @@ pub mod limiter;
 pub mod loudness;
 pub mod multiband;
 pub mod opto;
-mod oversampler;
+pub mod oversampler;
 pub mod passive_eq;
 pub mod phaser;
 pub mod plosive;

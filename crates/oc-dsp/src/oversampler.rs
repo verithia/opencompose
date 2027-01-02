@@ -16,11 +16,11 @@ const PHASE_TAPS: usize = TAPS.div_ceil(PHASES);
 const SHARED_TAPS: usize = PHASE_TAPS - 1;
 /// Partial sums per channel in the decimator dot product.
 const DOWN_CHAINS: usize = 8;
-pub(crate) const LATENCY: usize = 16; // two 32-high-rate-sample FIR group delays / 4
+pub const LATENCY: usize = 16; // two 32-high-rate-sample FIR group delays / 4
 /// Oldest contributing input frame relative to the uncompensated wet output.
 pub(crate) const MAX_INPUT_LAG: usize = (2 * (TAPS - 1)) / 4;
 
-pub(crate) struct Oversampler4x {
+pub struct Oversampler4x {
     coefficients: [f64; TAPS],
     /// Tap-major upsample branches, with each phase's interpolation gain
     /// folded into its coefficient. Exact: the phase count is a power of two.
@@ -34,8 +34,14 @@ pub(crate) struct Oversampler4x {
     shaped_pos: usize,
 }
 
+impl Default for Oversampler4x {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Oversampler4x {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         let mut coefficients = std::array::from_fn(|i| {
             let x = i as f64 - 32.0;
             let cutoff = 0.1125; // 90% of Nyquist at 4x
@@ -67,7 +73,7 @@ impl Oversampler4x {
 
     /// Push one base-rate frame and shape each of its four high-rate samples.
     /// Returns the base-rate wet frame, delayed by `LATENCY` base samples.
-    pub(crate) fn process<F>(&mut self, frame: [f64; 2], shape: F) -> [f64; 2]
+    pub fn process<F>(&mut self, frame: [f64; 2], shape: F) -> [f64; 2]
     where
         F: FnMut([f64; 2]) -> [f64; 2],
     {
@@ -113,7 +119,7 @@ impl Oversampler4x {
 
     /// Advance an all-zero block for a shaper that maps zero to positive zero.
     /// Returns false with both cursors intact while either FIR has history.
-    pub(crate) fn advance_quiet(&mut self, frames: usize) -> bool {
+    pub fn advance_quiet(&mut self, frames: usize) -> bool {
         if self.input[..HISTORY]
             .iter()
             .chain(self.shaped[..SHAPED_GROUPS].as_flattened())
@@ -127,7 +133,7 @@ impl Oversampler4x {
         true
     }
 
-    pub(crate) fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.input = [[0.0; 2]; 2 * HISTORY];
         self.shaped = [[[0.0; 2]; PHASES]; 2 * SHAPED_GROUPS];
         self.input_pos = 0;

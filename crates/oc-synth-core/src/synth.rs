@@ -1478,11 +1478,45 @@ pub enum FxParam {
     MultibandThreshold,
     /// Filter variation / formant vocal-tract axis (`variation`), 0..1.
     Variation,
+    /// Distortion TPT SVF filter morph shape (`filter_shape`, 0=LP, 0.5=BP, 1=HP).
+    FilterShape,
+    /// HyperD dimension expander size (`dim_size`, 0..1).
+    DimSize,
+    /// HyperD dimension expander wet depth (`dim_wet`, 0..1).
+    DimWet,
+    /// Delay tempo-synced note division (`quarters`).
+    Quarters,
+    /// Phaser secondary notch bank depth (`depth2`, 0..1).
+    Depth2,
+    /// Bode feedback diffusion blur (`blur`, 0..1).
+    Blur,
+    /// Router branch 1 gain (`gain1`).
+    BranchGain1,
+    /// Router branch 2 gain (`gain2`).
+    BranchGain2,
+    /// Router branch 3 gain (`gain3`).
+    BranchGain3,
+    /// Reverb or convolution predelay in seconds (`predelay`).
+    Predelay,
+    /// Reverb or convolution high-frequency damping (`damp`, 0..1).
+    Damp,
+    /// Reverb low-band RT60 trim (`low`, 0..1; distinct from EQ3 `Gain1` dB).
+    ReverbLow,
+    /// Reverb high-band RT60 trim (`high`, 0..1; distinct from EQ3 `Gain2` dB).
+    ReverbHigh,
+    /// Single-band compressor threshold in dB (`threshold`).
+    CompressorThreshold,
+    /// HyperD allpass network time spread (`spread`).
+    Spread,
+    /// Drive or Distortion post-shaper wet level (`level`).
+    Level,
+    /// Split or Split3 primary crossover frequency in Hz (`freq`).
+    SplitFreq,
 }
 
 impl FxParam {
     /// Physical order; also the numeric `fxmod.N.parameter` ABI.
-    pub const ALL: [FxParam; 33] = [
+    pub const ALL: [FxParam; 50] = [
         FxParam::Wet,
         FxParam::Feedback,
         FxParam::Depth,
@@ -1516,6 +1550,23 @@ impl FxParam {
         FxParam::Band3Makeup,
         FxParam::MultibandThreshold,
         FxParam::Variation,
+        FxParam::FilterShape,
+        FxParam::DimSize,
+        FxParam::DimWet,
+        FxParam::Quarters,
+        FxParam::Depth2,
+        FxParam::Blur,
+        FxParam::BranchGain1,
+        FxParam::BranchGain2,
+        FxParam::BranchGain3,
+        FxParam::Predelay,
+        FxParam::Damp,
+        FxParam::ReverbLow,
+        FxParam::ReverbHigh,
+        FxParam::CompressorThreshold,
+        FxParam::Spread,
+        FxParam::Level,
+        FxParam::SplitFreq,
     ];
 
     /// Native `SynthFx` parameter name. This is a lookup key, not the patch
@@ -1555,6 +1606,41 @@ impl FxParam {
             FxParam::Band3Makeup => "band3_makeup",
             FxParam::MultibandThreshold => "global_threshold",
             FxParam::Variation => "variation",
+            FxParam::FilterShape => "filter_shape",
+            FxParam::DimSize => "dim_size",
+            FxParam::DimWet => "dim_wet",
+            FxParam::Quarters => "quarters",
+            FxParam::Depth2 => "depth2",
+            FxParam::Blur => "blur",
+            FxParam::BranchGain1 => "gain1",
+            FxParam::BranchGain2 => "gain2",
+            FxParam::BranchGain3 => "gain3",
+            FxParam::Predelay => "predelay",
+            FxParam::Damp => "damp",
+            FxParam::ReverbLow => "low",
+            FxParam::ReverbHigh => "high",
+            FxParam::CompressorThreshold => "threshold",
+            FxParam::Spread => "spread",
+            FxParam::Level => "level",
+            FxParam::SplitFreq => "freq",
+        }
+    }
+
+    /// True when `self` matches the unit and semantics of `fx_type`'s native
+    /// parameter. Prevents same-name collisions with incompatible scales (for
+    /// example EQ3 dB `low`/`high` vs Reverb fractional `low`/`high`).
+    pub fn supports_fx_type(self, fx_type: SynthFxType) -> bool {
+        match self {
+            FxParam::Gain1 | FxParam::Gain2 => fx_type == SynthFxType::Eq3,
+            FxParam::ReverbLow | FxParam::ReverbHigh => fx_type == SynthFxType::Reverb,
+            FxParam::Tone => matches!(
+                fx_type,
+                SynthFxType::Drive | SynthFxType::Delay | SynthFxType::Distortion
+            ),
+            _ => fx_type
+                .default_params()
+                .iter()
+                .any(|(name, _)| *name == self.native_name()),
         }
     }
 
@@ -1562,7 +1648,12 @@ impl FxParam {
     fn is_logarithmic(self) -> bool {
         matches!(
             self,
-            FxParam::Freq1 | FxParam::Freq2 | FxParam::Cutoff | FxParam::Hpf | FxParam::Lpf
+            FxParam::Freq1
+                | FxParam::Freq2
+                | FxParam::Cutoff
+                | FxParam::Hpf
+                | FxParam::Lpf
+                | FxParam::SplitFreq
         )
     }
 
@@ -1576,6 +1667,7 @@ impl FxParam {
             FxParam::Range => 5_000.0,
             FxParam::Width => 800.0,
             FxParam::Time => fx::MAX_DELAY_SECONDS,
+            FxParam::Quarters => oc_dsp::schema::delay::MAX_QUARTERS,
             FxParam::Makeup => 24.0,
             FxParam::Band1Makeup | FxParam::Band2Makeup | FxParam::Band3Makeup => {
                 let (min, max) = self.range();
@@ -1585,6 +1677,11 @@ impl FxParam {
             FxParam::OutputMix => 100.0,
             FxParam::OutputWidth => 100.0,
             FxParam::DelayTime => 1.2,
+            FxParam::Predelay => 0.2,
+            FxParam::CompressorThreshold => 60.0,
+            FxParam::Spread => 1.75,
+            FxParam::Level => 2.0,
+            FxParam::BranchGain1 | FxParam::BranchGain2 | FxParam::BranchGain3 => 1.0,
             _ => 1.0,
         }
     }
@@ -1596,13 +1693,28 @@ impl FxParam {
             | FxParam::Drive
             | FxParam::ReverbSize
             | FxParam::MultibandThreshold
-            | FxParam::Variation => (UNIT_FRACTION.min, UNIT_FRACTION.max),
-            FxParam::LevelOut => (0.0, FX_OUTPUT_GAIN_MAX),
-            FxParam::Feedback => (0.0, 0.95),
+            | FxParam::Variation
+            | FxParam::FilterShape
+            | FxParam::DimSize
+            | FxParam::DimWet
+            | FxParam::Depth2
+            | FxParam::Blur
+            | FxParam::Damp
+            | FxParam::ReverbLow
+            | FxParam::ReverbHigh => (UNIT_FRACTION.min, UNIT_FRACTION.max),
+            FxParam::LevelOut
+            | FxParam::BranchGain1
+            | FxParam::BranchGain2
+            | FxParam::BranchGain3 => (0.0, FX_OUTPUT_GAIN_MAX),
+            FxParam::Feedback => (-0.95, 0.95),
             FxParam::Gain1 | FxParam::Gain2 => (-24.0, 24.0),
-            FxParam::Freq1 | FxParam::Freq2 => (20.0, 20_000.0),
+            FxParam::Freq1
+            | FxParam::Freq2
+            | FxParam::Cutoff
+            | FxParam::Hpf
+            | FxParam::Lpf
+            | FxParam::SplitFreq => (20.0, 20_000.0),
             FxParam::Bandwidth => (0.0, 8.0),
-            FxParam::Cutoff | FxParam::Hpf | FxParam::Lpf => (20.0, 20_000.0),
             FxParam::Tone => (0.0, 1.0),
             FxParam::Rate => (0.01, 20.0),
             FxParam::Shift | FxParam::Balance => (-100.0, 100.0),
@@ -1610,14 +1722,22 @@ impl FxParam {
             FxParam::Width => (0.0, 800.0),
             FxParam::Reso1 | FxParam::Reso2 => (0.0, 100.0),
             FxParam::Time => (fx::MIN_DELAY_SECONDS, fx::MAX_DELAY_SECONDS),
+            FxParam::Quarters => (
+                oc_dsp::schema::delay::MIN_QUARTERS,
+                oc_dsp::schema::delay::MAX_QUARTERS,
+            ),
             FxParam::Makeup
             | FxParam::Band1Makeup
             | FxParam::Band2Makeup
             | FxParam::Band3Makeup => (-24.0, 24.0),
+            FxParam::CompressorThreshold => (-60.0, 0.0),
             FxParam::Resonance => (0.0, 0.99),
             FxParam::OutputMix => (-100.0, 100.0),
             FxParam::OutputWidth => (0.0, 200.0),
             FxParam::DelayTime => (0.0, 1.2),
+            FxParam::Predelay => (0.0, 0.2),
+            FxParam::Spread => (0.25, 2.0),
+            FxParam::Level => (0.0, 2.0),
         }
     }
 
@@ -2588,29 +2708,54 @@ impl SynthPatch {
     pub fn fx_drain_samples(&self, sample_rate: u32) -> usize {
         let mut bounded = std::borrow::Cow::Borrowed(self.fx.as_slice());
         for route in self.fx_mod_routes.iter().take(MAX_FX_MOD_ROUTES) {
-            if route.parameter == FxParam::ReverbSize
-                && route.amount.is_finite()
-                && route.amount != 0.0
-                && self
-                    .fx
-                    .get(route.fx_index)
-                    .is_some_and(|effect| effect.enabled && effect.fx_type == SynthFxType::Reverb)
-            {
-                let reverb = &mut bounded.to_mut()[route.fx_index];
-                reverb.set_param("size", UNIT_FRACTION.max);
-                if self
-                    .fx_mod_routes
-                    .iter()
-                    .take(MAX_FX_MOD_ROUTES)
-                    .any(|other| {
-                        other.fx_index == route.fx_index
-                            && other.parameter == FxParam::Wet
-                            && other.amount.is_finite()
-                            && other.amount != 0.0
-                    })
-                {
-                    reverb.set_param("mix", UNIT_FRACTION.max);
+            if !route.amount.is_finite() || route.amount == 0.0 {
+                continue;
+            }
+            let Some(effect) = self.fx.get(route.fx_index).filter(|effect| effect.enabled) else {
+                continue;
+            };
+            match (effect.fx_type, route.parameter) {
+                (SynthFxType::Reverb, FxParam::ReverbSize) => {
+                    let reverb = &mut bounded.to_mut()[route.fx_index];
+                    reverb.set_param("size", UNIT_FRACTION.max);
+                    if self
+                        .fx_mod_routes
+                        .iter()
+                        .take(MAX_FX_MOD_ROUTES)
+                        .any(|other| {
+                            other.fx_index == route.fx_index
+                                && other.parameter == FxParam::Wet
+                                && other.amount.is_finite()
+                                && other.amount != 0.0
+                        })
+                    {
+                        reverb.set_param("mix", UNIT_FRACTION.max);
+                    }
                 }
+                (SynthFxType::Reverb, FxParam::Feedback) => {
+                    bounded.to_mut()[route.fx_index].set_param("feedback", 1.0);
+                }
+                (SynthFxType::Reverb | SynthFxType::Conv, FxParam::Predelay) => {
+                    bounded.to_mut()[route.fx_index].set_param("predelay", 0.2);
+                }
+                (SynthFxType::Delay, FxParam::Quarters) => {
+                    bounded.to_mut()[route.fx_index]
+                        .set_param("quarters", oc_dsp::schema::delay::MAX_QUARTERS);
+                }
+                (
+                    SynthFxType::Split
+                    | SynthFxType::Split3
+                    | SynthFxType::SplitMs
+                    | SynthFxType::ParallelRack,
+                    FxParam::BranchGain1 | FxParam::BranchGain2 | FxParam::BranchGain3,
+                ) => {
+                    let name = route.parameter.native_name();
+                    let target = &mut bounded.to_mut()[route.fx_index];
+                    if target.param(name).is_some_and(|v| v == 0.0) {
+                        target.set_param(name, 1.0);
+                    }
+                }
+                _ => {}
             }
         }
         fx::fx_rack_drain_samples(&bounded, f64::from(sample_rate))
@@ -9523,7 +9668,8 @@ impl OpenSynth {
                 continue;
             };
             let name = route.parameter.native_name();
-            if !fx::SynthFxChain::supports_live_parameter(module.fx_type, name)
+            if !route.parameter.supports_fx_type(module.fx_type)
+                || !fx::SynthFxChain::supports_live_parameter(module.fx_type, name)
                 || !module.params.iter().any(|(key, _)| key == name)
             {
                 continue;

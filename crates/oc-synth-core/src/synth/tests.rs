@@ -7092,7 +7092,7 @@ fn fx_modulation_routes_roundtrip_through_params_and_json() {
 
 #[test]
 fn fx_param_numeric_abi_is_append_only() {
-    assert_eq!(FxParam::ALL.len(), 33);
+    assert_eq!(FxParam::ALL.len(), 50);
     assert_eq!(fx_param_from_value(26.0), FxParam::DelayTime);
     assert_eq!(fx_param_from_value(27.0), FxParam::ReverbSize);
     assert_eq!(fx_param_from_value(28.0), FxParam::Band1Makeup);
@@ -7100,6 +7100,14 @@ fn fx_param_numeric_abi_is_append_only() {
     assert_eq!(fx_param_from_value(30.0), FxParam::Band3Makeup);
     assert_eq!(fx_param_from_value(31.0), FxParam::MultibandThreshold);
     assert_eq!(fx_param_from_value(32.0), FxParam::Variation);
+    assert_eq!(fx_param_from_value(33.0), FxParam::FilterShape);
+    assert_eq!(fx_param_from_value(44.0), FxParam::ReverbLow);
+    assert_eq!(fx_param_from_value(45.0), FxParam::ReverbHigh);
+    assert_eq!(fx_param_from_value(49.0), FxParam::SplitFreq);
+    assert!(FxParam::Gain1.supports_fx_type(SynthFxType::Eq3));
+    assert!(!FxParam::Gain1.supports_fx_type(SynthFxType::Reverb));
+    assert!(FxParam::ReverbLow.supports_fx_type(SynthFxType::Reverb));
+    assert!(!FxParam::ReverbLow.supports_fx_type(SynthFxType::Eq3));
     for (index, parameter) in FxParam::ALL.iter().enumerate() {
         assert_eq!(fx_param_from_value(index as f64), *parameter);
         assert!(!parameter.native_name().is_empty());

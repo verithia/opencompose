@@ -4456,13 +4456,26 @@ fn fx_mod_param(fx_type: SynthFxType, parameter: &str) -> Option<FxParam> {
     let param = match (fx_type, parameter) {
         (_, "kParamWet") => FxParam::Wet,
         (SynthFxType::Reverb, "kParamSize") => FxParam::ReverbSize,
+        (SynthFxType::Reverb, "kParamDamp") => FxParam::Damp,
+        (SynthFxType::Reverb, "kParamPreDelay" | "kParamDelay") => FxParam::Predelay,
+        (SynthFxType::Reverb, "kParamFreqB") => FxParam::Freq1,
+        (SynthFxType::Reverb, "kParamFreqC") => FxParam::Freq2,
+        (SynthFxType::Reverb, "kParamLow") => FxParam::ReverbLow,
+        (SynthFxType::Reverb, "kParamHigh") => FxParam::ReverbHigh,
         (
-            SynthFxType::Delay | SynthFxType::Flanger | SynthFxType::Phaser | SynthFxType::Chorus,
+            SynthFxType::Delay
+            | SynthFxType::Reverb
+            | SynthFxType::Flanger
+            | SynthFxType::Phaser
+            | SynthFxType::Chorus,
             "kParamFeedback",
         ) => FxParam::Feedback,
         (SynthFxType::Flanger | SynthFxType::Phaser | SynthFxType::Chorus, "kParamDepth") => {
             FxParam::Depth
         }
+        (SynthFxType::Phaser, "kParamFreq") => FxParam::Cutoff,
+        (SynthFxType::Phaser, "kParamDepth2") => FxParam::Depth2,
+        (SynthFxType::Chorus, "kParamFilt") => FxParam::Lpf,
         (SynthFxType::Eq3, "kParamGain1") => FxParam::Gain1,
         (SynthFxType::Eq3, "kParamGain2") => FxParam::Gain2,
         (SynthFxType::Eq3, "kParamFreq1") => FxParam::Freq1,
@@ -4470,7 +4483,9 @@ fn fx_mod_param(fx_type: SynthFxType, parameter: &str) -> Option<FxParam> {
         (SynthFxType::Distortion | SynthFxType::Drive | SynthFxType::Filter, "kParamDrive") => {
             FxParam::Drive
         }
-        (SynthFxType::Distortion, "kParamBW") => FxParam::Bandwidth,
+        (SynthFxType::Distortion | SynthFxType::Drive, "kParamLevel") => FxParam::Level,
+        (SynthFxType::Distortion | SynthFxType::Delay, "kParamBW") => FxParam::Bandwidth,
+        (SynthFxType::Distortion, "kParamFilterShape") => FxParam::FilterShape,
         (SynthFxType::Distortion | SynthFxType::Delay, "kParamFreq") => FxParam::Tone,
         (SynthFxType::Filter, "kParamFreq") => FxParam::Cutoff,
         (SynthFxType::Filter, "kParamReso") => FxParam::Resonance,
@@ -4479,12 +4494,17 @@ fn fx_mod_param(fx_type: SynthFxType, parameter: &str) -> Option<FxParam> {
             FxParam::Rate
         }
         (SynthFxType::HyperD, "kParamRate") => FxParam::Rate,
+        (SynthFxType::HyperD, "kParamDetune") => FxParam::Depth,
+        (SynthFxType::HyperD, "kParamSize") => FxParam::DimSize,
+        (SynthFxType::HyperD, "kParamWet2" | "kParamDimMix" | "kParamDimEWet") => FxParam::DimWet,
+        (SynthFxType::HyperD, "kParamSpread") => FxParam::Spread,
         (SynthFxType::Bode, "kParamShift") => FxParam::Shift,
         (SynthFxType::Bode, "kParamFeedback") => FxParam::Feedback,
         (SynthFxType::Bode, "kParamOutputMix") => FxParam::OutputMix,
         (SynthFxType::Bode, "kParamOutputWidth") => FxParam::OutputWidth,
         (SynthFxType::Bode, "kParamDelayTime") => FxParam::DelayTime,
         (SynthFxType::Bode, "kParamRange") => FxParam::Range,
+        (SynthFxType::Bode, "kParamBlur") => FxParam::Blur,
         (SynthFxType::Utils, "kParamWidth") => FxParam::Width,
         (SynthFxType::Utils, "kParamHPF") => FxParam::Hpf,
         (SynthFxType::Utils, "kParamLPF") => FxParam::Lpf,
@@ -4494,21 +4514,32 @@ fn fx_mod_param(fx_type: SynthFxType, parameter: &str) -> Option<FxParam> {
         (SynthFxType::Delay | SynthFxType::Flanger | SynthFxType::Chorus, "kParamTimeL") => {
             FxParam::Time
         }
+        (SynthFxType::Compressor, "kParamThreshold") => FxParam::CompressorThreshold,
         (SynthFxType::Compressor | SynthFxType::Multiband, "kParamMakeup") => FxParam::Makeup,
         (SynthFxType::Multiband, "kParamGain0") => FxParam::Band1Makeup,
         (SynthFxType::Multiband, "kParamGain1") => FxParam::Band2Makeup,
         (SynthFxType::Multiband, "kParamGain2") => FxParam::Band3Makeup,
         (SynthFxType::Multiband, "kParamThresh") => FxParam::MultibandThreshold,
+        (SynthFxType::Split | SynthFxType::Split3, "kParamFreq") => FxParam::SplitFreq,
+        (
+            SynthFxType::Split
+            | SynthFxType::Split3
+            | SynthFxType::SplitMs
+            | SynthFxType::ParallelRack,
+            "kParamGain1",
+        ) => FxParam::BranchGain1,
+        (
+            SynthFxType::Split
+            | SynthFxType::Split3
+            | SynthFxType::SplitMs
+            | SynthFxType::ParallelRack,
+            "kParamGain2",
+        ) => FxParam::BranchGain2,
+        (SynthFxType::Split3 | SynthFxType::ParallelRack, "kParamGain3") => FxParam::BranchGain3,
         (_, "kParamLevelOut") => FxParam::LevelOut,
         _ => return None,
     };
-    // Only accept parameters the imported module actually exposes. This keeps
-    // e.g. `kParamFeedback` on FXEQ from becoming an inert route.
-    fx_type
-        .default_params()
-        .iter()
-        .any(|(name, _)| *name == param.native_name())
-        .then_some(param)
+    param.supports_fx_type(fx_type).then_some(param)
 }
 
 /// Translate the preset ModSlots whose `destModuleTypeString` starts with `FX` into
@@ -4585,7 +4616,7 @@ fn import_fx_mod_routes(
             continue;
         }
         context.activity = effect_activity(imported.modules[fx_index].enabled);
-        let Some(parameter) = fx_mod_param(fx_type, destination_param) else {
+        let Some(mut parameter) = fx_mod_param(fx_type, destination_param) else {
             diagnostics.record(
                 format!("fx-route:{destination_module}.{destination_param}"),
                 format!(
@@ -4601,12 +4632,8 @@ fn import_fx_mod_routes(
                 .param("quarters")
                 .is_some_and(|quarters| quarters > 0.0)
         {
-            diagnostics.record(
-                "fx-delay-route-sync-time",
-                "The delay time route is omitted because the delay follows a tempo division.",
-                context,
-            );
-            continue;
+            // Tempo-synced delays modulate their active `quarters` slot.
+            parameter = FxParam::Quarters;
         }
         let Some(source) = source_id.and_then(|id| import_mod_source(id, paths)) else {
             let id = source_id.map_or_else(|| "missing".to_owned(), |id| id.to_string());
@@ -4880,6 +4907,19 @@ fn preset_fx_params(
                 "stages",
                 number("kParamNumStages").map(|value| value.round().clamp(2.0, 16.0)),
             );
+            let filter_pos = plain_str(Some(module), "kParamFilterPos")
+                .and_then(|label| match label.trim().to_ascii_lowercase().as_str() {
+                    "post" | "0" => Some(0.0),
+                    "pre" | "1" => Some(1.0),
+                    "off" | "none" | "2" => Some(2.0),
+                    _ => None,
+                })
+                .or_else(|| number("kParamFilterPos").map(|v| v.round().clamp(0.0, 2.0)));
+            set("filter_pos", filter_pos);
+            set(
+                "filter_shape",
+                number("kParamFilterShape").map(percent_or_normalized),
+            );
         }
         SynthFxType::Compressor => {
             // The preset has no lookahead output limiter. Native rack modules
@@ -5037,26 +5077,82 @@ fn preset_fx_params(
                 number("kParamFeedback").map(|value| value / 100.0),
             );
             set("tone", number("kParamFreq").map(frequency_to_tone));
+            set("bw", number("kParamBW").map(|value| value.clamp(0.0, 8.0)));
+            set("link", number("kParamLink").map(flag_value));
             set("mix", number("kParamWet").map(|value| value / 100.0));
         }
         SynthFxType::Reverb => {
+            let has_size = number("kParamSize");
+            let raw_feedback = number("kParamFeedback");
             // `kParamSize` owns the decay; older presets without it fall back
-            // to the feedback control.
+            // to the feedback control. When both exist, `kParamFeedback` trims RT60.
             set(
                 "size",
-                number("kParamSize")
-                    .or_else(|| number("kParamFeedback"))
+                has_size
+                    .or(raw_feedback)
                     .map(|value| (value / 100.0).clamp(0.0, 1.0)),
             );
+            if has_size.is_some() {
+                set("feedback", raw_feedback.map(percent_or_normalized));
+            }
             set(
                 "damp",
                 number("kParamDamp")
                     .map(percent_or_normalized)
                     .or_else(|| number("kParamFreq").map(percent_or_normalized))
-                    .or_else(|| number("kParamFreqB").map(|value| value / 100.0))
                     .map(|value| value.clamp(0.0, 1.0)),
             );
-            set("predelay", number("kParamPreDelay").map(seconds));
+            let beat_sync = number("kParamBeatSync").is_some_and(|v| v >= 0.5);
+            if let Some(delay) = number("kParamDelay") {
+                if beat_sync {
+                    set(
+                        "predelay_quarters",
+                        Some(import_delay_quarters(delay).clamp(0.0, 1.0)),
+                    );
+                } else {
+                    set("predelay", Some(seconds(delay).clamp(0.0, 0.2)));
+                }
+            }
+            set(
+                "predelay",
+                number("kParamPreDelay").map(|v| seconds(v).clamp(0.0, 0.2)),
+            );
+            set(
+                "low_freq",
+                number("kParamFreqB").map(|v| {
+                    if v <= 100.0 {
+                        (20.0 * (2_000.0 / 20.0_f64).powf(percent_or_normalized(v)))
+                            .clamp(20.0, 2_000.0)
+                    } else {
+                        v.clamp(20.0, 2_000.0)
+                    }
+                }),
+            );
+            set(
+                "high_freq",
+                number("kParamFreqC").map(|v| {
+                    if v <= 100.0 {
+                        (1_000.0 * (20_000.0 / 1_000.0_f64).powf(percent_or_normalized(v)))
+                            .clamp(1_000.0, 20_000.0)
+                    } else {
+                        v.clamp(1_000.0, 20_000.0)
+                    }
+                }),
+            );
+            let vintage_scales = [
+                number("kParamVintageScaleA"),
+                number("kParamVintageScaleB"),
+                number("kParamVintageScaleC"),
+            ];
+            let vintage_vals: Vec<f64> = vintage_scales
+                .into_iter()
+                .flatten()
+                .map(percent_or_normalized)
+                .collect();
+            if !vintage_vals.is_empty() {
+                let avg = vintage_vals.iter().sum::<f64>() / vintage_vals.len() as f64;
+                set("vintage", Some(avg.clamp(0.0, 1.0)));
+            }
             set(
                 "width",
                 number("kParamWidth").map(|value| (value / 100.0).clamp(0.0, 1.0)),
@@ -5065,17 +5161,19 @@ fn preset_fx_params(
                 "mix",
                 number("kParamWet").map(|value| (value / 100.0).clamp(0.0, 1.0)),
             );
-            // The type selector is a string, so the numeric scan cannot report
-            // it; record it here instead.
-            if module
-                .get("plainParams")
-                .and_then(Value::as_object)
-                .and_then(|params| params.get("kParamType"))
-                .is_some()
-            {
+            if let Some(kind) = plain_str(Some(module), "kParamType") {
+                let mapped = match kind.trim().to_ascii_lowercase().as_str() {
+                    "hall" => Some(0.0),
+                    "plate" => Some(1.0),
+                    "vintage" => Some(2.0),
+                    _ => None,
+                };
+                if let Some(mode) = mapped {
+                    set("mode", Some(mode));
+                }
                 diagnostics.record(
                     "fx-param:reverb:kParamType",
-                    "The reverb uses the OpenSynth algorithm in place of the selected type.",
+                    "The reverb uses the OpenSynth FDN mode mapped from the selected type.",
                     ImportContext {
                         kind: ImportWarningKind::Approximation,
                         ..context
@@ -5099,31 +5197,50 @@ fn preset_fx_params(
                 "delay2",
                 number("kParamDelay2").filter(|value| *value > 0.0),
             );
+            set(
+                "lpf",
+                number("kParamFilt").map(|v| {
+                    if v <= 100.0 {
+                        (20.0 * (20_000.0 / 20.0_f64).powf(percent_or_normalized(v)))
+                            .clamp(20.0, 20_000.0)
+                    } else {
+                        v.clamp(20.0, 20_000.0)
+                    }
+                }),
+            );
         }
         SynthFxType::Phaser => {
             set("rate", number("kParamRate"));
             set("depth", number("kParamDepth").map(percent_or_normalized));
             set(
                 "feedback",
-                number("kParamFeedback").map(percent_or_normalized),
+                number("kParamFeedback")
+                    .map(|v| signed_percent_or_normalized(v).clamp(-0.95, 0.95)),
             );
             set("mix", number("kParamWet").map(|value| value / 100.0));
+            set("cutoff", number("kParamFreq").map(fx_cutoff));
+            set(
+                "poles",
+                number("kParamPoles").map(|v| v.round().clamp(2.0, 12.0)),
+            );
+            set("depth2", number("kParamDepth2").map(percent_or_normalized));
         }
         SynthFxType::Flanger => {
-            // the preset stores rate in Hz and depth/feedback/wet as 0..100
-            // percentages; `percent_or_normalized` also accepts normalized
-            // reserialized values. Width has no engine counterpart.
+            // the preset stores rate in Hz and depth/feedback/wet as percentages;
+            // `signed_percent_or_normalized` preserves negative feedback.
             set("rate", number("kParamRate"));
             set("depth", number("kParamDepth").map(percent_or_normalized));
             set(
                 "feedback",
-                number("kParamFeedback").map(percent_or_normalized),
+                number("kParamFeedback")
+                    .map(|v| signed_percent_or_normalized(v).clamp(-0.95, 0.95)),
             );
             set("mix", number("kParamWet").map(|value| value / 100.0));
         }
         SynthFxType::Filter => {
             let filter_id = plain_str(Some(module), "kParamType")
                 .or_else(|| plain_str(Some(module), "kParamMode"));
+            let raw_var = number("kParamVar");
             set("cutoff", number("kParamFreq").map(fx_cutoff));
             set(
                 "resonance",
@@ -5134,8 +5251,10 @@ fn preset_fx_params(
                 let (mode, var_default, description) = imported_rack_filter_mode(id);
                 set("mode", Some(mode));
                 if filter_slope.is_some() || mode >= 5.0 {
-                    let var = imported_rack_filter_variation(id, number("kParamVar"), var_default);
+                    let var = imported_rack_filter_variation(id, raw_var, var_default);
                     set("variation", Some(var));
+                } else if let Some(var) = raw_var {
+                    set("variation", Some(normalize_percent(var)));
                 }
                 if !matches!(
                     id.to_ascii_uppercase().as_str(),
@@ -5150,11 +5269,8 @@ fn preset_fx_params(
                         },
                     );
                 }
-            } else if filter_slope.is_some() {
-                set(
-                    "variation",
-                    Some(normalize_percent(number("kParamVar").unwrap_or(0.0))),
-                );
+            } else if filter_slope.is_some() || raw_var.is_some() {
+                set("variation", Some(normalize_percent(raw_var.unwrap_or(0.0))));
             }
             set("mix", number("kParamWet").map(|value| value / 100.0));
         }
@@ -5249,6 +5365,7 @@ fn preset_fx_params(
             set("mix", number("kParamWet").map(|value| value / 100.0));
             // SwapAB exchanges the A (down) and B (up) sidebands.
             set("swap_ab", number("kParamSwapAB").map(flag_value));
+            set("blur", number("kParamBlur").map(percent_or_normalized));
         }
         // the preset's FXComp turns into a three-band compander when
         // `kParamMultiband` is set. Thresholds, ratios, per-band gains and the
@@ -5339,8 +5456,6 @@ fn preset_fx_params(
         }
         // A parallel rack is our routing node; it has no preset controls.
         SynthFxType::ParallelRack => {}
-        // Rate is Hz and detune is a percentage mapped onto modulation depth;
-        // the network size and unison controls have no engine counterpart.
         SynthFxType::HyperD => {
             set(
                 "rate",
@@ -5348,6 +5463,16 @@ fn preset_fx_params(
             );
             set("depth", number("kParamDetune").map(percent_or_normalized));
             set("mix", number("kParamWet").map(|value| value / 100.0));
+            set("dim_size", number("kParamSize").map(percent_or_normalized));
+            let dim_wet = number("kParamWet2")
+                .or_else(|| number("kParamDimMix"))
+                .or_else(|| number("kParamDimEWet"))
+                .map(percent_or_normalized);
+            set("dim_wet", dim_wet);
+            set(
+                "unison",
+                number("kParamUnison").map(|v| v.round().clamp(1.0, 7.0)),
+            );
         }
         // Size selects a generated room when no impulse is supplied.
         SynthFxType::Conv => {
@@ -5373,6 +5498,7 @@ fn preset_fx_params(
             set("width", number("kParamWidth").map(|value| value / 100.0));
             set("tone", number("kParamTone").map(|value| value / 100.0));
             set("mix", number("kParamWet").map(|value| value / 100.0));
+            set("decay", number("kParamDecay").map(percent_or_normalized));
         }
     }
     // Every the preset FX module exposes the same post-mix output trim; an omitted
@@ -5697,6 +5823,14 @@ fn percent_or_normalized(value: f64) -> f64 {
         value.clamp(0.0, 1.0)
     } else {
         (value / 100.0).clamp(0.0, 1.0)
+    }
+}
+
+fn signed_percent_or_normalized(value: f64) -> f64 {
+    if value.abs() <= 1.0 {
+        value.clamp(-1.0, 1.0)
+    } else {
+        (value / 100.0).clamp(-1.0, 1.0)
     }
 }
 
@@ -7038,11 +7172,13 @@ mod tests {
         });
         let mut diagnostics = ImportDiagnostics::default();
         let patch = synthetic_preset(data).to_synth_patch_diagnosed(None, &mut diagnostics);
-        assert_eq!(patch.fx_mod_routes.len(), 1);
-        assert_eq!(patch.fx_mod_routes[0].fx_index, 1);
-        assert_eq!(patch.fx_mod_routes[0].parameter, FxParam::Time);
+        assert_eq!(patch.fx_mod_routes.len(), 2);
+        assert_eq!(patch.fx_mod_routes[0].fx_index, 0);
+        assert_eq!(patch.fx_mod_routes[0].parameter, FxParam::Quarters);
+        assert_eq!(patch.fx_mod_routes[1].fx_index, 1);
+        assert_eq!(patch.fx_mod_routes[1].parameter, FxParam::Time);
         assert!(
-            diagnostics
+            !diagnostics
                 .warnings()
                 .iter()
                 .any(|warning| warning.class == "fx-delay-route-sync-time")
@@ -10470,7 +10606,11 @@ mod tests {
         assert!((patch.fx[0].param("predelay").unwrap() - 0.05).abs() < 1e-9);
         assert!((patch.fx[0].param("width").unwrap() - 0.9).abs() < 1e-9);
         assert!((patch.fx[0].param("mix").unwrap() - 0.2).abs() < 1e-9);
+        assert!((patch.fx[0].param("feedback").unwrap() - 0.5).abs() < 1e-9);
+        assert_eq!(patch.fx[0].param("mode"), Some(0.0));
+        assert!((patch.fx[0].param("vintage").unwrap() - 0.1).abs() < 1e-9);
         assert!((patch.fx[1].param("size").unwrap() - 0.4).abs() < 1e-9);
+        assert_eq!(patch.fx[1].param("mode"), Some(1.0));
         let warning = |class: &str| {
             diagnostics
                 .warnings()
@@ -10478,23 +10618,13 @@ mod tests {
                 .find(|warning| warning.class == class)
         };
         assert_eq!(warning("fx-param:reverb:kParamType").unwrap().count, 2);
-        assert_eq!(warning("fx-param:reverb:kParamFeedback").unwrap().count, 2);
-        assert_eq!(warning("fx-param:reverb:kParamDelay").unwrap().count, 1);
-        assert_eq!(warning("fx-param:reverb:kParamFreqB").unwrap().count, 1);
-        assert_eq!(warning("fx-param:reverb:kParamFreqC").unwrap().count, 1);
-        assert_eq!(
-            warning("fx-param:reverb:kParamVintageScaleA")
-                .unwrap()
-                .count,
-            1
-        );
         assert_eq!(
             diagnostics
                 .warnings()
                 .iter()
                 .filter(|warning| warning.class.starts_with("fx-param:reverb:"))
                 .count(),
-            6
+            1
         );
     }
 

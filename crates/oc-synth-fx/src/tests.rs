@@ -2119,18 +2119,18 @@ fn hyperd_is_loudness_sane() {
 fn convolution_ir_generation_is_deterministic() {
     let mut first = ConvState::new();
     let mut second = ConvState::new();
-    first.prepare(48_000.0, 2);
-    second.prepare(48_000.0, 2);
+    first.prepare(48_000.0, 2, 1.0);
+    second.prepare(48_000.0, 2, 1.0);
     for channel in 0..2 {
         assert_eq!(first.taps(channel), second.taps(channel));
     }
     // A rate round-trip must not leave state in the generator.
-    first.prepare(96_000.0, 2);
-    first.prepare(48_000.0, 2);
+    first.prepare(96_000.0, 2, 1.0);
+    first.prepare(48_000.0, 2, 1.0);
     assert_eq!(first.taps(0), second.taps(0));
     assert_eq!(first.taps(1), second.taps(1));
     let mut other = ConvState::new();
-    other.prepare(48_000.0, 0);
+    other.prepare(48_000.0, 0, 1.0);
     assert_ne!(first.taps(0), other.taps(0));
 }
 
@@ -2201,7 +2201,7 @@ fn convolution_duration_scale_keeps_tap_timing_and_controls_aliasing() {
         fx.set_param("damp", 0.0);
         fx.impulse = Some(impulse.clone());
         state.set_impulse(Some(&impulse));
-        let operations = crate::test_alloc::operations(|| state.prepare(48_000.0, 0));
+        let operations = crate::test_alloc::operations(|| state.prepare(48_000.0, 0, 1.0));
         assert_eq!(operations, 0);
         assert_eq!(
             fx_rack_drain_samples(&[fx], 48_000.0),
@@ -2402,7 +2402,7 @@ fn a_rack_without_a_convolution_module_generates_no_ir() {
 #[test]
 fn convolution_reset_is_idempotent() {
     let mut state = ConvState::new();
-    state.prepare(48_000.0, 1);
+    state.prepare(48_000.0, 1, 1.0);
     let mut seed = 0x0102_0304_0506_0708u64;
     for _ in 0..4_096 {
         let input = noise(&mut seed) * 0.2;
@@ -2416,7 +2416,7 @@ fn convolution_reset_is_idempotent() {
         first.push(state.process(input, input, &conv_values(0.5), 48_000.0));
     }
     let mut fresh = ConvState::new();
-    fresh.prepare(48_000.0, 1);
+    fresh.prepare(48_000.0, 1, 1.0);
     let mut second = Vec::new();
     for index in 0..2_048 {
         let input = if index == 0 { 1.0 } else { 0.0 };
@@ -2735,12 +2735,13 @@ fn reverb_damping_filter_does_not_detune_the_tail() {
     // a time-varying read.
     let mut state = ReverbState::new();
     let lengths = state.lengths;
-    let mut values = [0.0; MAX_FX_VALUE_SLOTS];
-    values[0] = 0.6;
-    values[1] = 0.9;
-    values[4] = 1.0;
+    let mut fx = SynthFx::new(SynthFxType::Reverb);
+    fx.set_param("size", 0.6);
+    fx.set_param("damp", 0.9);
+    fx.set_param("mix", 1.0);
+    let module = FxModule::from_patch(&fx, 0);
     for _ in 0..4_800 {
-        state.process(0.25, -0.25, &values, 48_000.0);
+        state.process(0.25, -0.25, &module, 48_000.0);
     }
     assert_eq!(state.lengths, lengths);
 }
@@ -3093,9 +3094,10 @@ fn reset_keeps_prepared_storage_and_convolution_ir() {
     let ir_taps = convolution.left.taps.to_vec();
     let ir_spectra: Vec<_> = convolution
         .left
-        .spectra
+        .spectra_re
         .iter()
-        .map(|value| (value.re, value.im))
+        .zip(convolution.left.spectra_im.iter())
+        .map(|(&re, &im)| (re, im))
         .collect();
     let ir_identity = (
         convolution.ir_rate,
@@ -3104,8 +3106,8 @@ fn reset_keeps_prepared_storage_and_convolution_ir() {
     );
     let storage = (
         convolution.left.taps.as_ptr(),
-        convolution.left.spectra.as_ptr(),
-        convolution.left.history.as_ptr(),
+        convolution.left.spectra_re.as_ptr(),
+        convolution.left.history_re.as_ptr(),
         chain.delays[0].left.as_ptr(),
         chain.delays[0].taps.as_deref().unwrap().as_ptr(),
         chain.multibands[2].compressor.as_deref().unwrap() as *const MultibandCompressor,
@@ -3117,8 +3119,8 @@ fn reset_keeps_prepared_storage_and_convolution_ir() {
         storage,
         (
             convolution.left.taps.as_ptr(),
-            convolution.left.spectra.as_ptr(),
-            convolution.left.history.as_ptr(),
+            convolution.left.spectra_re.as_ptr(),
+            convolution.left.history_re.as_ptr(),
             chain.delays[0].left.as_ptr(),
             chain.delays[0].taps.as_deref().unwrap().as_ptr(),
             chain.multibands[2].compressor.as_deref().unwrap() as *const MultibandCompressor,
@@ -3134,8 +3136,14 @@ fn reset_keeps_prepared_storage_and_convolution_ir() {
         )
     );
     assert_eq!(convolution.left.taps.as_ref(), ir_taps.as_slice());
-    for (actual, expected) in convolution.left.spectra.iter().zip(ir_spectra) {
-        assert_eq!((actual.re, actual.im), expected);
+    for ((&re, &im), expected) in convolution
+        .left
+        .spectra_re
+        .iter()
+        .zip(convolution.left.spectra_im.iter())
+        .zip(ir_spectra)
+    {
+        assert_eq!((re, im), expected);
     }
     assert_eq!(chain.sample_rate, 96_000.0);
 }
@@ -4222,5 +4230,226 @@ fn hyperd_preserves_existing_stereo_width_and_exact_mono_sum() {
     assert!(
         max_sum_err < 1e-12,
         "HyperD mono sum must remain exact on asymmetric stereo: {max_sum_err:e}"
+    );
+}
+
+#[test]
+fn drive_4x_oversampling_rejects_aliasing_and_reports_latency() {
+    let mut fx = SynthFx::new(SynthFxType::Drive);
+    fx.set_param("drive", 1.0);
+    fx.set_param("tone", 1.0);
+    fx.set_param("level", 1.0);
+    fx.set_param("mix", 1.0);
+    let mut chain = SynthFxChain::new();
+    chain.sync_from_patch(&[fx.clone()]);
+    assert_eq!(chain.latency_samples(), DRIVE_LATENCY);
+    assert_eq!(fx_rack_latency(&[fx], 48_000.0), DRIVE_LATENCY);
+
+    let window = 2_400;
+    let mut samples = Vec::with_capacity(window);
+    for index in 0..(4_800 + window) {
+        let input = (TAU * 5_000.0 * index as f64 / 48_000.0).sin() * 0.5;
+        let [l, _] = chain.process(input, input, 48_000.0);
+        if index >= 4_800 {
+            samples.push(l);
+        }
+    }
+    let fundamental = goertzel(&samples, 5_000.0);
+    // 7th harmonic (35 kHz -> 13 kHz) and 9th harmonic (45 kHz -> 3 kHz) fold
+    // straight into the audible band without oversampling; 4x must reject them.
+    let alias_13k = goertzel(&samples, 13_000.0);
+    let alias_3k = goertzel(&samples, 3_000.0);
+    let worst_alias = alias_13k.max(alias_3k);
+    let rejection = 20.0 * (worst_alias / fundamental.max(1e-12)).log10();
+    assert!(
+        rejection < -50.0,
+        "4x oversampled Drive must reject in-band 7th/9th-harmonic aliases: {rejection:+.1} dBc"
+    );
+}
+
+#[test]
+fn delay_bandpass_feedback_and_stereo_link_operate_passively() {
+    let mut fx = SynthFx::new(SynthFxType::Delay);
+    fx.set_param("time", 0.01);
+    fx.set_param("time_right", 0.05);
+    fx.set_param("link", 1.0);
+    fx.set_param("bw", 1.0);
+    fx.set_param("tone", 0.5);
+    fx.set_param("feedback", 0.99);
+    fx.set_param("mix", 1.0);
+    let mut chain = SynthFxChain::new();
+    chain.sync_from_patch(&[fx]);
+    let mut max_diff = 0.0_f64;
+    let mut max_abs = 0.0_f64;
+    for i in 0..8_000 {
+        let x = if i == 0 { 1.0 } else { 0.0 };
+        let [l, r] = chain.process(x, x, 48_000.0);
+        max_diff = max_diff.max((l - r).abs());
+        max_abs = max_abs.max(l.abs().max(r.abs()));
+    }
+    assert!(
+        max_diff < 1e-12,
+        "link=1 must lock R delay time to L: {max_diff:e}"
+    );
+    assert!(
+        max_abs < 1.5,
+        "passive bandpass feedback must stay bounded: {max_abs}"
+    );
+}
+
+#[test]
+fn reverb_modes_feedback_shelves_and_vintage_preserve_buffer_budget() {
+    let mut outputs = Vec::new();
+    for (mode, vintage, fb) in [(0.0, 0.0, 0.5), (1.0, 0.0, 0.5), (2.0, 0.7, 0.85)] {
+        let mut fx = SynthFx::new(SynthFxType::Reverb);
+        fx.set_param("mode", mode);
+        fx.set_param("vintage", vintage);
+        fx.set_param("feedback", fb);
+        fx.set_param("low_freq", 180.0);
+        fx.set_param("high_freq", 5_500.0);
+        fx.set_param("mix", 1.0);
+        fx.set_param("predelay", 0.0);
+        let mut chain = SynthFxChain::new();
+        chain.sync_from_patch(&[fx]);
+        assert_eq!(chain.reverbs[0].allocated_bytes(), 1_223_936);
+        let mut out = Vec::with_capacity(4_800);
+        for i in 0..4_800 {
+            let x = if i == 0 { 1.0 } else { 0.0 };
+            let [l, r] = chain.process(x, x, 48_000.0);
+            assert!(l.is_finite() && r.is_finite());
+            out.push(l);
+        }
+        assert_eq!(chain.reverbs[0].allocated_bytes(), 1_223_936);
+        outputs.push(out);
+    }
+    assert!(
+        rms_difference(&outputs[0], &outputs[1]) > 1e-3,
+        "Plate must differ from Hall"
+    );
+    assert!(
+        rms_difference(&outputs[0], &outputs[2]) > 1e-3,
+        "Vintage must differ from Hall"
+    );
+}
+
+#[test]
+fn distortion_pre_post_svf_and_zero_drive_bypass_align_cleanly() {
+    // High-pass post SVF attenuates 200 Hz while passing 4 kHz.
+    let mut hp = SynthFx::new(SynthFxType::Distortion);
+    hp.set_param("drive", 0.4);
+    hp.set_param("tone", 0.5);
+    hp.set_param("filter_pos", 0.0);
+    hp.set_param("filter_shape", 1.0);
+    hp.set_param("level", 1.0);
+    hp.set_param("mix", 1.0);
+    let (low_rms, _) = sine_rms(hp.clone(), 200.0, 0.25);
+    let (high_rms, _) = sine_rms(hp, 4_000.0, 0.25);
+    assert!(
+        high_rms > low_rms * 3.0,
+        "HP filter_shape=1 must attenuate 200 Hz vs 4 kHz: low={low_rms} high={high_rms}"
+    );
+
+    // Zero-drive bypass preserves exact DISTORTION_LATENCY alignment.
+    let mut zero = SynthFx::new(SynthFxType::Distortion);
+    zero.set_param("drive", 0.0);
+    zero.set_param("filter_pos", 2.0);
+    zero.set_param("level", 1.0);
+    zero.set_param("mix", 1.0);
+    let mut chain = SynthFxChain::new();
+    chain.sync_from_patch(&[zero]);
+    let mut peak_idx = 0;
+    let mut peak_val = 0.0;
+    for i in 0..256 {
+        let x = if i == 0 { 1.0 } else { 0.0 };
+        let [l, _] = chain.process(x, x, 48_000.0);
+        if l.abs() > peak_val {
+            peak_val = l.abs();
+            peak_idx = i;
+        }
+    }
+    assert_eq!(peak_idx, DISTORTION_LATENCY);
+}
+
+#[test]
+fn phaser_flanger_chorus_bode_hyperd_conv_new_controls_work() {
+    // 1. Phaser bipolar feedback, 10 poles and dual-bank depth2 stay finite and bounded.
+    let mut p1 = SynthFx::new(SynthFxType::Phaser);
+    p1.set_param("feedback", -0.8);
+    p1.set_param("poles", 10.0);
+    p1.set_param("depth2", 0.7);
+    p1.set_param("cutoff", 1_400.0);
+    p1.set_param("mix", 1.0);
+    let out_p1 = render_left(p1, 4_800, true);
+    assert!(out_p1.iter().all(|v| v.is_finite() && v.abs() < 4.0));
+
+    // 2. Flanger negative feedback stays bounded and differs from positive feedback.
+    let mut fl_pos = SynthFx::new(SynthFxType::Flanger);
+    fl_pos.set_param("feedback", 0.75);
+    fl_pos.set_param("mix", 0.5);
+    let mut fl_neg = fl_pos.clone();
+    fl_neg.set_param("feedback", -0.75);
+    let a = render_left(fl_pos, 4_800, true);
+    let b = render_left(fl_neg, 4_800, true);
+    assert!(rms_difference(&a, &b) > 1e-2);
+
+    // 3. Chorus LPF darkens wet return.
+    let mut ch_open = SynthFx::new(SynthFxType::Chorus);
+    ch_open.set_param("mix", 1.0);
+    ch_open.set_param("lpf", 20_000.0);
+    let mut ch_dark = ch_open.clone();
+    ch_dark.set_param("lpf", 600.0);
+    let (open_hi, _) = sine_rms(ch_open, 5_000.0, 0.25);
+    let (dark_hi, _) = sine_rms(ch_dark, 5_000.0, 0.25);
+    assert!(dark_hi < open_hi * 0.35, "chorus lpf must attenuate 5 kHz");
+
+    // 4. HyperD Dimension Expander adds pure side while preserving exact mono sum.
+    let mut hd = SynthFx::new(SynthFxType::HyperD);
+    hd.set_param("mix", 0.0);
+    hd.set_param("dim_size", 0.6);
+    hd.set_param("dim_wet", 0.8);
+    hd.set_param("unison", 6.0);
+    let mut chain = SynthFxChain::new();
+    chain.sync_from_patch(&[hd]);
+    let mut seed = 0x1234_5678_9abc_def0u64;
+    let mut side_energy = 0.0;
+    let mut max_mono_err = 0.0_f64;
+    for _ in 0..8_000 {
+        let x = noise(&mut seed) * 0.3;
+        let [l, r] = chain.process(x, x, 48_000.0);
+        side_energy += (l - r).powi(2);
+        max_mono_err = max_mono_err.max(((l + r) - 2.0 * x).abs());
+    }
+    assert!(side_energy > 1.0, "dim_wet must produce stereo width");
+    assert!(
+        max_mono_err < 1e-12,
+        "dim_wet must preserve exact mono sum: {max_mono_err:e}"
+    );
+
+    // 5. Bode blur diffuses feedback return cleanly.
+    let mut bode_dry = SynthFx::new(SynthFxType::Bode);
+    bode_dry.set_param("shift", 15.0);
+    bode_dry.set_param("range", 400.0);
+    bode_dry.set_param("feedback", 0.6);
+    bode_dry.set_param("delay", 0.02);
+    let mut bode_blur = bode_dry.clone();
+    bode_blur.set_param("blur", 0.85);
+    let bd = render_left(bode_dry, 8_000, true);
+    let bb = render_left(bode_blur, 8_000, true);
+    assert!(bb.iter().all(|v| v.is_finite() && v.abs() < 4.0));
+    assert!(
+        rms_difference(&bd, &bb) > 1e-3,
+        "Bode blur must diffuse feedback"
+    );
+
+    // 6. Conv decay shortens IR and prunes silent trailing partitions.
+    let mut full = ConvState::new();
+    full.prepare(48_000.0, 2, 1.0);
+    let mut short = ConvState::new();
+    short.prepare(48_000.0, 2, 0.1);
+    assert!(
+        short.left.partitions < full.left.partitions,
+        "Conv decay=0.1 must prune trailing partitions: {} vs {}",
+        short.left.partitions,
+        full.left.partitions
     );
 }

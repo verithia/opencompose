@@ -304,6 +304,16 @@ const rows = [
   ["synth.param.band3_release", "Band 3 release", "频段 3 释放", "頻段 3 釋放", "バンド 3 リリース", "Liberación de banda 3"],
   ["synth.param.band3_knee", "Band 3 knee", "频段 3 拐点", "頻段 3 拐點", "バンド 3 ニー", "Curva de banda 3"],
   ["synth.param.band3_makeup", "Band 3 makeup", "频段 3 补偿增益", "頻段 3 補償增益", "バンド 3 メイクアップ", "Compensación de banda 3"],
+  ["synth.param.link", "Link stereo", "立体声联动", "立體聲連動", "ステレオリンク", "Enlace estéreo"],
+  ["synth.param.predelay_quarters", "Predelay beats", "预延迟拍数", "預延遲拍數", "プリディレイ拍数", "Tiempos de pre-retardo"],
+  ["synth.param.vintage", "Vintage", "复古质感", "復古質感", "ヴィンテージ", "Clásico"],
+  ["synth.param.filter_pos", "Filter position", "滤波器位置", "濾波器位置", "フィルター位置", "Posición del filtro"],
+  ["synth.param.filter_shape", "Filter shape", "滤波器形态", "濾波器形態", "フィルターシェイプ", "Forma del filtro"],
+  ["synth.param.poles", "Poles", "极点数", "極點數", "ポール数", "Polos"],
+  ["synth.param.depth2", "Secondary depth", "副深度", "副深度", "第 2 デプス", "Profundidad secundaria"],
+  ["synth.param.blur", "Blur", "扩散模糊", "擴散模糊", "ブラー", "Difuminado"],
+  ["synth.param.dim_size", "Dimension size", "维度空间", "維度空間", "ディメンションサイズ", "Tamaño de dimensión"],
+  ["synth.param.dim_wet", "Dimension mix", "维度混合", "維度混合", "ディメンションミックス", "Mezcla de dimensión"],
 ] as const;
 
 export type SynthCopyKey = (typeof rows)[number][0];

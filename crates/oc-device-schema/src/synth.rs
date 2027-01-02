@@ -5244,6 +5244,23 @@ const FX_PARAM_KINDS: SynthEnum = SynthEnum {
         opt(30, "Band 3 Makeup", WORK),
         opt(31, "Multiband Threshold", WORK),
         opt(32, "Variation", WORK),
+        opt(33, "Filter Shape", WORK),
+        opt(34, "Dimension Size", WORK),
+        opt(35, "Dimension Wet", WORK),
+        opt(36, "Delay Quarters", WORK),
+        opt(37, "Secondary Depth", WORK),
+        opt(38, "Blur", WORK),
+        opt(39, "Branch 1 Gain", WORK),
+        opt(40, "Branch 2 Gain", WORK),
+        opt(41, "Branch 3 Gain", WORK),
+        opt(42, "Predelay", WORK),
+        opt(43, "Damping", WORK),
+        opt(44, "Reverb Low", WORK),
+        opt(45, "Reverb High", WORK),
+        opt(46, "Compressor Threshold", WORK),
+        opt(47, "Spread", WORK),
+        opt(48, "Level", WORK),
+        opt(49, "Split Frequency", WORK),
     ],
 };
 
@@ -5303,6 +5320,18 @@ const FX_DISTORTION_MODES: &[SynthEnumOption] = &[
     opt(3, "Asymmetric", WORK),
     opt(4, "Diode", WORK),
     opt(5, "Crush", WORK),
+];
+
+const FX_DISTORTION_FILTER_POS: &[SynthEnumOption] = &[
+    opt(0, "Post", WORK),
+    opt(1, "Pre", WORK),
+    opt(2, "Off", WORK),
+];
+
+const FX_REVERB_MODES: &[SynthEnumOption] = &[
+    opt(0, "Hall", WORK),
+    opt(1, "Plate", WORK),
+    opt(2, "Vintage", WORK),
 ];
 
 const FX_MULTIBAND_COUNTS: &[SynthEnumOption] = &[
@@ -5711,6 +5740,17 @@ const DELAY_PARAMS: &[FxParamSpec] = &[
         NONE,
     ),
     fx_toggle("ping_pong", "synth.param.ping_pong", 0.0, NONE),
+    fx_param(
+        "bw",
+        "synth.param.bandwidth",
+        SynthUnit::Octaves,
+        0.0,
+        8.0,
+        0.1,
+        0.0,
+        SLIDER,
+    ),
+    fx_toggle("link", "synth.param.link", 0.0, TOGGLE),
 ];
 
 const REVERB_PARAMS: &[FxParamSpec] = &[
@@ -5785,6 +5825,57 @@ const REVERB_PARAMS: &[FxParamSpec] = &[
         SLIDER,
     ),
     FX_LEVEL_OUT_PARAM,
+    fx_param(
+        "predelay_quarters",
+        "synth.param.predelay_quarters",
+        SynthUnit::None,
+        0.0,
+        1.0,
+        0.01,
+        0.0,
+        NONE,
+    ),
+    fx_param(
+        "low_freq",
+        "synth.param.low_freq",
+        SynthUnit::Hz,
+        20.0,
+        2000.0,
+        1.0,
+        250.0,
+        SLIDER,
+    ),
+    fx_param(
+        "high_freq",
+        "synth.param.high_freq",
+        SynthUnit::Hz,
+        1000.0,
+        20000.0,
+        10.0,
+        4000.0,
+        SLIDER,
+    ),
+    fx_param(
+        "feedback",
+        "synth.param.feedback",
+        SynthUnit::Fraction,
+        0.0,
+        1.0,
+        0.01,
+        0.5,
+        SLIDER,
+    ),
+    fx_choice("mode", "synth.param.mode", 0.0, FX_REVERB_MODES),
+    fx_param(
+        "vintage",
+        "synth.param.vintage",
+        SynthUnit::Fraction,
+        0.0,
+        1.0,
+        0.01,
+        0.0,
+        SLIDER,
+    ),
 ];
 
 const CHORUS_PARAMS: &[FxParamSpec] = &[
@@ -5847,6 +5938,16 @@ const CHORUS_PARAMS: &[FxParamSpec] = &[
         40.0,
         0.1,
         13.0,
+        SLIDER,
+    ),
+    fx_param(
+        "lpf",
+        "synth.param.lpf",
+        SynthUnit::Hz,
+        20.0,
+        20000.0,
+        10.0,
+        20000.0,
         SLIDER,
     ),
 ];
@@ -5914,6 +6015,22 @@ const DISTORTION_PARAMS: &[FxParamSpec] = &[
         2.0,
         SLIDER,
     ),
+    fx_choice(
+        "filter_pos",
+        "synth.param.filter_pos",
+        0.0,
+        FX_DISTORTION_FILTER_POS,
+    ),
+    fx_param(
+        "filter_shape",
+        "synth.param.filter_shape",
+        SynthUnit::Fraction,
+        0.0,
+        1.0,
+        0.01,
+        0.0,
+        SLIDER,
+    ),
 ];
 
 const PHASER_PARAMS: &[FxParamSpec] = &[
@@ -5941,8 +6058,8 @@ const PHASER_PARAMS: &[FxParamSpec] = &[
         "feedback",
         "synth.param.feedback",
         SynthUnit::Fraction,
-        0.0,
-        0.85,
+        -0.95,
+        0.95,
         0.01,
         0.35,
         SLIDER,
@@ -5958,6 +6075,36 @@ const PHASER_PARAMS: &[FxParamSpec] = &[
         SLIDER,
     ),
     FX_LEVEL_OUT_PARAM,
+    fx_param(
+        "cutoff",
+        "synth.param.cutoff",
+        SynthUnit::Hz,
+        20.0,
+        20000.0,
+        1.0,
+        700.0,
+        SLIDER,
+    ),
+    fx_param(
+        "poles",
+        "synth.param.poles",
+        SynthUnit::None,
+        2.0,
+        12.0,
+        1.0,
+        4.0,
+        SLIDER,
+    ),
+    fx_param(
+        "depth2",
+        "synth.param.depth2",
+        SynthUnit::Fraction,
+        0.0,
+        1.0,
+        0.01,
+        0.0,
+        SLIDER,
+    ),
 ];
 
 const FLANGER_PARAMS: &[FxParamSpec] = &[
@@ -5985,8 +6132,8 @@ const FLANGER_PARAMS: &[FxParamSpec] = &[
         "feedback",
         "synth.param.feedback",
         SynthUnit::Fraction,
-        0.0,
-        0.85,
+        -0.95,
+        0.95,
         0.01,
         0.5,
         SLIDER,
@@ -6389,6 +6536,16 @@ const BODE_PARAMS: &[FxParamSpec] = &[
     ),
     FX_LEVEL_OUT_PARAM,
     fx_toggle("swap_ab", "synth.param.swap_ab", 0.0, TOGGLE),
+    fx_param(
+        "blur",
+        "synth.param.blur",
+        SynthUnit::Fraction,
+        0.0,
+        1.0,
+        0.01,
+        0.0,
+        SLIDER,
+    ),
 ];
 
 const PARALLEL_RACK_PARAMS: &[FxParamSpec] = &[
@@ -6527,6 +6684,36 @@ const HYPERD_PARAMS: &[FxParamSpec] = &[
         SLIDER,
     ),
     FX_LEVEL_OUT_PARAM,
+    fx_param(
+        "dim_size",
+        "synth.param.dim_size",
+        SynthUnit::Fraction,
+        0.0,
+        1.0,
+        0.01,
+        0.5,
+        SLIDER,
+    ),
+    fx_param(
+        "dim_wet",
+        "synth.param.dim_wet",
+        SynthUnit::Fraction,
+        0.0,
+        1.0,
+        0.01,
+        0.0,
+        SLIDER,
+    ),
+    fx_param(
+        "unison",
+        "synth.param.unison",
+        SynthUnit::None,
+        1.0,
+        7.0,
+        1.0,
+        4.0,
+        SLIDER,
+    ),
 ];
 
 const CONV_PARAMS: &[FxParamSpec] = &[
@@ -6599,6 +6786,16 @@ const CONV_PARAMS: &[FxParamSpec] = &[
         1.0,
         0.01,
         0.0,
+        SLIDER,
+    ),
+    fx_param(
+        "decay",
+        "synth.param.decay",
+        SynthUnit::Fraction,
+        0.0,
+        1.0,
+        0.01,
+        1.0,
         SLIDER,
     ),
 ];
@@ -7966,7 +8163,7 @@ mod tests {
         assert_eq!(catalog.filter_models.options.len(), 29);
         assert_eq!(catalog.filter_modes.options.len(), 14);
         assert_eq!(catalog.filter_routings.options.len(), 3);
-        assert_eq!(catalog.fx_param_kinds.options.len(), 33);
+        assert_eq!(catalog.fx_param_kinds.options.len(), 50);
         assert_eq!(catalog.fx_type_enum.options.len(), 19);
         assert_eq!(catalog.warp_modes.options.len(), 70);
         assert_eq!(catalog.waveforms.options.len(), 7);

@@ -3179,7 +3179,7 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "label": "synth.param.fxmod_parameter",
           "unit": "none",
           "min": 0.0,
-          "max": 32.0,
+          "max": 49.0,
           "step": 1.0,
           "default": 0.0,
           "curve": "linear",
@@ -5670,6 +5670,91 @@ export const SYNTH_CATALOG: SynthCatalog = {
         "id": 32,
         "label": "Variation",
         "status": "working"
+      },
+      {
+        "id": 33,
+        "label": "Filter Shape",
+        "status": "working"
+      },
+      {
+        "id": 34,
+        "label": "Dimension Size",
+        "status": "working"
+      },
+      {
+        "id": 35,
+        "label": "Dimension Wet",
+        "status": "working"
+      },
+      {
+        "id": 36,
+        "label": "Delay Quarters",
+        "status": "working"
+      },
+      {
+        "id": 37,
+        "label": "Secondary Depth",
+        "status": "working"
+      },
+      {
+        "id": 38,
+        "label": "Blur",
+        "status": "working"
+      },
+      {
+        "id": 39,
+        "label": "Branch 1 Gain",
+        "status": "working"
+      },
+      {
+        "id": 40,
+        "label": "Branch 2 Gain",
+        "status": "working"
+      },
+      {
+        "id": 41,
+        "label": "Branch 3 Gain",
+        "status": "working"
+      },
+      {
+        "id": 42,
+        "label": "Predelay",
+        "status": "working"
+      },
+      {
+        "id": 43,
+        "label": "Damping",
+        "status": "working"
+      },
+      {
+        "id": 44,
+        "label": "Reverb Low",
+        "status": "working"
+      },
+      {
+        "id": 45,
+        "label": "Reverb High",
+        "status": "working"
+      },
+      {
+        "id": 46,
+        "label": "Compressor Threshold",
+        "status": "working"
+      },
+      {
+        "id": 47,
+        "label": "Spread",
+        "status": "working"
+      },
+      {
+        "id": 48,
+        "label": "Level",
+        "status": "working"
+      },
+      {
+        "id": 49,
+        "label": "Split Frequency",
+        "status": "working"
       }
     ]
   },
@@ -6311,6 +6396,30 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "kind": "bool",
           "control": "none",
           "options": []
+        },
+        {
+          "key": "bw",
+          "label": "synth.param.bandwidth",
+          "unit": "oct",
+          "min": 0.0,
+          "max": 8.0,
+          "step": 0.1,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "link",
+          "label": "synth.param.link",
+          "unit": "none",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 1.0,
+          "default": 0.0,
+          "kind": "bool",
+          "control": "toggle",
+          "options": []
         }
       ]
     },
@@ -6415,6 +6524,94 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "kind": "continuous",
           "control": "none",
           "options": []
+        },
+        {
+          "key": "predelay_quarters",
+          "label": "synth.param.predelay_quarters",
+          "unit": "none",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "none",
+          "options": []
+        },
+        {
+          "key": "low_freq",
+          "label": "synth.param.low_freq",
+          "unit": "Hz",
+          "min": 20.0,
+          "max": 2000.0,
+          "step": 1.0,
+          "default": 250.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "high_freq",
+          "label": "synth.param.high_freq",
+          "unit": "Hz",
+          "min": 1000.0,
+          "max": 20000.0,
+          "step": 10.0,
+          "default": 4000.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "feedback",
+          "label": "synth.param.feedback",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01,
+          "default": 0.5,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "mode",
+          "label": "synth.param.mode",
+          "unit": "none",
+          "min": 0.0,
+          "max": 2.0,
+          "step": 1.0,
+          "default": 0.0,
+          "kind": "enum",
+          "control": "select",
+          "options": [
+            {
+              "id": 0,
+              "label": "Hall",
+              "status": "working"
+            },
+            {
+              "id": 1,
+              "label": "Plate",
+              "status": "working"
+            },
+            {
+              "id": 2,
+              "label": "Vintage",
+              "status": "working"
+            }
+          ]
+        },
+        {
+          "key": "vintage",
+          "label": "synth.param.vintage",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
         }
       ]
     },
@@ -6504,6 +6701,18 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "max": 40.0,
           "step": 0.1,
           "default": 13.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "lpf",
+          "label": "synth.param.lpf",
+          "unit": "Hz",
+          "min": 20.0,
+          "max": 20000.0,
+          "step": 10.0,
+          "default": 20000.0,
           "kind": "continuous",
           "control": "slider",
           "options": []
@@ -6642,6 +6851,46 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "kind": "continuous",
           "control": "slider",
           "options": []
+        },
+        {
+          "key": "filter_pos",
+          "label": "synth.param.filter_pos",
+          "unit": "none",
+          "min": 0.0,
+          "max": 2.0,
+          "step": 1.0,
+          "default": 0.0,
+          "kind": "enum",
+          "control": "select",
+          "options": [
+            {
+              "id": 0,
+              "label": "Post",
+              "status": "working"
+            },
+            {
+              "id": 1,
+              "label": "Pre",
+              "status": "working"
+            },
+            {
+              "id": 2,
+              "label": "Off",
+              "status": "working"
+            }
+          ]
+        },
+        {
+          "key": "filter_shape",
+          "label": "synth.param.filter_shape",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
         }
       ]
     },
@@ -6679,8 +6928,8 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "key": "feedback",
           "label": "synth.param.feedback",
           "unit": "fraction",
-          "min": 0.0,
-          "max": 0.85,
+          "min": -0.95,
+          "max": 0.95,
           "step": 0.01,
           "default": 0.35,
           "kind": "continuous",
@@ -6709,6 +6958,42 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "default": 1.0,
           "kind": "continuous",
           "control": "none",
+          "options": []
+        },
+        {
+          "key": "cutoff",
+          "label": "synth.param.cutoff",
+          "unit": "Hz",
+          "min": 20.0,
+          "max": 20000.0,
+          "step": 1.0,
+          "default": 700.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "poles",
+          "label": "synth.param.poles",
+          "unit": "none",
+          "min": 2.0,
+          "max": 12.0,
+          "step": 1.0,
+          "default": 4.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "depth2",
+          "label": "synth.param.depth2",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
           "options": []
         }
       ]
@@ -6747,8 +7032,8 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "key": "feedback",
           "label": "synth.param.feedback",
           "unit": "fraction",
-          "min": 0.0,
-          "max": 0.85,
+          "min": -0.95,
+          "max": 0.95,
           "step": 0.01,
           "default": 0.5,
           "kind": "continuous",
@@ -7575,6 +7860,18 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "kind": "bool",
           "control": "toggle",
           "options": []
+        },
+        {
+          "key": "blur",
+          "label": "synth.param.blur",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
         }
       ]
     },
@@ -7771,6 +8068,42 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "kind": "continuous",
           "control": "none",
           "options": []
+        },
+        {
+          "key": "dim_size",
+          "label": "synth.param.dim_size",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01,
+          "default": 0.5,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "dim_wet",
+          "label": "synth.param.dim_wet",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01,
+          "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "unison",
+          "label": "synth.param.unison",
+          "unit": "none",
+          "min": 1.0,
+          "max": 7.0,
+          "step": 1.0,
+          "default": 4.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
         }
       ]
     },
@@ -7872,6 +8205,18 @@ export const SYNTH_CATALOG: SynthCatalog = {
           "max": 1.0,
           "step": 0.01,
           "default": 0.0,
+          "kind": "continuous",
+          "control": "slider",
+          "options": []
+        },
+        {
+          "key": "decay",
+          "label": "synth.param.decay",
+          "unit": "fraction",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01,
+          "default": 1.0,
           "kind": "continuous",
           "control": "slider",
           "options": []
