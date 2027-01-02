@@ -750,6 +750,37 @@ impl MultibandCompressor {
         (out_left, out_right)
     }
 
+    /// Process a stereo `f64` block in place without allocation. In Linear
+    /// phase mode, packs up to 32 frames per FIR/FFT split dispatch instead of
+    /// dispatching one frame at a time.
+    pub fn process_block_f64(&mut self, block: &mut [[f64; 2]]) {
+        if block.is_empty() {
+            return;
+        }
+        if self.phase.is_linear() {
+            let mut interleaved = [0.0f32; 64];
+            let sr = self.sample_rate;
+            for chunk in block.chunks_mut(32) {
+                let n = chunk.len();
+                for (i, frame) in chunk.iter().enumerate() {
+                    interleaved[i * 2] = frame[0] as f32;
+                    interleaved[i * 2 + 1] = frame[1] as f32;
+                }
+                self.process(&mut interleaved[..n * 2], sr);
+                for (i, frame) in chunk.iter_mut().enumerate() {
+                    frame[0] = f64::from(interleaved[i * 2]);
+                    frame[1] = f64::from(interleaved[i * 2 + 1]);
+                }
+            }
+            return;
+        }
+        for frame in block.iter_mut() {
+            let (l, r) = self.process_frame(frame[0], frame[1]);
+            frame[0] = l;
+            frame[1] = r;
+        }
+    }
+
     /// Configured split slope.
     pub fn slope(&self) -> Slope {
         self.slope

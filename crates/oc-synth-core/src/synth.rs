@@ -9319,6 +9319,9 @@ impl OpenSynth {
 
     /// Render an interleaved stereo block without allocation. Entirely idle
     /// spans batch fixed-rate clocks and tick time-varying LFO rate routes.
+    /// When an FX rack is active, voice frames are gathered in control-tick
+    /// aligned sub-blocks (`<= fx::FX_BLOCK_SIZE`) so the rack processes in
+    /// block mode with exact modulation parity to `next_stereo`.
     pub fn render_interleaved(&mut self, output: &mut [f32], sample_rate: u32) {
         let frames = output.len() / 2;
         if self.is_idle() {
@@ -9326,17 +9329,77 @@ impl OpenSynth {
             self.advance_idle(frames, sample_rate);
             return;
         }
+        let use_fx_blocks = self.fx_chain.is_active() || self.patch.voice_fx_routing.is_some();
         let mut frame_index = 0;
-        while frame_index < frames {
-            if self.is_idle() {
-                output[frame_index * 2..frames * 2].fill(0.0);
-                self.advance_idle(frames - frame_index, sample_rate);
-                break;
+        if use_fx_blocks {
+            let mut rack = [[0.0f64; 2]; fx::FX_BLOCK_SIZE];
+            let mut sends = [[[0.0f64; 2]; 2]; fx::FX_BLOCK_SIZE];
+            let mut direct = [[0.0f64; 2]; fx::FX_BLOCK_SIZE];
+            let has_sends = self.patch.voice_fx_routing.is_some();
+            let fx_modulated = !self.fixed_oscillators
+                && self.compiled_fx_mod_route_count > 0
+                && self.fx_chain.is_active();
+            let sr = f64::from(sample_rate);
+            while frame_index < frames {
+                if self.is_idle() {
+                    output[frame_index * 2..frames * 2].fill(0.0);
+                    self.advance_idle(frames - frame_index, sample_rate);
+                    break;
+                }
+                let remaining = frames - frame_index;
+                // Keep every sub-block inside a single FX-modulation hold span
+                // so block FX processing sees the exact same parameters as per-sample.
+                let tick_cap = if fx_modulated {
+                    if self.fx_mod_countdown == 0 {
+                        FX_MOD_CONTROL_INTERVAL as usize
+                    } else {
+                        self.fx_mod_countdown as usize
+                    }
+                } else {
+                    fx::FX_BLOCK_SIZE
+                };
+                let chunk = remaining.min(fx::FX_BLOCK_SIZE).min(tick_cap).max(1);
+                for i in 0..chunk {
+                    let frame = if self.fixed_oscillators {
+                        self.voice_frame::<true>(sample_rate)
+                    } else {
+                        self.voice_frame::<false>(sample_rate)
+                    };
+                    rack[i] = frame.rack;
+                    if has_sends {
+                        sends[i] = frame.sends;
+                        direct[i] = frame.direct;
+                    }
+                }
+                if has_sends {
+                    self.fx_chain.process_block_with_sends(
+                        &mut rack[..chunk],
+                        &sends[..chunk],
+                        &direct[..chunk],
+                        sr,
+                    );
+                } else if self.fx_chain.is_active() {
+                    self.fx_chain.process_block(&mut rack[..chunk], sr);
+                }
+                for frame in &rack[..chunk] {
+                    let [left, right] = self.apply_master(*frame);
+                    output[frame_index * 2] = left;
+                    output[frame_index * 2 + 1] = right;
+                    frame_index += 1;
+                }
             }
-            let [left, right] = self.next_stereo(sample_rate);
-            output[frame_index * 2] = left;
-            output[frame_index * 2 + 1] = right;
-            frame_index += 1;
+        } else {
+            while frame_index < frames {
+                if self.is_idle() {
+                    output[frame_index * 2..frames * 2].fill(0.0);
+                    self.advance_idle(frames - frame_index, sample_rate);
+                    break;
+                }
+                let [left, right] = self.next_stereo(sample_rate);
+                output[frame_index * 2] = left;
+                output[frame_index * 2 + 1] = right;
+                frame_index += 1;
+            }
         }
         if !output.len().is_multiple_of(2) {
             output[output.len() - 1] = 0.0;

@@ -12721,3 +12721,87 @@ fn noise_color_tilt_lfo_curves_and_per_voice_lfo_rate_work() {
     let hires = ModInputCurve::from_points(&pts32).expect("32-pt curve");
     assert!((hires.value(0.5) - 0.5).abs() < 1e-6);
 }
+
+#[test]
+fn render_interleaved_block_fx_matches_next_stereo_with_fx_modulation() {
+    for voice_routing in [false, true] {
+        let mut patch = SynthPatch {
+            oscillator_a_waveform: Waveform::Saw,
+            oscillator_a_level: 0.7,
+            attack: 0.005,
+            decay: 0.2,
+            sustain: 0.6,
+            lfo_rate: 3.5,
+            ..Default::default()
+        };
+        if voice_routing {
+            let mut par = SynthFx::new(SynthFxType::ParallelRack);
+            par.set_param("count_a", 1.0);
+            par.set_param("count_b", 1.0);
+            par.set_param("count_c", 1.0);
+            patch.fx = vec![
+                par,
+                SynthFx::new(SynthFxType::Filter),
+                SynthFx::new(SynthFxType::Delay),
+                SynthFx::new(SynthFxType::Reverb),
+            ];
+            let mut routing = VoiceFxRouting::default();
+            routing.sources[4] = VoiceFxRoute {
+                sends: [0.6, 0.25],
+                output: VoiceOutput::Rack,
+            };
+            routing.sources[3] = VoiceFxRoute {
+                sends: [0.0, 0.4],
+                output: VoiceOutput::Direct,
+            };
+            patch.voice_fx_routing = Some(routing);
+            patch.sub_level = 0.3;
+            patch.noise_level = 0.15;
+        } else {
+            let mut drive = SynthFx::new(SynthFxType::Drive);
+            drive.set_param("drive", 0.45);
+            drive.set_param("mix", 0.6);
+            let mut flt = SynthFx::new(SynthFxType::Filter);
+            flt.set_param("cutoff", 1_800.0);
+            let mut delay = SynthFx::new(SynthFxType::Delay);
+            delay.set_param("mix", 0.35);
+            patch.fx = vec![drive, flt, delay];
+        }
+        patch.fx_mod_routes.push(FxModRoute {
+            source: ModSource::Lfo,
+            fx_index: 1,
+            parameter: FxParam::Cutoff,
+            amount: 0.45,
+            bipolar: true,
+            ..Default::default()
+        });
+
+        let mut single = OpenSynth::new(patch.clone());
+        let mut batched = OpenSynth::new(patch);
+        single.prepare_live_parameters(48_000);
+        batched.prepare_live_parameters(48_000);
+        single.note_on(0, 60, 108);
+        batched.note_on(0, 60, 108);
+
+        let frames = 512;
+        let mut expected = Vec::with_capacity(frames * 2);
+        for _ in 0..frames {
+            let [l, r] = single.next_stereo(48_000);
+            expected.push(l);
+            expected.push(r);
+        }
+
+        let mut actual = vec![0.0_f32; frames * 2];
+        let allocs = crate::test_alloc::operations(|| {
+            // Mix non-multiple-of-32 chunks with full blocks to verify countdown alignment.
+            batched.render_interleaved(&mut actual[..14], 48_000);
+            batched.render_interleaved(&mut actual[14..90], 48_000);
+            batched.render_interleaved(&mut actual[90..], 48_000);
+        });
+        assert_eq!(allocs, 0, "render_interleaved must not allocate on RT path");
+        assert_eq!(
+            actual, expected,
+            "render_interleaved block FX path must match next_stereo bit-for-bit (voice_routing={voice_routing})"
+        );
+    }
+}

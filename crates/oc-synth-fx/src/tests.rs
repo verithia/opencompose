@@ -4453,3 +4453,273 @@ fn phaser_flanger_chorus_bode_hyperd_conv_new_controls_work() {
         full.left.partitions
     );
 }
+
+#[test]
+fn process_block_matches_per_sample_across_serial_routers_and_sends_without_allocations() {
+    // 1. Nested Split + ParallelRack + serial time/nonlinear FX.
+    let mut split = SynthFx::new(SynthFxType::Split);
+    split.set_param("count_a", 2.0);
+    split.set_param("count_b", 3.0);
+    let mut drive = SynthFx::new(SynthFxType::Drive);
+    drive.set_param("drive", 0.55);
+    drive.set_param("mix", 0.7);
+    let mut delay = SynthFx::new(SynthFxType::Delay);
+    delay.set_param("time", 0.12);
+    delay.set_param("feedback", 0.45);
+    delay.set_param("mix", 0.4);
+    let mut parallel = SynthFx::new(SynthFxType::ParallelRack);
+    parallel.set_param("count_a", 1.0);
+    parallel.set_param("count_b", 1.0);
+    let mut phaser = SynthFx::new(SynthFxType::Phaser);
+    phaser.set_param("mix", 0.6);
+    let mut chorus = SynthFx::new(SynthFxType::Chorus);
+    chorus.set_param("mix", 0.5);
+    let mut reverb = SynthFx::new(SynthFxType::Reverb);
+    reverb.set_param("mix", 0.35);
+    let mut utils = SynthFx::new(SynthFxType::Utils);
+    utils.set_param("level_out", 0.85);
+    let modules = vec![split, drive, delay, parallel, phaser, chorus, reverb, utils];
+
+    let mut per_sample = SynthFxChain::new();
+    per_sample.sync_from_patch(&modules);
+    per_sample.prepare_live(48_000.0);
+    let mut block_chain = SynthFxChain::new();
+    block_chain.sync_from_patch(&modules);
+    block_chain.prepare_live(48_000.0);
+
+    let total_frames = 512;
+    let mut seed = 0xCAFE_BABE_1234_5678u64;
+    let input: Vec<[f64; 2]> = (0..total_frames)
+        .map(|i| {
+            let env = if i < 256 { 0.4 } else { 0.0 };
+            [noise(&mut seed) * env, noise(&mut seed) * env]
+        })
+        .collect();
+    let expected: Vec<[f64; 2]> = input
+        .iter()
+        .map(|&[l, r]| per_sample.process(l, r, 48_000.0))
+        .collect();
+
+    let mut actual = input.clone();
+    let chunk_sizes = [1, 7, 16, 32, 37, 64, 128, 227];
+    let allocs = crate::test_alloc::operations(|| {
+        let mut cursor = 0;
+        for size in chunk_sizes {
+            let end = (cursor + size).min(actual.len());
+            block_chain.process_block(&mut actual[cursor..end], 48_000.0);
+            cursor = end;
+        }
+    });
+    assert_eq!(allocs, 0, "process_block must perform zero heap operations");
+    assert_eq!(
+        actual, expected,
+        "process_block must match per-sample bit-for-bit"
+    );
+
+    // 2. ParallelRack sends + direct-out bypass.
+    let mut top_par = SynthFx::new(SynthFxType::ParallelRack);
+    top_par.set_param("count_a", 1.0);
+    top_par.set_param("count_b", 1.0);
+    top_par.set_param("count_c", 1.0);
+    let send_modules = vec![
+        top_par,
+        SynthFx::new(SynthFxType::Filter),
+        SynthFx::new(SynthFxType::Flanger),
+        SynthFx::new(SynthFxType::Bode),
+        SynthFx::new(SynthFxType::HyperD),
+    ];
+    let mut send_sample = SynthFxChain::new();
+    send_sample.sync_from_patch(&send_modules);
+    send_sample.direct_enabled = true;
+    send_sample.prepare_live(48_000.0);
+    let mut send_block = SynthFxChain::new();
+    send_block.sync_from_patch(&send_modules);
+    send_block.direct_enabled = true;
+    send_block.prepare_live(48_000.0);
+
+    let sends: Vec<[[f64; 2]; 2]> = (0..256)
+        .map(|i| {
+            let s = (i as f64 * 0.09).sin() * 0.2;
+            [[s, -s], [s * 0.5, s * 0.3]]
+        })
+        .collect();
+    let direct: Vec<[f64; 2]> = (0..256)
+        .map(|i| {
+            [
+                (i as f64 * 0.05).cos() * 0.15,
+                (i as f64 * 0.07).sin() * 0.15,
+            ]
+        })
+        .collect();
+    let expected_sends: Vec<[f64; 2]> = (0..256)
+        .map(|i| send_sample.process_with_sends(input[i], sends[i], direct[i], 48_000.0))
+        .collect();
+    let mut actual_sends = input[..256].to_vec();
+    let send_allocs = crate::test_alloc::operations(|| {
+        send_block.process_block_with_sends(&mut actual_sends, &sends, &direct, 48_000.0);
+    });
+    assert_eq!(send_allocs, 0);
+    assert_eq!(actual_sends, expected_sends);
+
+    // 3. Linear-phase Multiband batched block path matches per-sample and performs zero heap ops.
+    let mut mb = SynthFx::new(SynthFxType::Multiband);
+    mb.set_param("phase", 1.0); // Linear phase
+    mb.set_param("mix", 1.0);
+    let mut mb_sample = SynthFxChain::new();
+    mb_sample.sync_from_patch(std::slice::from_ref(&mb));
+    mb_sample.prepare_live(48_000.0);
+    let mut mb_block = SynthFxChain::new();
+    mb_block.sync_from_patch(&[mb]);
+    mb_block.prepare_live(48_000.0);
+    let mb_expected: Vec<[f64; 2]> = input
+        .iter()
+        .map(|&[l, r]| mb_sample.process(l, r, 48_000.0))
+        .collect();
+    let mut mb_actual = input.clone();
+    let mb_allocs = crate::test_alloc::operations(|| {
+        mb_block.process_block(&mut mb_actual, 48_000.0);
+    });
+    assert_eq!(
+        mb_allocs, 0,
+        "linear-phase multiband block must not allocate"
+    );
+    let max_err = mb_actual
+        .iter()
+        .zip(&mb_expected)
+        .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()))
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_err < 1e-12,
+        "linear-phase multiband process_block deviated by {max_err:e}"
+    );
+}
+
+#[test]
+fn parameter_smoothers_suppress_clicks_and_preserve_static_snaps() {
+    // Stepping Drive.mix from 0 to 1 on a DC/steady input glides smoothly instead of jumping in 1 sample.
+    let mut fx = SynthFx::new(SynthFxType::Drive);
+    fx.set_param("drive", 0.9);
+    fx.set_param("mix", 0.0);
+    let mut chain = SynthFxChain::new();
+    chain.sync_from_patch(&[fx]);
+    chain.prepare_live(48_000.0);
+    let mut last = 0.0;
+    for _ in 0..128 {
+        last = chain.process(0.5, 0.5, 48_000.0)[0];
+    }
+    chain.set_module_param(0, "mix", 1.0);
+    let mut max_step = 0.0_f64;
+    let mut final_val = last;
+    for _ in 0..2_048 {
+        let cur = chain.process(0.5, 0.5, 48_000.0)[0];
+        max_step = max_step.max((cur - last).abs());
+        last = cur;
+        final_val = cur;
+    }
+    let total_delta = (final_val - 0.5).abs();
+    assert!(
+        total_delta > 0.05,
+        "drive mix change must audibly move output"
+    );
+    assert!(
+        max_step < total_delta * 0.1,
+        "smoothed mix step jumped {max_step} out of total delta {total_delta}"
+    );
+
+    // Stepping Filter.cutoff from 250 Hz to 10 kHz mid-stream avoids sharp discontinuities.
+    let mut flt = SynthFx::new(SynthFxType::Filter);
+    flt.set_param("cutoff", 250.0);
+    flt.set_param("resonance", 0.4);
+    flt.set_param("mix", 1.0);
+    let mut fchain = SynthFxChain::new();
+    fchain.sync_from_patch(&[flt]);
+    fchain.prepare_live(48_000.0);
+    let mut prev = 0.0;
+    for i in 0..256 {
+        let x = (TAU * 2_000.0 * i as f64 / 48_000.0).sin() * 0.5;
+        prev = fchain.process(x, x, 48_000.0)[0];
+    }
+    fchain.set_module_param(0, "cutoff", 10_000.0);
+    let first_after = {
+        let x = (TAU * 2_000.0 * 256.0 / 48_000.0).sin() * 0.5;
+        fchain.process(x, x, 48_000.0)[0]
+    };
+    assert!(
+        (first_after - prev).abs() < 0.15,
+        "filter cutoff step should glide smoothly: jump={}",
+        (first_after - prev).abs()
+    );
+
+    // Output trim (`level_out`) ramps cleanly over 2 ms and lands bit-exact on target.
+    // Use flat default Eq3 (zero gain change, unity DC pass) to isolate level_out.
+    let mut flat = SynthFx::new(SynthFxType::Eq3);
+    flat.set_param("level_out", 0.0);
+    let mut uchain = SynthFxChain::new();
+    uchain.sync_from_patch(&[flat]);
+    uchain.prepare_live(48_000.0);
+    assert_eq!(uchain.process(1.0, 1.0, 48_000.0), [0.0, 0.0]);
+    uchain.set_module_param(0, "level_out", 1.0);
+    let s1 = uchain.process(1.0, 1.0, 48_000.0)[0];
+    assert!(
+        s1 > 0.0 && s1 < 0.05,
+        "level_out should ramp over 2 ms rather than jumping to 1.0: s1={s1}"
+    );
+    let mut settled = 0.0;
+    for _ in 0..120 {
+        settled = uchain.process(1.0, 1.0, 48_000.0)[0];
+    }
+    assert_eq!(settled, 1.0, "level_out ramp must land bit-exact on target");
+}
+
+#[test]
+fn denormal_and_nan_inputs_stay_finite_and_flush_to_zero() {
+    assert_eq!(flush_denormal(1e-30), 0.0);
+    assert_eq!(flush_denormal(-1e-30), 0.0);
+    assert_eq!(flush_denormal(f64::NAN), 0.0);
+    assert_eq!(flush_denormal(f64::INFINITY), 0.0);
+    assert_eq!(flush_denormal(1e-10), 1e-10);
+
+    for fx_type in [
+        SynthFxType::Drive,
+        SynthFxType::Distortion,
+        SynthFxType::Delay,
+        SynthFxType::Reverb,
+        SynthFxType::Phaser,
+        SynthFxType::Flanger,
+        SynthFxType::Filter,
+        SynthFxType::Eq3,
+        SynthFxType::Bode,
+        SynthFxType::HyperD,
+    ] {
+        let mut fx = reset_probe_fx(fx_type);
+        fx.set_param("mix", 0.7);
+        let mut chain = SynthFxChain::new();
+        chain.sync_from_patch(&[fx]);
+        chain.prepare_live(48_000.0);
+        let mut block = [[0.0; 2]; 128];
+        block[0] = [f64::NAN, f64::INFINITY];
+        block[1] = [f64::NEG_INFINITY, -f64::NAN];
+        block[2] = [0.5, -0.5];
+        chain.process_block(&mut block, 48_000.0);
+        for (i, frame) in block.iter().enumerate() {
+            assert!(
+                frame[0].is_finite() && frame[1].is_finite(),
+                "{fx_type:?} emitted non-finite output at frame {i}: {frame:?}"
+            );
+        }
+        // Long silence tail must stay finite and free of subnormal outputs.
+        let mut tail = [[0.0; 2]; 64];
+        for _ in 0..256 {
+            tail.fill([0.0; 2]);
+            chain.process_block(&mut tail, 48_000.0);
+            for frame in &tail {
+                assert!(frame[0].is_finite() && frame[1].is_finite());
+                assert!(
+                    frame[0] == 0.0 || frame[0].abs() >= 1e-300,
+                    "{fx_type:?} emitted subnormal left sample: {:e}",
+                    frame[0]
+                );
+            }
+        }
+    }
+}
